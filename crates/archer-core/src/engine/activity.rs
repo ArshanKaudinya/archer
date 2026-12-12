@@ -189,7 +189,9 @@ impl fmt::Display for Activity {
             Activity::JobFinished { target, outcome, summary, .. } => {
                 let target = short(target);
                 match outcome {
-                    Outcome::Done => found(f, &target, &summary.unwrap_or_default()),
+                    Outcome::Done => {
+                        found(f, &target, summary.as_ref().unwrap_or(&ReviewSummary::default()))
+                    }
                     Outcome::RetryAt(_) => {
                         write!(f, "retry    {target}  failed for now; it will be tried again")
                     }
@@ -223,7 +225,11 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
         1 => "1 call".to_owned(),
         calls => format!("{calls} calls"),
     };
-    write!(f, "found    {counts}  in {target} ({calls})")
+    write!(f, "found    {counts}  in {target} ({calls})")?;
+    if let Some(problem) = &summary.archerignore_problem {
+        write!(f, "; {}", for_display_truncated(problem, MAX_DETAIL_CHARS))?;
+    }
+    Ok(())
 }
 
 fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
@@ -294,6 +300,30 @@ mod tests {
         assert_eq!(
             finished.to_string(),
             "found    2 new, 1 updated, 1 suppressed  in 9fceb02 (1 call)"
+        );
+    }
+
+    #[test]
+    fn a_finished_review_says_why_its_archerignore_ignored_nothing() {
+        let finished = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Done,
+            summary: Some(ReviewSummary {
+                files: 1,
+                calls: 1,
+                archerignore_problem: Some(
+                    "`.archerignore` ignores nothing, because it is not UTF-8 text\u{1b}"
+                        .to_owned(),
+                ),
+                ..ReviewSummary::default()
+            }),
+        };
+
+        assert_eq!(
+            finished.to_string(),
+            "found    nothing  in 9fceb02 (1 call); `.archerignore` ignores nothing, because it is \
+             not UTF-8 text\\u{001B}"
         );
     }
 
@@ -385,7 +415,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&finished).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"inserted":2,"updated":0,"suppressed":0,"dropped":0}}}}"#
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"archerignore_problem":null}}}}"#
             )
         );
         assert_eq!(

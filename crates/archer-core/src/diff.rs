@@ -121,6 +121,8 @@ pub enum SkipReason {
     Binary,
     /// Marked as generated in `.gitattributes`.
     Generated,
+    /// Matched by `.archerignore`.
+    Ignored,
 }
 
 /// Why a diff could not be parsed.

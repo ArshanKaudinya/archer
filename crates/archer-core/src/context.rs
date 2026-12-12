@@ -5,4 +5,5 @@ pub mod instructions;
 pub mod intent;
 pub mod item;
 pub mod notes;
+pub mod past_findings;
 pub mod token_ratio;

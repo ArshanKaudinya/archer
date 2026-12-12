@@ -47,6 +47,8 @@ Linux best-effort, and Claude Code as the only agent.
 - Settings for what the reviewer reads: `context.github_issues`, `notes.dir`,
   `notes.embed_model` and `instructions.extra`. A repository's file cannot turn on the
   network or choose the embedding model.
+- A `.archerignore` file at the root of a repository, in `.gitignore` syntax, lists files
+  Archer never reviews.
 - `--json` output for every command.
 - A README with a quickstart, and reference docs for the commands, the agent integration,
   the configuration and the data model.

@@ -19,7 +19,7 @@ left out from the bottom of this order up (see
 
 | Source | What the reviewer gets | Where it comes from |
 | --- | --- | --- |
-| `diff` | The change, with whole surrounding functions and a line number on every line | `git show -W`, without lockfiles, generated, vendored and binary files, and `.archerignore` matches |
+| `diff` | The change, with whole surrounding functions and a line number on every line | `git show -W`, without [files left out](#leaving-files-out) |
 | `intent` | What the change was meant to do | Your latest requests to the agent, from its session transcript; the commit message; the branch name; with `context.github_issues`, the linked issue |
 | `notes` | Notes whose scope covers a changed file | [Notes](#notes) |
 | `changed_symbols` | The functions, methods and types the change touches, and any signature that changed | The code index, before and after the change |
@@ -31,6 +31,29 @@ left out from the bottom of this order up (see
 | `related_notes` | Notes linked from the scoped ones, and notes found by search | [Notes](#notes) |
 | `definitions` | Signatures of the functions and types the changed lines call | The code index |
 | `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range |
+
+## Leaving files out
+
+Some files are never reviewed: package managers' lockfiles, vendored code (anything in a
+`vendor`, `node_modules` or `third_party` folder), files git treats as binary, and files
+that `.gitattributes` marks `linguist-generated`. A review counts them as skipped.
+
+To leave out more, commit a `.archerignore` file at the root of your repository. It uses
+`.gitignore` syntax:
+
+```gitignore
+generated/
+*.min.js
+!tools/keep.min.js
+```
+
+- It is read from the tree under review: a commit's own `.archerignore`, or for your
+  uncommitted changes, the one in your worktree. An edit you have not committed does not
+  change the review of a commit.
+- A renamed file is left out when its new path matches, and a deleted file when its old
+  path does.
+- If a line is not a valid pattern, or the file is over 64 KiB or not UTF-8, it leaves out
+  nothing, and the engine says why on the line that reports the review.
 
 ## The code index
 

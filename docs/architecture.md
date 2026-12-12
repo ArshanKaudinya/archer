@@ -149,7 +149,8 @@ the design above:
   `archer review` as triggers. Merging commits that land close together into one range is
   not.
 - **Context engine:** only the diff, with whole surrounding functions and a line number on
-  every line. Lockfiles, vendored, binary and generated files are left out.
+  every line. Lockfiles, vendored, binary and generated files, and files matched by
+  `.archerignore`, are left out.
 - **Review engine:** one correctness pass, split into chunks that fit the model's context,
   with strict validation of the model's output and grounding. Triage, the other passes,
   refutation and the gate are not built.

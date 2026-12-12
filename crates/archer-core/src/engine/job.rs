@@ -6,15 +6,19 @@ use std::error::Error;
 use rusqlite::ErrorCode;
 
 use crate::context::token_ratio::{self, Measurement};
-use crate::diff::{self, DiffError};
+use crate::diff::{self, DiffError, FileDiff, SkipReason};
 use crate::escape;
 use crate::finding::{self, FindingError, Origin, Stored};
-use crate::git::{DiffSpec, GitError, Repo};
+use crate::git::{Blob, BlobError, DiffSpec, GitError, Repo};
+use crate::glob::GlobList;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Job, JobId, QueueError, Target};
 use crate::review::{self, Budget, ReviewError, Subject};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
+
+const ARCHERIGNORE: &str = ".archerignore";
+const MAX_ARCHERIGNORE_BYTES: u64 = 64 * 1024;
 
 /// What running one job did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,11 +47,12 @@ pub enum Outcome {
 }
 
 /// What a completed review covered, cost and stored.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ReviewSummary {
     /// Changed files that were reviewed.
     pub files: usize,
-    /// Changed files left out as lockfiles, vendored, binary or generated.
+    /// Changed files left out as lockfiles, vendored, binary or generated, or because
+    /// `.archerignore` matched them.
     pub skipped: usize,
     /// Model calls made, including retries.
     pub calls: u32,
@@ -59,6 +64,8 @@ pub struct ReviewSummary {
     pub suppressed: usize,
     /// Findings and code the review left out.
     pub dropped: usize,
+    /// Why the reviewed tree's `.archerignore` could not be used, so that it ignored nothing.
+    pub archerignore_problem: Option<String>,
 }
 
 /// The queue could not record a job's outcome. It carries the outcome, so recording can be
@@ -136,18 +143,15 @@ pub(super) fn record(
         }
     };
     match recorded {
-        Ok(outcome) => Ok(Ran {
-            job,
-            outcome,
-            review: match conclusion {
+        Ok(outcome) => {
+            let model_unreachable =
+                matches!(conclusion, Conclusion::MayPass { model_unreachable: true, .. });
+            let review = match conclusion {
                 Conclusion::Reviewed(summary) => Some(summary),
                 Conclusion::MayPass { .. } | Conclusion::WillRepeat { .. } => None,
-            },
-            model_unreachable: matches!(
-                conclusion,
-                Conclusion::MayPass { model_unreachable: true, .. }
-            ),
-        }),
+            };
+            Ok(Ran { job, outcome, review, model_unreachable })
+        }
         Err(source) => Err(JobError { job, conclusion: Box::new(conclusion), source }),
     }
 }
@@ -185,13 +189,18 @@ fn review_and_store(
     };
 
     let mut files = diff::parse(&repo.diff(&spec)?)?;
-    let paths: Vec<&str> = files.iter().map(diff::FileDiff::path).collect();
+    let paths: Vec<&str> = files.iter().map(FileDiff::path).collect();
     let generated = repo.generated_paths(reviewed_tree, &paths)?;
+    let (ignored, archerignore_problem) = match read_archerignore(&repo, reviewed_tree)? {
+        Ok(ignored) => (ignored, None),
+        Err(problem) => (GlobList::default(), Some(problem)),
+    };
     let changed = files.len();
-    files.retain(|file| diff::skip_reason(file, |path| generated.contains(path)).is_none());
+    files.retain(|file| skip_reason(file, |path| generated.contains(path), &ignored).is_none());
     let mut summary = ReviewSummary {
         files: files.len(),
         skipped: changed - files.len(),
+        archerignore_problem,
         ..ReviewSummary::default()
     };
     if files.is_empty() {
@@ -222,6 +231,40 @@ fn review_and_store(
         }
     }
     Ok(summary)
+}
+
+/// The patterns in the `.archerignore` at the root of `tree`, none when there is no such
+/// file, or why it cannot be used. It is read from `tree` rather than the worktree, so a
+/// commit is reviewed by its own rules.
+fn read_archerignore(repo: &Repo, tree: &str) -> Result<Result<GlobList, String>, GitError> {
+    let Some(oid) = repo.blob_at(tree, ARCHERIGNORE)? else {
+        return Ok(Ok(GlobList::default()));
+    };
+    let text = match repo.blobs()?.read(&oid, MAX_ARCHERIGNORE_BYTES) {
+        Ok(Blob::Content(bytes)) => String::from_utf8(bytes)
+            .map_err(|_| "it is not UTF-8 text; save it as UTF-8".to_owned()),
+        Ok(Blob::TooLarge { size }) => Err(format!(
+            "it is {size} bytes, over the {MAX_ARCHERIGNORE_BYTES}-byte limit; shorten it"
+        )),
+        Err(BlobError::NotFound { .. }) => {
+            Err("its content is missing from the repository; fetch it".to_owned())
+        }
+        Err(BlobError::Git(error)) => return Err(error),
+    };
+    Ok(text
+        .and_then(|text| GlobList::parse(&text).map_err(|error| error.to_string()))
+        .map_err(|reason| format!("`{ARCHERIGNORE}` ignores nothing, because {reason}")))
+}
+
+/// Why `file` is left out of review, or `None` if it is reviewed. A rename is ignored only
+/// when its new path matches `ignored`, and a deletion when its old path does.
+fn skip_reason(
+    file: &FileDiff,
+    is_generated: impl Fn(&str) -> bool,
+    ignored: &GlobList,
+) -> Option<SkipReason> {
+    diff::skip_reason(file, is_generated)
+        .or_else(|| ignored.matches(file.path()).then_some(SkipReason::Ignored))
 }
 
 /// Why a job did not complete. Each failure is recorded in the queue as its outcome.
@@ -815,6 +858,169 @@ mod tests {
             ran.review,
             Some(ReviewSummary { files: 1, calls: 1, inserted: 1, ..ReviewSummary::default() })
         );
+    }
+
+    const INTENT: &str = "Change the total\n\nThe last item is a header.";
+
+    fn new_repo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        dir
+    }
+
+    /// Writes each `(path, contents)` and commits everything with `message`.
+    fn commit_files(dir: &Path, files: &[(&str, &str)], message: &str) -> CommitId {
+        for (name, contents) in files {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", message]);
+        run_git(dir, &["rev-parse", "HEAD"]).parse().unwrap()
+    }
+
+    /// Replays a review that finds nothing in exactly the files at `reviewed`.
+    fn reviewing_only(dir: &Path, commit: &CommitId, reviewed: &[&str]) -> Replay {
+        let mut files = files_of(dir, &DiffSpec::Commit(commit.clone()));
+        files.retain(|file| reviewed.contains(&file.path()));
+        let answer = json!({"findings": []}).to_string();
+        Replay::new(MODEL, [(key(&files, Some(INTENT), 0), response(&answer))])
+    }
+
+    fn review_of(dir: &Path, commit: CommitId, backend: &Replay) -> ReviewSummary {
+        let (mut store, repo) = open_store(dir);
+        let job = claim(&mut store, repo, dir, Target::Commit(commit));
+        let ran = run(&mut store, backend, &budget(), &job, &|| FINISHED).unwrap();
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        ran.review.unwrap()
+    }
+
+    #[test]
+    fn a_file_matched_by_archerignore_is_skipped_and_the_rest_reviewed() {
+        let dir = new_repo();
+        commit_files(dir.path(), &[(".archerignore", "generated/\n")], "Ignore generated code");
+        let commit = commit_files(
+            dir.path(),
+            &[
+                ("calc.py", "def total(items):\n    return sum(items)\n"),
+                ("generated/api.py", "x = 1\n"),
+            ],
+            INTENT,
+        );
+        let backend = reviewing_only(dir.path(), &commit, &["calc.py"]);
+
+        let summary = review_of(dir.path(), commit, &backend);
+
+        assert_eq!(
+            summary,
+            ReviewSummary { files: 1, skipped: 1, calls: 1, ..ReviewSummary::default() }
+        );
+    }
+
+    #[test]
+    fn a_negated_pattern_in_archerignore_brings_a_file_back() {
+        let dir = new_repo();
+        commit_files(dir.path(), &[(".archerignore", "*.py\n!calc.py\n")], "Ignore Python");
+        let commit = commit_files(
+            dir.path(),
+            &[("calc.py", "def total(items):\n    return sum(items)\n"), ("other.py", "x = 1\n")],
+            INTENT,
+        );
+        let backend = reviewing_only(dir.path(), &commit, &["calc.py"]);
+
+        let summary = review_of(dir.path(), commit, &backend);
+
+        assert_eq!(
+            summary,
+            ReviewSummary { files: 1, skipped: 1, calls: 1, ..ReviewSummary::default() }
+        );
+    }
+
+    #[test]
+    fn a_rename_is_ignored_only_when_its_new_path_matches() {
+        let lines = (1..=12).map(|n| format!("step_{n} = {n}\n")).collect::<Vec<_>>().concat();
+        let edited = lines.replace("step_6 = 6", "step_6 = 60");
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[(".archerignore", "attic/\n"), ("calc.py", &lines), ("attic/old.py", &lines)],
+            "Start",
+        );
+        run_git(dir.path(), &["mv", "calc.py", "attic/calc.py"]);
+        run_git(dir.path(), &["mv", "attic/old.py", "revived.py"]);
+        let commit = commit_files(
+            dir.path(),
+            &[("attic/calc.py", &edited), ("revived.py", &edited)],
+            INTENT,
+        );
+        let changes: Vec<_> = files_of(dir.path(), &DiffSpec::Commit(commit.clone()))
+            .iter()
+            .map(|file| matches!(file.change, diff::Change::Renamed { .. }))
+            .collect();
+        assert_eq!(changes, [true, true], "both files are renames");
+        let backend = reviewing_only(dir.path(), &commit, &["revived.py"]);
+
+        let summary = review_of(dir.path(), commit, &backend);
+
+        assert_eq!(
+            summary,
+            ReviewSummary { files: 1, skipped: 1, calls: 1, ..ReviewSummary::default() }
+        );
+    }
+
+    #[test]
+    fn a_deletion_is_ignored_when_its_old_path_matches() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[(".archerignore", "legacy.py\n"), ("legacy.py", "x = 1\n")],
+            "Start",
+        );
+        run_git(dir.path(), &["rm", "-q", "legacy.py"]);
+        run_git(dir.path(), &["commit", "-q", "-m", INTENT]);
+        let commit: CommitId = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+
+        let summary = review_of(dir.path(), commit, &Replay::new(MODEL, []));
+
+        assert_eq!(summary, ReviewSummary { skipped: 1, ..ReviewSummary::default() });
+    }
+
+    #[test]
+    fn a_broken_archerignore_ignores_nothing_and_says_why() {
+        let dir = new_repo();
+        commit_files(dir.path(), &[(".archerignore", "# Generated\ngen[\n")], "Ignore");
+        let commit = commit_files(
+            dir.path(),
+            &[("gen[", "x = 1\n"), ("calc.py", "def total(items):\n    return sum(items)\n")],
+            INTENT,
+        );
+        let backend = reviewing_only(dir.path(), &commit, &["calc.py", "gen["]);
+
+        let summary = review_of(dir.path(), commit, &backend);
+
+        assert_eq!((summary.files, summary.skipped, summary.calls), (2, 0, 1));
+        let problem = summary.archerignore_problem.unwrap();
+        assert!(
+            problem.starts_with("`.archerignore` ignores nothing, because line 2: "),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn an_uncommitted_archerignore_does_not_skip_the_files_of_the_reviewed_commit() {
+        let dir = new_repo();
+        let commit = commit_files(
+            dir.path(),
+            &[("calc.py", "def total(items):\n    return sum(items)\n")],
+            INTENT,
+        );
+        fs::write(dir.path().join(".archerignore"), "calc.py\n").unwrap();
+        let backend = reviewing_only(dir.path(), &commit, &["calc.py"]);
+
+        let summary = review_of(dir.path(), commit, &backend);
+
+        assert_eq!(summary, ReviewSummary { files: 1, calls: 1, ..ReviewSummary::default() });
     }
 
     #[test]

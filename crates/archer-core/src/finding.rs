@@ -1,11 +1,12 @@
 //! Findings: fingerprints, storage, lifecycle transitions, verdicts and deliveries.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use rusqlite::types::FromSql;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::agent::Agent;
@@ -800,6 +801,65 @@ pub fn list(store: &Store, filter: &Filter) -> Result<Vec<Finding>, FindingError
     rows.into_iter()
         .map(|(id, finding)| finding.map_err(|detail| FindingError::InvalidRow { id, detail }))
         .collect()
+}
+
+/// A finding returned by [`live_or_rejected_on`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PastFinding {
+    pub finding: Finding,
+    /// The reason given with its latest `rejected` verdict, when it is rejected.
+    pub rejection_reason: Option<String>,
+}
+
+/// How many paths one query of [`live_or_rejected_on`] names, well under SQLite's limit on
+/// bound parameters.
+const PATHS_PER_QUERY: usize = 200;
+
+/// `repo`'s findings on `paths` that are open, delivered, accepted, snoozed or rejected,
+/// most recently updated first within each path.
+///
+/// # Errors
+///
+/// Fails if the database fails or a matching finding's row is malformed.
+pub(crate) fn live_or_rejected_on(
+    store: &Store,
+    repo: RepoId,
+    paths: &[&str],
+) -> Result<Vec<PastFinding>, FindingError> {
+    const STATES: [State; 5] =
+        [State::Open, State::Delivered, State::Accepted, State::Snoozed, State::Rejected];
+    let paths: Vec<&str> = paths.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let mut found = Vec::new();
+    for batch in paths.chunks(PATHS_PER_QUERY) {
+        let placeholders =
+            (2..).take(batch.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT q.*,
+                    CASE WHEN q.state = 'rejected' THEN (
+                        SELECT v.reason FROM verdicts v
+                        WHERE v.finding_id = q.id AND v.verdict = 'rejected'
+                        ORDER BY v.at DESC, v.id DESC LIMIT 1
+                    ) END AS rejection_reason
+             FROM ({FINDING_QUERY}
+                   WHERE f.repo_id = ?1 AND f.state IN ({}) AND f.path IN ({placeholders})) q
+             ORDER BY q.updated_at DESC, q.id DESC",
+            sql_list(&STATES)
+        );
+        let mut values: Vec<&dyn ToSql> = vec![&repo.0];
+        values.extend(batch.iter().map(|path| path as &dyn ToSql));
+        let rows = store.read(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(values.as_slice(), |row| {
+                Ok((read_finding(row)?, row.get::<_, Option<String>>("rejection_reason")?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for ((id, finding), rejection_reason) in rows {
+            let finding = finding.map_err(|detail| FindingError::InvalidRow { id, detail })?;
+            found.push(PastFinding { finding, rejection_reason });
+        }
+    }
+    Ok(found)
 }
 
 fn validate(finding: &NewFinding) -> Result<(), String> {
@@ -1800,6 +1860,21 @@ mod tests {
         assert_eq!(ids(Filter { repo: Some(repo), ..Filter::default() }), vec![elsewhere]);
         assert_eq!(ids(Filter { limit: Some(2), ..Filter::default() }), vec![open, accepted]);
         assert_eq!(ids(Filter { limit: Some(0), ..Filter::default() }), Vec::<FindingId>::new());
+    }
+
+    #[test]
+    fn past_findings_are_found_on_paths_beyond_one_query_and_once_each() {
+        let (mut db, origin) = setup();
+        let last = format!("src/file{PATHS_PER_QUERY:03}.py");
+        let id = insert(&mut db, &origin, &NewFinding { path: last.clone(), ..refund() }, T0);
+        let mut paths: Vec<String> =
+            (0..=PATHS_PER_QUERY).map(|n| format!("src/file{n:03}.py")).collect();
+        paths.push(last);
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+        let found = live_or_rejected_on(&db, repo_of(&db, &origin), &paths).unwrap();
+
+        assert_eq!(found.iter().map(|past| past.finding.id).collect::<Vec<_>>(), [id]);
     }
 
     #[test]

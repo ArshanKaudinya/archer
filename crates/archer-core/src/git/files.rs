@@ -107,6 +107,45 @@ impl Repo {
         parse_ls_tree(&command, &stdout)
     }
 
+    /// The blob of the regular file at `path` in `tree`, a revision that names a tree, or
+    /// `None` when there is no regular file there: nothing, a folder, a symlink or a
+    /// submodule. `path` is relative to the root of the tree and matched literally.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when `tree` names no tree or commit, or another
+    /// [`GitError`] when git cannot be run.
+    pub fn blob_at(&self, tree: &str, path: &str) -> Result<Option<BlobId>, GitError> {
+        let peeled = format!("{tree}^{{tree}}");
+        let mut command =
+            self.git(&["ls-tree", "-z", "--full-tree", "--end-of-options", &peeled, "--", path]);
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+        let stdout = stdout_naming(&mut command, &[tree])?;
+        for entry in stdout.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+            let (meta, entry_path) = entry
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .map(|tab| (&entry[..tab], &entry[tab + 1..]))
+                .ok_or_else(|| unexpected(&command, "an entry has no tab before its path"))?;
+            if entry_path != path.as_bytes() {
+                continue;
+            }
+            let meta = std::str::from_utf8(meta)
+                .map_err(|_| unexpected(&command, "an entry's mode, type and id are not UTF-8"))?;
+            let mut fields = meta.split(' ');
+            let (Some(mode), Some(_kind), Some(oid), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(unexpected(&command, "an entry does not have a mode, type and id"));
+            };
+            return match mode {
+                "100644" | "100755" => parse_id(&command, oid).map(Some),
+                _ => Ok(None),
+            };
+        }
+        Ok(None)
+    }
+
     /// Starts one `git cat-file --batch` process that reads any number of blobs.
     ///
     /// # Errors
@@ -426,6 +465,78 @@ mod tests {
                 non_utf8_paths: 0,
             }
         );
+    }
+
+    #[test]
+    fn blob_at_finds_a_regular_file() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), ".archerignore", "generated/\n");
+        write(dir.path(), "src/lib.rs", "fn main() {}\n");
+        commit_all(dir.path());
+
+        assert_eq!(
+            repo.blob_at("HEAD", ".archerignore").expect("blob_at"),
+            Some(blob_of(dir.path(), ".archerignore"))
+        );
+        assert_eq!(
+            repo.blob_at("HEAD", "src/lib.rs").expect("blob_at"),
+            Some(blob_of(dir.path(), "src/lib.rs"))
+        );
+    }
+
+    #[test]
+    fn blob_at_finds_nothing_where_there_is_no_file() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "README.md", "hello\n");
+        write(dir.path(), "src/.archerignore", "x\n");
+        commit_all(dir.path());
+
+        assert_eq!(repo.blob_at("HEAD", ".archerignore").expect("blob_at"), None);
+        assert_eq!(repo.blob_at("HEAD", "*.md").expect("blob_at"), None, "matched literally");
+    }
+
+    #[test]
+    fn blob_at_finds_nothing_at_a_folder() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), ".archerignore/inner", "x\n");
+        commit_all(dir.path());
+
+        assert_eq!(repo.blob_at("HEAD", ".archerignore").expect("blob_at"), None);
+    }
+
+    #[test]
+    fn blob_at_finds_nothing_at_a_symlink_or_a_submodule() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "target.txt", "generated/\n");
+        symlink("target.txt", dir.path().join(".archerignore")).expect("symlink");
+        run_git(dir.path(), &["add", "-A"]);
+        let gitlink = format!("160000,{},vendor", "1".repeat(40));
+        run_git(dir.path(), &["update-index", "--add", "--cacheinfo", &gitlink]);
+        run_git(dir.path(), &["commit", "-q", "-m", "Commit"]);
+
+        assert_eq!(repo.blob_at("HEAD", ".archerignore").expect("blob_at"), None);
+        assert_eq!(repo.blob_at("HEAD", "vendor").expect("blob_at"), None);
+    }
+
+    #[test]
+    fn blob_at_finds_a_path_with_spaces() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "my notes/a file.txt", "x\n");
+        commit_all(dir.path());
+
+        assert_eq!(
+            repo.blob_at("HEAD", "my notes/a file.txt").expect("blob_at"),
+            Some(blob_of(dir.path(), "my notes/a file.txt"))
+        );
+    }
+
+    #[test]
+    fn blob_at_an_unknown_tree_is_an_unknown_revision() {
+        let (_dir, repo) = new_repo();
+
+        let result = repo.blob_at("no-such-branch", ".archerignore");
+
+        assert!(matches!(result, Err(GitError::UnknownRevision { .. })), "{result:?}");
     }
 
     #[test]
