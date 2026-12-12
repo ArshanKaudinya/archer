@@ -285,6 +285,9 @@ pub struct LeftOut {
     pub detail: String,
 }
 
+/// The most links from scoped notes that one review follows to the notes they name.
+const MAX_FOLLOWED_LINKS: usize = 200;
+
 /// How long the slow steps of [`assemble`] may take, besides each analyzer's own limit.
 #[derive(Debug, Clone, Copy)]
 struct TimeLimits {
@@ -599,22 +602,26 @@ impl Sources<'_> {
             .collect();
         self.cap_scoped_notes(&mut scoped_items, missing);
         items.extend(scoped_items.into_iter().map(|(_, item)| item));
-        let linked = notes::linked(&loaded.notes, &scoped);
-        for target in &linked {
-            let mut paths: Vec<String> = Vec::new();
-            for from in &scoped {
-                let links_here = notes::linked(&loaded.notes, &[from])
-                    .iter()
-                    .any(|linked| linked.path == target.path);
-                if links_here {
-                    paths.extend(covered(from));
-                }
-            }
+        let links = notes::linked(&loaded.notes, &scoped, MAX_FOLLOWED_LINKS);
+        if links.not_followed > 0 {
+            missing.stated(
+                Source::RelatedNotes,
+                format_args!(
+                    "links from scoped notes past the first {MAX_FOLLOWED_LINKS} were not \
+                     followed: {} of them",
+                    links.not_followed
+                ),
+            );
+        }
+        for linked in &links.linked {
+            let mut paths: Vec<String> =
+                linked.from.iter().flat_map(|from| covered(from)).collect();
             let mut seen = HashSet::new();
             paths.retain(|path| seen.insert(path.clone()));
-            items.push(note_item(Source::RelatedNotes, target, paths));
+            items.push(note_item(Source::RelatedNotes, linked.note, paths));
         }
-        scoped.iter().chain(&linked).map(|note| note.path.clone()).collect()
+        let linked_notes = links.linked.iter().map(|linked| linked.note);
+        scoped.iter().copied().chain(linked_notes).map(|note| note.path.clone()).collect()
     }
 
     /// Lets the scoped notes past a quarter of the window be dropped, the least specific
@@ -681,6 +688,15 @@ impl Sources<'_> {
                 TopLevel::new()
             }
             Ok(Ok(head)) => {
+                if let Some(unfinished) = head.summary().unfinished {
+                    missing.stated(
+                        Source::ChangedSymbols,
+                        format_args!(
+                            "the code index is incomplete, so symbols, callers, definitions and \
+                             tests may be missing: {unfinished}; the next review goes on with them"
+                        ),
+                    );
+                }
                 progress(Step::Code);
                 let code = self.code(store, &head, items, missing);
                 progress(Step::Tests);
@@ -1440,7 +1456,9 @@ impl Missing {
             Code::Ambiguous { path, count } => {
                 self.limit(Limit::AmbiguousNames, count, Some(&path));
             }
-            Code::Files { .. } | Code::ReadLimit => self.stated(left_out.source(), left_out),
+            Code::Files { .. } | Code::HunksNotRead { .. } | Code::ReadLimit => {
+                self.stated(left_out.source(), left_out);
+            }
             Code::Base(_)
             | Code::Failed { .. }
             | Code::Grep(_)
@@ -2203,6 +2221,38 @@ mod tests {
             assert_eq!(call.tokens, TokenRatio::DEFAULT.tokens(bytes));
             assert!(call.tokens <= 8192 - 410 - 2048, "{}", call.tokens);
         }
+    }
+
+    #[test]
+    fn links_past_the_most_a_review_follows_are_left_out_and_say_so() {
+        let mut fixture = Fixture::new();
+        let names: Vec<String> = (0..MAX_FOLLOWED_LINKS).map(|i| format!("t{i:03}")).collect();
+        for name in &names {
+            let note = format!("---\ntype: decision\n---\nTarget {name}.\n");
+            write(fixture.dir.path(), &format!(".archer/notes/{name}.md"), &note);
+        }
+        let links = names.iter().map(|name| format!("[[{name}]]")).collect::<Vec<_>>().join(" ");
+        let many = format!("---\nscope: src/pay.rs\ntype: convention\n---\n{links}\n");
+        write(fixture.dir.path(), ".archer/notes/many.md", &many);
+        let model = rule_extractor();
+
+        let context = fixture.assemble(Ok(&model));
+
+        let related: Vec<&str> = context
+            .items
+            .iter()
+            .filter(|numbered| numbered.item.source() == Source::RelatedNotes)
+            .map(|numbered| numbered.item.title())
+            .collect();
+        assert_eq!(related.len(), MAX_FOLLOWED_LINKS);
+        assert!(!related.iter().any(|title| title.contains("captures")), "{related:?}");
+        assert!(
+            context.left_out.iter().any(|left| left.source == Source::RelatedNotes
+                && left.detail
+                    == "links from scoped notes past the first 200 were not followed: 1 of them"),
+            "{:?}",
+            context.left_out
+        );
     }
 
     #[test]

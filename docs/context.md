@@ -100,8 +100,11 @@ the names it uses and what it imports.
 
 - It is built on demand, the first time a review needs it, and only for files it has not
   seen. The first build takes about 0.4 to 2 seconds per thousand files, depending on the
-  language; every later commit only parses the files that changed. A file over 1 MiB is not
-  parsed.
+  language; every later commit only parses the files that changed. A file over 1 MiB, or
+  with more than 25,000 definitions, uses and imports, is not parsed, and neither is one
+  that runs out of time, about a second, in two reviews. A review indexes for at most 30
+  seconds and stores at most 2 million rows; `archer context` says when the index is
+  incomplete, and the next review goes on from there.
 - Python is read from `.py` and `.pyi` files, Go from `.go`, Rust from `.rs`, JavaScript
   from `.js`, `.mjs`, `.cjs` and `.jsx`, TypeScript from `.ts`, `.mts` and `.cts`,
   declaration files included, and TSX from `.tsx`.
@@ -126,7 +129,8 @@ A refund never exceeds the captured amount, even for a partial capture.
 ```
 
 - A note whose `scope` covers a changed file is always given to the reviewer.
-- Notes it links to with `[[name]]` follow, if there is room.
+- Notes it links to with `[[name]]` follow, if there is room. At most 200 links are
+  followed in one review.
 - With an embedding model installed in Ollama (`nomic-embed-text` by default), up to 3 more
   notes are found by meaning, using the change's intent and the changed paths, cut to
   8 KiB, as the query. A
@@ -444,7 +448,7 @@ twice gives the same answer.
 
 | What | Where it lives | Disk | Time |
 | --- | --- | --- | --- |
-| Code index | Archer's database, `~/.local/share/archer/archer.db` (`$XDG_DATA_HOME/archer/`) | About 5 to 26 MiB per thousand files, depending on the language. Every version of a file a review reads is kept until no review has read it for 30 days | The first index of a repository takes about 0.4 to 2 seconds per thousand files. Later reviews parse only the files that changed |
+| Code index | Archer's database, `~/.local/share/archer/archer.db` (`$XDG_DATA_HOME/archer/`) | About 5 to 26 MiB per thousand files, depending on the language. Every version of a file a review reads is kept until no review has read it for 30 days. One review adds at most 2 million rows, about 60 MiB, and one file at most 25,000 | The first index of a repository takes about 0.4 to 2 seconds per thousand files. Later reviews parse only the files that changed. One review indexes for at most 30 seconds, and the next goes on from there |
 | Rules from instruction files, note vectors, token ratios | The same database | Small: a few KiB per file or note | One model call per instruction file, and one embedding per note, the first time each is read or after it changes |
 | clippy's and tsc's builds | `~/.cache/archer/<hash>/` (`$XDG_CACHE_HOME/archer/`), one folder per repository | clippy's: an estimate of about as much as a debug build of the workspace, often a few gigabytes. tsc's: its build information only | clippy's first run is about as long as a debug build. Each analyzer stops at `analyzers.timeout_secs`, 120 seconds by default |
 | Line history, callers outside the index, the linked issue | Nothing kept | None | At most 5 seconds for the line history, 5 for `git grep`, and 10 for `gh` |

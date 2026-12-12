@@ -252,7 +252,7 @@ CREATE TABLE indexed_blobs (
     oid             TEXT    NOT NULL,   -- git blob id
     language        TEXT    NOT NULL,   -- python · javascript · typescript · tsx · go · rust
     indexer_version INTEGER NOT NULL,   -- that language's extraction rules
-    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large')),
+    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large', 'timed_out', 'too_slow')),
     used_at         INTEGER NOT NULL,
     UNIQUE (oid, language)
 );
@@ -317,9 +317,16 @@ CREATE TABLE note_embeddings (
   parses equally.
 - **Indexing is incremental.** Before a job uses a commit's index, every supported file
   in it whose `(oid, language)` row is missing, or has an older `indexer_version`, is
-  parsed and stored. A file over 1 MiB is recorded as `too_large`, so it is not tried
-  again. A file that takes more than about a second to parse is not recorded, because that
-  depends on how busy the machine is, so a later job tries it again.
+  parsed and stored. A file over 1 MiB, or with more than 25,000 definitions, references
+  and imports, is recorded as `too_large`, so it is not tried again. A file that takes
+  more than about a second to parse is recorded as `timed_out`, and the next job tries it
+  again, because that depends on how busy the machine is as well as on the file. If it runs
+  out of time again it is recorded as `too_slow`, and is not tried again until its
+  language's `indexer_version` changes.
+- **Indexing is bounded.** One job parses for at most 30 seconds and stores at most 2
+  million rows; the files left are not recorded, and the next job goes on from there,
+  because it reuses the blobs this one indexed. Go's own source, 7,702 files, has 1.4
+  million rows.
 - **Old index rows are pruned.** A job sets `used_at` on the blobs it uses, at most once a
   day each. Between reviews, when it starts and then once a day, the engine deletes the
   blobs unused for 30 days, and the cascade removes their rows. The 30 days are fixed, and

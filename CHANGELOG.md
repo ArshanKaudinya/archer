@@ -81,3 +81,9 @@ Linux best-effort, and Claude Code as the only agent.
 - git never fetches: in a partial clone, what a review cannot read is left out instead of downloaded.
 - A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`, never raise it.
 - ruff and gitleaks do not run when their configuration in the repository extends a file outside it.
+- A cloned repository can no longer hold up every review for minutes or fill the disk:
+  guessing changed functions and following links between notes take time in proportion
+  to their input, a review follows at most 200 links between notes, and the code index
+  stores at most 25,000 rows per file and 2 million per review, parses for at most 30
+  seconds per review, and stops retrying a file that runs out of time twice.
+  `archer context` says what each limit left out.

@@ -9,7 +9,7 @@ CREATE TABLE indexed_blobs (
     oid             TEXT    NOT NULL,   -- git blob id
     language        TEXT    NOT NULL,   -- python · javascript · typescript · tsx · go · rust
     indexer_version INTEGER NOT NULL,   -- that language's extraction rules
-    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large')),
+    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large', 'timed_out', 'too_slow')),
     used_at         INTEGER NOT NULL,
     UNIQUE (oid, language)
 );

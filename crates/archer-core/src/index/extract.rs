@@ -28,8 +28,8 @@ const MAX_SIGNATURE_BYTES: usize = 512;
 pub(crate) enum Extraction {
     Indexed(Symbols),
     TooLarge,
-    /// The time limit passed. That depends on the machine's load, not only on the file, so
-    /// it is not recorded and a later update tries again.
+    /// The time limit passed. That depends on the machine's load as well as the file, so a
+    /// file is given a second try before it is recorded as too slow.
     TimedOut,
 }
 
@@ -47,7 +47,7 @@ impl Symbols {
     }
 }
 
-/// When the work on one file must stop.
+/// When the work on one file, or one update, must stop.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Deadline {
     started: Instant,
@@ -55,11 +55,11 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
-    fn after(limit: Duration) -> Deadline {
+    pub(super) fn after(limit: Duration) -> Deadline {
         Deadline { started: Instant::now(), limit }
     }
 
-    fn passed(self) -> bool {
+    pub(super) fn passed(self) -> bool {
         self.started.elapsed() > self.limit
     }
 

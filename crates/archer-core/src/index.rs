@@ -13,6 +13,7 @@ mod rust;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::num::NonZero;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
@@ -31,10 +32,25 @@ use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
 pub(crate) use extract::TIME_LIMIT;
-use extract::{Extraction, Extractor, MAX_FILE_BYTES, Symbols};
+use extract::{Deadline, Extraction, Extractor, MAX_FILE_BYTES};
 use language::Language;
 
 const MAX_THREADS: usize = 8;
+
+/// One update parses for at most this long, and the next goes on from there, so a tree of
+/// many slow files holds up each review by this much at most.
+const UPDATE_TIME: Duration = Duration::from_secs(30);
+
+/// A file with more definitions, references and imports than this is recorded as too
+/// large. Of 25,839 files measured in Go's own source, Python's standard library, 93 crates
+/// and 10 npm packages, the most had 20,192, in generated Windows bindings; hand-written
+/// files reached about 12,500.
+const MAX_ROWS_PER_FILE: usize = 25_000;
+
+/// One update stores at most this many rows, and the next goes on from there, so a tree of
+/// many dense files cannot fill the disk in one review. Go's own source, 7,702 files, has
+/// 1.4 million.
+const MAX_ROWS_PER_UPDATE: usize = 2_000_000;
 
 /// A write transaction ends after this many blobs or rows, whichever comes first, so
 /// another process waiting for the database is kept well under a second, and well under its
@@ -203,15 +219,66 @@ pub struct IndexSummary {
     pub parsed: usize,
     /// Blobs already indexed by an earlier call or another process.
     pub reused: usize,
-    /// Blobs recorded as too large to parse.
+    /// Blobs recorded as too large to parse, over 1 MiB or with too many symbols.
     pub too_large: usize,
-    /// Blobs whose parsing passed the time limit, about a second each. They are not
-    /// recorded, so the next update tries them again.
+    /// Blobs recorded as too slow to parse: each passed the time limit in two updates.
+    pub too_slow: usize,
+    /// Blobs whose parsing passed the time limit in this update, about a second each. One
+    /// that had not passed it before is tried again by the next update; one that had is
+    /// recorded as too slow.
     pub timed_out: usize,
     /// Blobs the repository does not have, as in a partial clone. They are left out.
     pub missing: usize,
+    /// Whether the update stopped at a limit before parsing every blob it needed to.
+    pub unfinished: Option<Unfinished>,
     /// How long the update took.
     pub elapsed: Duration,
+}
+
+/// An update that stopped before parsing every blob it needed to. The next update goes on
+/// from there, because it reuses the blobs this one indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unfinished {
+    /// The limit it stopped at.
+    pub limit: UpdateLimit,
+    /// The blobs it left unparsed.
+    pub left: usize,
+}
+
+/// A limit on one [`update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateLimit {
+    /// The time it may take.
+    Time,
+    /// The rows it may store.
+    Rows,
+}
+
+impl fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let left = self.left;
+        match self.limit {
+            UpdateLimit::Time => write!(
+                f,
+                "{left} files were not parsed, because indexing stops after {} seconds",
+                UPDATE_TIME.as_secs()
+            ),
+            UpdateLimit::Rows => write!(
+                f,
+                "{left} files were not parsed, because indexing stops after storing \
+                 {MAX_ROWS_PER_UPDATE} rows"
+            ),
+        }
+    }
+}
+
+/// How much one update may do.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    file_time: Duration,
+    update_time: Duration,
+    file_rows: usize,
+    update_rows: usize,
 }
 
 /// One tree, indexed: answers questions about the code in it.
@@ -265,12 +332,15 @@ pub enum IndexError {
     ThreadPanicked,
 }
 
-/// `indexed_blobs.outcome`. Running out of time is not an outcome: it is not recorded, so
-/// the file is tried again.
+/// `indexed_blobs.outcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Indexed,
     TooLarge,
+    /// Out of time once: the next update tries again.
+    TimedOut,
+    /// Out of time twice: not tried again.
+    TooSlow,
 }
 
 impl Outcome {
@@ -278,6 +348,8 @@ impl Outcome {
         match self {
             Outcome::Indexed => "indexed",
             Outcome::TooLarge => "too_large",
+            Outcome::TimedOut => "timed_out",
+            Outcome::TooSlow => "too_slow",
         }
     }
 
@@ -285,6 +357,8 @@ impl Outcome {
         match text {
             "indexed" => Ok(Outcome::Indexed),
             "too_large" => Ok(Outcome::TooLarge),
+            "timed_out" => Ok(Outcome::TimedOut),
+            "too_slow" => Ok(Outcome::TooSlow),
             other => Err(IndexError::InvalidRow {
                 detail: format!("an unknown outcome `{}`", escape::for_display(other)),
             }),
@@ -343,6 +417,23 @@ pub(crate) fn update_listed(
     now: Timestamp,
     time_limit: Duration,
 ) -> Result<IndexedTree, IndexError> {
+    let limits = Limits {
+        file_time: time_limit,
+        update_time: UPDATE_TIME,
+        file_rows: MAX_ROWS_PER_FILE,
+        update_rows: MAX_ROWS_PER_UPDATE,
+    };
+    update_limited(store, repo, listing, now, limits)
+}
+
+/// [`update_listed`], within `limits`.
+fn update_limited(
+    store: &mut Store,
+    repo: &Repo,
+    listing: &TreeFiles,
+    now: Timestamp,
+    limits: Limits,
+) -> Result<IndexedTree, IndexError> {
     let started = Instant::now();
     let files_in_tree = listing.files.len();
     let files: Vec<(String, BlobKey)> = listing
@@ -365,7 +456,8 @@ pub(crate) fn update_listed(
     for (key, found) in keys.iter().zip(look_up(store, &keys)?) {
         match found {
             Some(row)
-                if row.indexer_version >= i64::from(key.language.grammar().indexer_version) =>
+                if row.indexer_version >= i64::from(key.language.grammar().indexer_version)
+                    && row.stored.outcome != Outcome::TimedOut =>
             {
                 if row.used_at < recorded_since {
                     unused_lately.push(((*key).clone(), row.stored));
@@ -380,18 +472,20 @@ pub(crate) fn update_listed(
     stored.extend(refreshed.still_indexed);
     needed.extend(refreshed.vanished);
     let reused = stored.len();
-    let parsed = parse_and_store(store, repo, &needed, now, time_limit)?;
-    let parsed_count = parsed.stored.len();
+    let parsed = parse_and_store(store, repo, &needed, now, limits)?;
     stored.extend(parsed.stored);
 
+    let recorded = |outcome| stored.values().filter(|row| row.outcome == outcome).count();
     let summary = IndexSummary {
         files: files_in_tree,
         supported: files.len(),
-        parsed: parsed_count,
+        parsed: parsed.parsed,
         reused,
-        too_large: stored.values().filter(|row| row.outcome == Outcome::TooLarge).count(),
+        too_large: recorded(Outcome::TooLarge),
+        too_slow: recorded(Outcome::TooSlow),
         timed_out: parsed.timed_out,
         missing: parsed.missing,
+        unfinished: parsed.unfinished,
         elapsed: started.elapsed(),
     };
     let mut blob_of_path = HashMap::new();
@@ -501,24 +595,30 @@ fn record_use(
     })
 }
 
+/// How far [`parse_and_store`] got.
 #[derive(Default)]
-struct Parsed {
+struct Progress {
+    /// Every blob recorded, except those that ran out of time for the first time.
     stored: HashMap<BlobKey, Stored>,
+    parsed: usize,
     timed_out: usize,
     missing: usize,
+    unfinished: Option<Unfinished>,
 }
 
-/// Reads `needed` on one thread, parses on a few, and writes from this one.
+/// Reads `needed` on one thread, parses on a few, and writes from this one, until
+/// `limits.update_time` passes or `limits.update_rows` are stored.
 fn parse_and_store(
     store: &mut Store,
     repo: &Repo,
     needed: &[BlobKey],
     now: Timestamp,
-    time_limit: Duration,
-) -> Result<Parsed, IndexError> {
+    limits: Limits,
+) -> Result<Progress, IndexError> {
     if needed.is_empty() {
-        return Ok(Parsed::default());
+        return Ok(Progress::default());
     }
+    let budget = Deadline::after(limits.update_time);
     let reader = repo.blobs()?;
     let threads =
         thread::available_parallelism().map_or(1, NonZero::get).min(MAX_THREADS).min(needed.len());
@@ -527,23 +627,32 @@ fn parse_and_store(
         let (results_tx, results_rx) = mpsc::sync_channel(threads * 2);
         // Shared so that it closes, and stops the reader, when the last parser stops.
         let blobs_rx = Arc::new(Mutex::new(blobs_rx));
-        let reading = scope.spawn(move || read_blobs(reader, needed, &blobs_tx));
+        let reading = scope.spawn(move || read_blobs(reader, needed, &blobs_tx, budget));
         let parsing: Vec<_> = (0..threads)
             .map(|_| {
                 let blobs = Arc::clone(&blobs_rx);
                 let results = results_tx.clone();
-                scope.spawn(move || parse_blobs(&blobs, &results, time_limit))
+                scope.spawn(move || parse_blobs(&blobs, &results, limits, budget))
             })
             .collect();
         drop((blobs_rx, results_tx));
 
-        let written = store_results(store, &results_rx, now);
+        let written = store_results(store, &results_rx, now, limits.update_rows);
         drop(results_rx);
         let missing = joined(reading);
         let parsed: Result<Vec<()>, _> = parsing.into_iter().map(joined).collect();
-        let (stored, timed_out) = written?;
+        let written = written?;
         parsed?;
-        Ok(Parsed { stored, timed_out, missing: missing? })
+        let missing = missing?;
+        let left = needed.len().saturating_sub(missing + written.parsed + written.timed_out);
+        let limit = if written.out_of_rows { UpdateLimit::Rows } else { UpdateLimit::Time };
+        Ok(Progress {
+            stored: written.stored,
+            parsed: written.parsed,
+            timed_out: written.timed_out,
+            missing,
+            unfinished: (left > 0).then_some(Unfinished { limit, left }),
+        })
     })
 }
 
@@ -551,13 +660,19 @@ fn joined<T>(handle: ScopedJoinHandle<'_, Result<T, IndexError>>) -> Result<T, I
     handle.join().map_err(|_| IndexError::ThreadPanicked)?
 }
 
+/// Reads the blobs of `needed` in turn until `budget` passes, and returns how many the
+/// repository does not have.
 fn read_blobs(
     mut reader: BlobReader,
     needed: &[BlobKey],
     blobs: &SyncSender<(BlobKey, Blob)>,
+    budget: Deadline,
 ) -> Result<usize, IndexError> {
     let mut missing = 0;
     for key in needed {
+        if budget.passed() {
+            break;
+        }
         let blob = match reader.read(&key.oid, MAX_FILE_BYTES) {
             Ok(blob) => blob,
             Err(BlobError::NotFound { .. }) => {
@@ -573,19 +688,32 @@ fn read_blobs(
     Ok(missing)
 }
 
+/// Parses blobs as they come, and passes on what each holds. Once `budget` has passed, the
+/// blobs still coming are left for the next update.
 fn parse_blobs(
     blobs: &Mutex<Receiver<(BlobKey, Blob)>>,
     results: &SyncSender<(BlobKey, Extraction)>,
-    time_limit: Duration,
+    limits: Limits,
+    budget: Deadline,
 ) -> Result<(), IndexError> {
     let mut extractor = Extractor::new();
     loop {
         // A poisoned lock means another parser panicked; joining it reports that.
         let Ok(next) = blobs.lock().map(|blobs| blobs.recv()) else { return Ok(()) };
         let Ok((key, blob)) = next else { return Ok(()) };
+        if budget.passed() {
+            continue;
+        }
         let extraction = match blob {
             Blob::TooLarge { .. } => Extraction::TooLarge,
-            Blob::Content(source) => extractor.extract(key.language, &source, time_limit)?,
+            Blob::Content(source) => {
+                match extractor.extract(key.language, &source, limits.file_time)? {
+                    Extraction::Indexed(symbols) if symbols.rows() > limits.file_rows => {
+                        Extraction::TooLarge
+                    }
+                    extraction => extraction,
+                }
+            }
         };
         if results.send((key, extraction)).is_err() {
             return Ok(());
@@ -593,70 +721,131 @@ fn parse_blobs(
     }
 }
 
-/// Writes results as they come, in transactions cut by blobs and by rows, and returns the
-/// rows stored and how many blobs timed out.
+/// What [`store_results`] did.
+#[derive(Default)]
+struct Written {
+    stored: HashMap<BlobKey, Stored>,
+    /// Results recorded that did not run out of time.
+    parsed: usize,
+    /// Results recorded that ran out of time.
+    timed_out: usize,
+    /// Whether it stopped before storing a blob whose rows would pass the most one update
+    /// stores.
+    out_of_rows: bool,
+}
+
+/// Writes results as they come, in transactions cut by blobs and by rows, until a blob's
+/// rows would take the update past `max_rows`.
 fn store_results(
     store: &mut Store,
     results: &Receiver<(BlobKey, Extraction)>,
     now: Timestamp,
-) -> Result<(HashMap<BlobKey, Stored>, usize), IndexError> {
-    let mut stored = HashMap::new();
-    let mut timed_out = 0;
+    max_rows: usize,
+) -> Result<Written, IndexError> {
+    let mut written = Written::default();
     let mut batch = Vec::with_capacity(BLOBS_PER_TRANSACTION);
-    let mut rows = 0;
+    let mut batch_rows = 0;
+    let mut symbol_rows = 0;
     loop {
-        let next = results.recv().ok();
+        let mut next = results.recv().ok();
+        if let Some((_, Extraction::Indexed(symbols))) = &next
+            && symbol_rows + symbols.rows() > max_rows
+        {
+            written.out_of_rows = true;
+            next = None;
+        }
         let done = next.is_none();
-        match next {
-            Some((_, Extraction::TimedOut)) => timed_out += 1,
-            Some((key, Extraction::Indexed(symbols))) => {
-                rows += symbols.rows() + 1;
-                batch.push((key, Some(symbols)));
+        if let Some((key, extraction)) = next {
+            match &extraction {
+                Extraction::Indexed(symbols) => {
+                    symbol_rows += symbols.rows();
+                    batch_rows += symbols.rows() + 1;
+                    written.parsed += 1;
+                }
+                Extraction::TooLarge => {
+                    batch_rows += 1;
+                    written.parsed += 1;
+                }
+                Extraction::TimedOut => {
+                    batch_rows += 1;
+                    written.timed_out += 1;
+                }
             }
-            Some((key, Extraction::TooLarge)) => {
-                rows += 1;
-                batch.push((key, None));
-            }
-            None => {}
+            batch.push((key, extraction));
         }
         if batch.len() >= BLOBS_PER_TRANSACTION
-            || rows >= ROWS_PER_TRANSACTION
+            || batch_rows >= ROWS_PER_TRANSACTION
             || (done && !batch.is_empty())
         {
-            let ids = store.write(|tx| {
+            let rows = store.write(|tx| {
                 batch
                     .iter()
-                    .map(|(key, symbols)| Ok(store_blob(tx, key, symbols.as_ref(), now)?))
+                    .map(|(key, extraction)| Ok(store_blob(tx, key, extraction, now)?))
                     .collect::<Result<Vec<_>, StoreError>>()
             })?;
-            for ((key, symbols), id) in batch.drain(..).zip(ids) {
-                let outcome = if symbols.is_some() { Outcome::Indexed } else { Outcome::TooLarge };
-                stored.insert(key, Stored { id, outcome });
+            for ((key, _), (id, outcome)) in batch.drain(..).zip(rows) {
+                let outcome = Outcome::parse(&outcome)?;
+                if outcome != Outcome::TimedOut {
+                    written.stored.insert(key, Stored { id, outcome });
+                }
             }
-            rows = 0;
+            batch_rows = 0;
         }
         if done {
-            return Ok((stored, timed_out));
+            return Ok(written);
         }
     }
 }
 
-/// Stores one blob's index, or records it as too large when `symbols` is `None`, and returns
-/// its row id. A row from older rules is replaced, and its old rows go with it. A row another
-/// process wrote meanwhile is kept as it is.
+/// Records what parsing one blob found, and returns the id and outcome of its row. A row
+/// from older rules is replaced, and its old rows go with it, and so is a row of a blob that
+/// ran out of time once, unless it runs out of time again, which makes it too slow. Any
+/// other row another process wrote meanwhile is kept as it is.
 fn store_blob(
     tx: &Transaction<'_>,
     key: &BlobKey,
-    symbols: Option<&Symbols>,
+    extraction: &Extraction,
     now: Timestamp,
-) -> rusqlite::Result<i64> {
+) -> rusqlite::Result<(i64, String)> {
     let (oid, language) = (key.oid.as_str(), key.language.as_str());
     let indexer_version = key.language.grammar().indexer_version;
-    let outcome = if symbols.is_some() { Outcome::Indexed } else { Outcome::TooLarge };
     tx.prepare_cached(
         "DELETE FROM indexed_blobs WHERE oid = ?1 AND language = ?2 AND indexer_version < ?3",
     )?
     .execute(params![oid, language, indexer_version])?;
+    let (outcome, symbols) = match extraction {
+        Extraction::Indexed(symbols) => (Outcome::Indexed, Some(symbols)),
+        Extraction::TooLarge => (Outcome::TooLarge, None),
+        Extraction::TimedOut => {
+            let recorded = tx
+                .prepare_cached(
+                    "INSERT INTO indexed_blobs (oid, language, indexer_version, outcome, used_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (oid, language) DO UPDATE
+                         SET outcome = ?6, used_at = excluded.used_at
+                         WHERE outcome = ?4 AND indexer_version = excluded.indexer_version
+                     RETURNING id, outcome",
+                )?
+                .query_row(
+                    params![
+                        oid,
+                        language,
+                        indexer_version,
+                        Outcome::TimedOut.as_str(),
+                        now.as_millis(),
+                        Outcome::TooSlow.as_str(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            return recorded.map_or_else(|| recorded_row(tx, oid, language), Ok);
+        }
+    };
+    tx.prepare_cached(
+        "DELETE FROM indexed_blobs
+         WHERE oid = ?1 AND language = ?2 AND indexer_version = ?3 AND outcome = ?4",
+    )?
+    .execute(params![oid, language, indexer_version, Outcome::TimedOut.as_str()])?;
     let inserted = tx
         .prepare_cached(
             "INSERT INTO indexed_blobs (oid, language, indexer_version, outcome, used_at)
@@ -669,38 +858,50 @@ fn store_blob(
             |row| row.get(0),
         )
         .optional()?;
-    let Some(id) = inserted else {
-        return tx
-            .prepare_cached("SELECT id FROM indexed_blobs WHERE oid = ?1 AND language = ?2")?
-            .query_row(params![oid, language], |row| row.get(0));
-    };
-    let Some(symbols) = symbols else { return Ok(id) };
-    let mut statement = tx.prepare_cached(
-        "INSERT INTO definitions (blob_id, name, kind, line_start, line_end, signature)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
-    for definition in &symbols.definitions {
-        statement.execute(params![
-            id,
-            definition.name,
-            definition.kind.as_str(),
-            definition.lines.start(),
-            definition.lines.end(),
-            definition.signature,
-        ])?;
+    let Some(id) = inserted else { return recorded_row(tx, oid, language) };
+    if let Some(symbols) = symbols {
+        let mut statement = tx.prepare_cached(
+            "INSERT INTO definitions (blob_id, name, kind, line_start, line_end, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for definition in &symbols.definitions {
+            statement.execute(params![
+                id,
+                definition.name,
+                definition.kind.as_str(),
+                definition.lines.start(),
+                definition.lines.end(),
+                definition.signature,
+            ])?;
+        }
+        let mut statement = tx.prepare_cached(
+            "INSERT INTO symbol_references (name, blob_id, line, kind) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for reference in &symbols.references {
+            statement.execute(params![
+                reference.name,
+                id,
+                reference.line,
+                reference.kind.as_str()
+            ])?;
+        }
+        let mut statement =
+            tx.prepare_cached("INSERT INTO imports (blob_id, module, line) VALUES (?1, ?2, ?3)")?;
+        for import in &symbols.imports {
+            statement.execute(params![id, import.module, import.line])?;
+        }
     }
-    let mut statement = tx.prepare_cached(
-        "INSERT INTO symbol_references (name, blob_id, line, kind) VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    for reference in &symbols.references {
-        statement.execute(params![reference.name, id, reference.line, reference.kind.as_str()])?;
-    }
-    let mut statement =
-        tx.prepare_cached("INSERT INTO imports (blob_id, module, line) VALUES (?1, ?2, ?3)")?;
-    for import in &symbols.imports {
-        statement.execute(params![id, import.module, import.line])?;
-    }
-    Ok(id)
+    Ok((id, outcome.as_str().to_owned()))
+}
+
+/// The id and outcome of the row another process wrote for a blob.
+fn recorded_row(
+    tx: &Transaction<'_>,
+    oid: &str,
+    language: &str,
+) -> rusqlite::Result<(i64, String)> {
+    tx.prepare_cached("SELECT id, outcome FROM indexed_blobs WHERE oid = ?1 AND language = ?2")?
+        .query_row(params![oid, language], |row| Ok((row.get(0)?, row.get(1)?)))
 }
 
 #[cfg(test)]
@@ -839,8 +1040,10 @@ fn main() {
                 parsed: 3,
                 reused: 0,
                 too_large: 0,
+                too_slow: 0,
                 timed_out: 0,
                 missing: 0,
+                unfinished: None,
                 elapsed: summary.elapsed,
             }
         );
@@ -1037,20 +1240,136 @@ fn main() {
     }
 
     #[test]
-    fn a_blob_that_runs_out_of_time_is_not_recorded_and_is_tried_again() {
+    fn a_blob_that_runs_out_of_time_once_is_tried_again() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
 
         let rushed =
             update_within(&mut store, &repo, &commit, T0, Duration::ZERO).expect("first update");
-        let recorded = count(&store, "indexed_blobs");
+        let recorded = count(&store, "indexed_blobs WHERE outcome = 'timed_out'");
         let unhurried =
             update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
 
         assert_eq!((rushed.summary().parsed, rushed.summary().timed_out), (0, 3));
-        assert_eq!(recorded, 0);
+        assert_eq!(recorded, 3);
         assert_eq!(rushed.definitions_named(&store, "pay", LIMIT).expect("query"), []);
         assert_eq!((unhurried.summary().parsed, unhurried.summary().timed_out), (3, 0));
+        assert_eq!(count(&store, "indexed_blobs WHERE outcome = 'indexed'"), 3);
+        assert_eq!(
+            unhurried.definitions_named(&store, "pay", LIMIT).expect("query"),
+            [located("src/lib.rs", function("pay", 4..=6, "pub fn pay(amount: u32) -> u32"))]
+        );
+    }
+
+    /// No limit any test here reaches unless it sets it.
+    const ROOMY: Limits = Limits {
+        file_time: LONG_ENOUGH,
+        update_time: LONG_ENOUGH,
+        file_rows: usize::MAX,
+        update_rows: usize::MAX,
+    };
+
+    fn update_limited_to(
+        store: &mut Store,
+        repo: &Repo,
+        tree: &str,
+        limits: Limits,
+    ) -> IndexedTree {
+        let listing = repo.files(tree).expect("list the tree");
+        update_limited(store, repo, &listing, T0, limits).expect("update")
+    }
+
+    /// `a.rs`, `b.rs` and `c.rs`, each defining one function, and nothing else.
+    fn three_functions() -> (TempDir, Repo, String) {
+        let (dir, repo) = new_repo();
+        for name in ["a", "b", "c"] {
+            write(dir.path(), &format!("{name}.rs"), format!("fn {name}() {{}}\n"));
+        }
+        let commit = commit_all(dir.path());
+        (dir, repo, commit)
+    }
+
+    #[test]
+    fn a_blob_that_runs_out_of_time_twice_is_too_slow_and_not_parsed_again() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        let rushed = Limits { file_time: Duration::ZERO, ..ROOMY };
+
+        let first = update_limited_to(&mut store, &repo, &commit, rushed);
+        let second = update_limited_to(&mut store, &repo, &commit, rushed);
+        let third = update_limited_to(&mut store, &repo, &commit, ROOMY);
+
+        let counts = |indexed: &IndexedTree| {
+            let summary = indexed.summary();
+            (summary.parsed, summary.reused, summary.timed_out, summary.too_slow)
+        };
+        assert_eq!(counts(&first), (0, 0, 3, 0));
+        assert_eq!(counts(&second), (0, 0, 3, 3));
+        assert_eq!(counts(&third), (0, 3, 0, 3));
+        assert_eq!(count(&store, "indexed_blobs WHERE outcome = 'too_slow'"), 3);
+        assert!(!third.indexes(&store, "src/lib.rs").expect("query"));
+    }
+
+    #[test]
+    fn a_blob_with_more_rows_than_a_file_may_store_is_too_large_and_not_parsed_again() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "one.rs", "fn one() {}\n");
+        write(dir.path(), "three.rs", "fn three() { a(); b(); }\n");
+        let commit = commit_all(dir.path());
+        let mut store = Store::open_in_memory().expect("store");
+        let limits = Limits { file_rows: 2, ..ROOMY };
+
+        let first = update_limited_to(&mut store, &repo, &commit, limits);
+        let second = update_limited_to(&mut store, &repo, &commit, limits);
+
+        assert_eq!((first.summary().parsed, first.summary().too_large), (2, 1));
+        assert_eq!((second.summary().parsed, second.summary().too_large), (0, 1));
+        assert!(first.indexes(&store, "one.rs").expect("query"));
+        assert!(!first.indexes(&store, "three.rs").expect("query"));
+        assert_eq!(count(&store, "symbol_references"), 0);
+    }
+
+    #[test]
+    fn an_update_stops_before_passing_the_rows_it_may_store_and_the_next_goes_on() {
+        let (_dir, repo, commit) = three_functions();
+        let mut store = Store::open_in_memory().expect("store");
+        let limits = Limits { update_rows: 2, ..ROOMY };
+
+        let first = update_limited_to(&mut store, &repo, &commit, limits);
+        let rows_after_first = count(&store, "definitions");
+        let second = update_limited_to(&mut store, &repo, &commit, limits);
+
+        assert_eq!(first.summary().parsed, 2);
+        assert_eq!(
+            first.summary().unfinished,
+            Some(Unfinished { limit: UpdateLimit::Rows, left: 1 })
+        );
+        assert_eq!(rows_after_first, 2);
+        assert_eq!((second.summary().parsed, second.summary().reused), (1, 2));
+        assert_eq!(second.summary().unfinished, None);
+    }
+
+    #[test]
+    fn an_update_out_of_time_leaves_the_rest_unrecorded_for_the_next() {
+        let (_dir, repo, commit) = three_functions();
+        let mut store = Store::open_in_memory().expect("store");
+
+        let rushed = update_limited_to(
+            &mut store,
+            &repo,
+            &commit,
+            Limits { update_time: Duration::ZERO, ..ROOMY },
+        );
+        let recorded = count(&store, "indexed_blobs");
+        let unhurried = update_limited_to(&mut store, &repo, &commit, ROOMY);
+
+        assert_eq!(rushed.summary().parsed, 0);
+        assert_eq!(
+            rushed.summary().unfinished,
+            Some(Unfinished { limit: UpdateLimit::Time, left: 3 })
+        );
+        assert_eq!(recorded, 0);
+        assert_eq!((unhurried.summary().parsed, unhurried.summary().unfinished), (3, None));
     }
 
     #[test]

@@ -134,6 +134,14 @@ pub enum LeftOut {
         /// How many functions.
         count: usize,
     },
+    /// Hunks of a file the index does not read, past its first 20,000 lines of hunks, in
+    /// which changed functions were not looked for; their callers are missing.
+    HunksNotRead {
+        /// The changed file.
+        path: String,
+        /// How many hunks.
+        hunks: usize,
+    },
     /// Git or the index failed while building one source for one changed file.
     Failed {
         /// The changed file.
@@ -189,6 +197,7 @@ impl LeftOut {
             LeftOut::Failed { source, .. } => *source,
             LeftOut::Names { .. } | LeftOut::Ambiguous { .. } => Source::Definitions,
             LeftOut::Functions { .. }
+            | LeftOut::HunksNotRead { .. }
             | LeftOut::Grep(_)
             | LeftOut::GrepStopped
             | LeftOut::Tree(_)
@@ -234,6 +243,13 @@ impl fmt::Display for LeftOut {
                 "{}: functions the change seems to touch past the first \
                  {MAX_SYMBOLS_PER_FILE} have no callers: {count} of them",
                 shown(path)
+            ),
+            LeftOut::HunksNotRead { path, hunks } => write!(
+                f,
+                "{}: changed functions were not looked for in hunks past its first {} lines, \
+                 so they have no callers: {hunks} hunks",
+                shown(path),
+                enclosing::MAX_LINES_READ
             ),
             LeftOut::Failed { path, source, error } => write!(
                 f,
@@ -491,7 +507,12 @@ impl<'a> ChangedFile<'a> {
             (None, ..) => false,
         };
         if !indexed {
-            let mut functions = guessed_functions(diff);
+            let guessed = guessed_functions(diff);
+            if guessed.hunks_not_read > 0 {
+                let hunks = guessed.hunks_not_read;
+                left_out.push(LeftOut::HunksNotRead { path: path.clone(), hunks });
+            }
+            let mut functions = guessed.functions;
             if functions.len() > MAX_SYMBOLS_PER_FILE {
                 let count = functions.len() - MAX_SYMBOLS_PER_FILE;
                 left_out.push(LeftOut::Functions { path, count });
@@ -595,22 +616,11 @@ fn test_modules(path: Option<&str>, definitions: &[Definition]) -> Vec<RangeIncl
 }
 
 /// The functions the hunks of a file in a programming language seem to change, each once.
-fn guessed_functions(diff: &FileDiff) -> Vec<GuessedFunction<'_>> {
+fn guessed_functions(diff: &FileDiff) -> enclosing::Guessed<'_> {
     if !enclosing::guessed_in(diff.path()) {
-        return Vec::new();
+        return enclosing::Guessed::default();
     }
-    let mut functions: Vec<GuessedFunction<'_>> = Vec::new();
-    for function in diff.hunks.iter().flat_map(enclosing::changed_functions) {
-        match functions.iter_mut().find(|known| known.name == function.name) {
-            Some(known) => {
-                if known.own_lines.is_none() {
-                    known.own_lines = function.own_lines;
-                }
-            }
-            None => functions.push(function),
-        }
-    }
-    functions
+    enclosing::changed_functions(&diff.hunks)
 }
 
 fn describe_symbol(symbol: &ChangedSymbol) -> Vec<String> {

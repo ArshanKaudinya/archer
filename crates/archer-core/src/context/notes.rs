@@ -3,6 +3,8 @@
 //! The format is in `docs/data-model.md`, under "Notes". Reading never fails as a whole: a
 //! note that cannot be used is left out, and [`Notes::problems`] says why.
 
+use std::collections::HashSet;
+use std::collections::hash_map::{Entry, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -139,30 +141,75 @@ pub fn scoped<'a>(notes: &'a [Note], changed: &[&str]) -> Vec<&'a Note> {
     found
 }
 
+/// A note that notes in `from` link to, and those that link to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Linked<'a> {
+    /// The note linked to.
+    pub note: &'a Note,
+    /// The notes in `from` that link to it, in their order.
+    pub from: Vec<&'a Note>,
+}
+
+/// The notes that notes link to, as far as their links were followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Links<'a> {
+    /// Each note linked to once, in the order the links are met.
+    pub linked: Vec<Linked<'a>>,
+    /// The links past the limit, which were not followed.
+    pub not_followed: usize,
+}
+
 /// The notes that the notes in `from` link to, leaving out those already in `from`, each
-/// once, in the order the links are met.
+/// once, in the order the links are met. At most `limit` links are followed; a link to a
+/// note in `from`, or to no note, is not counted.
 ///
 /// When several notes share a name, a link goes to the one with the shortest path, and among
 /// those to the first by path.
 #[must_use]
-pub fn linked<'a>(notes: &'a [Note], from: &[&'a Note]) -> Vec<&'a Note> {
-    let mut found: Vec<&Note> = Vec::new();
-    for name in from.iter().flat_map(|note| &note.links) {
-        let Some(target) = named(notes, name) else {
-            continue;
-        };
-        if !from.iter().chain(&found).any(|note| note.path == target.path) {
-            found.push(target);
+pub fn linked<'a>(notes: &'a [Note], from: &[&'a Note], limit: usize) -> Links<'a> {
+    let by_name = by_name(notes);
+    let starting: HashSet<&str> = from.iter().map(|note| note.path.as_str()).collect();
+    let mut links = Links { linked: Vec::new(), not_followed: 0 };
+    let mut found_at: HashMap<&str, usize> = HashMap::new();
+    let mut followed = 0;
+    for &source in from {
+        for name in &source.links {
+            let Some(&target) = by_name.get(name.as_str()) else { continue };
+            if starting.contains(target.path.as_str()) {
+                continue;
+            }
+            if followed == limit {
+                links.not_followed += 1;
+                continue;
+            }
+            followed += 1;
+            match found_at.entry(target.path.as_str()) {
+                Entry::Occupied(found) => links.linked[*found.get()].from.push(source),
+                Entry::Vacant(slot) => {
+                    slot.insert(links.linked.len());
+                    links.linked.push(Linked { note: target, from: vec![source] });
+                }
+            }
         }
     }
-    found
+    links
 }
 
-fn named<'a>(notes: &'a [Note], name: &str) -> Option<&'a Note> {
-    notes
-        .iter()
-        .filter(|note| note.name == name)
-        .min_by(|a, b| a.path.len().cmp(&b.path.len()).then_with(|| a.path.cmp(&b.path)))
+/// The note each name links to: of the notes with that name, the one with the shortest
+/// path, then the first by path.
+fn by_name(notes: &[Note]) -> HashMap<&str, &Note> {
+    let mut named: HashMap<&str, &Note> = HashMap::new();
+    for note in notes {
+        named
+            .entry(note.name.as_str())
+            .and_modify(|kept| {
+                if (note.path.len(), &note.path) < (kept.path.len(), &kept.path) {
+                    *kept = note;
+                }
+            })
+            .or_insert(note);
+    }
+    named
 }
 
 struct NoteFile {
@@ -556,6 +603,7 @@ fn unquote(text: &str) -> Result<String, String> {
 /// The targets of `[[name]]`, `[[name|alias]]` and `[[name#heading]]`, each once.
 fn links(body: &str) -> Vec<String> {
     let mut links: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut rest = body;
     while let Some(open) = rest.find("[[") {
         rest = &rest[open + 2..];
@@ -566,7 +614,7 @@ fn links(body: &str) -> Vec<String> {
         let inner = inner.rfind("[[").map_or(inner, |nested| &inner[nested + 2..]);
         rest = &rest[close + 2..];
         let name = inner.split(['|', '#']).next().unwrap_or_default().trim();
-        if !name.is_empty() && !name.contains('\n') && !links.iter().any(|link| link == name) {
+        if !name.is_empty() && !name.contains('\n') && seen.insert(name) {
             links.push(name.to_owned());
         }
     }
@@ -579,10 +627,11 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
-    use super::{Note, NoteKind, Notes, linked, load, scoped};
+    use super::{Links, Note, NoteKind, Notes, linked, load, scoped};
     use crate::glob::Glob;
 
     const NOTES_DIR: &str = ".archer/notes";
@@ -1073,6 +1122,10 @@ mod tests {
         notes.iter().map(|note| note.path.as_str()).collect()
     }
 
+    fn linked_paths<'a>(links: &Links<'a>) -> Vec<&'a str> {
+        links.linked.iter().map(|linked| linked.note.path.as_str()).collect()
+    }
+
     #[test]
     fn scoped_gives_notes_whose_scope_matches_a_changed_path_in_path_order() {
         let notes = [
@@ -1104,19 +1157,37 @@ mod tests {
             note("n/d.md", &[], &[]),
         ];
 
-        let found = linked(&notes, &[&notes[0], &notes[1]]);
+        let found = linked(&notes, &[&notes[0], &notes[1]], 10);
 
-        assert_eq!(paths(&found), ["n/c.md", "n/d.md"]);
+        assert_eq!(linked_paths(&found), ["n/c.md", "n/d.md"]);
+        assert_eq!(found.not_followed, 0);
     }
 
     #[test]
-    fn linked_gives_each_note_once() {
+    fn linked_gives_each_note_once_with_every_note_that_links_to_it() {
         let notes =
             [note("n/a.md", &[], &["c"]), note("n/b.md", &[], &["c"]), note("n/c.md", &[], &[])];
 
-        let found = linked(&notes, &[&notes[0], &notes[1]]);
+        let found = linked(&notes, &[&notes[0], &notes[1]], 10);
 
-        assert_eq!(paths(&found), ["n/c.md"]);
+        assert_eq!(found.linked.len(), 1);
+        assert_eq!(found.linked[0].note.path, "n/c.md");
+        assert_eq!(paths(&found.linked[0].from), ["n/a.md", "n/b.md"]);
+    }
+
+    #[test]
+    fn links_past_the_limit_are_counted_and_not_followed() {
+        let notes = [
+            note("n/a.md", &[], &["a", "missing", "b", "c", "d"]),
+            note("n/b.md", &[], &[]),
+            note("n/c.md", &[], &[]),
+            note("n/d.md", &[], &[]),
+        ];
+
+        let found = linked(&notes, &[&notes[0]], 2);
+
+        assert_eq!(linked_paths(&found), ["n/b.md", "n/c.md"]);
+        assert_eq!(found.not_followed, 1);
     }
 
     #[test]
@@ -1129,9 +1200,39 @@ mod tests {
             note("n/x/tie.md", &[], &[]),
         ];
 
-        let found = linked(&notes, &[&notes[0]]);
+        let found = linked(&notes, &[&notes[0]], 10);
 
-        assert_eq!(paths(&found), ["n/dup.md", "n/x/tie.md"]);
+        assert_eq!(linked_paths(&found), ["n/dup.md", "n/x/tie.md"]);
+    }
+
+    /// `count` notes, each linking to every one of `count` other notes.
+    fn each_linking_all(count: usize) -> Vec<Note> {
+        let names: Vec<String> = (0..count).map(|i| format!("target{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut notes: Vec<Note> =
+            (0..count).map(|i| note(&format!("n/from{i}.md"), &["**"], &names)).collect();
+        notes.extend((0..count).map(|i| note(&format!("n/target{i}.md"), &[], &[])));
+        notes
+    }
+
+    #[test]
+    fn following_links_costs_time_in_proportion_to_the_links() {
+        let time = |notes: &[Note], runs: u32| {
+            let from: Vec<&Note> = notes.iter().filter(|note| !note.scope.is_empty()).collect();
+            let started = Instant::now();
+            for _ in 0..runs {
+                std::hint::black_box(linked(notes, &from, usize::MAX));
+            }
+            started.elapsed()
+        };
+        let (many, few) = (each_linking_all(400), each_linking_all(100));
+        let (mut large, mut small) = (Duration::MAX, Duration::MAX);
+        for _ in 0..3 {
+            large = large.min(time(&many, 1));
+            small = small.min(time(&few, 16));
+        }
+
+        assert!(large < small * 3, "16 times the links took {large:?}, 16 times fewer {small:?}");
     }
 
     #[test]

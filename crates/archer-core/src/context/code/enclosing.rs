@@ -8,10 +8,20 @@
 //! to unrelated code, which costs more than a missing caller, so whatever is unclear is
 //! left out.
 
+use std::collections::HashSet;
+use std::collections::hash_map::{Entry, HashMap};
 use std::ops::RangeInclusive;
 use std::path::Path;
 
 use crate::diff::{Hunk, Line, LineKind};
+
+/// The most lines of one file's hunks read. Hunks past them are not read, so a huge diff
+/// costs no more than this many lines.
+pub(super) const MAX_LINES_READ: usize = 20_000;
+
+/// The bytes at the start of each line that are read. Real declarations are shorter, and a
+/// longer line costs no more.
+const MAX_LINE_BYTES: usize = 512;
 
 /// The extensions of programming languages whose functions are declared in a way
 /// [`function_name`] reads. Documentation, configuration and data files are never guessed
@@ -68,8 +78,17 @@ const CALL_MARKS: [&str; 6] = [".", "=", "(", ",", "->", "=>"];
 pub(super) struct GuessedFunction<'h> {
     pub(super) name: &'h str,
     /// Its own lines in the new file, from its declaration to the next line indented no
-    /// deeper, when the hunk shows its declaration there.
+    /// deeper, when a hunk shows its declaration there.
     pub(super) own_lines: Option<RangeInclusive<u32>>,
+}
+
+/// The functions a file's hunks seem to change, as far as they were read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Guessed<'h> {
+    /// Each once, in the order found.
+    pub(super) functions: Vec<GuessedFunction<'h>>,
+    /// The hunks past the first [`MAX_LINES_READ`] lines, which were not read.
+    pub(super) hunks_not_read: usize,
 }
 
 /// Whether changed functions are guessed in the file at `path`, judged by its extension.
@@ -79,35 +98,98 @@ pub(super) fn guessed_in(path: &str) -> bool {
     })
 }
 
-/// The functions `hunk` changes, in the order found: for each run of changed lines, the
-/// function around it, and each function line the hunk removes. A function the hunk adds
-/// has no callers yet, so it is left out.
-pub(super) fn changed_functions(hunk: &Hunk) -> Vec<GuessedFunction<'_>> {
-    let mut names = Vec::new();
-    for side in [LineKind::Removed, LineKind::Added] {
-        let lines: Vec<&Line> = hunk.lines.iter().filter(|line| line.kind != other(side)).collect();
-        for (at, line) in lines.iter().enumerate() {
-            if line.kind != side {
-                continue;
-            }
-            let removed_function = (side == LineKind::Removed && opens_block(&lines, at))
-                .then(|| function_name(&line.text))
-                .flatten();
-            let starts_run = at == 0 || lines[at - 1].kind != side;
-            let around = if starts_run { enclosing_function(&lines, at) } else { None };
-            for name in [removed_function, around].into_iter().flatten() {
-                if !names.contains(&name) {
-                    names.push(name);
+/// The functions `hunks`, a file's, change: for each run of changed lines, the function
+/// around it, and each function line a hunk removes. A function a hunk adds has no callers
+/// yet, so it is left out. Each line is read a fixed number of times, so the time taken
+/// grows with the hunks' size, never faster.
+pub(super) fn changed_functions(hunks: &[Hunk]) -> Guessed<'_> {
+    let mut guessed = Guessed::default();
+    let mut found_at: HashMap<&str, usize> = HashMap::new();
+    let mut lines_read = 0;
+    for (index, hunk) in hunks.iter().enumerate() {
+        lines_read += hunk.lines.len();
+        if lines_read > MAX_LINES_READ {
+            guessed.hunks_not_read = hunks.len() - index;
+            break;
+        }
+        let mut own_lines = own_lines_of_declarations(hunk);
+        for name in names_in(hunk) {
+            match found_at.entry(name) {
+                Entry::Occupied(found) => {
+                    let known = &mut guessed.functions[*found.get()];
+                    if known.own_lines.is_none() {
+                        known.own_lines = own_lines.remove(name);
+                    }
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(guessed.functions.len());
+                    let own_lines = own_lines.remove(name);
+                    guessed.functions.push(GuessedFunction { name, own_lines });
                 }
             }
         }
     }
-    let new_side: Vec<&Line> =
-        hunk.lines.iter().filter(|line| line.kind != LineKind::Removed).collect();
+    guessed
+}
+
+/// A hunk line, as far as guessing reads it.
+struct Shape<'h> {
+    kind: LineKind,
+    new_no: Option<u32>,
+    indentation: usize,
+    has_word: bool,
+    declares: Option<&'h str>,
+}
+
+impl<'h> Shape<'h> {
+    fn of(line: &'h Line) -> Shape<'h> {
+        let text = considered(&line.text);
+        let has_word = has_word(text);
+        Shape {
+            kind: line.kind,
+            new_no: line.new_no,
+            indentation: indentation(text),
+            has_word,
+            declares: if has_word { function_name(text) } else { None },
+        }
+    }
+}
+
+/// A line that opens a block around the lines after it, until one is indented no deeper.
+struct Open<'h> {
+    indentation: usize,
+    /// The innermost function it is or is in.
+    function: Option<&'h str>,
+}
+
+/// The names of the functions `hunk` changes, in the order found, perhaps more than once.
+fn names_in(hunk: &Hunk) -> Vec<&str> {
+    let mut names = Vec::new();
+    for side in [LineKind::Removed, LineKind::Added] {
+        let lines: Vec<Shape<'_>> =
+            hunk.lines.iter().filter(|line| line.kind != other(side)).map(Shape::of).collect();
+        let opens_block = opens_blocks(&lines);
+        // Lines with a word in them, each indented deeper than the one before.
+        let mut open: Vec<Open<'_>> = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            if line.kind == side {
+                if side == LineKind::Removed && opens_block[at] {
+                    names.extend(line.declares);
+                }
+                let starts_run = at == 0 || lines[at - 1].kind != side;
+                if starts_run {
+                    names.extend(enclosing_function(&open, line.indentation));
+                }
+            }
+            if line.has_word {
+                open.truncate(open.partition_point(|outer| outer.indentation < line.indentation));
+                let function =
+                    line.declares.or_else(|| open.last().and_then(|outer| outer.function));
+                open.push(Open { indentation: line.indentation, function });
+            }
+        }
+    }
     names
-        .into_iter()
-        .map(|name| GuessedFunction { name, own_lines: own_lines(&new_side, name) })
-        .collect()
 }
 
 fn other(side: LineKind) -> LineKind {
@@ -117,47 +199,69 @@ fn other(side: LineKind) -> LineKind {
     }
 }
 
-/// The lines of the function `name` declared on the new side: its declaration, and every
-/// line up to the next one with a word in it that is indented no deeper.
-fn own_lines(new_side: &[&Line], name: &str) -> Option<RangeInclusive<u32>> {
-    let at = new_side.iter().position(|line| function_name(&line.text) == Some(name))?;
-    let depth = indentation(&new_side[at].text);
-    let first = new_side[at].new_no?;
-    let last = new_side[at + 1..]
-        .iter()
-        .find(|line| has_word(&line.text) && indentation(&line.text) <= depth)
-        .and_then(|next| next.new_no)
-        .map_or_else(|| new_side.last().and_then(|line| line.new_no), |next| Some(next - 1))?;
-    Some(first..=last.max(first))
-}
-
-/// Whether the next line with a word in it is indented deeper than line `at`.
-fn opens_block(lines: &[&Line], at: usize) -> bool {
-    let depth = indentation(&lines[at].text);
-    lines[at + 1..]
-        .iter()
-        .find(|line| has_word(&line.text))
-        .is_some_and(|next| indentation(&next.text) > depth)
-}
-
-/// The function whose body holds line `at`: walking up, each line indented less than all
-/// below it opens a block around `at`, and the innermost that names a function wins. Lines
-/// with no word in them, such as a lone `{`, are passed over.
-fn enclosing_function<'a>(lines: &[&'a Line], at: usize) -> Option<&'a str> {
-    let mut depth = indentation(&lines[at].text);
-    for line in lines[..at].iter().rev() {
-        if depth == 0 {
-            return None;
+/// For each line, whether the next line with a word in it is indented deeper.
+fn opens_blocks(lines: &[Shape<'_>]) -> Vec<bool> {
+    let mut opens = vec![false; lines.len()];
+    let mut next_indentation = None;
+    for (at, line) in lines.iter().enumerate().rev() {
+        opens[at] = next_indentation.is_some_and(|next| next > line.indentation);
+        if line.has_word {
+            next_indentation = Some(line.indentation);
         }
-        if !has_word(&line.text) || indentation(&line.text) >= depth {
-            continue;
-        }
-        if let Some(name) = function_name(&line.text) {
-            return Some(name);
-        }
-        depth = indentation(&line.text);
     }
-    None
+    opens
+}
+
+/// The function whose body holds a line indented `depth` deep, among the blocks `open`
+/// before it: each line indented less than all below it opens a block around it, and the
+/// innermost that names a function wins. Lines with no word in them, such as a lone `{`,
+/// open nothing.
+fn enclosing_function<'h>(open: &[Open<'h>], depth: usize) -> Option<&'h str> {
+    if depth == 0 {
+        return None;
+    }
+    open[..open.partition_point(|outer| outer.indentation < depth)].last()?.function
+}
+
+/// The lines of each function declared on the new side of `hunk`, at its first
+/// declaration: from it to the line before the next one with a word in it that is indented
+/// no deeper, or to the end of the hunk.
+fn own_lines_of_declarations(hunk: &Hunk) -> HashMap<&str, RangeInclusive<u32>> {
+    let lines: Vec<Shape<'_>> =
+        hunk.lines.iter().filter(|line| line.kind != LineKind::Removed).map(Shape::of).collect();
+    let mut own_lines = HashMap::new();
+    let mut seen = HashSet::new();
+    // Declarations not yet closed, each indented deeper than the one before.
+    let mut unclosed: Vec<(usize, &str, u32)> = Vec::new();
+    for line in lines.iter().filter(|line| line.has_word) {
+        while let Some(&(indentation, name, first)) = unclosed.last()
+            && indentation >= line.indentation
+        {
+            unclosed.pop();
+            let last = line.new_no.map_or(first, |next| next.saturating_sub(1));
+            own_lines.insert(name, first..=last.max(first));
+        }
+        if let (Some(name), Some(first)) = (line.declares, line.new_no)
+            && seen.insert(name)
+        {
+            unclosed.push((line.indentation, name, first));
+        }
+    }
+    let end = lines.last().and_then(|line| line.new_no);
+    for (_, name, first) in unclosed {
+        own_lines.insert(name, first..=end.unwrap_or(first).max(first));
+    }
+    own_lines
+}
+
+/// The start of `text` that is read: at most [`MAX_LINE_BYTES`], cut on a character
+/// boundary.
+fn considered(text: &str) -> &str {
+    let mut end = text.len().min(MAX_LINE_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// The function a line declares, if it clearly declares one:
@@ -173,8 +277,19 @@ fn enclosing_function<'a>(lines: &[&'a Line], at: usize) -> Option<&'a str> {
 fn function_name(text: &str) -> Option<&str> {
     let words: Vec<(usize, usize)> = words(text).collect();
     let &(first_start, first_end) = words.first()?;
-    for &(start, end) in &words {
-        if marks_call(&text[..start]) {
+    // A mark has no word characters, so it lies between two words or before the first.
+    let mut marked = false;
+    let mut read = 0;
+    let marked_before: Vec<bool> = words
+        .iter()
+        .map(|&(start, end)| {
+            marked = marked || marks_call(&text[read..start]);
+            read = end;
+            marked
+        })
+        .collect();
+    for (&(start, end), &marked) in words.iter().zip(&marked_before) {
+        if marked {
             break;
         }
         if DECLARING_WORDS.contains(&&text[start..end]) {
@@ -184,9 +299,10 @@ fn function_name(text: &str) -> Option<&str> {
     if CONTROL_WORDS.contains(&&text[first_start..first_end]) {
         return None;
     }
-    let &(start, end) = words.iter().skip(1).find(|(_, end)| text[*end..].starts_with('('))?;
+    let at = words.iter().skip(1).position(|(_, end)| text[*end..].starts_with('('))? + 1;
+    let (start, end) = words[at];
     let name = &text[start..end];
-    (!marks_call(&text[..start]) && is_name(name)).then_some(name)
+    (!marked_before[at] && is_name(name)).then_some(name)
 }
 
 /// The name a declaring word that ends at `end` declares.
@@ -247,6 +363,8 @@ fn indentation(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     /// A hunk of `lines`, each led by ` `, `-` or `+` as in a diff, starting at line 1 on
@@ -284,7 +402,11 @@ mod tests {
     }
 
     fn names(hunk: &Hunk) -> Vec<&str> {
-        changed_functions(hunk).iter().map(|function| function.name).collect()
+        changed_functions(std::slice::from_ref(hunk))
+            .functions
+            .iter()
+            .map(|function| function.name)
+            .collect()
     }
 
     #[test]
@@ -305,7 +427,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            changed_functions(&changed),
+            changed_functions(std::slice::from_ref(&changed)).functions,
             [GuessedFunction { name: "refund", own_lines: Some(6..=9) }]
         );
     }
@@ -371,6 +493,93 @@ mod tests {
         for changed in [goroutine, subtest, spec, lambda, bullet] {
             assert_eq!(names(&changed), [] as [&str; 0], "{:?}", changed.lines[0].text);
         }
+    }
+
+    /// The least time guessing `large` once took, and guessing `small` `repeats` times in a
+    /// row, in three tries of each taken in turn.
+    fn least_times(large: &Hunk, small: &Hunk, repeats: u32) -> (Duration, Duration) {
+        let time = |hunk: &Hunk, runs: u32| {
+            let started = Instant::now();
+            for _ in 0..runs {
+                std::hint::black_box(changed_functions(std::slice::from_ref(hunk)));
+            }
+            started.elapsed()
+        };
+        let (mut large_time, mut small_time) = (Duration::MAX, Duration::MAX);
+        for _ in 0..3 {
+            large_time = large_time.min(time(large, 1));
+            small_time = small_time.min(time(small, repeats));
+        }
+        (large_time, small_time)
+    }
+
+    /// `count` declarations of `words` words each, such as `a a a(`, with a changed line in
+    /// each.
+    fn long_declarations(count: usize, words: usize) -> Hunk {
+        let declaration = format!(" {}a(", "a ".repeat(words));
+        let raw: Vec<&str> = [declaration.as_str(), "+  work();"].repeat(count);
+        hunk(&raw)
+    }
+
+    /// A function whose body has `lines` lines, every other one added.
+    fn alternating(lines: usize) -> Hunk {
+        let mut raw = vec![" def pay(amount)"];
+        for i in 0..lines {
+            raw.push(if i % 2 == 0 { "+  work()" } else { "   rest()" });
+        }
+        raw.push(" end");
+        hunk(&raw)
+    }
+
+    #[test]
+    fn long_lines_cost_time_in_proportion_to_their_count_not_their_length() {
+        let (large, small) =
+            least_times(&long_declarations(4, 16_384), &long_declarations(4, 1_024), 16);
+
+        assert!(
+            large < small * 3,
+            "lines 16 times as long took {large:?}, 16 short hunks {small:?}"
+        );
+    }
+
+    #[test]
+    fn many_runs_of_changes_cost_time_in_proportion_to_the_hunk() {
+        let (large, small) = least_times(&alternating(4_000), &alternating(250), 16);
+
+        assert!(
+            large < small * 3,
+            "a hunk 16 times as long took {large:?}, 16 short ones {small:?}"
+        );
+    }
+
+    #[test]
+    fn a_declaration_is_read_from_the_start_of_a_line_too_long_to_read_whole() {
+        let long = format!(" int pay(int amount) {{ /* {} */", "x".repeat(1_000));
+        let changed = hunk(&[&long, "-  return amount;", "+  return amount - 1;", " }"]);
+
+        assert_eq!(names(&changed), ["pay"]);
+    }
+
+    #[test]
+    fn hunks_past_the_lines_read_are_counted_and_not_read() {
+        let hunks = [alternating(2), alternating(MAX_LINES_READ), alternating(2)];
+
+        let guessed = changed_functions(&hunks);
+
+        let names: Vec<&str> = guessed.functions.iter().map(|function| function.name).collect();
+        assert_eq!((names, guessed.hunks_not_read), (vec!["pay"], 2));
+    }
+
+    #[test]
+    fn a_function_named_in_several_hunks_is_given_once_with_its_lines_from_any() {
+        let hunks = [
+            hunk(&["-def pay(amount)", "-  work()", "-end"]),
+            hunk(&[" def pay(amount)", "+  work()", " end"]),
+        ];
+
+        let guessed = changed_functions(&hunks);
+
+        assert_eq!(guessed.functions, [GuessedFunction { name: "pay", own_lines: Some(1..=2) }]);
     }
 
     #[test]
