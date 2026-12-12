@@ -216,6 +216,8 @@ fn prompt_prints_the_messages_of_each_call() {
         text.contains("\n--- user ends, correctness pass\n<task pass=\"correctness\">\n"),
         "{text}"
     );
+    assert!(text.contains("\n--- user ends, security pass\n<task pass=\"security\">\n"), "{text}");
+    assert!(!text.contains("This change touches:"), "a change with no tags has no focus lines");
 
     let json = sandbox.json(&["HEAD", "--prompt"]);
     let calls = json["calls"].as_array().unwrap();
@@ -227,10 +229,31 @@ fn prompt_prints_the_messages_of_each_call() {
     assert!(calls[0]["system"].as_str().unwrap().starts_with("You are a reviewer in Archer"));
     assert!(calls[0]["user_start"].as_str().unwrap().contains("\t    amount.min(100)\n"));
     let tasks = calls[0]["tasks"].as_array().unwrap();
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0]["pass"], "correctness");
-    let task = tasks[0]["text"].as_str().unwrap();
-    assert!(task.starts_with("<task pass=\"correctness\">\n") && task.ends_with("</task>\n"));
+    let passes: Vec<&Value> = tasks.iter().map(|task| &task["pass"]).collect();
+    assert_eq!(passes, ["correctness", "security"]);
+    for task in tasks {
+        let text = task["text"].as_str().unwrap();
+        let start = format!("<task pass=\"{}\">\n", task["pass"].as_str().unwrap());
+        assert!(text.starts_with(&start) && text.ends_with("</task>\n"), "{text}");
+    }
+}
+
+#[test]
+fn prompt_shows_the_focus_lines_of_what_the_change_touches_in_the_security_task() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+    sandbox.write("src/pay.rs", &PAY_AFTER.replace("amount.min(100)", "check_password(amount)"));
+    sandbox.commit("Check the password");
+
+    let text = stdout(&sandbox.context(&["HEAD", "--prompt"]));
+
+    let security = text.split("\n--- user ends, security pass\n").nth(1).unwrap();
+    assert!(
+        security.contains("\nThis change touches:\n\n- authentication or authorization: "),
+        "{security}"
+    );
+    let correctness = text.split("\n--- user ends, security pass\n").next().unwrap();
+    assert!(!correctness.contains("This change touches:"), "{correctness}");
 }
 
 #[test]

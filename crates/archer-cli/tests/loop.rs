@@ -415,8 +415,10 @@ fn answer(stream: TcpStream, chats: &Mutex<Vec<Value>>) {
             json!({ "models": [{ "name": MODEL, "model": MODEL, "digest": format!("sha256:{DIGEST}") }] }),
         ),
         ["POST", "/api/chat"] => {
-            chats.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or_default());
-            (200, chat_reply())
+            let chat: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let reply = chat_reply(&chat);
+            chats.lock().unwrap().push(chat);
+            (200, reply)
         }
         _ => (404, json!({ "error": "not found" })),
     };
@@ -429,9 +431,30 @@ fn answer(stream: TcpStream, chats: &Mutex<Vec<Value>>) {
     );
 }
 
-/// Ollama's answer to a chat, whose content follows `prompts/correctness.schema.json`.
-fn chat_reply() -> Value {
-    let findings = json!({ "findings": [{
+/// Ollama's answer to `chat`: the bug for the correctness pass, following
+/// `prompts/correctness.schema.json`, and no finding for any other.
+fn chat_reply(chat: &Value) -> Value {
+    let task = chat["messages"][1]["content"].as_str().and_then(|user| {
+        let (_, task) = user.rsplit_once("\n<task pass=\"")?;
+        task.split_once('"').map(|(pass, _)| pass)
+    });
+    let findings = if task.is_some_and(|pass| pass != "correctness") {
+        json!({ "findings": [] })
+    } else {
+        bug()
+    };
+    json!({
+        "model": MODEL,
+        "message": { "role": "assistant", "content": findings.to_string() },
+        "done": true,
+        "done_reason": "stop",
+        "prompt_eval_count": 900,
+        "eval_count": 120,
+    })
+}
+
+fn bug() -> Value {
+    json!({ "findings": [{
         "path": FILE,
         "evidence": EVIDENCE,
         "line_start": BUG_LINE,
@@ -441,15 +464,7 @@ fn chat_reply() -> Value {
         "category": "logic",
         "severity": "high",
         "confidence": 0.95,
-    }]});
-    json!({
-        "model": MODEL,
-        "message": { "role": "assistant", "content": findings.to_string() },
-        "done": true,
-        "done_reason": "stop",
-        "prompt_eval_count": 900,
-        "eval_count": 120,
-    })
+    }]})
 }
 
 fn stdout(output: &Output) -> String {
@@ -705,9 +720,16 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
 
     assert_eq!(shown.status.code(), Some(0), "archer context: {}", stderr(&shown));
     let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
-    let schema: Value =
-        serde_json::from_str(include_str!("../../archer-core/prompts/correctness.schema.json"))
-            .unwrap();
+    let schema = |pass: &Value| -> Value {
+        let text = match pass.as_str() {
+            Some("correctness") => {
+                include_str!("../../archer-core/prompts/correctness.schema.json")
+            }
+            Some("security") => include_str!("../../archer-core/prompts/security.schema.json"),
+            other => panic!("no schema for the pass {other:?}"),
+        };
+        serde_json::from_str(text).unwrap()
+    };
     let expected: Vec<Value> = shown["calls"]
         .as_array()
         .unwrap()
@@ -729,7 +751,7 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
                     { "role": "user", "content": user },
                 ],
                 "stream": false,
-                "format": schema,
+                "format": schema(&task["pass"]),
                 "options": {
                     "temperature": 0.0,
                     "seed": 0,

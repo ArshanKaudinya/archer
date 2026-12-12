@@ -41,6 +41,11 @@ Linux best-effort, and Claude Code as the only agent.
   reviewed instead of sending it again.
 - A correctness review pass. A finding must quote code the model was shown, or it is
   dropped, and a finding you reject is never raised again.
+- A security pass looks for injection, missing authorization, unsafe file and URL handling,
+  exposed secrets and insecure settings. It runs when a change touches a file that is
+  neither a test nor prose, and looks first at what triage found the change touches, such
+  as auth, SQL or shell commands. A commit reviewed before it no longer counts as already
+  reviewed.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and

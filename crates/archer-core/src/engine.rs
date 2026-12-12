@@ -419,7 +419,7 @@ mod tests {
     use crate::context::item::Source;
     use crate::context::{self, notes::NoteEmbedder};
     use crate::event::EventKind;
-    use crate::finding::{Filter, State};
+    use crate::finding::{Filter, Pass, State};
     use crate::git::{CommitId, Repo};
     use crate::index;
     use crate::ipc::{self, SEND_DEADLINE, send, spool_append};
@@ -471,8 +471,9 @@ mod tests {
         (dir, worktree, head)
     }
 
-    /// A model that answers the review of `commit` with `answer`, as the engine started with
-    /// [`started`] in `paths` assembles its context.
+    /// A model that answers the correctness pass of the review of `commit` with `answer`, and
+    /// every other pass with no finding, as the engine started with [`started`] in `paths`
+    /// assembles its context.
     fn answers(paths: &Paths, dir: &Path, commit: &CommitId, answer: &serde_json::Value) -> Replay {
         let repo = Repo::discover(dir).unwrap();
         let loaded = Config::load(paths, Some(repo.worktree())).unwrap();
@@ -494,17 +495,22 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let context = context::assemble(&mut store, &request, &mut |_| {}).unwrap();
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
-        let prompts = context.messages(call).prompts();
-        let [prompt] = prompts.as_slice() else { panic!("one pass") };
-        let key = request_key(&review::request(prompt, 0, config.model.context_tokens));
-        let response = ChatResponse {
-            content: answer.to_string(),
-            prompt_tokens: 500,
-            output_tokens: 40,
-            stop: StopReason::Finished,
-            answered_by: AnsweredBy::Model(Timings::default()),
-        };
-        Replay::new(MODEL, [(key, response)])
+        let messages = context.messages(call);
+        let recordings = messages.tasks.iter().zip(messages.prompts()).map(|(task, prompt)| {
+            let answer = match task.pass() {
+                Pass::Correctness => answer.to_string(),
+                _ => json!({"findings": []}).to_string(),
+            };
+            let response = ChatResponse {
+                content: answer,
+                prompt_tokens: 500,
+                output_tokens: 40,
+                stop: StopReason::Finished,
+                answered_by: AnsweredBy::Model(Timings::default()),
+            };
+            (request_key(&review::request(&prompt, 0, config.model.context_tokens)), response)
+        });
+        Replay::new(MODEL, recordings)
     }
 
     /// A model that finds the bug in `commit`.
@@ -540,8 +546,8 @@ mod tests {
         }
     }
 
-    /// Answers, then takes the database's write lock on a connection of its own, which it
-    /// keeps in `held` for the test to release.
+    /// Answers, then, once the last pass of a call has asked, takes the database's write lock
+    /// on a connection of its own, which it keeps in `held` for the test to release.
     #[derive(Clone)]
     struct LocksTheDatabase {
         replay: Replay,
@@ -552,6 +558,9 @@ mod tests {
     impl Backend for LocksTheDatabase {
         fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
             let answer = self.replay.chat(request);
+            if !request.user.contains("\n<task pass=\"security\">\n") {
+                return answer;
+            }
             let connection = rusqlite::Connection::open(&self.database).unwrap();
             connection.execute_batch("BEGIN IMMEDIATE").unwrap();
             *self.held.lock().unwrap() = Some(connection);
@@ -659,7 +668,8 @@ mod tests {
             return false;
         };
         (*finished, target, *outcome) == (job, &Target::Commit(commit.clone()), Outcome::Done)
-            && (summary.files, summary.calls, summary.inserted) == (1, 1, 1)
+            // One call of the diff, asked by the correctness and the security pass.
+            && (summary.files, summary.calls, summary.inserted) == (1, 2, 1)
             && summary.context.items > 1
     }
 
@@ -1092,7 +1102,7 @@ mod tests {
         else {
             panic!("{seen:?}");
         };
-        assert_eq!((*outcome, summary.files, summary.calls), (Outcome::Done, 1, 1));
+        assert_eq!((*outcome, summary.files, summary.calls), (Outcome::Done, 1, 2));
         engine.stop();
         assert_eq!(attempts_of(&paths, job), 1);
     }

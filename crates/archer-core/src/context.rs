@@ -12,7 +12,7 @@ pub mod item;
 pub mod line_history;
 pub mod notes;
 pub mod past_findings;
-mod test_paths;
+pub(crate) mod test_paths;
 pub mod token_ratio;
 
 pub(crate) use assemble::changed_files;

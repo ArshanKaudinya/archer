@@ -303,7 +303,7 @@ answered invalidly twice (see [review.md](review.md#passes)); the `context` the 
 read; and its `triage`:
 
 ```json
-{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 1, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
+{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and
@@ -584,7 +584,8 @@ it prints `Nothing to review: no uncommitted changes.`
   summary: the messages the review of the same target sends. Every pass of a call shares
   the system message and the start of the user message (`--- user, every pass`); then
   comes the task that ends the user message of each pass (`--- user ends, correctness
-  pass`). See [context.md](context.md#seeing-the-context) for what can change between the
+  pass`, then `--- user ends, security pass` when a changed file is neither a test nor
+  prose). See [context.md](context.md#seeing-the-context) for what can change between the
   two.
 
 It reviews nothing and needs no running engine. It writes Archer's caches, and for your
@@ -600,13 +601,14 @@ unavailable.
 each call instead:
 
 ```json
-{"v": 2, "calls": [{"system": "You are a reviewer in Archer…", "user_start": "<diff>\n…", "tasks": [{"pass": "correctness", "text": "<task pass=\"correctness\">\n…</task>\n"}]}]}
+{"v": 2, "calls": [{"system": "You are a reviewer in Archer…", "user_start": "<diff>\n…", "tasks": [{"pass": "correctness", "text": "<task pass=\"correctness\">\n…</task>\n"}, {"pass": "security", "text": "<task pass=\"security\">\n…</task>\n"}]}]}
 ```
 
 `user_start` is the start of the user message every pass shares. The user message of a pass
 is `user_start` followed by its task's `text`. Version 1 had one `user` per call, the whole
 user message of its only pass. `tasks` lists the passes the call runs, in the order
-it runs them.
+it runs them. The security task ends with a line for each thing
+[triage](review.md#triage) found the change touches, such as auth or SQL.
 
 With nothing to review, `{"v": 1, "target": {"worktree": null}, "nothing_to_review": true}`.
 

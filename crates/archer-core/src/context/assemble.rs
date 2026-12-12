@@ -40,8 +40,7 @@ use crate::glob::{Glob, GlobList};
 use crate::index;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Target};
-use crate::review::passes::PASSES;
-use crate::review::{self, Budget, Messages, TopLevel};
+use crate::review::{self, Budget, Messages, Task, TopLevel, Triage, triage};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 use crate::trust;
@@ -156,16 +155,19 @@ pub struct Context {
     /// The top-level definitions of each changed file, where a call planned again is best cut.
     #[serde(skip)]
     pub(crate) top_level: TopLevel,
-    /// The symbols the change touches in the files the index reads, as triage reads them.
+    /// What the change touches and how risky it is.
     #[serde(skip)]
-    pub(crate) changed_symbols: Vec<code::TouchedSymbol>,
+    pub(crate) triage: Triage,
+    /// The passes each call runs, with their tasks, as the triage chose them.
+    #[serde(skip)]
+    pub(crate) tasks: Vec<Task>,
 }
 
 impl Context {
     /// The messages the model receives in `call`, for each pass it runs.
     #[must_use]
     pub fn messages(&self, call: &Call) -> Messages {
-        review::call_messages(&call.files, &self.kept(call), &PASSES)
+        review::call_messages(&call.files, &self.kept(call), &self.tasks)
     }
 
     /// The items besides the diff that `call` reads, in prompt order.
@@ -380,7 +382,8 @@ fn assemble_within(
         left_out: Vec::new(),
         model_outage: None,
         top_level: TopLevel::new(),
-        changed_symbols: Vec::new(),
+        triage: Triage::default(),
+        tasks: Vec::new(),
     };
     let changed: Vec<&str> =
         files.iter().filter(|file| !file.hunks.is_empty()).map(FileDiff::path).collect();
@@ -430,13 +433,16 @@ fn assemble_within(
 
     progress(Step::Packing);
     items.sort_by_key(Item::source);
-    let plan = review::plan_calls(&files, &items, &window, &top_level, &PASSES);
+    let triage = triage::assess(&files, &changed_symbols);
+    let tasks = review::tasks(&files, &triage.tags);
+    let plan = review::plan_calls(&files, &items, &window, &top_level, &tasks);
     record_unplanned(&plan, &mut missing);
-    let (numbered, calls) = numbered(&files, items, plan, window.ratio);
+    let (numbered, calls) = numbered(&files, items, plan, &tasks, window.ratio);
     context.items = numbered;
     context.calls = calls;
     context.top_level = top_level;
-    context.changed_symbols = changed_symbols;
+    context.triage = triage;
+    context.tasks = tasks;
     (context.unavailable, context.left_out) = missing.sorted();
     Ok(context)
 }
@@ -1309,6 +1315,7 @@ fn numbered(
     files: &[FileDiff],
     items: Vec<Item>,
     plan: review::CallPlan,
+    tasks: &[Task],
     ratio: TokenRatio,
 ) -> (Vec<NumberedItem>, Vec<Call>) {
     let pieces: Vec<&FileDiff> = plan.calls.iter().flat_map(|call| &call.files).collect();
@@ -1343,7 +1350,7 @@ fn numbered(
                 .iter()
                 .map(|index| &numbered[first_other - 1 + index].item)
                 .collect();
-            let messages = review::call_messages(&call.files, &context, &PASSES);
+            let messages = review::call_messages(&call.files, &context, tasks);
             Call {
                 items: ids,
                 tokens: ratio.tokens(messages.largest_prompt_bytes()),

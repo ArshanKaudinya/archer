@@ -142,7 +142,7 @@ pub(super) fn test_role(path: &str) -> Option<TestRole> {
 
 /// Whether `path` looks like a test or its support, by the conventions of the common
 /// languages.
-pub(super) fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     test_role(path).is_some()
 }
 

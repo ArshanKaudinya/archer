@@ -5,7 +5,11 @@ use std::sync::LazyLock;
 use serde_json::Value;
 
 use crate::context::item::Source;
+use crate::context::test_paths::is_test_path;
+use crate::diff::FileDiff;
 use crate::finding::{Category, Pass};
+
+use super::triage::{Tag, is_prose};
 
 /// One review pass. Every pass of a call shares the system message and the start of the user
 /// message; only its instructions, at the end of the user message, and its schema differ.
@@ -28,6 +32,10 @@ pub(crate) struct Definition {
     /// Whether a review is worth nothing without it, so that its answers about a call being
     /// invalid twice fail the review, rather than only leave that call unreviewed by it.
     pub(crate) essential: bool,
+    /// The changes it reviews.
+    pub(crate) runs_on: Changes,
+    /// A line for each tag that focuses it, which its task gains when triage sets the tag.
+    pub(crate) focus: &'static [(Tag, &'static str)],
 }
 
 impl Definition {
@@ -37,9 +45,31 @@ impl Definition {
     }
 }
 
+/// The changes a pass reviews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Changes {
+    Any,
+    /// A change with a changed file that is neither prose nor a test. A workflow, a
+    /// Dockerfile or a settings file counts, because insecure settings live there.
+    OutsideTests,
+}
+
+impl Changes {
+    /// Whether the change `files`, the files a review reads, is one of these.
+    pub(crate) fn include(self, files: &[FileDiff]) -> bool {
+        match self {
+            Changes::Any => true,
+            Changes::OutsideTests => files
+                .iter()
+                .filter(|file| !file.hunks.is_empty())
+                .any(|file| !is_prose(file.path()) && !is_test_path(file.path())),
+        }
+    }
+}
+
 /// Every pass that exists, in the order each call runs them. A [`Pass`] without an entry is
 /// never run.
-pub(crate) static PASSES: [&Definition; 1] = [&CORRECTNESS];
+pub(crate) static PASSES: [&Definition; 2] = [&CORRECTNESS, &SECURITY];
 
 pub(super) static CORRECTNESS: Definition = Definition {
     pass: Pass::Correctness,
@@ -49,6 +79,8 @@ pub(super) static CORRECTNESS: Definition = Definition {
     prompt_version: 3,
     requires: &[],
     essential: true,
+    runs_on: Changes::Any,
+    focus: &[],
 };
 
 pub(super) const CORRECTNESS_SCHEMA_TEXT: &str =
@@ -59,25 +91,73 @@ pub(super) const CORRECTNESS_SCHEMA_TEXT: &str =
 pub(super) static CORRECTNESS_SCHEMA: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(CORRECTNESS_SCHEMA_TEXT).unwrap_or_default());
 
+pub(super) static SECURITY: Definition = Definition {
+    pass: Pass::Security,
+    instructions: include_str!("../../prompts/security.md"),
+    schema: &SECURITY_SCHEMA,
+    categories: &[Category::Security],
+    prompt_version: 1,
+    requires: &[],
+    essential: false,
+    runs_on: Changes::OutsideTests,
+    focus: &SECURITY_FOCUS,
+};
+
+/// What the security pass checks first, for each tag that says where to look.
+const SECURITY_FOCUS: [(Tag, &str); 8] = [
+    (
+        Tag::Auth,
+        "authentication or authorization: is every action still checked against who asks, \
+         and was any check removed or loosened?",
+    ),
+    (
+        Tag::Input,
+        "outside input: follow each value from a request, an argument, a file or the \
+         environment to where it is used.",
+    ),
+    (Tag::Db, "a database: does every query pass outside values as parameters, never as SQL text?"),
+    (
+        Tag::Shell,
+        "a shell or a command line: can an outside value reach the command or its arguments?",
+    ),
+    (Tag::Paths, "file paths: does each path built from a variable stay inside its folder?"),
+    (
+        Tag::Crypto,
+        "cryptography or randomness: are secrets drawn from a secure generator, and is each \
+         algorithm strong and used as intended?",
+    ),
+    (Tag::Web, "web settings: cookies, CORS, headers, TLS verification and raw HTML output."),
+    (
+        Tag::Config,
+        "CI or deployment settings: untrusted input in a `run:` step, secrets in plain text, and \
+         debug or permissive settings.",
+    ),
+];
+
+pub(super) const SECURITY_SCHEMA_TEXT: &str = include_str!("../../prompts/security.schema.json");
+
+/// Falls back to `Null` only if the embedded file is not JSON, which
+/// `schema_requires_exactly_the_specified_fields` rules out for every build.
+pub(super) static SECURITY_SCHEMA: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(SECURITY_SCHEMA_TEXT).unwrap_or_default());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Each pass, the version of its prompt, and the hash of that prompt: `reviewer.md`, its
-    /// instructions and its schema.
-    const PINNED: [(Pass, u32, &str); 1] = [(
-        Pass::Correctness,
-        3,
-        "6b9600edb5812f5855c0b74d1734816b0f44c0168182d0289644f4ad7067bf77",
-    )];
+    /// instructions, its schema and its focus lines.
+    const PINNED: [(Pass, u32, &str); 2] = [
+        (Pass::Correctness, 3, "6b9600edb5812f5855c0b74d1734816b0f44c0168182d0289644f4ad7067bf77"),
+        (Pass::Security, 1, "f3b38b4d62cc789d613e6c07d4be6dcd1e959e6641e0a1b292aed478e2406818"),
+    ];
 
     fn prompt_hash(definition: &Definition) -> String {
         let mut hasher = blake3::Hasher::new();
-        for part in [
-            include_str!("../../prompts/reviewer.md"),
-            definition.instructions,
-            &definition.schema.to_string(),
-        ] {
+        let schema = definition.schema.to_string();
+        let prompt = [include_str!("../../prompts/reviewer.md"), definition.instructions, &schema];
+        let focus = definition.focus.iter().map(|(_, line)| *line);
+        for part in prompt.into_iter().chain(focus) {
             hasher.update(&(part.len() as u64).to_le_bytes());
             hasher.update(part.as_bytes());
         }

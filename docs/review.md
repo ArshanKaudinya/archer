@@ -74,9 +74,9 @@ prose files are left out. Each tag has one rule, kept in one table in the code
 more than 5 files with changed lines), one for any of `auth`, `db`, `shell`, `paths`,
 `crypto`, `web` or `config`, and one for `public_api`.
 
-A tag never stops a pass from running. It adds focused lines to the `security` pass's
-checklist and decides whether the whole-change pass runs. A missed tag therefore costs
-focus, never a finding.
+A tag never stops a pass from running. It adds a focused line to the `security` pass's
+task, after its checklist, and decides whether the whole-change pass runs. A missed tag
+therefore costs focus, never a finding.
 
 **Decision: rules, no model.** The product plan allows a small model here. Rules are
 instant, deterministic and testable, and a wrong tag only changes focus. A model can sit
@@ -87,19 +87,32 @@ behind the same `Triage` value later, if the evals show rules are too coarse.
 | Pass | Runs when | Requires | Looks for |
 | --- | --- | --- | --- |
 | `correctness` | always | the diff | wrong results and mishandled errors: conditions, bounds, empty and null cases, units, ignored or swallowed errors, leaked resources |
-| `security` | non-test code changed | the diff | injection, missing or weakened authorization, path traversal, unsafe deserialization, leaked secrets, weak crypto, insecure settings |
+| `security` | a changed file is neither a test nor prose | the diff | injection, missing or weakened authorization, path traversal, SSRF and open redirects, unsafe deserialization, leaked secrets, weak crypto, insecure settings, CI workflows that run untrusted input |
 | `intent` | the intent holds an explicit request or a linked issue | the intent | code that contradicts the request, or breaks a recorded decision in the scoped notes. Never "not done yet": agents commit in steps |
 
 A pass is skipped for one call when a source it requires was left out of that call, and
 the skip is recorded.
 
 A pass is data, not a code path: its instructions, its answer schema, the categories it may
-report, its prompt version, the sources it requires, and whether a review is worth anything
-without it, in one ordered list in `review/passes.rs`. Only `correctness` is in the list
-yet; a pass without an entry never runs. Each finding stores the prompt version of the pass
-that found it, which covers the shared system prompt too. A test pins each pass's version
-next to a hash of `reviewer.md`, its instructions and its schema, so a prompt edit without a
-new version fails it.
+report, its prompt version, the sources it requires, whether a review is worth anything
+without it, the changes it reviews, and its focus lines, in one ordered list in
+`review/passes.rs`. `correctness` and `security` are in the list; `intent` is not built
+yet, and a pass without an entry never runs. Each finding stores the prompt version of the
+pass that found it, which covers the shared system prompt too. A test pins each pass's
+version next to a hash of `reviewer.md`, its instructions, its schema and its focus lines,
+so a prompt edit without a new version fails it.
+
+**Which changes `security` reviews.** Any file with a changed line that is neither prose
+nor a test, by the conventions of `context/test_paths.rs`. That takes in CI workflows,
+Dockerfiles and settings files, not only programs, because insecure settings and workflows
+that run untrusted input live there. A change to tests or prose alone skips it, and the job
+records no skip: there was nothing for it to look at.
+
+**Focus lines.** For each of the tags `auth`, `input`, `db`, `shell`, `paths`, `crypto`,
+`web` and `config` that triage set, the security task gains one line under "This change
+touches:", after its checklist and before its closing line. The lines are one table in
+`review/passes.rs`. Triage runs once per job, while its context is assembled, so every call
+of a job sends the same task, and `archer context --prompt` shows it.
 
 **Decision: three passes, not six.** The product plan names six specialist passes. Each
 costs a call per chunk. On a 14B model, six passes plus refutation and the whole-change
@@ -145,8 +158,8 @@ To make the reuse happen:
 - `format` (the answer schema) may differ per pass, because Ollama applies it while
   sampling, not in the prompt.
 
-Every call keeps room for the longest task of the passes, so that no pass's prompt
-overflows when another fits.
+Every call keeps room for the longest task of the passes that run, focus lines included, so
+that no pass's prompt overflows when another fits.
 
 **Truncation.** A call is treated as cut, and planned again smaller as in
 [context.md](context.md), when the prompt of any of its passes reaches into the answer's

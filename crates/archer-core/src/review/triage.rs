@@ -636,7 +636,7 @@ fn only_whitespace(hunk: &Hunk) -> bool {
 
 /// Whether the file at `path` is prose by its name alone. `requirements*.txt`,
 /// `CMakeLists.txt` and files under a `prompts/` folder are read by programs, so are not.
-fn is_prose(path: &str) -> bool {
+pub(super) fn is_prose(path: &str) -> bool {
     let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
     let Some((stem, extension)) = name.rsplit_once('.') else { return false };
     if !PROSE_EXTENSIONS.iter().any(|prose| prose.eq_ignore_ascii_case(extension)) {

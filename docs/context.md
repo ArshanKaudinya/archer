@@ -461,7 +461,9 @@ Left out to stay within limits:
 
 `--full` also prints every item in full, and `--prompt` prints exactly the messages the
 model would receive in each call: the system message and the start of the user message,
-which every pass shares, then the task that ends the user message of each pass.
+which every pass shares, then the task that ends the user message of each pass. The
+security pass's task names what [triage](review.md#triage) found the change touches, such
+as auth or SQL, under "This change touches:".
 
 A review uses exactly this context: the engine assembles it the same way, from the same
 sources, settings and caches, and sends each call's messages as `--prompt` prints them.

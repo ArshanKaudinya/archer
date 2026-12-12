@@ -258,7 +258,6 @@ fn review_and_store(
         });
     }
     let context = context_of(store, reviewer, &repo, job, started)?;
-    let triage = triage::assess(&changed.reviewed, &context.changed_symbols);
     let (review, cache_errors) = run_review(store, reviewer, &context, started)?;
     let now = finished();
     let backend = reviewer.backend;
@@ -302,7 +301,7 @@ fn review_and_store(
                 .filter(|dropped| matches!(dropped, Dropped::InvalidAnswer { .. }))
                 .count(),
         context: review.context,
-        triage,
+        triage: context.triage.clone(),
         ..ReviewSummary::default()
     };
     let commit = match &job.target {
@@ -556,7 +555,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::finding::{Actor, Filter, Finding, Verdict};
+    use crate::finding::{Actor, Category, Filter, Finding, Pass, Verdict};
     use crate::git::CommitId;
     use crate::model::{
         AnsweredBy, ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key,
@@ -739,21 +738,36 @@ mod tests {
         }
     }
 
-    /// The key of the request of the call with `messages`, which only correctness reviews.
-    fn key(messages: &Messages, seed: u64) -> String {
-        let prompts = messages.prompts();
-        let [prompt] = prompts.as_slice() else { panic!("one pass") };
-        request_key(&review::request(prompt, seed, 8192))
+    /// Recordings that answer each pass of the call with `messages` asked with `seed`: the
+    /// correctness pass with `correctness`, and every other pass with no finding.
+    fn recordings(
+        messages: &Messages,
+        seed: u64,
+        correctness: &ChatResponse,
+    ) -> Vec<(String, ChatResponse)> {
+        messages
+            .tasks
+            .iter()
+            .zip(messages.prompts())
+            .map(|(task, prompt)| {
+                let answer = match task.pass() {
+                    Pass::Correctness => correctness.clone(),
+                    _ => response(&nothing()),
+                };
+                (request_key(&review::request(&prompt, seed, 8192)), answer)
+            })
+            .collect()
     }
 
-    /// A model that answers each call of `context` with what `answer` gives for its messages.
+    /// A model that answers the correctness pass of each call of `context` with what `answer`
+    /// gives for its messages, and every other pass with no finding.
     fn answering(context: &Context, answer: impl Fn(&Messages) -> String) -> Replay {
         let recordings: Vec<(String, ChatResponse)> = context
             .calls
             .iter()
-            .map(|call| {
+            .flat_map(|call| {
                 let messages = context.messages(call);
-                (key(&messages, 0), response(&answer(&messages)))
+                recordings(&messages, 0, &response(&answer(&messages)))
             })
             .collect();
         Replay::new(MODEL, recordings)
@@ -902,7 +916,7 @@ mod tests {
 
         assert_eq!((ran.job, ran.outcome, ran.model_unreachable), (job.id, Outcome::Done, false));
         let summary = ran.review.unwrap();
-        assert_eq!((summary.files, summary.calls, summary.inserted), (1, 1, 1));
+        assert_eq!((summary.files, summary.calls, summary.inserted), (1, 2, 1), "two passes");
         assert_eq!(job_row(&store, job.id).state, JobState::Done);
         let [stored] = findings(&store).try_into().unwrap();
         assert_eq!(stored.commit, Some(second));
@@ -920,12 +934,22 @@ mod tests {
         setting.config.review.cache = false;
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
-        let messages = context.messages(call);
-        let bytes = messages.largest_prompt_bytes();
+        let prompts = context.messages(call).prompts();
         // Within one step of the default three bytes per token, so neither review is bounded.
-        let tokens = u32::try_from(bytes * 100 / 309).unwrap();
-        let measured = ChatResponse { prompt_tokens: tokens, ..response(&nothing()) };
-        let backend = Replay::new(MODEL, [(key(&messages, 0), measured)]);
+        let measured: Vec<(usize, u32)> = prompts
+            .iter()
+            .map(|prompt| {
+                let bytes = prompt.system.len() + prompt.user.len();
+                (bytes, u32::try_from(bytes * 100 / 309).unwrap())
+            })
+            .collect();
+        let recordings = prompts.iter().zip(&measured).map(|(prompt, &(_, tokens))| {
+            let answer = ChatResponse { prompt_tokens: tokens, ..response(&nothing()) };
+            (request_key(&review::request(prompt, 0, 8192)), answer)
+        });
+        let backend = Replay::new(MODEL, recordings);
+        let bytes: usize = measured.iter().map(|&(bytes, _)| bytes).sum();
+        let tokens: u32 = measured.iter().map(|&(_, tokens)| tokens).sum();
         assert!(!token_ratio::read(&store, MODEL).unwrap().is_measured());
         assert!(2 * u64::from(tokens) >= 2000, "two reviews measure enough tokens to use");
 
@@ -966,7 +990,7 @@ mod tests {
         let bytes = messages.largest_prompt_bytes();
         let tokens = u32::try_from(bytes / 3).unwrap();
         let answer = ChatResponse { prompt_tokens: tokens, ..response(&answer_with_finding()) };
-        let replay = Replay::new(MODEL, [(key(&messages, 0), answer)]);
+        let replay = Replay::new(MODEL, recordings(&messages, 0, &answer));
         let backend = Recorded { replay, requests: Mutex::default() };
         let first = claim(&mut store, repo, dir.path(), target.clone());
         let first = setting.run(&mut store, &backend, &first, &|| FINISHED).unwrap();
@@ -975,10 +999,10 @@ mod tests {
         let again = claim(&mut store, repo, dir.path(), target);
         let again = setting.run(&mut store, &backend, &again, &|| FINISHED).unwrap();
 
-        assert_eq!(review_requests(&backend), 1, "only the first review asked the model");
+        assert_eq!(review_requests(&backend), 2, "only the first review asked the model");
         let (first, again) = (first.review.unwrap(), again.review.unwrap());
-        assert_eq!((first.calls, first.cached, first.cache_errors, first.inserted), (1, 0, 0, 1));
-        assert_eq!((again.calls, again.cached, again.cache_errors, again.updated), (1, 1, 0, 1));
+        assert_eq!((first.calls, first.cached, first.cache_errors, first.inserted), (2, 0, 0, 1));
+        assert_eq!((again.calls, again.cached, again.cache_errors, again.updated), (2, 2, 0, 1));
         assert_eq!(findings(&store).len(), 1);
         assert_eq!(token_ratio_row(&store), measured, "the cached answer is not measured again");
     }
@@ -1000,7 +1024,7 @@ mod tests {
             assert_eq!(ran.review.unwrap().cached, 0);
         }
 
-        assert_eq!(review_requests(&backend), 2);
+        assert_eq!(review_requests(&backend), 4, "two passes, twice");
         let kept: i64 = store
             .read(|conn| {
                 Ok(conn.query_row("SELECT count(*) FROM call_cache", [], |row| row.get(0))?)
@@ -1026,7 +1050,7 @@ mod tests {
         let ran = setting.run(&mut store, &backend, &again, &|| FINISHED).unwrap();
 
         let summary = ran.review.unwrap();
-        assert_eq!((summary.calls, summary.inserted, summary.updated), (1, 0, 1));
+        assert_eq!((summary.calls, summary.inserted, summary.updated), (2, 0, 1));
         assert_eq!(findings(&store).len(), 1);
     }
 
@@ -1075,7 +1099,7 @@ mod tests {
 
         assert_eq!(ran.outcome, Outcome::Done);
         let summary = ran.review.unwrap();
-        assert_eq!((summary.calls, summary.suppressed), (1, 1));
+        assert_eq!((summary.calls, summary.suppressed), (2, 1));
         let [still] = findings(&store).try_into().unwrap();
         assert_eq!(still.state, finding::State::Rejected);
     }
@@ -1295,7 +1319,7 @@ mod tests {
 
         let summary = review_of(dir.path(), commit, &["calc.py"]);
 
-        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 1));
+        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 2));
     }
 
     #[test]
@@ -1310,7 +1334,7 @@ mod tests {
 
         let summary = review_of(dir.path(), commit, &["calc.py"]);
 
-        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 1));
+        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 2));
     }
 
     #[test]
@@ -1333,7 +1357,7 @@ mod tests {
 
         let summary = review_of(dir.path(), commit, &["revived.py"]);
 
-        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 1));
+        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 2));
     }
 
     #[test]
@@ -1372,7 +1396,7 @@ mod tests {
 
         let summary = review_of(dir.path(), commit, &["calc.py", "gen["]);
 
-        assert_eq!((summary.files, summary.skipped, summary.calls), (2, 0, 1));
+        assert_eq!((summary.files, summary.skipped, summary.calls), (2, 0, 2));
         let problem = &summary.context.unavailable[0];
         assert_eq!(problem.source, Source::Diff);
         assert!(
@@ -1394,7 +1418,7 @@ mod tests {
 
         let summary = review_of(dir.path(), commit, &["calc.py"]);
 
-        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 0, 1));
+        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 0, 2));
     }
 
     const PLANTED: &str = "return total - 1  # planted";
@@ -1450,7 +1474,7 @@ mod tests {
 
         let summary = ran.review.unwrap();
         assert_eq!((summary.files, summary.inserted), (1, 1));
-        assert_eq!(summary.calls, u32::try_from(parts.len()).unwrap());
+        assert_eq!(summary.calls, u32::try_from(2 * parts.len()).unwrap(), "two passes a part");
         let [stored] = findings(&store).try_into().unwrap();
         assert_eq!((stored.path.as_str(), stored.line_start), ("stats.py", planted));
     }
@@ -1530,7 +1554,7 @@ mod tests {
 
         assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
         let summary = ran.review.unwrap();
-        assert_eq!((summary.calls, summary.inserted), (1, 1));
+        assert_eq!((summary.calls, summary.inserted), (2, 1));
         let analyzers = unavailable_of(&summary, Source::StaticAnalysis);
         assert!(
             analyzers.iter().any(|detail| detail
@@ -1569,7 +1593,7 @@ mod tests {
 
         assert_eq!(second.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
         let summary = second.review.unwrap();
-        assert_eq!((summary.calls, summary.inserted), (1, 1));
+        assert_eq!((summary.calls, summary.inserted), (2, 1));
         assert_eq!(unavailable_of(&summary, Source::Rules), Vec::<&str>::new());
     }
 
@@ -1635,6 +1659,77 @@ mod tests {
         assert_eq!(ran.outcome, Outcome::Failed);
     }
 
+    /// A model that answers each pass of the one call of `context` with what `answer` gives
+    /// for the pass and the seed.
+    fn answering_passes(context: &Context, answer: impl Fn(Pass, u64) -> String) -> Replay {
+        let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
+        let messages = context.messages(call);
+        let recordings: Vec<(String, ChatResponse)> = [0, 1]
+            .into_iter()
+            .flat_map(|seed| {
+                messages.tasks.iter().zip(messages.prompts()).map(move |(task, prompt)| {
+                    (request_key(&review::request(&prompt, seed, 8192)), (task.pass(), seed))
+                })
+            })
+            .map(|(key, (pass, seed))| (key, response(&answer(pass, seed))))
+            .collect();
+        Replay::new(MODEL, recordings)
+    }
+
+    #[test]
+    fn a_security_finding_is_stored_with_its_pass_category_and_prompt_version() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Security => json!({"findings": [{
+                "path": "calc.py",
+                "evidence": EVIDENCE,
+                "line_start": 2,
+                "line_end": 2,
+                "title": "The total can be forged",
+                "body": "A caller controls the total.",
+                "category": "security",
+                "severity": "medium",
+                "confidence": 0.8,
+            }]})
+            .to_string(),
+            _ => nothing(),
+        });
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(
+            (stored.pass, stored.category, stored.prompt_version),
+            (Pass::Security, Category::Security, 1)
+        );
+    }
+
+    #[test]
+    fn a_security_pass_that_answers_invalidly_twice_is_not_reviewed_and_the_job_is_done() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Security => "not json".to_owned(),
+            _ => answer_with_finding(),
+        });
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.calls, summary.inserted, summary.passes_not_reviewed), (3, 1, 1));
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(stored.pass, Pass::Correctness);
+    }
+
     #[test]
     fn invalid_output_on_both_seeds_fails() {
         let (dir, _, second) = repo_with_bug();
@@ -1642,8 +1737,10 @@ mod tests {
         let setting = Setting::new();
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let messages = context.messages(&context.calls[0]);
-        let backend =
-            Replay::new(MODEL, [0, 1].map(|seed| (key(&messages, seed), response("not json"))));
+        let backend = Replay::new(
+            MODEL,
+            [0, 1].into_iter().flat_map(|seed| recordings(&messages, seed, &response("not json"))),
+        );
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
 
         let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
@@ -1818,11 +1915,13 @@ mod tests {
             INTENT,
         );
 
-        for commit in [indented, requirements, included, renamed_and_edited] {
+        // Prose has no security pass, so the help text is asked about once.
+        let asked = [(indented, 2), (requirements, 2), (included, 1), (renamed_and_edited, 2)];
+        for (commit, calls) in asked {
             let (summary, store, job) = reviewed(dir.path(), commit.clone());
 
             assert_eq!(summary.triage.skip, None, "{commit:?}");
-            assert_eq!((summary.files, summary.calls), (1, 1), "{commit:?}");
+            assert_eq!((summary.files, summary.calls), (1, calls), "{commit:?}");
             assert_eq!(stored_triage(&store, job)["skip"], json!(null), "{commit:?}");
         }
     }
