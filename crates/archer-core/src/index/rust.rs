@@ -10,7 +10,7 @@ use super::{DefinitionKind, Import, ReferenceKind};
 
 pub(crate) static GRAMMAR: Grammar = Grammar {
     name: "rust",
-    indexer_version: 1,
+    indexer_version: 2,
     extensions: &["rs"],
     tree_sitter: || tree_sitter_rust::LANGUAGE.into(),
     queries: &[CORRECTIONS, tree_sitter_rust::TAGS_QUERY, ADDITIONS, IMPORTS],

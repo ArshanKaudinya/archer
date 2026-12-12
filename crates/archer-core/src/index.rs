@@ -5,6 +5,7 @@
 
 mod extract;
 mod language;
+mod python;
 mod query;
 mod rust;
 
@@ -892,7 +893,8 @@ fn main() {
 
         assert_eq!((upgraded.summary().parsed, upgraded.summary().reused), (3, 0));
         assert_eq!((after.summary().parsed, after.summary().reused), (0, 3));
-        assert_eq!(count(&store, "indexed_blobs WHERE indexer_version = 1"), 3);
+        let current = Language::Rust.grammar().indexer_version;
+        assert_eq!(count(&store, &format!("indexed_blobs WHERE indexer_version = {current}")), 3);
         assert_eq!(count(&store, "indexed_blobs WHERE id IN (SELECT id FROM old_ids)"), 0);
         assert_eq!(count(&store, "definitions WHERE blob_id IN (SELECT id FROM old_ids)"), 0);
         assert_eq!(count(&store, "definitions"), definitions);
