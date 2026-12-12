@@ -4,6 +4,7 @@
 //! `docs/data-model.md` its tables.
 
 mod extract;
+mod go;
 mod language;
 mod python;
 mod query;

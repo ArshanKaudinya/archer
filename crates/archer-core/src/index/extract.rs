@@ -83,6 +83,7 @@ enum Role {
     Definition(DefinitionKind),
     NotDefinition,
     Span,
+    Body,
     Reference(ReferenceKind),
     Import,
     Unused,
@@ -100,9 +101,11 @@ pub(crate) struct Rules {
 impl Rules {
     /// The rules for `language`, compiled the first time they are asked for.
     pub(crate) fn of(language: Language) -> Result<&'static Rules, IndexError> {
+        static GO: OnceLock<Result<Rules, String>> = OnceLock::new();
         static PYTHON: OnceLock<Result<Rules, String>> = OnceLock::new();
         static RUST: OnceLock<Result<Rules, String>> = OnceLock::new();
         let compiled = match language {
+            Language::Go => &GO,
             Language::Python => &PYTHON,
             Language::Rust => &RUST,
         };
@@ -126,6 +129,7 @@ fn role(grammar: &Grammar, capture: &str) -> Role {
         "import" => Role::Import,
         "not_a_definition" => Role::NotDefinition,
         "span" => Role::Span,
+        "body" => Role::Body,
         _ => kind_of(grammar.definitions, capture)
             .map(Role::Definition)
             .or_else(|| kind_of(grammar.references, capture).map(Role::Reference))
@@ -156,6 +160,7 @@ struct Candidate<'tree> {
     name: Node<'tree>,
     node: Node<'tree>,
     span: Option<Node<'tree>>,
+    body: Option<Node<'tree>>,
 }
 
 impl Extractor {
@@ -228,6 +233,7 @@ impl Extractor {
             let mut name = None;
             let mut tagged = None;
             let mut span = None;
+            let mut body = None;
             for capture in found.captures {
                 match rules.roles.get(capture.index as usize) {
                     Some(Role::Name) => name = Some(capture.node),
@@ -238,6 +244,7 @@ impl Extractor {
                         tagged = Some(Tagged::Definition(None, capture.node));
                     }
                     Some(Role::Span) => span = Some(capture.node),
+                    Some(Role::Body) => body = Some(capture.node),
                     Some(Role::Reference(kind)) => tagged = Some(Tagged::Reference(*kind)),
                     Some(Role::Import) => {
                         (rules.grammar.imports)(capture.node, source, deadline, &mut imports)?;
@@ -248,7 +255,7 @@ impl Extractor {
             match (name, tagged) {
                 (Some(name), Some(Tagged::Definition(kind, node))) => {
                     let candidate =
-                        Candidate { pattern: found.pattern_index, kind, name, node, span };
+                        Candidate { pattern: found.pattern_index, kind, name, node, span, body };
                     match candidates.entry(node.id()) {
                         Entry::Occupied(mut kept) => {
                             if candidate.pattern < kept.get().pattern {
@@ -282,7 +289,7 @@ impl Extractor {
                 name: node_text(candidate.name, source, Spaces::Keep, MAX_NAME_BYTES),
                 kind,
                 lines: first_line(span)..=last_line(span),
-                signature: signature(candidate.node, rules.grammar.body_field, source),
+                signature: signature(&candidate, rules.grammar.body_field, source),
             });
         }
         definitions.sort_by(Definition::reading_order);
@@ -339,8 +346,12 @@ pub(crate) fn capped(text: &str, max_bytes: usize) -> String {
 
 /// From the start of the definition to its body, or the whole definition when it has no
 /// body, on one line.
-fn signature(node: Node<'_>, body_field: &str, source: &[u8]) -> String {
-    let end = declaration_end(node, body_field);
+fn signature(candidate: &Candidate<'_>, body_field: &str, source: &[u8]) -> String {
+    let node = candidate.node;
+    let end = match candidate.body {
+        Some(body) => body.start_byte(),
+        None => declaration_end(node, body_field),
+    };
     let declaration = source.get(node.start_byte()..end).unwrap_or_default();
     decoded(declaration, Spaces::Collapse, MAX_SIGNATURE_BYTES)
 }

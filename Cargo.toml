@@ -24,6 +24,7 @@ tempfile = "3"
 thiserror = "2"
 toml = "1"
 tree-sitter = "0.26"
+tree-sitter-go = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 ureq = { version = "3", default-features = false }

@@ -5,17 +5,18 @@ use std::path::Path;
 use tree_sitter::Node;
 
 use super::extract::{Deadline, TimedOut};
-use super::{DefinitionKind, Import, ReferenceKind, python, rust};
+use super::{DefinitionKind, Import, ReferenceKind, go, python, rust};
 
 /// A language the code index can parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Language {
+    Go,
     Python,
     Rust,
 }
 
 impl Language {
-    const ALL: [Language; 2] = [Language::Python, Language::Rust];
+    const ALL: [Language; 3] = [Language::Go, Language::Python, Language::Rust];
 
     /// The language of the file at `path`, judged by its extension.
     pub(crate) fn of_path(path: &str) -> Option<Language> {
@@ -32,6 +33,7 @@ impl Language {
 
     pub(crate) fn grammar(self) -> &'static Grammar {
         match self {
+            Language::Go => &go::GRAMMAR,
             Language::Python => &python::GRAMMAR,
             Language::Rust => &rust::GRAMMAR,
         }
@@ -55,7 +57,9 @@ pub(crate) struct Grammar {
     /// wins, as in tree-sitter's tags convention, so Archer's corrections come before the
     /// grammar's published tags query. A correction captured as `@not_a_definition` says a
     /// node is not a definition at all. A definition's lines are those of the node captured
-    /// as `@span` when its pattern has one, such as a function with its decorators.
+    /// as `@span` when its pattern has one, such as a function with its decorators. Its
+    /// signature stops where the node captured as `@body` starts, when its pattern has one,
+    /// for a body that is not in [`Grammar::body_field`], such as the fields of a Go struct.
     pub(crate) queries: &'static [&'static str],
     /// The `@definition.*` capture names this language uses. `@name` captures the name.
     pub(crate) definitions: &'static [(&'static str, DefinitionKind)],
@@ -82,5 +86,7 @@ mod tests {
         assert_eq!(Language::of_path("app/main.py"), Some(Language::Python));
         assert_eq!(Language::of_path("typings/os.pyi"), Some(Language::Python));
         assert_eq!(Language::of_path("app/main.pyc"), None);
+        assert_eq!(Language::of_path("cmd/server/main.go"), Some(Language::Go));
+        assert_eq!(Language::of_path("go.mod"), None);
     }
 }
