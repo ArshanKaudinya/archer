@@ -18,6 +18,7 @@ mod escape;
 pub mod event;
 pub mod finding;
 pub mod git;
+pub mod install;
 pub mod ipc;
 pub mod model;
 pub mod paths;
