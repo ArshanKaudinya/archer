@@ -291,19 +291,9 @@ impl Repo {
     /// [`GitError::NotARepository`] when `path` is not a directory inside a git worktree,
     /// or another [`GitError`] when git cannot be run.
     pub fn discover(path: &Path) -> Result<Self, GitError> {
-        if !path.is_dir() {
-            return Err(GitError::NotARepository {
-                path: path.to_owned(),
-                reason: NotARepositoryReason::Outside,
-            });
-        }
         let mut command = git(path, &["rev-parse", "--show-toplevel", "--git-common-dir"]);
-        let output = output(&mut command)?;
+        let output = discovery_output(path, &mut command)?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if let Some(reason) = NotARepositoryReason::from_stderr(&stderr) {
-                return Err(GitError::NotARepository { path: path.to_owned(), reason });
-            }
             return Err(command_failed(&command, &output));
         }
         let stdout = utf8_path(output.stdout)?;
@@ -312,6 +302,48 @@ impl Repo {
         else {
             return Err(unexpected(&command, "expected exactly two lines"));
         };
+        Self::found(path, worktree, common_dir)
+    }
+
+    /// Like [`Repo::discover`], and also resolves `HEAD`, all with one git process: what a
+    /// git hook can afford.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] naming `HEAD` while it is unborn, and otherwise the
+    /// errors of [`Repo::discover`].
+    pub fn discover_with_head(path: &Path) -> Result<(Self, CommitId), GitError> {
+        let head = "HEAD^{commit}";
+        let mut command = git(
+            path,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                head,
+            ],
+        );
+        let output = discovery_output(path, &mut command)?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => return Err(GitError::UnknownRevision { rev: "HEAD".to_owned() }),
+            _ => return Err(command_failed(&command, &output)),
+        }
+        let stdout = utf8_path(output.stdout)?;
+        let mut lines = stdout.lines();
+        let (Some(worktree), Some(common_dir), Some(head), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        else {
+            return Err(unexpected(&command, "expected exactly three lines"));
+        };
+        Ok((Self::found(path, worktree, common_dir)?, parse_id(&command, head)?))
+    }
+
+    /// The repository `rev-parse` reported from `path`, with both of its paths canonical.
+    fn found(path: &Path, worktree: &str, common_dir: &str) -> Result<Self, GitError> {
         Ok(Self {
             worktree: canonicalize(Path::new(worktree))?,
             common_dir: canonicalize(&path.join(common_dir))?,
@@ -465,6 +497,21 @@ impl Repo {
     /// Any [`GitError`], including [`GitError::Io`] when the index cannot be copied.
     pub fn snapshot_worktree(&self) -> Result<Snapshot, GitError> {
         self.snapshot_worktree_keeping_mtime_with(File::set_modified)
+    }
+
+    /// A snapshot of the worktree, or `None` when it has no uncommitted changes: when the
+    /// snapshot equals the tree of `HEAD`, or the empty tree while `HEAD` is unborn.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Repo::snapshot_worktree`].
+    pub fn uncommitted_changes(&self) -> Result<Option<Snapshot>, GitError> {
+        let snapshot = self.snapshot_worktree()?;
+        let base_tree = match &snapshot.base {
+            Some(base) => self.tree_of(base)?,
+            None => self.empty_tree()?,
+        };
+        Ok((snapshot.tree != base_tree).then_some(snapshot))
     }
 
     fn snapshot_worktree_keeping_mtime_with(
@@ -753,6 +800,24 @@ impl Drop for TemporaryIndex {
         // Nothing useful can be done if removal fails; the file is inert and git ignores it.
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// Runs `command`, a `rev-parse` that finds the repository around `path`, and reports git
+/// refusing to work there as [`GitError::NotARepository`]. Other failures are left to the
+/// caller, whose arguments decide what they mean.
+fn discovery_output(path: &Path, command: &mut Command) -> Result<Output, GitError> {
+    let not_a_repository = |reason| GitError::NotARepository { path: path.to_owned(), reason };
+    if !path.is_dir() {
+        return Err(not_a_repository(NotARepositoryReason::Outside));
+    }
+    let output = output(command)?;
+    if !output.status.success()
+        && let Some(reason) =
+            NotARepositoryReason::from_stderr(&String::from_utf8_lossy(&output.stderr))
+    {
+        return Err(not_a_repository(reason));
+    }
+    Ok(output)
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Command {
@@ -1076,6 +1141,69 @@ mod tests {
         let error = Repo::discover(&dir.path().join("missing")).expect_err("missing");
 
         assert!(matches!(error, GitError::NotARepository { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn discover_with_head_finds_the_repository_and_its_head_from_a_subdirectory() {
+        let (dir, _, _, second) = repo_with_function_change();
+        let nested = dir.path().join("src");
+        fs::create_dir_all(&nested).expect("mkdir");
+
+        let (repo, head) = Repo::discover_with_head(&nested).expect("discover");
+
+        assert_eq!(repo, Repo::discover(dir.path()).expect("discover"));
+        assert_eq!(head, second);
+    }
+
+    #[test]
+    fn discover_with_head_reports_an_unborn_head_as_unknown() {
+        let dir = new_repo();
+
+        let error = Repo::discover_with_head(dir.path()).expect_err("unborn");
+
+        assert!(matches!(&error, GitError::UnknownRevision { rev } if rev == "HEAD"), "{error:?}");
+    }
+
+    #[test]
+    fn discover_with_head_rejects_a_directory_outside_any_repository() {
+        let dir = TempDir::new().expect("temp dir");
+
+        let error = Repo::discover_with_head(dir.path()).expect_err("not a repository");
+
+        assert!(
+            matches!(error, GitError::NotARepository { reason: NotARepositoryReason::Outside, .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn uncommitted_changes_are_none_in_a_clean_worktree() {
+        let (_dir, repo, _, _) = repo_with_function_change();
+
+        assert_eq!(repo.uncommitted_changes().expect("snapshot"), None);
+    }
+
+    #[test]
+    fn uncommitted_changes_include_an_untracked_file() {
+        let (dir, repo, _, second) = repo_with_function_change();
+        write(dir.path(), "new.txt", "new\n");
+
+        let snapshot = repo.uncommitted_changes().expect("snapshot").expect("changes");
+
+        assert_eq!(snapshot.base, Some(second));
+        assert_eq!(tree_files(dir.path(), &snapshot.tree), ["lib.rs", "new.txt"]);
+    }
+
+    #[test]
+    fn uncommitted_changes_before_the_first_commit_are_compared_with_the_empty_tree() {
+        let dir = new_repo();
+        let repo = Repo::discover(dir.path()).expect("discover");
+        assert_eq!(repo.uncommitted_changes().expect("snapshot"), None);
+
+        write(dir.path(), "first.txt", "first\n");
+
+        let snapshot = repo.uncommitted_changes().expect("snapshot").expect("changes");
+        assert_eq!(snapshot.base, None);
     }
 
     #[test]

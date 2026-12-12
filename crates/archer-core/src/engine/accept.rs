@@ -12,7 +12,7 @@ use rusqlite::ErrorCode;
 
 use super::job::one_line;
 use crate::event::{Event, EventKind, ReviewTarget};
-use crate::git::{GitError, Repo, Snapshot};
+use crate::git::{GitError, Repo};
 use crate::queue::{self, Enqueued, JobId, NewJob, Priority, QueueError, RepoId, Request, Target};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -98,7 +98,7 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
                     base: repo.resolve_commit(base.as_str())?,
                     head: repo.resolve_commit(head.as_str())?,
                 },
-                ReviewTarget::Worktree => match uncommitted_changes(&repo)? {
+                ReviewTarget::Worktree => match repo.uncommitted_changes()? {
                     Some(snapshot) => Target::Snapshot(snapshot),
                     None => return Ok(nothing),
                 },
@@ -106,7 +106,7 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
             job(target, Priority::UserCommit, Request::Review { force: *force })
         }
         EventKind::TurnEnd => {
-            let Some(snapshot) = uncommitted_changes(&repo)? else {
+            let Some(snapshot) = repo.uncommitted_changes()? else {
                 let cancelled =
                     queue::cancel_queued_snapshots(store, repo_id, repo.worktree(), now)?;
                 return Ok(Accepted { cancelled, ..nothing });
@@ -134,17 +134,6 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
     let enqueued = queue::enqueue(store, &new_job, now)?;
     let (Enqueued::New(id) | Enqueued::Merged(id) | Enqueued::AlreadyDone(id)) = enqueued;
     Ok(Accepted { queued: vec![(id, enqueued)], ..nothing })
-}
-
-/// A snapshot of the worktree, or `None` when it equals the tree of `HEAD`, or the empty
-/// tree while `HEAD` is unborn.
-fn uncommitted_changes(repo: &Repo) -> Result<Option<Snapshot>, GitError> {
-    let snapshot = repo.snapshot_worktree()?;
-    let base_tree = match &snapshot.base {
-        Some(base) => repo.tree_of(base)?,
-        None => repo.empty_tree()?,
-    };
-    Ok((snapshot.tree != base_tree).then_some(snapshot))
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -84,6 +84,7 @@ in a terminal beside your coding agent and leave it open.
 
 - [docs/architecture.md](docs/architecture.md): what Archer is, how its parts fit together,
   and the roadmap.
+- [docs/commands.md](docs/commands.md): what each command does, prints and returns.
 - [docs/development.md](docs/development.md): toolchain, commands, repository layout, and the
   conventions the code follows.
 

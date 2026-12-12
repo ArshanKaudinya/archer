@@ -21,13 +21,11 @@ impl Output {
     }
 
     /// Whether the user asked for JSON.
-    #[expect(dead_code, reason = "the commands use it as they land")]
     pub(crate) fn is_json(&self) -> bool {
         self.json
     }
 
     /// Writes one line of text. Callers escape text from outside Archer first.
-    #[expect(dead_code, reason = "the commands use it as they land")]
     pub(crate) fn line(&mut self, text: impl fmt::Display) -> io::Result<()> {
         writeln!(self.stdout, "{text}")
     }

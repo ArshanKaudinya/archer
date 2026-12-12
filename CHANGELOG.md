@@ -11,3 +11,4 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Project scaffolding: Cargo workspace with the `archer-cli` and `archer-core` crates,
   continuous integration, and contributor documentation.
+- `archer review` asks for a review of a commit, a range or your uncommitted changes.

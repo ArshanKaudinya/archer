@@ -1,0 +1,304 @@
+//! End-to-end checks of `archer review`.
+
+use std::fs::{self, DirBuilder};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use archer_core::event::{Event, EventKind, ReviewTarget};
+
+const SPOOLED: &str =
+    "Archer isn't running, so the request was saved. Run `archer` to review it.\n";
+
+/// A git repository, a home and a state directory of its own, removed when dropped.
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name =
+            format!("archer-r{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["repo", "home", "s"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let sandbox = Self { root: fs::canonicalize(root).unwrap() };
+        sandbox.git(&["init", "-q", "-b", "main"]);
+        sandbox
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.root.join("repo")
+    }
+
+    fn commit(&self, message: &str) -> String {
+        fs::write(self.repo().join("file.txt"), message).unwrap();
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(self.repo())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada Author")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada Author")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn review(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_archer"))
+            .arg("review")
+            .args(args)
+            .current_dir(self.repo())
+            .env("HOME", self.root.join("home"))
+            .env("XDG_STATE_HOME", self.root.join("s"))
+            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap()
+    }
+
+    fn spooled(&self) -> Vec<Event> {
+        let spool = self.root.join("s/archer/spool.jsonl");
+        let text = fs::read_to_string(spool).unwrap_or_default();
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| Event::from_line(line).unwrap())
+            .collect()
+    }
+}
+
+/// Listens on the socket the engine would use and acknowledges one event with the bytes the
+/// engine writes, handing the event to the test. Every wait is bounded.
+fn fake_engine(state_home: &Path) -> mpsc::Receiver<Event> {
+    let dir = state_home.join("archer");
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+    let socket = dir.join("archer.sock");
+    assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("no client connected: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let event = Event::from_line(line.strip_suffix('\n').unwrap()).unwrap();
+        (&stream).write_all(b"ok\n").unwrap();
+        sender.send(event).unwrap();
+    });
+    receiver
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn spooled_target(sandbox: &Sandbox) -> (ReviewTarget, bool) {
+    let events = sandbox.spooled();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].repo(), sandbox.repo());
+    let EventKind::Review { target, force } = events[0].kind() else {
+        panic!("not a review: {:?}", events[0]);
+    };
+    (target.clone(), *force)
+}
+
+#[test]
+fn a_review_of_head_is_spooled_for_that_commit() {
+    let sandbox = Sandbox::new();
+    let head = sandbox.commit("First");
+
+    let output = sandbox.review(&["HEAD"]);
+
+    assert_eq!(stdout(&output), SPOOLED);
+    let (target, force) = spooled_target(&sandbox);
+    assert!(matches!(&target, ReviewTarget::Commit(id) if id.as_str() == head), "{target:?}");
+    assert!(!force);
+}
+
+#[test]
+fn a_range_is_spooled_with_both_ends_resolved() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.commit("First");
+    sandbox.commit("Second");
+    let third = sandbox.commit("Third");
+
+    let output = sandbox.review(&["main~2..", "--force"]);
+
+    assert_eq!(stdout(&output), SPOOLED);
+    let (target, force) = spooled_target(&sandbox);
+    assert!(
+        matches!(&target, ReviewTarget::Range { base, head }
+            if base.as_str() == first && head.as_str() == third),
+        "{target:?}"
+    );
+    assert!(force);
+}
+
+#[test]
+fn uncommitted_changes_are_spooled_as_a_worktree_review() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+    fs::write(sandbox.repo().join("new.txt"), "new").unwrap();
+
+    let output = sandbox.review(&[]);
+
+    assert_eq!(stdout(&output), SPOOLED);
+    assert_eq!(spooled_target(&sandbox).0, ReviewTarget::Worktree);
+}
+
+#[test]
+fn a_clean_worktree_has_nothing_to_review_and_sends_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+
+    let output = sandbox.review(&[]);
+
+    assert_eq!(stdout(&output), "Nothing to review: no uncommitted changes.\n");
+    assert_eq!(sandbox.spooled(), []);
+}
+
+#[test]
+fn a_bad_revision_exits_1_naming_it_and_sends_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+
+    let output = sandbox.review(&["HEAD..no-such-branch"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.starts_with("archer: `no-such-branch` does not name a commit"), "{stderr}");
+    assert_eq!(sandbox.spooled(), []);
+}
+
+#[test]
+fn an_empty_range_is_refused() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+
+    let output = sandbox.review(&["HEAD..main"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("`HEAD..main` is an empty range"), "{stderr}");
+}
+
+#[test]
+fn outside_a_repository_exits_1() {
+    let sandbox = Sandbox::new();
+    fs::remove_dir_all(sandbox.repo().join(".git")).unwrap();
+
+    let output = sandbox.review(&["HEAD"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("is not a directory inside a git worktree"), "{stderr}");
+}
+
+#[test]
+fn json_output_names_the_target_and_where_it_went() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.commit("First");
+    let second = sandbox.commit("Second");
+
+    let commit: serde_json::Value =
+        serde_json::from_str(&stdout(&sandbox.review(&["--json", "HEAD"]))).unwrap();
+    let range: serde_json::Value =
+        serde_json::from_str(&stdout(&sandbox.review(&["--json", "HEAD~1..HEAD"]))).unwrap();
+    let nothing: serde_json::Value =
+        serde_json::from_str(&stdout(&sandbox.review(&["--json"]))).unwrap();
+
+    assert_eq!(
+        commit,
+        serde_json::json!({ "v": 1, "target": { "commit": second }, "delivered": "spool" })
+    );
+    assert_eq!(
+        range,
+        serde_json::json!({
+            "v": 1,
+            "target": { "range": { "base": first, "head": second } },
+            "delivered": "spool"
+        })
+    );
+    assert_eq!(
+        nothing,
+        serde_json::json!({ "v": 1, "target": { "worktree": null }, "nothing_to_review": true })
+    );
+}
+
+#[test]
+fn json_errors_are_printed_as_json() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+
+    let output = sandbox.review(&["--json", "no-such-branch"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(error["error"]["message"].as_str().unwrap().contains("no-such-branch"), "{error}");
+}
+
+#[test]
+fn a_review_taken_by_a_running_engine_is_reported_as_queued() {
+    let sandbox = Sandbox::new();
+    let head = sandbox.commit("First");
+    let engine = fake_engine(&sandbox.root.join("s"));
+
+    let output = sandbox.review(&["HEAD"]);
+
+    assert_eq!(stdout(&output), format!("Queued {} for review.\n", &head[..7]));
+    let event = engine.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        matches!(event.kind(), EventKind::Review { target: ReviewTarget::Commit(id), force: false }
+            if id.as_str() == head),
+        "{event:?}"
+    );
+    assert_eq!(sandbox.spooled(), []);
+}
