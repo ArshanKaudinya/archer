@@ -236,6 +236,12 @@ out of every call for lack of room. After
 a `;` comes the first source it could not build, as `archer context` lists it under
 "Unavailable", cut to 120 characters; `archer context` shows the rest.
 
+A change with nothing to review is not reviewed, and its line says why instead:
+`skipped  nothing to review in 3c697c4: only prose changed`. The reasons read
+`no reviewable line changed`, `only whitespace changed` and `only prose changed`, the
+`no_reviewable_lines`, `whitespace_only` and `prose_only` of its
+[triage](data-model.md#triage-json). A broken `.archerignore` still follows after a `;`.
+
 Each line starts with the time in UTC, marked `Z`, because the standard library cannot
 read the local time zone. The warnings of the config read at start are printed first, as
 `warning: …` on stderr.
@@ -278,17 +284,21 @@ that failed as `cache_errors` (the review goes on without it), the findings `ins
 `updated`, `suppressed` as rejected before, and `dropped` because their evidence was not in
 the diff of their call; the calls `truncated`, not reviewed because the model server may have
 cut their prompt even when asked again smaller (see
-[context.md](context.md#fitting-it-into-the-context-window)); and the `context` the review
-read:
+[context.md](context.md#fitting-it-into-the-context-window)); the `context` the review
+read; and its `triage`:
 
 ```json
-{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 1, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "truncated": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}}, "at": 1765532109000}
+{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 1, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "truncated": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and
   `context.dropped` the items left out of every call they apply to, for lack of room.
 - `context.unavailable` and `context.left_out` are the entries of the
   [Context JSON](data-model.md#context-json) of the same names.
+- `triage` is the [Triage JSON](data-model.md#triage-json): whether the change was skipped
+  with nothing to review and why, what it touches, and how risky it is. A skipped change
+  has `"calls": 0` and reads no context, but for `context.unavailable` saying that a
+  broken `.archerignore` ignores nothing.
 - A failed or retried job has `"summary": null`, and a retry carries `retry_at`:
   `"outcome": {"state": "retry", "retry_at": 1765532114000}`.
 
@@ -532,7 +542,9 @@ With no target and nothing uncommitted, it prints
 holds no result. The engine reviews the target with exactly the context
 [`archer context`](#archer-context) shows for it, and reports what the review found and
 read on its `found` line and in the `context` of its `job_finished` JSON (see
-[`archer`](#archer)).
+[`archer`](#archer)). A change with nothing to review, such as one that only edits prose,
+changes whitespace or renames files, is done without reading any context or calling the
+model, and its `triage` says why.
 
 **Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
 range is empty, or the request could not be saved.

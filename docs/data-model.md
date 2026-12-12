@@ -555,6 +555,24 @@ Job states move `queued → running → done | failed | cancelled`.
   waits the backoff of *n − 1* failed attempts, so a job that keeps crashing the engine is
   retried at growing intervals rather than straight away.
 
+### Triage JSON
+
+When a job is `done`, `jobs.triage` holds what [triage](review.md#triage) decided about its
+change, as JSON with named fields, so that later versions can add fields without a
+migration. The `summary` of a `job_finished` line carries the same object.
+
+```json
+{"skip": null, "tags": ["auth", "db", "public_api"], "risk": 2}
+```
+
+- `skip` is why the change was not reviewed: `no_reviewable_lines`, `whitespace_only` or
+  `prose_only`; or `null` when it was reviewed.
+- `tags` are what the change touches, in this order: `auth`, `input`, `db`, `shell`,
+  `paths`, `crypto`, `web`, `config`, `cross_file` and `public_api`. A skipped change has
+  none.
+- `risk` is 0 to 3. A skipped change has 0.
+- A job that is not `done`, or was done before triage existed, has `NULL`.
+
 ## Findings
 
 ### What a review pass returns

@@ -2,8 +2,10 @@
 
 mod chunking;
 mod grounding;
+pub(crate) mod triage;
 
 pub(crate) use chunking::TopLevel;
+pub use triage::{NothingToReview, Risk, Tag, Triage};
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;

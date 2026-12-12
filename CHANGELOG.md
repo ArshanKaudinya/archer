@@ -41,6 +41,8 @@ Linux best-effort, and Claude Code as the only agent.
   reviewed instead of sending it again.
 - A correctness review pass. A finding must quote code the model was shown, or it is
   dropped, and a finding you reject is never raised again.
+- Commits with nothing to review, such as prose-only, whitespace-only or rename-only
+  changes, are skipped without calling the model.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and
   the `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file
   cannot choose the model or the model server.
@@ -65,6 +67,7 @@ Linux best-effort, and Claude Code as the only agent.
 ### Changed
 
 - The engine's line for a review, and its `job_finished` JSON, say how much context it read and what was missing.
+- The engine's line for a skipped review says why there was nothing to review, and the `job_finished` JSON has the review's `triage`: why it was skipped, if it was, what the change touches and how risky it is.
 - A large hunk, such as a new file, is reviewed in parts cut between definitions, each in its own model call.
 - An invalid global config holds reviews until you fix it, instead of failing them.
 - An invalid repository config is ignored with a warning, so no repository can stop Archer.

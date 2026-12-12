@@ -28,20 +28,34 @@ is retried, only pays for the calls it has not made yet.
 
 Triage uses no model, so it takes milliseconds.
 
-**Skip.** A job reviews nothing, and is `done` with the reason recorded, when every changed
-file is skipped by the diff rules (lockfiles, generated or vendored files, `.archerignore`),
-or when the change only:
+**Skip.** Before the context is assembled, from the diff alone, a job reviews nothing, and
+is `done` with the reason recorded in its [triage](data-model.md#triage-json), when every
+file the review would read is one of these:
 
-- edits prose: `.md`, `.rst` and `.adoc` files that no code includes (a file named in an
-  `include_str!`, `include`, `embed` or similar is code);
-- renames files without changing them, when the code index shows no imports of the old path;
-- changes whitespace at line ends or blank lines (`--ignore-space-at-eol
-  --ignore-blank-lines`). Indentation always counts, because in Python, YAML and Makefiles
-  it carries meaning.
+| Reason | Every file with a changed line |
+| --- | --- |
+| `no_reviewable_lines` | none: every changed file is skipped by the diff rules (lockfiles, vendored, binary or generated files, `.archerignore`), or has no changed line, as a pure rename, a mode change or a deleted binary has |
+| `whitespace_only` | only adds or removes blank lines, or whitespace at line ends |
+| `prose_only` | is prose that no code names, once files with only such whitespace changes are set aside |
+
+- A rename is never looked up in the code index. A rename that breaks imports shows up as
+  hunks in the importing files, and those are reviewed.
+- Whitespace is judged from the diff's own lines: each run of changed lines must remove and
+  add the same lines once blank lines are dropped and line ends trimmed, so a moved line
+  still counts. Indentation always counts, because in Python, YAML and Makefiles it carries
+  meaning.
+- Prose is `.md`, `.rst`, `.adoc` and `.txt`, but never `requirements*.txt`,
+  `CMakeLists.txt` or a file under a `prompts/` folder, which programs read. A prose file is
+  code when a file in a programming language names it, as `include_str!`, `//go:embed` or
+  an `import` does. That takes one `git grep` of the reviewed tree for the prose files'
+  names, and only when every other file is skipped. A name found only in a comment counts
+  too, and so does a search that fails, stops after 5 seconds, or finds a name more than
+  1,000 times: each costs a review, never a finding.
 
 **Tags** are hints, not gates. They come from added *and removed* lines, and from the
-changed symbols where the language is indexed. Each tag has one rule, kept in one table in
-the code:
+signatures of the changed symbols where the language is indexed; comment-only lines and
+prose files are left out. Each tag has one rule, kept in one table in the code
+(`review/triage.rs`): whole words of a line, text in it, and for `config` file paths:
 
 | Tag | Set when the changed lines |
 | --- | --- |
@@ -53,12 +67,12 @@ the code:
 | `crypto` | call hashing, signing, encryption or random-number functions |
 | `web` | set cookies, CORS, headers, TLS verification, or render raw HTML |
 | `config` | change CI workflows, Dockerfiles, or deployment and security settings |
-| `cross_file` | change a symbol that another changed file references |
-| `public_api` | change the signature of an exported or public symbol |
+| `cross_file` | change a symbol that another changed file references, as the code index finds the symbol's uses |
+| `public_api` | change or remove the signature of an exported or public symbol: `pub` in Rust (not `pub(crate)`), a capital letter in Go, a top-level name without a leading `_` in Python, a top-level `export` or `exports.` in JavaScript and TypeScript |
 
-**Risk** is 0 to 3: one point for a large change (more than 200 changed lines or 5 files),
-one for any of `auth`, `db`, `shell`, `paths`, `crypto`, `web` or `config`, and one for
-`public_api`.
+**Risk** is 0 to 3: one point for a large change (more than 200 added and removed lines, or
+more than 5 files with changed lines), one for any of `auth`, `db`, `shell`, `paths`,
+`crypto`, `web` or `config`, and one for `public_api`.
 
 A tag never stops a pass from running. It adds focused lines to the `security` pass's
 checklist and decides whether the whole-change pass runs. A missed tag therefore costs

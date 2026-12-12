@@ -27,7 +27,7 @@ use crate::time::Timestamp;
 
 use enclosing::GuessedFunction;
 use sites::{Excerpt, MAX_BYTES_READ, Site, SiteReader};
-use symbols::{ChangedSymbol, SymbolChange};
+pub(crate) use symbols::{ChangedSymbol, SymbolChange};
 
 /// Changed files looked at; the rest are reported as left out.
 const MAX_FILES: usize = 50;
@@ -90,6 +90,18 @@ pub struct CodeContext {
     /// What was left out, in the order it was found.
     pub left_out: Vec<LeftOut>,
     names_outside_tests: HashMap<String, Vec<String>>,
+    pub(crate) touched: Vec<TouchedSymbol>,
+}
+
+/// A symbol the change touches outside test code, in a file the index reads: one of the
+/// first 20 of its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TouchedSymbol {
+    /// The changed file that holds it.
+    pub(crate) path: String,
+    pub(crate) symbol: ChangedSymbol,
+    /// The other changed files that use its name, among the uses the index hands over.
+    pub(crate) used_in: BTreeSet<String>,
 }
 
 impl CodeContext {
@@ -371,6 +383,7 @@ pub(super) fn gather_within(
     let mut left_out = Vec::new();
     let mut changed: Vec<&FileDiff> =
         request.files.iter().filter(|file| !file.hunks.is_empty()).collect();
+    let changed_paths: HashSet<&str> = changed.iter().map(|file| file.path()).collect();
     if changed.len() > MAX_FILES {
         left_out.push(LeftOut::Files { count: changed.len() - MAX_FILES });
         changed.truncate(MAX_FILES);
@@ -395,13 +408,29 @@ pub(super) fn gather_within(
 
     let mut reader = SiteReader::new(request.repo, request.head);
     let grepped = grep_guessed_functions(request, &files, limits.grep, &mut left_out);
+    let mut touched = Vec::new();
     for file in &files {
         match &file.found {
             Found::Symbols(symbols) => {
                 for symbol in symbols.iter().filter(|symbol| !file.is_test_code(symbol)) {
-                    let Some(subject) = Subject::of_symbol(file.path(), symbol) else { continue };
                     match indexed_candidates(store, head, file, symbol) {
                         Ok(candidates) => {
+                            touched.push(TouchedSymbol {
+                                path: file.path().to_owned(),
+                                symbol: symbol.clone(),
+                                used_in: candidates
+                                    .sites
+                                    .iter()
+                                    .map(|site| site.path.as_str())
+                                    .filter(|path| {
+                                        *path != file.path() && changed_paths.contains(path)
+                                    })
+                                    .map(str::to_owned)
+                                    .collect(),
+                            });
+                            let Some(subject) = Subject::of_symbol(file.path(), symbol) else {
+                                continue;
+                            };
                             push_caller_items(&mut items, &mut reader, &subject, candidates);
                         }
                         Err(error) => {
@@ -453,7 +482,12 @@ pub(super) fn gather_within(
     }
     let names_outside_tests =
         files.into_iter().map(|file| (file.path().to_owned(), file.names_outside_tests)).collect();
-    CodeContext { items, left_out, names_outside_tests }
+    CodeContext { items, left_out, names_outside_tests, touched }
+}
+
+/// Whether the file at `path` is in a programming language, judged by its extension.
+pub(crate) fn is_program(path: &str) -> bool {
+    enclosing::guessed_in(path)
 }
 
 /// The tree before the change, as far as it is known.

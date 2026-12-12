@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::job::{Outcome, ReviewSummary};
+use crate::context::Unavailable;
 use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventKind;
 use crate::git::CommitId;
 use crate::number::grouped;
 use crate::queue::{JobId, Target};
+use crate::review::NothingToReview;
 
 const SHORT_ID_CHARS: usize = 7;
 
@@ -276,6 +278,15 @@ fn finished(
 }
 
 fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> fmt::Result {
+    if let Some(reason) = summary.triage.skip {
+        let why = match reason {
+            NothingToReview::NoReviewableLines => "no reviewable line changed",
+            NothingToReview::WhitespaceOnly => "only whitespace changed",
+            NothingToReview::ProseOnly => "only prose changed",
+        };
+        write!(f, "skipped  nothing to review in {target}: {why}")?;
+        return first_unavailable(f, &summary.context.unavailable);
+    }
     let counts: Vec<String> = [
         (summary.inserted, "new"),
         (summary.updated, "updated"),
@@ -309,7 +320,12 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
             write!(f, " ({} left out)", context.dropped)?;
         }
     }
-    if let Some(first) = context.unavailable.first() {
+    first_unavailable(f, &context.unavailable)
+}
+
+/// Writes `; ` and the first of `unavailable`, cut short, if there is one.
+fn first_unavailable(f: &mut fmt::Formatter<'_>, unavailable: &[Unavailable]) -> fmt::Result {
+    if let Some(first) = unavailable.first() {
         let unavailable = format!("{}: {}", first.source.name(), first.detail);
         write!(f, "; {}", for_display_truncated(&unavailable, MAX_UNAVAILABLE_CHARS))?;
     }
@@ -343,7 +359,6 @@ fn short(target: &Target) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::Unavailable;
     use crate::context::item::Source;
     use crate::review::ContextSummary;
     use crate::time::Timestamp;
@@ -366,6 +381,36 @@ mod tests {
         let line = started.to_string();
 
         assert_eq!(line, "review   9fceb02  shop\\u{001B}[31m");
+    }
+
+    #[test]
+    fn a_skipped_review_says_why_instead_of_what_it_found() {
+        let skipped = |reason, unavailable: Vec<Unavailable>| {
+            finished_with(ReviewSummary {
+                skipped: 1,
+                triage: crate::review::Triage::skipped(reason),
+                context: ContextSummary { unavailable, ..ContextSummary::default() },
+                ..ReviewSummary::default()
+            })
+        };
+        let ignore_broken = Unavailable {
+            source: Source::Diff,
+            detail: "`.archerignore` ignores nothing, because line 2: unclosed `[`".to_owned(),
+        };
+
+        assert_eq!(
+            skipped(NothingToReview::ProseOnly, Vec::new()),
+            "skipped  nothing to review in 9fceb02: only prose changed"
+        );
+        assert_eq!(
+            skipped(NothingToReview::WhitespaceOnly, Vec::new()),
+            "skipped  nothing to review in 9fceb02: only whitespace changed"
+        );
+        assert_eq!(
+            skipped(NothingToReview::NoReviewableLines, vec![ignore_broken]),
+            "skipped  nothing to review in 9fceb02: no reviewable line changed; diff: \
+             `.archerignore` ignores nothing, because line 2: unclosed `[`"
+        );
     }
 
     #[test]
@@ -550,7 +595,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&finished).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"truncated":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}}}}}}"#
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"truncated":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}},"triage":{{"skip":null,"tags":[],"risk":0}}}}}}"#
             )
         );
         assert_eq!(

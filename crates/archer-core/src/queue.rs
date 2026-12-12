@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::agent::Agent;
 use crate::escape;
 use crate::git::{CommitId, Snapshot};
+use crate::review::Triage;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -659,6 +660,30 @@ pub fn complete(store: &mut Store, id: JobId, now: Timestamp) -> Result<(), Queu
     )
 }
 
+/// Marks a running job as reviewed, as [`complete`] does, and keeps what triage decided
+/// about it, as JSON in `triage`.
+///
+/// # Errors
+///
+/// As [`complete`].
+pub(crate) fn complete_triaged(
+    store: &mut Store,
+    id: JobId,
+    triage: &Triage,
+    now: Timestamp,
+) -> Result<(), QueueError> {
+    // Cannot fail: every field serializes to a string, a number, null or an array.
+    let triage = serde_json::to_string(triage).unwrap_or_default();
+    finish_running(
+        store,
+        id,
+        "UPDATE jobs SET state = 'done', error = NULL, triage = ?3, updated_at = ?2
+         WHERE id = ?1 AND state = 'running'",
+        Some(&triage),
+        now,
+    )
+}
+
 /// Puts a running job back in the queue after a failure that may be temporary. The next
 /// attempt waits 5 seconds after the first failure, doubling each time up to 10 minutes.
 /// Returns when the next attempt is due.
@@ -887,16 +912,18 @@ fn retry_delay(attempts: u32) -> Duration {
 
 /// Runs `sql`, a guarded `UPDATE` of one running job taking the id as `?1`, `now` as `?2`
 /// and `error` as `?3` when given.
+/// Runs `sql`, which moves the running job `id` on, with `id` as `?1`, `now` as `?2` and
+/// `text`, if any, as `?3`.
 fn finish_running(
     store: &mut Store,
     id: JobId,
     sql: &str,
-    error: Option<&str>,
+    text: Option<&str>,
     now: Timestamp,
 ) -> Result<(), QueueError> {
     let refused = store.write(|tx| {
-        let changed = match error {
-            Some(error) => tx.execute(sql, params![id.0, now.as_millis(), error])?,
+        let changed = match text {
+            Some(text) => tx.execute(sql, params![id.0, now.as_millis(), text])?,
             None => tx.execute(sql, params![id.0, now.as_millis()])?,
         };
         if changed == 0 { Ok(Some(current_state(tx, id)?)) } else { Ok(None) }

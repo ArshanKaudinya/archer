@@ -21,7 +21,7 @@ use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
 use crate::model::{Backend, Cached, ModelError};
 use crate::queue::{self, Job, JobId, QueueError, Target};
-use crate::review::{self, ContextSummary, Dropped, Recovery, Review, ReviewError};
+use crate::review::{self, ContextSummary, Dropped, Recovery, Review, ReviewError, Triage, triage};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -98,6 +98,8 @@ pub struct ReviewSummary {
     pub truncated: usize,
     /// What the review read besides the diff.
     pub context: ContextSummary,
+    /// Whether the change had anything to review, what it touches, and how risky it is.
+    pub triage: Triage,
 }
 
 /// The queue could not record a job's outcome. It carries the outcome, so recording can be
@@ -167,7 +169,9 @@ pub(super) fn record(
     now: Timestamp,
 ) -> Result<Ran, JobError> {
     let recorded = match &conclusion {
-        Conclusion::Reviewed(_) => queue::complete(store, job, now).map(|()| Outcome::Done),
+        Conclusion::Reviewed(summary) => {
+            queue::complete_triaged(store, job, &summary.triage, now).map(|()| Outcome::Done)
+        }
         Conclusion::MayPass { error, .. } => {
             queue::retry_later(store, job, error, now).map(Outcome::RetryAt)
         }
@@ -230,7 +234,28 @@ fn review_and_store(
     finished: &dyn Fn() -> Timestamp,
 ) -> Result<ReviewSummary, Failure> {
     let repo = Repo::discover(&job.worktree)?;
+    let changed = context::changed_files(&repo, &job.target)?;
+    let nothing_to_review = triage::skip(&changed.reviewed, |names| {
+        repo.grep_words(
+            &changed.head,
+            names,
+            triage::MENTIONS_PER_NAME,
+            triage::MENTION_SEARCH_TIME,
+        )
+    });
+    if let Some(reason) = nothing_to_review {
+        return Ok(ReviewSummary {
+            skipped: changed.skipped.len(),
+            context: ContextSummary {
+                unavailable: changed.unavailable.into_iter().collect(),
+                ..ContextSummary::default()
+            },
+            triage: Triage::skipped(reason),
+            ..ReviewSummary::default()
+        });
+    }
     let context = context_of(store, reviewer, &repo, job, started)?;
+    let triage = triage::assess(&changed.reviewed, &context.changed_symbols);
     let (review, cache_errors) = run_review(store, reviewer, &context, started)?;
     let now = finished();
     let backend = reviewer.backend;
@@ -266,6 +291,7 @@ fn review_and_store(
             })
             .count(),
         context: review.context,
+        triage,
         ..ReviewSummary::default()
     };
     let commit = match &job.target {
@@ -526,7 +552,7 @@ mod tests {
     };
     use crate::paths::Paths;
     use crate::queue::{JobState, NewJob, Priority, RepoId, Request as JobRequest};
-    use crate::review::Messages;
+    use crate::review::{Messages, NothingToReview, Tag};
 
     const MODEL: &str = "qwen2.5-coder:14b@sha256:test";
     const T0: Timestamp = Timestamp::from_millis(1_765_532_400_000);
@@ -1061,7 +1087,14 @@ mod tests {
             Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
         assert_eq!(ran.outcome, Outcome::Done);
-        assert_eq!(ran.review, Some(ReviewSummary { skipped: 2, ..ReviewSummary::default() }));
+        assert_eq!(
+            ran.review,
+            Some(ReviewSummary {
+                skipped: 2,
+                triage: Triage::skipped(NothingToReview::NoReviewableLines),
+                ..ReviewSummary::default()
+            })
+        );
     }
 
     #[test]
@@ -1305,7 +1338,14 @@ mod tests {
 
         let summary = review_of(dir.path(), commit, &[]);
 
-        assert_eq!(summary, ReviewSummary { skipped: 1, ..ReviewSummary::default() });
+        assert_eq!(
+            summary,
+            ReviewSummary {
+                skipped: 1,
+                triage: Triage::skipped(NothingToReview::NoReviewableLines),
+                ..ReviewSummary::default()
+            }
+        );
     }
 
     #[test]
@@ -1625,5 +1665,190 @@ mod tests {
         });
 
         assert_eq!(one_line(&failure), "could not read /repo/\\u{001B}[2Jindex: disk\\nfull");
+    }
+
+    /// The JSON stored as `jobs.triage` for `job`, `Null` when there is none.
+    fn stored_triage(store: &Store, job: JobId) -> serde_json::Value {
+        let text: Option<String> = store
+            .read(|conn| {
+                Ok(conn.query_row("SELECT triage FROM jobs WHERE id = ?1", [job.0], |row| {
+                    row.get(0)
+                })?)
+            })
+            .unwrap();
+        text.map_or(serde_json::Value::Null, |text| serde_json::from_str(&text).unwrap())
+    }
+
+    fn indexed_files(store: &Store) -> i64 {
+        store
+            .read(|conn| {
+                Ok(conn.query_row("SELECT count(*) FROM indexed_blobs", [], |row| row.get(0))?)
+            })
+            .unwrap()
+    }
+
+    /// Runs the job for `commit` with a model that records every request and has no answer.
+    fn run_without_answers(dir: &Path, commit: CommitId) -> (Ran, Store, Vec<String>) {
+        let (mut store, repo) = open_store(dir);
+        let backend = Recorded { replay: Replay::new(MODEL, []), requests: Mutex::default() };
+        let job = claim(&mut store, repo, dir, Target::Commit(commit));
+        let ran = Setting::new().run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+        let requests =
+            backend.requests.lock().unwrap().iter().map(|(_, user, _)| user.clone()).collect();
+        (ran, store, requests)
+    }
+
+    #[test]
+    fn a_prose_only_commit_is_done_without_a_model_call_or_any_context() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[
+                ("calc.py", "def total(items):\n    return sum(items)\n"),
+                ("CLAUDE.md", "# Rules\n\n- Totals count every item.\n"),
+                ("README.md", "# Calc\n"),
+            ],
+            "Start",
+        );
+        let commit =
+            commit_files(dir.path(), &[("README.md", "# Calc\n\nAdds numbers.\n")], INTENT);
+
+        let (ran, store, requests) = run_without_answers(dir.path(), commit);
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, ran.job).error);
+        let summary = ran.review.unwrap();
+        assert_eq!(summary.triage, Triage::skipped(NothingToReview::ProseOnly));
+        assert_eq!((summary.files, summary.calls), (0, 0));
+        assert_eq!(requests, Vec::<String>::new(), "not even the rules of CLAUDE.md were read");
+        assert_eq!(indexed_files(&store), 0, "the code was not indexed");
+        assert_eq!(
+            stored_triage(&store, ran.job),
+            json!({"skip": "prose_only", "tags": [], "risk": 0})
+        );
+    }
+
+    #[test]
+    fn a_whitespace_only_commit_and_a_pure_rename_are_skipped() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[("calc.py", "def total(items):\n    return sum(items)\n")],
+            "Start",
+        );
+        let trailing = commit_files(
+            dir.path(),
+            &[("calc.py", "def total(items):   \n    return sum(items)\n\n\n")],
+            "Tidy",
+        );
+        run_git(dir.path(), &["mv", "calc.py", "sums.py"]);
+        let renamed = commit_files(dir.path(), &[], "Rename");
+
+        let (ran_trailing, _, requests_trailing) = run_without_answers(dir.path(), trailing);
+        let (ran_renamed, _, requests_renamed) = run_without_answers(dir.path(), renamed);
+
+        assert_eq!(
+            ran_trailing.review.unwrap().triage,
+            Triage::skipped(NothingToReview::WhitespaceOnly)
+        );
+        assert_eq!(
+            ran_renamed.review.unwrap().triage,
+            Triage::skipped(NothingToReview::NoReviewableLines)
+        );
+        assert!(requests_trailing.is_empty() && requests_renamed.is_empty());
+    }
+
+    /// Reviews `commit`, answering every call with nothing, and returns what the job did and
+    /// the store it ran in.
+    fn reviewed(dir: &Path, commit: CommitId) -> (ReviewSummary, Store, JobId) {
+        let (mut store, repo) = open_store(dir);
+        let setting = Setting::new();
+        let target = Target::Commit(commit);
+        let context = setting.context(&mut store, dir, &target);
+        let backend = answering(&context, |_| nothing());
+        let job = claim(&mut store, repo, dir, target);
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        (ran.review.unwrap(), store, job.id)
+    }
+
+    #[test]
+    fn changes_that_look_skippable_but_are_not_are_reviewed() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[
+                (
+                    "calc.py",
+                    "def total(items):\n    t = 0\n    for i in items:\n        t += i\n    return t\n",
+                ),
+                ("requirements.txt", "flask==2.0\n"),
+                ("src/lib.rs", "pub const HELP: &str = include_str!(\"../HELP.md\");\n"),
+                ("HELP.md", "Usage: calc\n"),
+                ("old.py", "x = 1\n"),
+            ],
+            "Start",
+        );
+        let indented = commit_files(
+            dir.path(),
+            &[(
+                "calc.py",
+                "def total(items):\n    t = 0\n    for i in items:\n        t += i\n        return t\n",
+            )],
+            INTENT,
+        );
+        let requirements =
+            commit_files(dir.path(), &[("requirements.txt", "flask==3.0\n")], INTENT);
+        let included = commit_files(dir.path(), &[("HELP.md", "Usage: calc [file]\n")], INTENT);
+        run_git(dir.path(), &["mv", "old.py", "new.py"]);
+        let renamed_and_edited = commit_files(
+            dir.path(),
+            &[("calc.py", "def total(items):\n    return sum(items)\n")],
+            INTENT,
+        );
+
+        for commit in [indented, requirements, included, renamed_and_edited] {
+            let (summary, store, job) = reviewed(dir.path(), commit.clone());
+
+            assert_eq!(summary.triage.skip, None, "{commit:?}");
+            assert_eq!((summary.files, summary.calls), (1, 1), "{commit:?}");
+            assert_eq!(stored_triage(&store, job)["skip"], json!(null), "{commit:?}");
+        }
+    }
+
+    #[test]
+    fn a_changed_public_signature_and_its_updated_caller_are_public_api_and_cross_file() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[
+                ("src/pay.rs", "pub fn refund(amount: u32) -> u32 {\n    amount\n}\n"),
+                ("src/orders.rs", "pub fn cancel(total: u32) -> u32 {\n    refund(total)\n}\n"),
+                ("src/lib.rs", "fn helper() -> u32 {\n    1\n}\n"),
+            ],
+            "Start",
+        );
+        let commit = commit_files(
+            dir.path(),
+            &[
+                ("src/pay.rs", "pub fn refund(amount: u64) -> u64 {\n    amount\n}\n"),
+                ("src/orders.rs", "pub fn cancel(total: u64) -> u64 {\n    refund(total)\n}\n"),
+            ],
+            INTENT,
+        );
+        let private =
+            commit_files(dir.path(), &[("src/lib.rs", "fn helper() -> u64 {\n    1\n}\n")], INTENT);
+
+        let (summary, store, job) = reviewed(dir.path(), commit);
+        let (alone, _, _) = reviewed(dir.path(), private);
+
+        assert_eq!(
+            summary.triage.tags.into_iter().collect::<Vec<_>>(),
+            [Tag::CrossFile, Tag::PublicApi]
+        );
+        assert_eq!(
+            stored_triage(&store, job),
+            json!({"skip": null, "tags": ["cross_file", "public_api"], "risk": 1})
+        );
+        assert_eq!(alone.triage, Triage::default(), "a private signature in one file");
     }
 }

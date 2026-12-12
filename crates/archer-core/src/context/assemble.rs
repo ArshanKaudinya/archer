@@ -155,6 +155,9 @@ pub struct Context {
     /// The top-level definitions of each changed file, where a call planned again is best cut.
     #[serde(skip)]
     pub(crate) top_level: TopLevel,
+    /// The symbols the change touches in the files the index reads, as triage reads them.
+    #[serde(skip)]
+    pub(crate) changed_symbols: Vec<code::TouchedSymbol>,
 }
 
 impl Context {
@@ -350,7 +353,9 @@ fn assemble_within(
             missing.unavailable(Source::Rules, warning);
         }
     }
-    let (files, skipped_files) = reviewed_files(repo, &change, &mut missing)?;
+    let ChangedFiles { reviewed: files, skipped: skipped_files, unavailable, .. } =
+        reviewed_files(repo, &change.spec, &change.head)?;
+    missing.unavailable.extend(unavailable);
     let context_tokens = request.config.model.context_tokens;
     let ratio = token_ratio::read(store, &request.config.model.name)?;
     let window = review::window(&Budget { context_tokens }, ratio);
@@ -371,6 +376,7 @@ fn assemble_within(
         left_out: Vec::new(),
         model_outage: None,
         top_level: TopLevel::new(),
+        changed_symbols: Vec::new(),
     };
     let changed: Vec<&str> =
         files.iter().filter(|file| !file.hunks.is_empty()).map(FileDiff::path).collect();
@@ -397,7 +403,8 @@ fn assemble_within(
     let found = sources.notes(&loaded, &mut items, &mut missing);
     progress(Step::PastFindings);
     let repo_id = sources.past_findings(store, &mut items, &mut missing);
-    let top_level = sources.code_sources(store, progress, &mut items, &mut missing);
+    let (top_level, changed_symbols) =
+        sources.code_sources(store, progress, &mut items, &mut missing);
     progress(Step::LineHistory);
     sources.line_history(&mut items, &mut missing);
     progress(Step::Rules);
@@ -425,6 +432,7 @@ fn assemble_within(
     context.items = numbered;
     context.calls = calls;
     context.top_level = top_level;
+    context.changed_symbols = changed_symbols;
     (context.unavailable, context.left_out) = missing.sorted();
     Ok(context)
 }
@@ -461,29 +469,44 @@ struct Change {
 
 impl Change {
     fn read(repo: &Repo, target: &Target) -> Result<Change, GitError> {
+        let (spec, head) = Change::diffed(target);
         Ok(match target {
             Target::Commit(id) => Change {
-                spec: DiffSpec::Commit(id.clone()),
-                head: id.as_str().to_owned(),
+                spec,
+                head,
                 tree: repo.tree_of(id)?,
                 base: repo.commit_info(id)?.parents.into_iter().next(),
                 commits: vec![id.clone()],
             },
-            Target::Range { base, head } => Change {
-                spec: DiffSpec::Range { base: base.clone(), head: head.clone() },
-                head: head.as_str().to_owned(),
-                tree: repo.tree_of(head)?,
-                base: Some(repo.merge_base(base, head)?),
-                commits: repo.commits_in_range(base, head)?,
+            Target::Range { base, head: head_commit } => Change {
+                spec,
+                head,
+                tree: repo.tree_of(head_commit)?,
+                base: Some(repo.merge_base(base, head_commit)?),
+                commits: repo.commits_in_range(base, head_commit)?,
             },
             Target::Snapshot(snapshot) => Change {
-                spec: DiffSpec::Snapshot(snapshot.clone()),
-                head: snapshot.tree.as_str().to_owned(),
+                spec,
+                head,
                 tree: snapshot.tree.clone(),
                 base: snapshot.base.clone(),
                 commits: Vec::new(),
             },
         })
+    }
+
+    /// What to diff for `target`, and a revision naming the tree after the change.
+    fn diffed(target: &Target) -> (DiffSpec, String) {
+        match target {
+            Target::Commit(id) => (DiffSpec::Commit(id.clone()), id.as_str().to_owned()),
+            Target::Range { base, head } => (
+                DiffSpec::Range { base: base.clone(), head: head.clone() },
+                head.as_str().to_owned(),
+            ),
+            Target::Snapshot(snapshot) => {
+                (DiffSpec::Snapshot(snapshot.clone()), snapshot.tree.as_str().to_owned())
+            }
+        }
     }
 
     fn reviewed(&self) -> Reviewed<'_> {
@@ -495,18 +518,38 @@ impl Change {
     }
 }
 
-/// The files of the change that are reviewed, and those left out, as the review leaves
-/// them out.
-fn reviewed_files(
-    repo: &Repo,
-    change: &Change,
-    missing: &mut Missing,
-) -> Result<(Vec<FileDiff>, Vec<SkippedFile>), ContextError> {
-    let mut files = diff::parse(&repo.diff(&change.spec)?)?;
+/// The changed files of a target: those a review reads, and those it leaves out.
+#[derive(Debug)]
+pub(crate) struct ChangedFiles {
+    /// A revision naming the tree after the change.
+    pub(crate) head: String,
+    /// The files a review reads, with or without hunks.
+    pub(crate) reviewed: Vec<FileDiff>,
+    /// The files a review leaves out, and why.
+    pub(crate) skipped: Vec<SkippedFile>,
+    /// Why `.archerignore` ignores nothing, if it does.
+    pub(crate) unavailable: Option<Unavailable>,
+}
+
+/// The changed files of `target`, read and left out exactly as [`assemble`] reads and leaves
+/// them out, without building any source.
+///
+/// # Errors
+///
+/// [`ContextError`] when the change cannot be read.
+pub(crate) fn changed_files(repo: &Repo, target: &Target) -> Result<ChangedFiles, ContextError> {
+    let (spec, head) = Change::diffed(target);
+    reviewed_files(repo, &spec, &head)
+}
+
+fn reviewed_files(repo: &Repo, spec: &DiffSpec, head: &str) -> Result<ChangedFiles, ContextError> {
+    let mut files = diff::parse(&repo.diff(spec)?)?;
     let paths: Vec<&str> = files.iter().map(FileDiff::path).collect();
-    let generated = repo.generated_paths(&change.head, &paths)?;
-    let ignored = read_archerignore(repo, &change.head)?.unwrap_or_else(|problem| {
-        missing.unavailable(Source::Diff, problem);
+    let generated = repo.generated_paths(head, &paths)?;
+    let mut unavailable = None;
+    let ignored = read_archerignore(repo, head)?.unwrap_or_else(|problem| {
+        let detail = escape::for_display(&problem).into_owned();
+        unavailable = Some(Unavailable { source: Source::Diff, detail });
         GlobList::default()
     });
     let mut skipped = Vec::new();
@@ -517,7 +560,7 @@ fn reviewed_files(
         }
         None => true,
     });
-    Ok((files, skipped))
+    Ok(ChangedFiles { head: head.to_owned(), reviewed: files, skipped, unavailable })
 }
 
 /// What every source reads.
@@ -655,15 +698,15 @@ impl Sources<'_> {
     }
 
     /// Indexes the code after the change and adds the sources that read the index, then
-    /// returns the top-level definitions of the changed files. Indexing the trees after and
-    /// before the change spends one budget.
+    /// returns the top-level definitions of the changed files and the symbols the change
+    /// touches. Indexing the trees after and before the change spends one budget.
     fn code_sources(
         &self,
         store: &mut Store,
         progress: &mut dyn FnMut(Step),
         items: &mut Vec<Item>,
         missing: &mut Missing,
-    ) -> TopLevel {
+    ) -> (TopLevel, Vec<code::TouchedSymbol>) {
         progress(Step::Index);
         let request = self.request;
         let mut budget = index::Budget::lasting(self.limits.index);
@@ -687,7 +730,7 @@ impl Sources<'_> {
                         format_args!("the files after the change could not be listed: {error}"),
                     );
                 }
-                TopLevel::new()
+                (TopLevel::new(), Vec::new())
             }
             Ok(Err(error)) => {
                 for source in from_index {
@@ -696,7 +739,7 @@ impl Sources<'_> {
                         format_args!("the code could not be indexed: {error}"),
                     );
                 }
-                TopLevel::new()
+                (TopLevel::new(), Vec::new())
             }
             Ok(Ok(head)) => {
                 for path in &head.summary().missing {
@@ -715,7 +758,7 @@ impl Sources<'_> {
                 }
                 progress(Step::Tests);
                 self.tests(store, &head, &code, items, missing);
-                top_level_definitions(store, &head, self.changed)
+                (top_level_definitions(store, &head, self.changed), code.touched)
             }
         }
     }

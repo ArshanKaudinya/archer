@@ -184,7 +184,9 @@ built the context engine that every review reads. Against the design above:
   count refine the model's bytes-per-token ratio. Every review call's answer is cached on
   its exact request, so a retried review makes no call twice. A source that fails, such as an analyzer
   out of time or the model unable to extract rules, is reported and the review goes on.
-  Triage, the other passes, refutation and the gate are not built.
+  Triage skips a change with nothing to review before its context is assembled, and
+  records the tags and risk of the others, which no pass reads yet. The other passes,
+  refutation and the gate are not built.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the

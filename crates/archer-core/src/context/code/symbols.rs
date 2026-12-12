@@ -8,16 +8,19 @@ use crate::index::{Definition, DefinitionKind};
 
 /// A definition the change touches.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ChangedSymbol {
-    pub(super) name: String,
-    pub(super) kind: DefinitionKind,
+pub(crate) struct ChangedSymbol {
+    pub(crate) name: String,
+    pub(crate) kind: DefinitionKind,
     /// On the new side, or on the old side when the symbol was removed.
-    pub(super) lines: RangeInclusive<u32>,
-    pub(super) change: SymbolChange,
+    pub(crate) lines: RangeInclusive<u32>,
+    /// Whether another definition on its side holds it, as a class holds a method.
+    pub(crate) nested: bool,
+    pub(crate) change: SymbolChange,
 }
 
+/// What happened to a changed symbol, with its signature on each side it is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SymbolChange {
+pub(crate) enum SymbolChange {
     Added {
         signature: String,
     },
@@ -66,7 +69,7 @@ pub(super) fn changed_symbols(
     let Some(base) = base else {
         for &h in &touched_head {
             let signature = head[h].signature.clone();
-            symbols.push(symbol(&head[h], SymbolChange::Changed { signature }));
+            symbols.push(symbol(head, h, SymbolChange::Changed { signature }));
         }
         sort(&mut symbols);
         return symbols;
@@ -97,15 +100,15 @@ pub(super) fn changed_symbols(
             } else {
                 SymbolChange::SignatureChanged { old: old.clone(), new: new.clone() }
             };
-            symbols.push(symbol(&head[h], change));
+            symbols.push(symbol(head, h, change));
         }
         for b in paired.only_base.into_iter().filter(|b| touched_base.contains(b)) {
             let signature = base[b].signature.clone();
-            symbols.push(symbol(&base[b], SymbolChange::Removed { signature }));
+            symbols.push(symbol(base, b, SymbolChange::Removed { signature }));
         }
         for h in paired.only_head.into_iter().filter(|h| touched_head.contains(h)) {
             let signature = head[h].signature.clone();
-            symbols.push(symbol(&head[h], SymbolChange::Added { signature }));
+            symbols.push(symbol(head, h, SymbolChange::Added { signature }));
         }
     }
     sort(&mut symbols);
@@ -123,11 +126,14 @@ fn sort(symbols: &mut [ChangedSymbol]) {
     });
 }
 
-fn symbol(definition: &Definition, change: SymbolChange) -> ChangedSymbol {
+/// The symbol of `definitions[index]`, every definition of its side of the change.
+fn symbol(definitions: &[Definition], index: usize, change: SymbolChange) -> ChangedSymbol {
+    let definition = &definitions[index];
     ChangedSymbol {
         name: definition.name.clone(),
         kind: definition.kind,
         lines: definition.lines.clone(),
+        nested: definitions.iter().any(|outer| strictly_holds(outer, definition)),
         change,
     }
 }
