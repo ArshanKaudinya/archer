@@ -37,11 +37,6 @@ const SHORT_COMMIT_LEN: usize = 7;
 /// snooze has ended.
 const ACTIONABLE: [State; 3] = [State::Open, State::Delivered, State::Snoozed];
 
-/// The error of a command whose task has not landed yet on this branch.
-fn not_built(command: &str) -> Failure {
-    Box::new(Message(format!("`{command}` is not built yet on this branch")))
-}
-
 /// Reads a finding id as the user writes it: `43`, or `#43` quoted for the shell.
 fn parse_id(text: &str) -> Result<FindingId, InvalidFindingId> {
     text.strip_prefix('#').unwrap_or(text).parse()
