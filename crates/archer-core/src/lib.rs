@@ -10,9 +10,13 @@
 //! None of that exists yet. See `docs/architecture.md` for the design and the
 //! milestone order.
 
+pub mod config;
+pub mod diff;
+pub mod finding;
 pub mod git;
 pub mod model;
 pub mod paths;
+pub mod queue;
 pub mod store;
 
 /// The version of Archer this crate was built as.
