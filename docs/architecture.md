@@ -136,6 +136,7 @@ Events, the database schema, findings, the install manifest and file locations a
 specified in [data-model.md](data-model.md).
 Settings and their safe layering are specified in [configuration.md](configuration.md).
 The commands are described in [commands.md](commands.md).
+What the reviewer reads besides the diff, and how it is gathered, is in [context.md](context.md).
 How findings reach agents, and the Claude Code hooks, are described in [agents.md](agents.md).
 How the code is built and tested is in [development.md](development.md).
 

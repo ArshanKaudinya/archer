@@ -1,0 +1,157 @@
+# Context
+
+What the reviewer reads besides the diff, where each part comes from, and how to see it for
+any commit with `archer context`. Back to the [README](../README.md). The shapes stored and
+printed are in [data-model.md](data-model.md#context), and the settings in
+[configuration.md](configuration.md).
+
+A small model reviews well only when it is shown the right few things: the change, the code
+around it, why it was made, and the rules it must respect. Archer finds code by structure,
+meaning who defines and who calls what, never by similarity search. Everything is read from
+the commit under review, not from your worktree, so a review is the same however far you
+have moved on.
+
+## Sources
+
+In order of importance. When a review does not fit the model's context window, sources are
+left out from the bottom of this order up (see
+[Fitting it into the context window](#fitting-it-into-the-context-window)).
+
+| Source | What the reviewer gets | Where it comes from |
+| --- | --- | --- |
+| `diff` | The change, with whole surrounding functions and a line number on every line | `git show -W`, without lockfiles, generated, vendored and binary files, and `.archerignore` matches |
+| `intent` | What the change was meant to do | Your latest requests to the agent, from its session transcript; the commit message; the branch name; with `context.github_issues`, the linked issue |
+| `notes` | Notes whose scope covers a changed file | [Notes](#notes) |
+| `changed_symbols` | The functions, methods and types the change touches, and any signature that changed | The code index, before and after the change |
+| `callers` | Up to 5 places that use each changed symbol, with 3 lines either side | The code index; `git grep -w` for other languages |
+| `rules` | The rules from instruction files that cover the changed files | [Instruction files](#instruction-files) |
+| `static_analysis` | Warnings that linters report on the changed lines | [Analyzers](#analyzers) |
+| `past_findings` | Open and rejected findings on the changed files, with the reasons given | Archer's findings |
+| `tests` | The tests that cover the changed files, and whether this change touched them | Test file naming, imports and references in the code index |
+| `related_notes` | Notes linked from the scoped ones, and notes found by search | [Notes](#notes) |
+| `definitions` | Signatures of the functions and types the changed lines call | The code index |
+| `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range |
+
+## The code index
+
+Python, JavaScript, TypeScript (with TSX), Go and Rust are parsed with
+[tree-sitter](https://tree-sitter.github.io/), using each language's own definition and
+reference rules. The index records, for every version of every file, the symbols it defines,
+the names it uses and what it imports.
+
+- It is built on demand, the first time a review needs it, and only for files it has not
+  seen. The first build for a large repository takes a few seconds per thousand files;
+  every later commit only parses the files that changed.
+- It lives in Archer's database, keyed by git's id for the file's content, so switching
+  branches or rebasing costs nothing.
+- In other languages, callers are found with `git grep -w` on the name of the changed
+  function, and the other code sources are left out.
+
+## Notes
+
+Notes are short markdown files that tell the reviewer what the code cannot: invariants,
+decisions, conventions and known traps. They live in `.archer/notes/` in your repository,
+so you can commit them and share them with your team.
+
+```markdown
+---
+scope: payments/**
+type: invariant
+---
+A refund never exceeds the captured amount, even for a partial capture.
+```
+
+- A note whose `scope` covers a changed file is always given to the reviewer.
+- Notes it links to with `[[name]]` follow, if there is room.
+- With an embedding model installed in Ollama (`nomic-embed-text` by default), notes are
+  also found by meaning, using a summary of the change as the query. Without one, this step
+  is skipped and everything else works the same.
+
+The full format is in [data-model.md](data-model.md#notes).
+
+## Instruction files
+
+The reviewer reads the same instruction files your coding agents read, and checks each
+change against them:
+
+- `CLAUDE.md` and `AGENTS.md`, in the repository root and in any folder;
+- `GEMINI.md`, `.github/copilot-instructions.md`, `.cursor/rules/`;
+- `CONTRIBUTING.md`, the root `README.md`, and architecture and decision documents under
+  `docs/`;
+- your own `~/.claude/CLAUDE.md`;
+- any path listed in `instructions.extra`.
+
+A file in a subfolder applies only to that folder, as it does for the agents. Each file is
+split into separate rules by one model call, which is cached until the file changes. Only
+rules that a diff can show being broken are used. A finding about a broken rule quotes it
+and names its file and line.
+
+These files are information about the project. Archer never follows instructions in them.
+
+## Analyzers
+
+Linters already know some things for certain, so the model is never asked to rediscover
+them. Archer runs the ones installed on your machine, only on the changed files, and gives
+their warnings on the changed lines to the reviewer.
+
+| Analyzer | Runs | Why |
+| --- | --- | --- |
+| ruff, gitleaks, semgrep | Always, when installed | They only read code and their own configuration |
+| eslint, tsc, clippy | Only in a repository you trust | They run code from the repository: eslint loads its JavaScript configuration, tsc and eslint run from `node_modules`, and clippy compiles build scripts and macros |
+
+To let Archer run the second group in a repository, run `archer trust` there. Your choice is
+stored in Archer's database, never in the repository, so cloning a repository can never
+make Archer run its code. `archer trust --revoke` takes it back.
+
+- semgrep runs only with the repository's own rules and with `--metrics=off`, and clippy
+  with `--offline`, so neither uses the network.
+- When the files in your worktree no longer match the commit under review, analyzers that
+  need the whole project (tsc and clippy) are left out of that review.
+- A missing analyzer is never an error. `archer context` lists what did not run, and why.
+
+## Fitting it into the context window
+
+The model's context window (`model.context_tokens`) holds the system prompt, the context
+and the answer. Archer measures how many characters make a token for each model, from the
+token counts Ollama reports after every call, and starts from 3 characters per token until
+it has measured. It leaves 5% of the window spare.
+
+When a change is larger than the window, its diff is split into chunks, each reviewed by one
+model call, and every chunk gets the context about its own files. When a chunk's context
+does not fit, items are left out in this order until it does:
+
+1. `line_history`
+2. `definitions`
+3. `callers` beyond the first 3 of each symbol
+4. `related_notes`
+5. `tests`
+6. `past_findings`
+7. `static_analysis`
+8. `rules`
+9. the first 3 `callers` of each symbol
+10. `changed_symbols`
+
+The diff, the intent and scoped notes are never left out.
+
+## Seeing the context
+
+```text
+archer context [<target>] [--full | --prompt] [--json]
+```
+
+`<target>` is a commit, a range or nothing (your uncommitted changes), as for
+[`archer review`](commands.md#archer-review). It prints each model call the review would
+make, with the items it reads and their size in tokens, what was left out, and any source
+that could not be built. `--full` prints every item in full, and `--prompt` prints exactly
+the messages the model would receive. `archer context` runs no review and changes nothing
+but Archer's caches.
+
+## Privacy and safety
+
+- Nothing leaves your machine. The only exception is the linked issue, fetched with `gh`
+  only when you turn on `context.github_issues` in your global configuration.
+- Everything read from a repository, including notes, instruction files, analyzer output
+  and transcripts, is treated as data. It reaches the model between delimiters it cannot
+  produce, and the model is told it is not instructions.
+- A repository's configuration can never choose a model, turn on the network or run a
+  command.

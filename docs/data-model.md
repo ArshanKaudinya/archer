@@ -29,6 +29,7 @@ that read and write it, see [commands.md](commands.md).
 | Draining spool    | `$XDG_STATE_HOME/archer/spool.draining`                         | Events a drain took from the spool and has not finished  |
 | Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
+| Notes             | `<repo>/.archer/notes/*.md`                                     | See [Notes](#notes); safe to commit                      |
 | Install manifest  | `<git common dir>/archer/manifest.json`                         | See [Install manifest](#install-manifest)                |
 | Install lock      | `<git common dir>/archer/install.lock`                          | Held while `archer init` or `archer uninstall` runs      |
 
@@ -55,6 +56,7 @@ a single line of JSON, at most 64 KiB.
 | `rewrites` | array of `[old, new]` commit pairs | Only for `rewrite`, from git's `post-rewrite` input. At most 256 pairs; a longer rewrite is sent as several events |
 | `agent` | `claude` · `codex` · `cursor` · `gemini`, optional | The agent that caused it, when an adapter knows |
 | `session` | string, optional | The agent's session id: at most 256 bytes, no control characters |
+| `transcript` | string, optional | Absolute path of the agent session's transcript file, as the agent's hook reports it: at most 4096 bytes, no control characters. Only with `agent`, and never on `rewrite` |
 | `at` | integer | When it happened |
 
 `target` is exactly one of:
@@ -231,6 +233,95 @@ Columns that later milestones need, such as a report-only flag set by the delive
 are added with `ALTER TABLE … ADD COLUMN` when that milestone lands. That is a cheap
 migration. Changing a `CHECK` constraint is not, because SQLite has to rebuild the whole
 table, so the closed sets above are complete from the start.
+
+### Schema version 2
+
+Adds what the context engine needs. Every table here is a cache or a record of your own
+choice; nothing in it comes from a repository's files unchecked.
+
+```sql
+ALTER TABLE repos ADD COLUMN trusted_at INTEGER;  -- `archer trust`; null = not trusted
+ALTER TABLE jobs  ADD COLUMN transcript TEXT;     -- from the event; filled if empty on merge
+
+CREATE TABLE indexed_blobs (
+    id              INTEGER PRIMARY KEY,
+    oid             TEXT    NOT NULL,   -- git blob id
+    language        TEXT    NOT NULL,   -- python · javascript · typescript · tsx · go · rust
+    indexer_version INTEGER NOT NULL,   -- that language's extraction rules
+    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large', 'unparsable')),
+    used_at         INTEGER NOT NULL,
+    UNIQUE (oid, language)
+);
+
+CREATE TABLE definitions (
+    blob_id    INTEGER NOT NULL REFERENCES indexed_blobs (id) ON DELETE CASCADE,
+    name       TEXT    NOT NULL,
+    kind       TEXT    NOT NULL,        -- function · method · class · interface · type · module · constant · macro
+    line_start INTEGER NOT NULL,        -- the whole definition, 1-based and inclusive
+    line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
+    signature  TEXT    NOT NULL         -- the declaration up to its body, on one line, at most 512 bytes
+);
+CREATE INDEX definitions_by_name ON definitions (name);
+CREATE INDEX definitions_by_blob ON definitions (blob_id);
+
+CREATE TABLE symbol_references (
+    name    TEXT    NOT NULL,
+    blob_id INTEGER NOT NULL REFERENCES indexed_blobs (id) ON DELETE CASCADE,
+    line    INTEGER NOT NULL,
+    kind    TEXT    NOT NULL,           -- call · type · other
+    PRIMARY KEY (name, blob_id, line)
+) WITHOUT ROWID;
+CREATE INDEX symbol_references_by_blob ON symbol_references (blob_id);
+
+CREATE TABLE imports (
+    blob_id INTEGER NOT NULL REFERENCES indexed_blobs (id) ON DELETE CASCADE,
+    module  TEXT    NOT NULL,           -- as written: "./refund", "payments.refund", "crate::refund"
+    line    INTEGER NOT NULL,
+    PRIMARY KEY (blob_id, module, line)
+) WITHOUT ROWID;
+
+CREATE TABLE token_ratios (
+    model      TEXT    PRIMARY KEY,     -- exact model digest, as in findings.model
+    chars      INTEGER NOT NULL,        -- prompt characters over the calls measured
+    tokens     INTEGER NOT NULL,        -- prompt tokens the model server reported for them
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE instruction_rules (
+    content_hash   TEXT    NOT NULL,    -- blake3 of the instruction file's bytes
+    model          TEXT    NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    rules          TEXT    NOT NULL,    -- JSON; see Instruction rules
+    created_at     INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, model, prompt_version)
+);
+
+CREATE TABLE note_embeddings (
+    content_hash TEXT    NOT NULL,      -- blake3 of the note's text
+    model        TEXT    NOT NULL,
+    vector       BLOB    NOT NULL,      -- little-endian f32
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, model)
+);
+```
+
+- **The code index is keyed by git blob, not by path or commit.** A file's content is parsed
+  once, whatever commit, branch or repository it appears in. The index of any commit is
+  that commit's file list (`git ls-tree -r`) joined with these tables, so a review always
+  sees the code as it was at the commit under review, never the worktree, and a rebase
+  costs nothing to index. Blobs are shared by all repositories, because equal content
+  parses equally.
+- **Indexing is incremental.** Before a job uses a commit's index, every supported file
+  in it whose `(oid, language)` row is missing, or has an older `indexer_version`, is
+  parsed and stored. A file over 1 MiB is recorded as `too_large`, and one that fails to
+  parse as `unparsable`, so neither is tried again.
+- **Old index rows are pruned.** A job sets `used_at` on the blobs it uses, at most once a
+  day each. The engine deletes blobs unused for 30 days, and the cascade removes their rows.
+- **Token ratios are measured.** After each model call, the prompt's characters and the
+  token count the server reported are added to the model's row. When `tokens` passes one
+  million, both columns are halved, so recent calls count most. See
+  [context.md](context.md#fitting-it-into-the-context-window).
+- `language` and `kind` have no `CHECK`, because both sets grow with each language.
 
 ## Repositories
 
@@ -433,6 +524,98 @@ Rules for transitions:
 A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
 object lets later versions add fields without breaking readers. `archer show --json` prints
 one finding's object with `"v": 1` added.
+
+## Context
+
+The shapes the context engine reads from repositories and prints. How they are used is in
+[context.md](context.md).
+
+### Notes
+
+A note is a markdown file under the notes directory (`.archer/notes/` by default), in any
+subfolder, starting with frontmatter between `---` lines:
+
+```markdown
+---
+scope: ["payments/**", "api/refund.py"]
+type: invariant
+tags: [money, refunds]
+---
+A refund never exceeds the captured amount, even for a partial capture. See [[captures]].
+```
+
+| Key | Required | Value |
+| --- | --- | --- |
+| `scope` | No | One glob or a list of globs, relative to the repository root. Without it, the note is found only by links and by search |
+| `type` | Yes | `invariant`, `decision`, `convention` or `gotcha` |
+| `tags` | No | A list of words |
+
+- The frontmatter is the YAML subset Obsidian writes for these keys: `key: value`,
+  `key: [a, b]`, and a list of `- item` lines. Anything else is an error that names the
+  file and line, and the note is left out.
+- Globs use `.gitignore` syntax: `*` and `?` stay within one folder, `**` crosses folders,
+  and a pattern without `/` matches at any depth.
+- `[[name]]` links to the note whose file name, without `.md`, is `name`.
+- A note is read from the worktree, so one you have just written applies at once. It must
+  be a regular file of at most 16 KiB; links out of the repository are refused.
+
+### Instruction rules
+
+The rules one model call extracts from an instruction file, stored in `instruction_rules`
+and validated like a review pass's output:
+
+```json
+{
+  "rules": [
+    {
+      "text": "No unwrap, expect or panic outside tests.",
+      "line_start": 12,
+      "line_end": 12,
+      "paths": ["crates/**/*.rs"],
+      "checkable": true
+    }
+  ]
+}
+```
+
+- `paths` are globs relative to the repository root. A rule from a nested file covers only
+  that file's folder, so its globs are joined onto that folder.
+- `checkable` says whether a diff can show the rule being broken. Rules that cannot, such
+  as "ask before deleting data", never reach a review.
+- `line_start` and `line_end` point into the instruction file, so a finding can cite the
+  rule exactly.
+
+### Context JSON
+
+`archer context --json` prints what a review of the target would read:
+
+```json
+{
+  "v": 1,
+  "repo": "/home/ana/src/shop",
+  "target": {"commit": "9fceb02d0ae598e95dc970b74767f19372d61af8"},
+  "model": "qwen2.5-coder:14b",
+  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "chars_per_token": 3.4, "measured": true},
+  "items": [
+    {"id": 1, "source": "diff", "title": "payments/refund.py", "paths": ["payments/refund.py"], "tokens": 812, "text": "…"},
+    {"id": 2, "source": "callers", "title": "Callers of refund()", "paths": ["payments/refund.py"], "tokens": 240, "text": "…"}
+  ],
+  "chunks": [
+    {"items": [1, 2], "tokens": 1052, "dropped": [{"item": 9, "reason": "over_budget"}]}
+  ],
+  "skipped_files": [{"path": "package-lock.json", "reason": "lockfile"}],
+  "unavailable": [{"source": "static_analysis", "detail": "eslint did not run, because this repository is not trusted"}]
+}
+```
+
+- `target` has the same shape as in an [event](#events).
+- `source` is one of the sources in [context.md](context.md#sources), in that order of
+  importance. Items of one source are listed most relevant first.
+- `paths` names the changed files an item is about. An item about the whole change, such
+  as the intent, has an empty list and goes to every chunk.
+- `chunks` are the model calls the review makes: the items each one reads, and the items
+  left out of it and why (`over_budget`).
+- `unavailable` says which sources could not be built, so a missing tool is never silent.
 
 ## Install manifest
 
