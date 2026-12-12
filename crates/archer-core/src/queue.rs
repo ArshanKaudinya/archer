@@ -1,5 +1,6 @@
 //! The job queue: idempotent enqueueing, priorities, retries and cancellation.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -361,66 +362,187 @@ pub fn register_repo(
 /// database fails.
 pub fn enqueue(store: &mut Store, job: &NewJob, now: Timestamp) -> Result<Enqueued, QueueError> {
     let worktree = utf8(&job.worktree)?;
+    Ok(store.write(|tx| Ok(enqueue_in(tx, job, worktree, now)?))?)
+}
+
+/// Cancels the queued jobs of `repo` that review one of `commits` on its own, and returns
+/// each with its commit. Running and finished jobs are left alone.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn cancel_queued_commits(
+    store: &mut Store,
+    repo: RepoId,
+    commits: &[CommitId],
+    now: Timestamp,
+) -> Result<Vec<(JobId, CommitId)>, QueueError> {
+    Ok(store.write(|tx| Ok(cancel_queued_commits_in(tx, repo, commits, now)?))?)
+}
+
+/// Cancels the queued snapshot jobs of `repo` that came from `worktree`, and returns them.
+/// Run when the worktree has no uncommitted changes, so that their work is now committed.
+///
+/// # Errors
+///
+/// Fails if `worktree` is not UTF-8 or the database fails.
+pub fn cancel_queued_snapshots(
+    store: &mut Store,
+    repo: RepoId,
+    worktree: &Path,
+    now: Timestamp,
+) -> Result<Vec<JobId>, QueueError> {
+    let worktree = utf8(worktree)?;
+    Ok(store.write(|tx| Ok(cancel_queued_snapshots_in(tx, repo, worktree, None, now)?))?)
+}
+
+/// What [`replace_queued_commits`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Replaced {
+    /// The queued jobs of old commits, now cancelled.
+    pub cancelled: Vec<JobId>,
+    /// The jobs enqueued for their new commits.
+    pub queued: Vec<(JobId, Enqueued)>,
+}
+
+/// For each `(old, new)` pair whose old commit has a queued job in `repo`, cancels that job
+/// and enqueues `replacement(new)`. Both happen in one transaction, so an old commit is
+/// never cancelled without its new commit being queued. A pair whose old commit has no
+/// queued job changes nothing, and a new commit shared by several pairs is enqueued once.
+///
+/// # Errors
+///
+/// Fails if a replacement's worktree path is not UTF-8 or the database fails; then nothing
+/// is changed.
+pub(crate) fn replace_queued_commits(
+    store: &mut Store,
+    repo: RepoId,
+    rewrites: &[(CommitId, CommitId)],
+    replacement: impl Fn(CommitId) -> NewJob,
+    now: Timestamp,
+) -> Result<Replaced, QueueError> {
+    let olds: Vec<CommitId> = rewrites.iter().map(|(old, _)| old.clone()).collect();
+    let replacements: Vec<NewJob> =
+        rewrites.iter().map(|(_, new)| replacement(new.clone())).collect();
+    let worktrees =
+        replacements.iter().map(|job| utf8(&job.worktree)).collect::<Result<Vec<_>, _>>()?;
+    Ok(store.write(|tx| {
+        let cancelled = cancel_queued_commits_in(tx, repo, &olds, now)?;
+        let replaced: HashSet<&CommitId> = cancelled.iter().map(|(_, old)| old).collect();
+        let mut enqueued_news = HashSet::new();
+        let mut queued = Vec::new();
+        for (((old, new), job), worktree) in rewrites.iter().zip(&replacements).zip(worktrees) {
+            if replaced.contains(old) && enqueued_news.insert(new) {
+                let enqueued = enqueue_in(tx, job, worktree, now)?;
+                let (Enqueued::New(id) | Enqueued::Merged(id) | Enqueued::AlreadyDone(id)) =
+                    enqueued;
+                queued.push((id, enqueued));
+            }
+        }
+        Ok(Replaced { cancelled: cancelled.into_iter().map(|(id, _)| id).collect(), queued })
+    })?)
+}
+
+fn enqueue_in(
+    tx: &Connection,
+    job: &NewJob,
+    worktree: &str,
+    now: Timestamp,
+) -> rusqlite::Result<Enqueued> {
     let kind = job.target.kind();
     let target = job.target.encode();
     let revives = job.revives();
     let revivable = |i: usize| revives.get(i).map(|state| state.as_str());
-    let (id, before) = store.write(|tx| {
-        let before: Option<String> = tx
-            .query_row(
-                "SELECT state FROM jobs
-                 WHERE repo_id = ?1 AND target_kind = ?2 AND target = ?3 AND pipeline_version = ?4",
-                params![job.repo.0, kind, target, PIPELINE_VERSION],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let id: i64 = tx.query_row(
-            "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version, priority,
-                               state, next_attempt_at, agent, session, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?7, ?7)
-             ON CONFLICT (repo_id, target_kind, target, pipeline_version) DO UPDATE SET
-                 priority = min(priority, excluded.priority),
-                 agent = coalesce(agent, excluded.agent),
-                 session = CASE WHEN session IS NULL AND (agent IS NULL OR agent = excluded.agent)
-                                THEN excluded.session ELSE session END,
-                 state = CASE WHEN state IN (?10, ?11, ?12) THEN 'queued' ELSE state END,
-                 attempts = CASE WHEN state IN (?10, ?11, ?12) THEN 0 ELSE attempts END,
-                 next_attempt_at = CASE WHEN state IN (?10, ?11, ?12)
-                                        THEN excluded.next_attempt_at ELSE next_attempt_at END,
-                 updated_at = excluded.updated_at
-             RETURNING id",
-            params![
-                job.repo.0,
-                worktree,
-                kind,
-                target,
-                PIPELINE_VERSION,
-                job.priority.value(),
-                now.as_millis(),
-                job.agent.map(Agent::as_str),
-                job.session,
-                revivable(0),
-                revivable(1),
-                revivable(2),
-            ],
+    let before: Option<String> = tx
+        .query_row(
+            "SELECT state FROM jobs
+             WHERE repo_id = ?1 AND target_kind = ?2 AND target = ?3 AND pipeline_version = ?4",
+            params![job.repo.0, kind, target, PIPELINE_VERSION],
             |row| row.get(0),
-        )?;
-        if let Target::Snapshot(_) = job.target {
-            tx.execute(
-                "UPDATE jobs SET state = 'cancelled', updated_at = ?4
-                 WHERE repo_id = ?1 AND worktree = ?2 AND target_kind = 'tree'
-                   AND state = 'queued' AND id != ?3",
-                params![job.repo.0, worktree, id, now.as_millis()],
-            )?;
-        }
-        Ok((id, before))
-    })?;
+        )
+        .optional()?;
+    let id: i64 = tx.query_row(
+        "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version, priority,
+                           state, next_attempt_at, agent, session, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?7, ?7)
+         ON CONFLICT (repo_id, target_kind, target, pipeline_version) DO UPDATE SET
+             priority = min(priority, excluded.priority),
+             agent = coalesce(agent, excluded.agent),
+             session = CASE WHEN session IS NULL AND (agent IS NULL OR agent = excluded.agent)
+                            THEN excluded.session ELSE session END,
+             state = CASE WHEN state IN (?10, ?11, ?12) THEN 'queued' ELSE state END,
+             attempts = CASE WHEN state IN (?10, ?11, ?12) THEN 0 ELSE attempts END,
+             next_attempt_at = CASE WHEN state IN (?10, ?11, ?12)
+                                    THEN excluded.next_attempt_at ELSE next_attempt_at END,
+             updated_at = excluded.updated_at
+         RETURNING id",
+        params![
+            job.repo.0,
+            worktree,
+            kind,
+            target,
+            PIPELINE_VERSION,
+            job.priority.value(),
+            now.as_millis(),
+            job.agent.map(Agent::as_str),
+            job.session,
+            revivable(0),
+            revivable(1),
+            revivable(2),
+        ],
+        |row| row.get(0),
+    )?;
     let id = JobId(id);
+    if let Target::Snapshot(_) = job.target {
+        cancel_queued_snapshots_in(tx, job.repo, worktree, Some(id), now)?;
+    }
     Ok(match before.as_deref() {
         None => Enqueued::New(id),
         Some("done") if !revives.contains(&JobState::Done) => Enqueued::AlreadyDone(id),
         Some(_) => Enqueued::Merged(id),
     })
+}
+
+fn cancel_queued_snapshots_in(
+    tx: &Connection,
+    repo: RepoId,
+    worktree: &str,
+    keep: Option<JobId>,
+    now: Timestamp,
+) -> rusqlite::Result<Vec<JobId>> {
+    tx.prepare_cached(
+        "UPDATE jobs SET state = 'cancelled', updated_at = ?4
+         WHERE repo_id = ?1 AND worktree = ?2 AND target_kind = 'tree'
+           AND state = 'queued' AND id IS NOT ?3
+         RETURNING id",
+    )?
+    .query_map(params![repo.0, worktree, keep.map(|id| id.0), now.as_millis()], |row| {
+        row.get(0).map(JobId)
+    })?
+    .collect()
+}
+
+fn cancel_queued_commits_in(
+    tx: &Connection,
+    repo: RepoId,
+    commits: &[CommitId],
+    now: Timestamp,
+) -> rusqlite::Result<Vec<(JobId, CommitId)>> {
+    let mut cancel = tx.prepare_cached(
+        "UPDATE jobs SET state = 'cancelled', updated_at = ?3
+         WHERE repo_id = ?1 AND target_kind = 'commit' AND target = ?2 AND state = 'queued'
+         RETURNING id",
+    )?;
+    let mut cancelled = Vec::new();
+    for commit in commits {
+        let ids = cancel.query_map(params![repo.0, commit.as_str(), now.as_millis()], |row| {
+            row.get(0).map(JobId)
+        })?;
+        for id in ids {
+            cancelled.push((id?, commit.clone()));
+        }
+    }
+    Ok(cancelled)
 }
 
 /// Starts the most urgent job that is due: lowest priority value first, then the oldest,
@@ -926,6 +1048,122 @@ mod tests {
 
         assert_eq!(job_state(&store, older), JobState::Cancelled);
         assert_eq!(job_state(&store, newer), JobState::Queued);
+        assert_eq!(job_state(&store, running), JobState::Running);
+        assert_eq!(job_state(&store, elsewhere), JobState::Queued);
+        assert_eq!(job_state(&store, commit_job), JobState::Queued);
+    }
+
+    #[test]
+    fn cancel_queued_commits_cancels_only_queued_commit_jobs_of_the_repository() {
+        let (mut store, repo) = setup();
+        let other_repo = register_repo(&mut store, Path::new("/src/blog/.git"), T0).unwrap();
+        let running =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('b'))), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        let done = run_to_done(&mut store, &new_job(repo, Target::Commit(commit('c'))));
+        let queued =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let elsewhere = id_of(
+            enqueue(&mut store, &new_job(other_repo, Target::Commit(commit('a'))), T0).unwrap(),
+        );
+        let range = id_of(
+            enqueue(
+                &mut store,
+                &new_job(repo, Target::Range { base: commit('d'), head: commit('a') }),
+                T0,
+            )
+            .unwrap(),
+        );
+        let unlisted =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('e'))), T0).unwrap());
+
+        let cancelled = cancel_queued_commits(
+            &mut store,
+            repo,
+            &[commit('a'), commit('b'), commit('c'), commit('f')],
+            at(1),
+        )
+        .unwrap();
+
+        assert_eq!(cancelled, [(queued, commit('a'))]);
+        assert_eq!(job_state(&store, queued), JobState::Cancelled);
+        assert_eq!(job_state(&store, running), JobState::Running);
+        assert_eq!(job_state(&store, done), JobState::Done);
+        assert_eq!(job_state(&store, elsewhere), JobState::Queued);
+        assert_eq!(job_state(&store, range), JobState::Queued);
+        assert_eq!(job_state(&store, unlisted), JobState::Queued);
+    }
+
+    #[test]
+    fn cancel_queued_commits_takes_the_most_commits_a_rewrite_event_carries() {
+        let (mut store, repo) = setup();
+        let commits: Vec<CommitId> =
+            (0..256).map(|i| format!("{i:040x}").parse().unwrap()).collect();
+        let ids: Vec<JobId> = commits
+            .iter()
+            .map(|c| {
+                id_of(enqueue(&mut store, &new_job(repo, Target::Commit(c.clone())), T0).unwrap())
+            })
+            .collect();
+
+        let cancelled = cancel_queued_commits(&mut store, repo, &commits, at(1)).unwrap();
+
+        let expected: Vec<(JobId, CommitId)> = ids.into_iter().zip(commits).collect();
+        assert_eq!(cancelled, expected);
+        assert_eq!(counts(&store).unwrap().queued, 0);
+    }
+
+    #[test]
+    fn replace_queued_commits_replaces_only_queued_old_commits_and_each_new_commit_once() {
+        let (mut store, repo) = setup();
+        let reviewed = run_to_done(&mut store, &new_job(repo, Target::Commit(commit('c'))));
+        let squashed_first =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let squashed_second =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('b'))), T0).unwrap());
+        let rewrites = [
+            (commit('a'), commit('e')),
+            (commit('b'), commit('e')),
+            (commit('c'), commit('f')),
+            (commit('d'), commit('1')),
+        ];
+
+        let replaced = replace_queued_commits(
+            &mut store,
+            repo,
+            &rewrites,
+            |new| new_job(repo, Target::Commit(new)),
+            at(1),
+        )
+        .unwrap();
+
+        assert_eq!(replaced.cancelled, [squashed_first, squashed_second]);
+        let [(id, Enqueued::New(new_id))] = replaced.queued[..] else {
+            panic!("expected one new job, got {:?}", replaced.queued);
+        };
+        assert_eq!(id, new_id);
+        assert_eq!(job(&store, id).target, Target::Commit(commit('e')));
+        assert_eq!(job_state(&store, reviewed), JobState::Done);
+        assert_eq!(counts(&store).unwrap().queued, 1);
+    }
+
+    #[test]
+    fn cancel_queued_snapshots_cancels_only_queued_snapshots_of_the_worktree() {
+        let (mut store, repo) = setup();
+        let running = id_of(enqueue(&mut store, &new_job(repo, snapshot(None, '1')), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        let mut elsewhere = new_job(repo, snapshot(None, '2'));
+        elsewhere.worktree = PathBuf::from("/src/shop-feature");
+        let elsewhere = id_of(enqueue(&mut store, &elsewhere, T0).unwrap());
+        let commit_job =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let queued = id_of(enqueue(&mut store, &new_job(repo, snapshot(None, '3')), T0).unwrap());
+
+        let cancelled =
+            cancel_queued_snapshots(&mut store, repo, Path::new("/src/shop"), at(1)).unwrap();
+
+        assert_eq!(cancelled, [queued]);
+        assert_eq!(job_state(&store, queued), JobState::Cancelled);
         assert_eq!(job_state(&store, running), JobState::Running);
         assert_eq!(job_state(&store, elsewhere), JobState::Queued);
         assert_eq!(job_state(&store, commit_job), JobState::Queued);

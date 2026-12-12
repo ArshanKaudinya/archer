@@ -241,6 +241,10 @@ shares its findings and suppressions. A job records which worktree it came from.
   stored as `<base>..<tree>`, where `base` is that commit, or empty (`..<tree>`) while
   `HEAD` is unborn. The snapshot leaves unreferenced objects in the repository, which
   `git gc` removes as usual.
+- A snapshot that equals the tree of its base commit, or the empty tree while `HEAD` is
+  unborn, has no uncommitted changes, and neither a `turn_end` nor a review of the worktree
+  adds a job for it. Such a `turn_end` also cancels the worktree's queued `tree` jobs,
+  because the work they would review is now committed.
 - A newer `tree` job from the same worktree cancels any older one still queued.
 - Two worktrees with the same snapshot on the same base share one job, and its findings
   go to whichever reported it first. This is accepted, because it needs identical
@@ -268,6 +272,14 @@ Enqueueing a job that already exists merges into the existing row instead of fai
 | Agent commit | 0 | A commit event with an `agent` |
 | Your commit | 1 | A commit event without one, and `archer review` |
 | Uncommitted changes | 2 | `turn_end` |
+
+A `rewrite` event cancels the still-`queued` commit jobs of its old commits and, in the same
+transaction, enqueues each of their new commits with a commit event's priority and agent.
+A running job is left to finish. An event naming a new commit that does not exist is
+rejected whole. A pair whose old commit had no queued job enqueues nothing:
+
+- An amend's new commit is already reported by `post-commit`.
+- A commit already reviewed does not need reviewing again because it was rebased.
 
 ### States
 

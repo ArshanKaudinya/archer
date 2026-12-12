@@ -301,7 +301,7 @@ fn is_io(error: &rusqlite::Error) -> bool {
 
 /// The error and its causes on one line, with control characters escaped, because it is
 /// stored for `archer status` and may quote git, the model or the repository.
-fn one_line(error: &dyn Error) -> String {
+pub(super) fn one_line(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(source) = cause {

@@ -43,11 +43,13 @@ const DIFF_FLAGS: &[&str] = &[
 /// Why a git operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
-    /// The path is not a directory inside a git worktree.
-    #[error("{} is not a directory inside a git worktree; run Archer from inside one", path.display())]
+    /// The path is not a directory inside a git worktree that git will work in.
+    #[error("{} {reason}", path.display())]
     NotARepository {
         /// The path that was checked.
         path: PathBuf,
+        /// Why git cannot use it.
+        reason: NotARepositoryReason,
     },
     /// The `git` executable could not be found.
     #[error("could not run git: install git and make sure it is on PATH")]
@@ -111,6 +113,47 @@ pub enum GitError {
         #[source]
         source: io::Error,
     },
+}
+
+/// Why a path cannot be used as a git worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotARepositoryReason {
+    /// The path is not inside any git repository, or does not exist.
+    Outside,
+    /// The path is inside a git directory, such as a bare repository, with no worktree.
+    NoWorktree,
+    /// The repository belongs to another user, so git refuses to use it.
+    DubiousOwnership,
+}
+
+impl NotARepositoryReason {
+    fn from_stderr(stderr: &str) -> Option<Self> {
+        if stderr.contains("not a git repository") {
+            Some(Self::Outside)
+        } else if stderr.contains("must be run in a work tree") {
+            Some(Self::NoWorktree)
+        } else if stderr.contains("dubious ownership") {
+            Some(Self::DubiousOwnership)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for NotARepositoryReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Outside => "is not a directory inside a git worktree; run Archer from inside one",
+            Self::NoWorktree => {
+                "is inside a git directory with no worktree, such as a bare repository; run \
+                 Archer from inside a worktree"
+            }
+            Self::DubiousOwnership => {
+                "is in a repository owned by another user, so git refuses to use it; if you \
+                 trust it, run `git config --global --add safe.directory <its top-level directory>`"
+            }
+        })
+    }
 }
 
 /// A string that is not a full git object id.
@@ -249,14 +292,17 @@ impl Repo {
     /// or another [`GitError`] when git cannot be run.
     pub fn discover(path: &Path) -> Result<Self, GitError> {
         if !path.is_dir() {
-            return Err(GitError::NotARepository { path: path.to_owned() });
+            return Err(GitError::NotARepository {
+                path: path.to_owned(),
+                reason: NotARepositoryReason::Outside,
+            });
         }
         let mut command = git(path, &["rev-parse", "--show-toplevel", "--git-common-dir"]);
         let output = output(&mut command)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("not a git repository") {
-                return Err(GitError::NotARepository { path: path.to_owned() });
+            if let Some(reason) = NotARepositoryReason::from_stderr(&stderr) {
+                return Err(GitError::NotARepository { path: path.to_owned(), reason });
             }
             return Err(command_failed(&command, &output));
         }
@@ -295,6 +341,58 @@ impl Repo {
     pub fn resolve_commit(&self, rev: &str) -> Result<CommitId, GitError> {
         self.try_resolve_commit(rev)?
             .ok_or_else(|| GitError::UnknownRevision { rev: rev.to_owned() })
+    }
+
+    /// The id of the tree `commit` records.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when the commit does not exist, or another [`GitError`]
+    /// when git cannot be run.
+    pub fn tree_of(&self, commit: &CommitId) -> Result<TreeId, GitError> {
+        let peeled = format!("{commit}^{{tree}}");
+        let mut command =
+            self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &peeled]);
+        let output = output(&mut command)?;
+        match output.status.code() {
+            Some(0) => {
+                let stdout = utf8(&command, output.stdout)?;
+                parse_id(&command, stdout.trim_end())
+            }
+            Some(1) => Err(GitError::UnknownRevision { rev: commit.as_str().to_owned() }),
+            _ => Err(command_failed(&command, &output)),
+        }
+    }
+
+    /// Checks with one git call that every id in `ids` names a commit in this repository.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] naming the first id that is missing or not a commit,
+    /// or another [`GitError`] when git cannot be run.
+    pub(crate) fn check_commits_exist(&self, ids: &[CommitId]) -> Result<(), GitError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut input = String::new();
+        for id in ids {
+            input.push_str(id.as_str());
+            input.push('\n');
+        }
+        let mut command = self.git(&["cat-file", "--batch-check=%(objecttype)"]);
+        let output = output_with_input(&mut command, input.as_bytes())?;
+        if !output.status.success() {
+            return Err(command_failed(&command, &output));
+        }
+        let stdout = utf8(&command, output.stdout)?;
+        let types: Vec<&str> = stdout.lines().collect();
+        if types.len() != ids.len() {
+            return Err(unexpected(&command, &format!("expected {} lines", ids.len())));
+        }
+        match ids.iter().zip(types).find(|(_, kind)| *kind != "commit") {
+            Some((id, _)) => Err(GitError::UnknownRevision { rev: id.as_str().to_owned() }),
+            None => Ok(()),
+        }
     }
 
     /// Reads the parents, author and message of a commit. Text that is not UTF-8 shows up
@@ -366,11 +464,32 @@ impl Repo {
     ///
     /// Any [`GitError`], including [`GitError::Io`] when the index cannot be copied.
     pub fn snapshot_worktree(&self) -> Result<Snapshot, GitError> {
+        self.snapshot_worktree_keeping_mtime_with(File::set_modified)
+    }
+
+    fn snapshot_worktree_keeping_mtime_with(
+        &self,
+        set_mtime: SetMtime,
+    ) -> Result<Snapshot, GitError> {
         let base = self.try_resolve_commit("HEAD")?;
         let index = self.index_path()?;
-        let temporary = TemporaryIndex::copy_of(&index)?;
+        let (temporary, stat) = TemporaryIndex::copy_of(&index, set_mtime)?;
         // A split index would leave a new sharedindex file in the git dir on every snapshot.
         let no_split_index = ["-c", "core.splitIndex=false"];
+
+        if stat == StatData::Untrusted {
+            // An index without stat data makes `add -A` hash every file: slower, but right.
+            let base_tree = match &base {
+                Some(base) => self.tree_of(base)?,
+                None => self.empty_tree()?,
+            };
+            let read_tree =
+                [&no_split_index[..], &["read-tree", "--end-of-options", base_tree.as_str()]]
+                    .concat();
+            let mut read_tree = self.git(&read_tree);
+            read_tree.env("GIT_INDEX_FILE", &temporary.path);
+            stdout(&mut read_tree)?;
+        }
 
         let mut add = self.git(&[&no_split_index[..], &["add", "-A", "--sparse"]].concat());
         add.env("GIT_INDEX_FILE", &temporary.path);
@@ -517,7 +636,9 @@ impl Repo {
         }
     }
 
-    fn empty_tree(&self) -> Result<TreeId, GitError> {
+    /// The id of the tree with no files in this repository's object format: what an unborn
+    /// `HEAD` is compared against.
+    pub(crate) fn empty_tree(&self) -> Result<TreeId, GitError> {
         let mut command = self.git(&["hash-object", "-t", "tree", "--stdin"]);
         let stdout = stdout_text(&mut command)?;
         parse_id(&command, stdout.trim_end())
@@ -538,19 +659,35 @@ impl Repo {
     }
 }
 
+/// Sets a file's modification time; replaced in tests to reach the fallback for file
+/// systems that refuse it.
+type SetMtime = fn(&File, std::time::SystemTime) -> io::Result<()>;
+
+/// Whether git may trust the stat data in a temporary index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatData {
+    Trusted,
+    /// The copy is newer than the original, so git would trust the stat data of a file
+    /// edited in the same second as the original index.
+    Untrusted,
+}
+
 /// A private copy of an index, deleted when dropped so that no exit path leaves it behind.
 struct TemporaryIndex {
     path: PathBuf,
 }
 
 impl TemporaryIndex {
-    /// A copy of `index`, or no file yet if `index` does not exist.
-    fn copy_of(index: &Path) -> Result<Self, GitError> {
+    /// A copy of `index` with its modification time, or no file yet if `index` does not
+    /// exist.
+    fn copy_of(index: &Path, set_mtime: SetMtime) -> Result<(Self, StatData), GitError> {
         let temporary = Self::beside(index)?;
         let mut source = match File::open(index) {
             Ok(file) => file,
             // Git creates an index on first use, so an absent one means an empty one.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(temporary),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((temporary, StatData::Trusted));
+            }
             Err(source) => {
                 return Err(GitError::Io {
                     action: "read the index",
@@ -572,7 +709,13 @@ impl TemporaryIndex {
             path: temporary.path.clone(),
             source,
         })?;
-        Ok(temporary)
+        // Git rehashes a file whose mtime is not older than the index's.
+        let modified = source.metadata().and_then(|metadata| metadata.modified());
+        let stat = match modified.and_then(|time| set_mtime(&copy, time)) {
+            Ok(()) => StatData::Trusted,
+            Err(_) => StatData::Untrusted,
+        };
+        Ok((temporary, stat))
     }
 
     /// A fresh path in the directory of `index`, with no file there yet.
@@ -669,7 +812,7 @@ fn spawn_failed(command: &Command, source: io::Error) -> GitError {
     } else if cwd.is_dir() {
         GitError::GitNotFound
     } else {
-        GitError::NotARepository { path: cwd.to_owned() }
+        GitError::NotARepository { path: cwd.to_owned(), reason: NotARepositoryReason::Outside }
     }
 }
 
@@ -897,6 +1040,36 @@ mod tests {
     }
 
     #[test]
+    fn discover_rejects_a_bare_repository_and_a_git_directory() {
+        let dir = TempDir::new().expect("temp dir");
+        run_git(dir.path(), &["init", "-q", "--bare", "bare.git"]);
+        let worktree = new_repo();
+
+        for path in [dir.path().join("bare.git"), worktree.path().join(".git")] {
+            let error = Repo::discover(&path).expect_err("no worktree");
+
+            assert!(
+                matches!(
+                    error,
+                    GitError::NotARepository { reason: NotARepositoryReason::NoWorktree, .. }
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_refusing_a_repository_of_another_user_says_how_to_trust_it() {
+        let stderr = "fatal: detected dubious ownership in repository at '/srv/shop'\n\
+                      To add an exception for this directory, call:\n";
+
+        let reason = NotARepositoryReason::from_stderr(stderr).expect("a reason");
+
+        assert_eq!(reason, NotARepositoryReason::DubiousOwnership);
+        assert!(reason.to_string().contains("git config --global --add safe.directory"));
+    }
+
+    #[test]
     fn discover_rejects_a_missing_path() {
         let dir = TempDir::new().expect("temp dir");
 
@@ -936,6 +1109,68 @@ mod tests {
         let error = repo.resolve_commit("HEAD").expect_err("unborn");
 
         assert!(matches!(error, GitError::UnknownRevision { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn tree_of_gives_the_tree_a_commit_records() {
+        let (dir, repo, first, second) = repo_with_function_change();
+
+        for commit in [first, second] {
+            let expected = run_git(dir.path(), &["rev-parse", &format!("{commit}^{{tree}}")]);
+            assert_eq!(repo.tree_of(&commit).expect("tree").as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn tree_of_reports_a_missing_commit_as_an_unknown_revision() {
+        let (_dir, repo, _, _) = repo_with_function_change();
+        let missing: CommitId = "1".repeat(40).parse().expect("id");
+
+        let error = repo.tree_of(&missing).expect_err("missing commit");
+
+        assert!(
+            matches!(&error, GitError::UnknownRevision { rev } if rev == missing.as_str()),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn check_commits_exist_reads_hundreds_of_ids_in_one_call() {
+        let (_dir, repo, first, second) = repo_with_function_change();
+        let ids: Vec<CommitId> =
+            [first, second].into_iter().cycle().take(crate::event::MAX_REWRITES).collect();
+
+        repo.check_commits_exist(&ids).expect("all exist");
+    }
+
+    #[test]
+    fn check_commits_exist_names_the_first_id_that_is_not_a_commit() {
+        let (dir, repo, first, _) = repo_with_function_change();
+        let missing: CommitId = "1".repeat(40).parse().expect("id");
+        let tree: CommitId =
+            run_git(dir.path(), &["rev-parse", "HEAD^{tree}"]).parse().expect("id");
+
+        for bad in [missing, tree] {
+            let error = repo.check_commits_exist(&[first.clone(), bad.clone()]).expect_err("bad");
+
+            assert!(
+                matches!(&error, GitError::UnknownRevision { rev } if rev == bad.as_str()),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_tree_matches_the_object_format_of_the_repository() {
+        for format in ["sha1", "sha256"] {
+            let dir = TempDir::new().expect("temp dir");
+            run_git(dir.path(), &["init", "-q", &format!("--object-format={format}")]);
+            let repo = Repo::discover(dir.path()).expect("discover");
+
+            let empty = repo.empty_tree().expect("empty tree");
+
+            assert_eq!(empty.as_str(), run_git(dir.path(), &["write-tree"]), "{format}");
+        }
     }
 
     #[test]
@@ -1224,6 +1459,54 @@ mod tests {
             [".gitignore", "lib.rs", "untracked.txt"]
         );
         assert_eq!(run_git(dir.path(), &["status", "--porcelain"]), status_before);
+        assert_eq!(fs::read(&index).expect("index"), index_before);
+        assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
+    }
+
+    /// A repository whose index and whose only file, edited since the commit without a
+    /// change in size, all carry the same modification time.
+    fn repo_edited_in_the_same_second_as_its_index() -> (TempDir, Repo, CommitId) {
+        let dir = new_repo();
+        run_git(dir.path(), &["config", "core.trustctime", "false"]);
+        let file = dir.path().join("calc.py");
+        let one_second = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set_mtime = |path: &Path| {
+            let handle = OpenOptions::new().write(true).open(path).expect("open");
+            handle.set_modified(one_second).expect("set mtime");
+        };
+        write(dir.path(), "calc.py", "total = 1\n");
+        set_mtime(&file);
+        let head = commit_all(dir.path(), "Add total");
+        write(dir.path(), "calc.py", "total = 2\n");
+        set_mtime(&file);
+        let repo = Repo::discover(dir.path()).expect("discover");
+        set_mtime(&repo.common_dir().join("index"));
+        (dir, repo, head)
+    }
+
+    #[test]
+    fn snapshot_sees_an_edit_made_in_the_same_second_as_the_index() {
+        let (_dir, repo, head) = repo_edited_in_the_same_second_as_its_index();
+
+        let snapshot = repo.snapshot_worktree().expect("snapshot");
+
+        assert_ne!(snapshot.tree, repo.tree_of(&head).expect("tree"));
+    }
+
+    #[test]
+    fn snapshot_hashes_every_file_when_the_index_mtime_cannot_be_kept() {
+        let (dir, repo, head) = repo_edited_in_the_same_second_as_its_index();
+        write(dir.path(), "untracked.txt", "new\n");
+        let index = repo.common_dir().join("index");
+        let index_before = fs::read(&index).expect("index");
+        let refuse: SetMtime = |_, _| Err(io::Error::other("not supported here"));
+
+        let snapshot = repo.snapshot_worktree_keeping_mtime_with(refuse).expect("snapshot");
+
+        assert_eq!(snapshot.base, Some(head));
+        assert_eq!(tree_files(dir.path(), &snapshot.tree), ["calc.py", "untracked.txt"]);
+        let calc = run_git(dir.path(), &["show", &format!("{}:calc.py", snapshot.tree)]);
+        assert_eq!(calc, "total = 2");
         assert_eq!(fs::read(&index).expect("index"), index_before);
         assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
     }
