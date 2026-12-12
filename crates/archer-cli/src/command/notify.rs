@@ -10,13 +10,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::time::Instant;
 
 use archer_core::agent::Agent;
+use archer_core::escape;
 use archer_core::event::{self, Event, EventError, EventKind};
 use archer_core::git::{CommitId, Repo};
 use archer_core::ipc::{self, SEND_DEADLINE};
 use archer_core::paths::Paths;
 use archer_core::time::Timestamp;
 
-use crate::output::{Failure, Message, Output};
+use crate::output::{self, Failure, Message, Output};
 
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
@@ -198,8 +199,8 @@ fn log_failure(paths: &Paths, args: &[String], failure: &dyn Error) {
     let line = format!(
         "{} archer notify {}: {}\n",
         Timestamp::now().as_millis(),
-        escape(&args.join(" ")),
-        one_line(failure)
+        escape::for_display(&args.join(" ")),
+        output::one_line(failure)
     );
     let _ = append_to_log(paths, &line);
 }
@@ -214,38 +215,11 @@ fn append_to_log(paths: &Paths, line: &str) -> io::Result<()> {
         .write_all(line.as_bytes())
 }
 
-/// `error` and its causes on one escaped line, leaving out a cause its message already says.
-fn one_line(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut cause = error.source();
-    while let Some(source) = cause {
-        let message = source.to_string();
-        if !text.contains(&message) {
-            text.push_str(": ");
-            text.push_str(&message);
-        }
-        cause = source.source();
-    }
-    escape(&text)
-}
-
-/// `text` with every character escaped that could break the line or hide what it says.
-/// `archer-core`'s escaper is private to it, so this uses the standard library's rules,
-/// which escape the same characters, keeping quotes and backslashes as they are.
-fn escape(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\'' | '"' | '\\' => c.to_string(),
-            c => c.escape_debug().to_string(),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use archer_core::agent::Agent;
 
-    use super::{GitEvent, Notice, escape, parse, parse_rewrites};
+    use super::{GitEvent, Notice, parse, parse_rewrites};
 
     const A: &str = "1111111111111111111111111111111111111111";
     const B: &str = "2222222222222222222222222222222222222222";
@@ -313,12 +287,5 @@ mod tests {
 
             assert!(error.0.starts_with("line 2 "), "{bad}: {}", error.0);
         }
-    }
-
-    #[test]
-    fn escaping_keeps_the_text_on_one_line_and_visible() {
-        let escaped = escape("a\nb\r\u{1b}[2J\u{2028}\u{202E}c's \"d\" \\e");
-
-        assert_eq!(escaped, r#"a\nb\r\u{1b}[2J\u{2028}\u{202e}c's "d" \e"#);
     }
 }

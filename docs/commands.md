@@ -5,7 +5,7 @@ What each `archer` command does, what it prints and how it exits. Every command:
 - runs without asking questions and is safe to run twice;
 - prints results on stdout and errors on stderr;
 - prints JSON instead of text with `--json`, errors included, as
-  `{"error": {"message": "…", "causes": ["…"]}}` on stdout;
+  `{"error": {"message": "…", "causes": ["…"]}}` on stdout.
 
 The event and target shapes are specified in [data-model.md](data-model.md#events).
 

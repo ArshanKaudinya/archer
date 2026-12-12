@@ -7,6 +7,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, Write};
 
+use archer_core::escape;
 use serde::Serialize;
 
 /// Where a command writes its results.
@@ -53,8 +54,9 @@ impl Error for Message {}
 /// What a command returns when it fails.
 pub(crate) type Failure = Box<dyn Error>;
 
-/// Prints `error` and every cause not already part of its message: as text on stderr, or as
-/// JSON on stdout when the user asked for JSON, so a script reads it where it reads results.
+/// Prints `error` and every cause not already part of its message: as escaped text on stderr,
+/// or as JSON on stdout when the user asked for JSON, so a script reads it where it reads
+/// results.
 pub(crate) fn report(error: &dyn Error, json: bool) {
     let message = error.to_string();
     let causes = new_causes(error);
@@ -64,11 +66,22 @@ pub(crate) fn report(error: &dyn Error, json: bool) {
         let _ = Output::new(true).json(&value);
     } else {
         let mut stderr = io::stderr().lock();
-        let _ = writeln!(stderr, "archer: {message}");
+        let _ = writeln!(stderr, "archer: {}", escape::for_display(&message));
         for cause in causes {
-            let _ = writeln!(stderr, "  because: {cause}");
+            let _ = writeln!(stderr, "  because: {}", escape::for_display(&cause));
         }
     }
+}
+
+/// `error` and every cause not already part of its message, joined with `: ` and escaped onto
+/// one line.
+pub(crate) fn one_line(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    for cause in new_causes(error) {
+        text.push_str(": ");
+        text.push_str(&cause);
+    }
+    escape::for_display(&text).into_owned()
 }
 
 /// The messages of `error`'s causes, leaving out any already contained in what came before.
@@ -115,5 +128,16 @@ mod tests {
         );
 
         assert_eq!(super::new_causes(&error), ["errno 28"]);
+    }
+
+    #[test]
+    fn one_line_joins_new_causes_and_escapes_them() {
+        let error = Layer("bad ref \u{1b}[2J", Some(Box::new(Layer("line\nbreak", None))));
+        let error = Layer("cannot run\u{2028}git", Some(Box::new(error)));
+
+        assert_eq!(
+            super::one_line(&error),
+            r"cannot run\u{2028}git: bad ref \u{001B}[2J: line\nbreak"
+        );
     }
 }
