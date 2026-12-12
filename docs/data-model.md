@@ -551,13 +551,22 @@ A refund never exceeds the captured amount, even for a partial capture. See [[ca
 | `tags` | No | A list of words |
 
 - The frontmatter is the YAML subset Obsidian writes for these keys: `key: value`,
-  `key: [a, b]`, and a list of `- item` lines. Anything else is an error that names the
-  file and line, and the note is left out.
+  `key: [a, b]`, and a key alone on its line followed by `- item` lines. Values may be in
+  single or double quotes, and nothing inside quotes is unescaped. Anything else, an
+  unknown or repeated key included, is an error that names the file and line, and the note
+  is left out. CRLF line ends and a UTF-8 byte order mark are accepted.
 - Globs use `.gitignore` syntax: `*` and `?` stay within one folder, `**` crosses folders,
-  and a pattern without `/` matches at any depth.
-- `[[name]]` links to the note whose file name, without `.md`, is `name`.
+  a pattern without `/` matches at any depth, and one ending in `/` matches everything in
+  that folder. Matching is case-sensitive.
+- `[[name]]`, `[[name|alias]]` and `[[name#heading]]` link to the note whose file name,
+  without `.md`, is `name`. When several notes share that name, the link goes to the one
+  with the shortest path, then to the first by path.
 - A note is read from the worktree, so one you have just written applies at once. It must
-  be a regular file of at most 16 KiB; links out of the repository are refused.
+  be a regular file of at most 16 KiB. Symbolic links are refused, the notes directory's
+  own included.
+- Files and folders whose names start with `.` are skipped, as Obsidian does, so a vault's
+  `.obsidian` settings and `.trash` are never read. At most 2000 notes are read, the first
+  by path.
 
 ### Instruction rules
 

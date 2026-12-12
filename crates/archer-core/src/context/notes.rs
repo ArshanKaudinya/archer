@@ -1,0 +1,1138 @@
+//! The notes vault: short markdown files that tell the reviewer what the code cannot.
+//!
+//! The format is in `docs/data-model.md`, under "Notes". Reading never fails as a whole: a
+//! note that cannot be used is left out, and [`Notes::problems`] says why.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::escape;
+use crate::glob::Glob;
+
+const MAX_NOTE_BYTES: u64 = 16 * 1024;
+const MAX_NOTES: usize = 2000;
+const NOTE_EXTENSION: &str = ".md";
+const FENCE: &str = "---";
+
+/// The notes read from a vault, and what kept the others out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Notes {
+    /// The notes, sorted by path.
+    pub notes: Vec<Note>,
+    /// Why each file or folder that was left out could not be used.
+    pub problems: Vec<NoteProblem>,
+}
+
+/// One note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// The file name without `.md`, which `[[name]]` links use.
+    pub name: String,
+    /// The repository-relative path of the file.
+    pub path: String,
+    /// The files the note is about. Empty when it is found only by links and search.
+    pub scope: Vec<Glob>,
+    /// What kind of knowledge it holds.
+    pub kind: NoteKind,
+    /// Its tags, as written.
+    pub tags: Vec<String>,
+    /// The text after the frontmatter, trimmed.
+    pub body: String,
+    /// The names it links to with `[[name]]`, in order of first appearance.
+    pub links: Vec<String>,
+}
+
+/// What kind of knowledge a note holds: its `type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    /// Something that must always hold.
+    Invariant,
+    /// A choice that was made, and why.
+    Decision,
+    /// How things are done in this repository.
+    Convention,
+    /// A known trap.
+    Gotcha,
+}
+
+impl NoteKind {
+    const ALL: [NoteKind; 4] =
+        [NoteKind::Invariant, NoteKind::Decision, NoteKind::Convention, NoteKind::Gotcha];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            NoteKind::Invariant => "invariant",
+            NoteKind::Decision => "decision",
+            NoteKind::Convention => "convention",
+            NoteKind::Gotcha => "gotcha",
+        }
+    }
+
+    fn parse(text: &str) -> Option<NoteKind> {
+        NoteKind::ALL.into_iter().find(|kind| kind.as_str() == text)
+    }
+
+    fn choices() -> String {
+        let names = NoteKind::ALL.map(NoteKind::as_str);
+        match names.split_last() {
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => String::new(),
+        }
+    }
+}
+
+/// Why a file or folder in the vault was left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteProblem {
+    /// The repository-relative path, as found: not escaped.
+    pub path: String,
+    /// The line of the file the problem is on, from 1, when it is on one.
+    pub line: Option<usize>,
+    /// What is wrong and what to do, with any text from the file escaped.
+    pub message: String,
+}
+
+impl fmt::Display for NoteProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = escape::for_display(&self.path);
+        match self.line {
+            Some(line) => write!(f, "{path}:{line}: {}", self.message),
+            None => write!(f, "{path}: {}", self.message),
+        }
+    }
+}
+
+/// Reads every note under `dir`, a repository-relative folder of `worktree`.
+///
+/// Symbolic links are refused, the folder's own and any inside it, and so is anything that
+/// is not a regular file. Names starting with `.` are skipped, as Obsidian does, so its
+/// `.obsidian` settings and `.trash` are never read. A missing folder holds no notes.
+#[must_use]
+pub fn load(worktree: &Path, dir: &str) -> Notes {
+    let mut problems = Vec::new();
+    let files = find(worktree, dir, &mut problems);
+    let notes = files
+        .iter()
+        .filter_map(|file| read(file).map_err(|problem| problems.push(problem)).ok())
+        .collect();
+    Notes { notes, problems }
+}
+
+/// The notes whose scope matches any of the `changed` paths, in path order.
+#[must_use]
+pub fn scoped<'a>(notes: &'a [Note], changed: &[&str]) -> Vec<&'a Note> {
+    let mut found: Vec<&Note> = notes
+        .iter()
+        .filter(|note| note.scope.iter().any(|glob| changed.iter().any(|path| glob.matches(path))))
+        .collect();
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+/// The notes that the notes in `from` link to, leaving out those already in `from`, each
+/// once, in the order the links are met.
+///
+/// When several notes share a name, a link goes to the one with the shortest path, and among
+/// those to the first by path.
+#[must_use]
+pub fn linked<'a>(notes: &'a [Note], from: &[&'a Note]) -> Vec<&'a Note> {
+    let mut found: Vec<&Note> = Vec::new();
+    for name in from.iter().flat_map(|note| &note.links) {
+        let Some(target) = named(notes, name) else {
+            continue;
+        };
+        if !from.iter().chain(&found).any(|note| note.path == target.path) {
+            found.push(target);
+        }
+    }
+    found
+}
+
+fn named<'a>(notes: &'a [Note], name: &str) -> Option<&'a Note> {
+    notes
+        .iter()
+        .filter(|note| note.name == name)
+        .min_by(|a, b| a.path.len().cmp(&b.path.len()).then_with(|| a.path.cmp(&b.path)))
+}
+
+struct NoteFile {
+    name: String,
+    path: String,
+    absolute: PathBuf,
+}
+
+fn problem(path: &str, line: Option<usize>, message: impl Into<String>) -> NoteProblem {
+    NoteProblem { path: path.to_owned(), line, message: message.into() }
+}
+
+/// The note files under `dir`, sorted by path and capped at [`MAX_NOTES`].
+fn find(worktree: &Path, dir: &str, problems: &mut Vec<NoteProblem>) -> Vec<NoteFile> {
+    let Some((root, root_path)) = notes_folder(worktree, dir, problems) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut folders = vec![(root, root_path.clone())];
+    while let Some((folder, folder_path)) = folders.pop() {
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) => {
+                problems.push(problem(&folder_path, None, format!("could not be read: {error}")));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    problems.push(problem(
+                        &folder_path,
+                        None,
+                        format!("could not be listed in full: {error}"),
+                    ));
+                    break;
+                }
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                let path = format!("{folder_path}/{}", file_name.to_string_lossy());
+                problems.push(problem(&path, None, "has a name that is not UTF-8; rename it"));
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = format!("{folder_path}/{name}");
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) => {
+                    problems.push(problem(&path, None, format!("could not be read: {error}")));
+                    continue;
+                }
+            };
+            if file_type.is_symlink() {
+                problems.push(problem(
+                    &path,
+                    None,
+                    "is a symbolic link, which Archer does not follow; put the note itself here",
+                ));
+            } else if file_type.is_dir() {
+                folders.push((entry.path(), path));
+            } else if let Some(stem) = name.strip_suffix(NOTE_EXTENSION) {
+                if file_type.is_file() {
+                    files.push(NoteFile { name: stem.to_owned(), path, absolute: entry.path() });
+                } else {
+                    problems.push(problem(&path, None, "is not a regular file"));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if files.len() > MAX_NOTES {
+        problems.push(problem(
+            &root_path,
+            None,
+            format!("holds {} notes; only the first {MAX_NOTES} by path are read", files.len()),
+        ));
+        files.truncate(MAX_NOTES);
+    }
+    files
+}
+
+/// The notes folder and its repository-relative path, or `None` when there are no notes to
+/// read. Every folder on the way is checked, so that a link cannot lead out of the
+/// repository.
+fn notes_folder(
+    worktree: &Path,
+    dir: &str,
+    problems: &mut Vec<NoteProblem>,
+) -> Option<(PathBuf, String)> {
+    let outside = || {
+        problem(
+            dir,
+            None,
+            "is not a folder inside the repository; give a relative path such as .archer/notes",
+        )
+    };
+    let mut folder = worktree.to_path_buf();
+    let mut names: Vec<&str> = Vec::new();
+    for component in Path::new(dir).components() {
+        let name = match component {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                problems.push(outside());
+                return None;
+            }
+        };
+        folder.push(name);
+        names.push(name.to_str().unwrap_or_default());
+        let path = names.join("/");
+        match fs::symlink_metadata(&folder) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                problems.push(problem(
+                    &path,
+                    None,
+                    "is a symbolic link, which Archer does not follow; make it a real folder",
+                ));
+                return None;
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                problems.push(problem(&path, None, "is not a folder"));
+                return None;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                problems.push(problem(&path, None, format!("could not be read: {error}")));
+                return None;
+            }
+        }
+    }
+    if names.is_empty() {
+        problems.push(outside());
+        return None;
+    }
+    Some((folder, names.join("/")))
+}
+
+fn read(file: &NoteFile) -> Result<Note, NoteProblem> {
+    let text = read_text(&file.absolute).map_err(|message| problem(&file.path, None, message))?;
+    parse(file, &text)
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    let unreadable = |error: io::Error| format!("could not be read: {error}");
+    let opened = File::open(path).map_err(unreadable)?;
+    // It may have been replaced since the folder was listed.
+    if !opened.metadata().map_err(unreadable)?.is_file() {
+        return Err("is not a regular file".to_owned());
+    }
+    let mut bytes = Vec::new();
+    opened.take(MAX_NOTE_BYTES + 1).read_to_end(&mut bytes).map_err(unreadable)?;
+    if bytes.len() as u64 > MAX_NOTE_BYTES {
+        return Err(format!(
+            "is larger than {} KiB, the most a note may be; split it into smaller notes",
+            MAX_NOTE_BYTES / 1024
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| "is not UTF-8 text; save it as UTF-8".to_owned())
+}
+
+fn parse(file: &NoteFile, text: &str) -> Result<Note, NoteProblem> {
+    let at = |line: Option<usize>, message: String| problem(&file.path, line, message);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (lines, body) = split_frontmatter(text).map_err(|message| at(Some(1), message))?;
+    let frontmatter =
+        parse_frontmatter(&lines).map_err(|error| at(Some(error.line), error.message))?;
+    let kind = frontmatter.kind.ok_or_else(|| {
+        at(None, format!("has no type; add a line such as type: {}", NoteKind::choices()))
+    })?;
+    let body = body.trim();
+    Ok(Note {
+        name: file.name.clone(),
+        path: file.path.clone(),
+        scope: frontmatter.scope,
+        kind,
+        tags: frontmatter.tags,
+        links: links(body),
+        body: body.to_owned(),
+    })
+}
+
+/// A line of a note and its number, from 1.
+type NumberedLine<'a> = (usize, &'a str);
+
+/// The frontmatter lines, and the text after the closing fence.
+fn split_frontmatter(text: &str) -> Result<(Vec<NumberedLine<'_>>, &str), String> {
+    let mut lines = text.split_inclusive('\n');
+    let is_fence = |line: &str| line.trim_end() == FENCE;
+    let first = lines.next().unwrap_or_default();
+    if !is_fence(first) {
+        return Err(format!(
+            "has no frontmatter; start the file with a line of {FENCE}, then a line such as \
+             type: invariant, then {FENCE}"
+        ));
+    }
+    let mut end = first.len();
+    let mut frontmatter = Vec::new();
+    for (index, line) in lines.enumerate() {
+        end += line.len();
+        if is_fence(line) {
+            return Ok((frontmatter, &text[end..]));
+        }
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        frontmatter.push((index + 2, line.strip_suffix('\r').unwrap_or(line)));
+    }
+    Err(format!("has frontmatter that is never closed; end it with a line of {FENCE}"))
+}
+
+#[derive(Debug, Default)]
+struct Frontmatter {
+    scope: Vec<Glob>,
+    kind: Option<NoteKind>,
+    tags: Vec<String>,
+}
+
+#[derive(Debug)]
+struct LineError {
+    line: usize,
+    message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Scope,
+    Type,
+    Tags,
+}
+
+impl Key {
+    const ALL: [Key; 3] = [Key::Scope, Key::Type, Key::Tags];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Key::Scope => "scope",
+            Key::Type => "type",
+            Key::Tags => "tags",
+        }
+    }
+}
+
+enum Value {
+    One(String),
+    List(Vec<String>),
+    /// A key with nothing after its colon, which the `- item` lines below it fill.
+    Block(Vec<String>),
+}
+
+impl Value {
+    fn into_items(self) -> Vec<String> {
+        match self {
+            Value::One(item) => vec![item],
+            Value::List(items) | Value::Block(items) => items,
+        }
+    }
+}
+
+/// The YAML subset Obsidian writes for these keys: `key: value`, `key: [a, b]`, and `key:`
+/// followed by `- item` lines. Values may be quoted; nothing inside quotes is unescaped.
+fn parse_frontmatter(lines: &[NumberedLine<'_>]) -> Result<Frontmatter, LineError> {
+    let mut entries: Vec<(Key, usize, Value)> = Vec::new();
+    for &(line, text) in lines {
+        let fail = |message: String| LineError { line, message };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if let Some(item) = list_item(text) {
+            let Some((_, _, Value::Block(items))) = entries.last_mut() else {
+                return Err(fail(
+                    "is a list item with no key above it; put the key alone on the line \
+                     above, such as tags:"
+                        .to_owned(),
+                ));
+            };
+            items.push(unquote(item).map_err(fail)?);
+            continue;
+        }
+        if text.starts_with([' ', '\t']) {
+            return Err(fail("is indented but is not a list item".to_owned()));
+        }
+        let Some((key, value)) = text.split_once(':') else {
+            return Err(fail(format!(
+                "is not a key and a value, such as type: {}",
+                NoteKind::Invariant.as_str()
+            )));
+        };
+        let key = parse_key(key.trim_end()).map_err(fail)?;
+        if entries.iter().any(|(seen, _, _)| *seen == key) {
+            return Err(fail(format!("repeats the key {}; give it once", key.as_str())));
+        }
+        let value = value.trim();
+        let value = if value.is_empty() {
+            Value::Block(Vec::new())
+        } else if let Some(list) = value.strip_prefix('[') {
+            Value::List(flow_list(list).map_err(fail)?)
+        } else {
+            Value::One(unquote(value).map_err(fail)?)
+        };
+        entries.push((key, line, value));
+    }
+
+    let mut frontmatter = Frontmatter::default();
+    for (key, line, value) in entries {
+        let fail = |message: String| LineError { line, message };
+        match key {
+            Key::Type => {
+                let Value::One(text) = value else {
+                    return Err(fail(format!(
+                        "must give type as one value: {}",
+                        NoteKind::choices()
+                    )));
+                };
+                let kind = NoteKind::parse(&text).ok_or_else(|| {
+                    fail(format!(
+                        "has the type \"{}\"; use {}",
+                        escape::for_display(&text),
+                        NoteKind::choices()
+                    ))
+                })?;
+                frontmatter.kind = Some(kind);
+            }
+            Key::Scope => {
+                frontmatter.scope = value
+                    .into_items()
+                    .iter()
+                    .map(|pattern| {
+                        Glob::new(pattern)
+                            .map_err(|error| fail(format!("has a bad scope: {error}")))
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
+            Key::Tags => frontmatter.tags = value.into_items(),
+        }
+    }
+    Ok(frontmatter)
+}
+
+fn parse_key(key: &str) -> Result<Key, String> {
+    Key::ALL.into_iter().find(|known| known.as_str() == key).ok_or_else(|| {
+        format!(
+            "has the unknown key \"{}\"; the keys are {}",
+            escape::for_display(key),
+            Key::ALL.map(Key::as_str).join(", ")
+        )
+    })
+}
+
+/// The item of a `- item` line, trimmed.
+fn list_item(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix('-')?;
+    (rest.is_empty() || rest.starts_with([' ', '\t'])).then(|| rest.trim())
+}
+
+/// The items of `[a, "b", 'c']`, from just after the `[`. Empty items are dropped.
+fn flow_list(text: &str) -> Result<Vec<String>, String> {
+    let inner =
+        text.strip_suffix(']').ok_or_else(|| "has a list that is not closed with ]".to_owned())?;
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    for (index, c) in inner.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(open), c) if c == open => quote = None,
+            (None, ',') => {
+                items.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&inner[start..]);
+    items.into_iter().map(str::trim).filter(|item| !item.is_empty()).map(unquote).collect()
+}
+
+fn unquote(text: &str) -> Result<String, String> {
+    for quote in ['"', '\''] {
+        if let Some(rest) = text.strip_prefix(quote) {
+            return rest.strip_suffix(quote).map(str::to_owned).ok_or_else(|| {
+                format!("has the value {} with no closing {quote}", escape::for_display(text))
+            });
+        }
+    }
+    Ok(text.to_owned())
+}
+
+/// The targets of `[[name]]`, `[[name|alias]]` and `[[name#heading]]`, each once.
+fn links(body: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    let mut rest = body;
+    while let Some(open) = rest.find("[[") {
+        rest = &rest[open + 2..];
+        let Some(close) = rest.find("]]") else {
+            break;
+        };
+        let inner = &rest[..close];
+        let inner = inner.rfind("[[").map_or(inner, |nested| &inner[nested + 2..]);
+        rest = &rest[close + 2..];
+        let name = inner.split(['|', '#']).next().unwrap_or_default().trim();
+        if !name.is_empty() && !name.contains('\n') && !links.iter().any(|link| link == name) {
+            links.push(name.to_owned());
+        }
+    }
+    links
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::{Note, NoteKind, Notes, linked, load, scoped};
+    use crate::glob::Glob;
+
+    const NOTES_DIR: &str = ".archer/notes";
+
+    fn worktree() -> TempDir {
+        let worktree = TempDir::new().unwrap();
+        fs::create_dir_all(worktree.path().join(NOTES_DIR)).unwrap();
+        worktree
+    }
+
+    fn write(worktree: &Path, path: &str, text: &str) {
+        let path = worktree.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn load_notes(worktree: &Path) -> Notes {
+        load(worktree, NOTES_DIR)
+    }
+
+    /// The only problem, as displayed.
+    fn only_problem(notes: &Notes) -> String {
+        assert!(notes.notes.is_empty(), "expected no notes, got {:?}", notes.notes);
+        assert_eq!(notes.problems.len(), 1, "expected one problem, got {:?}", notes.problems);
+        notes.problems[0].to_string()
+    }
+
+    #[test]
+    fn a_note_with_inline_lists_is_read_whole() {
+        let worktree = worktree();
+        write(
+            worktree.path(),
+            ".archer/notes/refunds.md",
+            "---\n\
+             scope: [\"payments/**\", api/refund.py]\n\
+             type: invariant\n\
+             tags: [money, refunds]\n\
+             ---\n\
+             \n\
+             A refund never exceeds the captured amount. See [[captures]].\n\n",
+        );
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.problems, []);
+        let [note] = notes.notes.as_slice() else { panic!("one note: {notes:?}") };
+        assert_eq!(note.name, "refunds");
+        assert_eq!(note.path, ".archer/notes/refunds.md");
+        assert_eq!(
+            note.scope,
+            [Glob::new("payments/**").unwrap(), Glob::new("api/refund.py").unwrap()]
+        );
+        assert_eq!(note.kind, NoteKind::Invariant);
+        assert_eq!(note.tags, ["money", "refunds"]);
+        assert_eq!(note.body, "A refund never exceeds the captured amount. See [[captures]].");
+        assert_eq!(note.links, ["captures"]);
+    }
+
+    #[test]
+    fn a_single_scope_and_tag_are_read_as_one_item_lists() {
+        let worktree = worktree();
+        write(
+            worktree.path(),
+            ".archer/notes/a.md",
+            "---\nscope: payments/**\ntype: gotcha\ntags: money\n---\nBody\n",
+        );
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.problems, []);
+        assert_eq!(notes.notes[0].scope, [Glob::new("payments/**").unwrap()]);
+        assert_eq!(notes.notes[0].kind, NoteKind::Gotcha);
+        assert_eq!(notes.notes[0].tags, ["money"]);
+    }
+
+    #[test]
+    fn block_lists_are_read_with_or_without_indentation() {
+        let worktree = worktree();
+        write(
+            worktree.path(),
+            ".archer/notes/a.md",
+            "---\nscope:\n  - \"payments/**\"\n  - api/*.py\ntags:\n- money\n- 'refunds'\n\
+             type: decision\n---\nBody\n",
+        );
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.problems, []);
+        assert_eq!(
+            notes.notes[0].scope,
+            [Glob::new("payments/**").unwrap(), Glob::new("api/*.py").unwrap()]
+        );
+        assert_eq!(notes.notes[0].tags, ["money", "refunds"]);
+        assert_eq!(notes.notes[0].kind, NoteKind::Decision);
+    }
+
+    #[test]
+    fn quoted_values_lose_their_quotes_and_keep_commas() {
+        let worktree = worktree();
+        write(
+            worktree.path(),
+            ".archer/notes/a.md",
+            "---\ntype: \"convention\"\ntags: ['a, b', \"c\", ]\n---\nBody\n",
+        );
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.problems, []);
+        assert_eq!(notes.notes[0].kind, NoteKind::Convention);
+        assert_eq!(notes.notes[0].tags, ["a, b", "c"]);
+    }
+
+    #[test]
+    fn crlf_line_ends_and_a_byte_order_mark_are_accepted() {
+        let worktree = worktree();
+        write(
+            worktree.path(),
+            ".archer/notes/a.md",
+            "\u{feff}---\r\nscope: src/**\r\ntype: invariant\r\n---\r\nLine one.\r\nLine two.\r\n",
+        );
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.problems, []);
+        assert_eq!(notes.notes[0].kind, NoteKind::Invariant);
+        assert_eq!(notes.notes[0].scope, [Glob::new("src/**").unwrap()]);
+        assert_eq!(notes.notes[0].body, "Line one.\r\nLine two.");
+    }
+
+    #[test]
+    fn notes_in_subfolders_are_read_and_sorted_by_path() {
+        let worktree = worktree();
+        let note = "---\ntype: gotcha\n---\nBody\n";
+        write(worktree.path(), ".archer/notes/z.md", note);
+        write(worktree.path(), ".archer/notes/b/deep/y.md", note);
+        write(worktree.path(), ".archer/notes/a.md", note);
+
+        let notes = load_notes(worktree.path());
+
+        let paths: Vec<&str> = notes.notes.iter().map(|note| note.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [".archer/notes/a.md", ".archer/notes/b/deep/y.md", ".archer/notes/z.md"]
+        );
+        assert_eq!(notes.notes[1].name, "y");
+    }
+
+    #[test]
+    fn other_files_and_hidden_entries_are_skipped_silently() {
+        let worktree = worktree();
+        let note = "---\ntype: gotcha\n---\nBody\n";
+        write(worktree.path(), ".archer/notes/kept.md", note);
+        write(worktree.path(), ".archer/notes/picture.png", "not a note");
+        write(worktree.path(), ".archer/notes/.trash/deleted.md", note);
+        write(worktree.path(), ".archer/notes/.obsidian/app.json", "{}");
+        write(worktree.path(), ".archer/notes/.hidden.md", note);
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.problems, []);
+        let names: Vec<&str> = notes.notes.iter().map(|note| note.name.as_str()).collect();
+        assert_eq!(names, ["kept"]);
+    }
+
+    #[test]
+    fn a_missing_folder_has_no_notes_and_no_problems() {
+        let worktree = TempDir::new().unwrap();
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes, Notes::default());
+    }
+
+    #[test]
+    fn a_folder_outside_the_repository_is_refused() {
+        let worktree = worktree();
+        for dir in ["../notes", "/etc", "", "."] {
+            let notes = load(worktree.path(), dir);
+            assert!(
+                only_problem(&notes).contains("is not a folder inside the repository"),
+                "{dir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_problem_in_one_note_leaves_the_others_in() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/bad.md", "no frontmatter\n");
+        write(worktree.path(), ".archer/notes/good.md", "---\ntype: gotcha\n---\nBody\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.notes.len(), 1);
+        assert_eq!(notes.notes[0].name, "good");
+        assert_eq!(notes.problems.len(), 1);
+        assert_eq!(notes.problems[0].path, ".archer/notes/bad.md");
+    }
+
+    #[test]
+    fn a_file_without_frontmatter_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "Just text.\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert!(
+            only_problem(&notes).starts_with(".archer/notes/a.md:1: has no frontmatter"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn frontmatter_that_is_never_closed_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: gotcha\nBody\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).contains(":1: has frontmatter that is never closed"));
+    }
+
+    #[test]
+    fn an_unknown_key_is_a_problem_naming_the_key_and_the_known_ones() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: gotcha\nauthor: ana\n---\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(
+            only_problem(&notes),
+            ".archer/notes/a.md:3: has the unknown key \"author\"; the keys are scope, type, tags"
+        );
+    }
+
+    #[test]
+    fn a_missing_type_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\nscope: src/**\n---\nBody\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(
+            only_problem(&notes),
+            ".archer/notes/a.md: has no type; add a line such as type: invariant, decision, \
+             convention or gotcha"
+        );
+    }
+
+    #[test]
+    fn an_unknown_type_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: rule\n---\nBody\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(
+            only_problem(&notes),
+            ".archer/notes/a.md:2: has the type \"rule\"; use invariant, decision, convention \
+             or gotcha"
+        );
+    }
+
+    #[test]
+    fn a_type_given_as_a_list_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: [gotcha]\n---\nBody\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).contains(":2: must give type as one value"));
+    }
+
+    #[test]
+    fn a_scope_that_is_not_a_glob_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: gotcha\nscope: [src/[a]\n---\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert!(
+            only_problem(&notes).contains(":3: has a bad scope: glob pattern \"src/[a\""),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_list_item_without_a_key_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: gotcha\n- money\n---\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).contains(":3: is a list item with no key above it"));
+    }
+
+    #[test]
+    fn a_repeated_key_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: gotcha\ntype: decision\n---\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).contains(":3: repeats the key type"));
+    }
+
+    #[test]
+    fn an_unclosed_list_or_quote_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: gotcha\ntags: [a, b\n---\n");
+        write(worktree.path(), ".archer/notes/b.md", "---\ntype: \"gotcha\n---\n");
+
+        let notes = load_notes(worktree.path());
+
+        let problems: Vec<String> = notes.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            problems,
+            [
+                ".archer/notes/a.md:3: has a list that is not closed with ]",
+                ".archer/notes/b.md:2: has the value \"gotcha with no closing \"",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_key_and_value_is_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a.md", "---\ntype: gotcha\njust words\n---\n");
+        write(worktree.path(), ".archer/notes/b.md", "---\ntype: gotcha\n  scope: x\n---\n");
+
+        let notes = load_notes(worktree.path());
+
+        let problems: Vec<String> = notes.problems.iter().map(ToString::to_string).collect();
+        assert!(problems[0].contains("a.md:3: is not a key and a value"), "{problems:?}");
+        assert!(problems[1].contains("b.md:3: is indented but is not a list item"), "{problems:?}");
+    }
+
+    #[test]
+    fn text_from_the_file_is_escaped_in_a_problem() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/a\u{1b}.md", "---\n\u{1b}[31m: x\n---\n");
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.problems[0].path, ".archer/notes/a\u{1b}.md");
+        assert_eq!(
+            only_problem(&notes),
+            ".archer/notes/a\\u{001B}.md:2: has the unknown key \"\\u{001B}[31m\"; the keys are \
+             scope, type, tags"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_note_is_refused() {
+        let worktree = worktree();
+        write(worktree.path(), "elsewhere.md", "---\ntype: gotcha\n---\nBody\n");
+        symlink(worktree.path().join("elsewhere.md"), worktree.path().join(".archer/notes/a.md"))
+            .unwrap();
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).starts_with(".archer/notes/a.md: is a symbolic link"));
+    }
+
+    #[test]
+    fn a_symlinked_subfolder_is_refused() {
+        let worktree = worktree();
+        write(worktree.path(), "elsewhere/a.md", "---\ntype: gotcha\n---\nBody\n");
+        symlink(worktree.path().join("elsewhere"), worktree.path().join(".archer/notes/more"))
+            .unwrap();
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).starts_with(".archer/notes/more: is a symbolic link"));
+    }
+
+    #[test]
+    fn a_symlinked_notes_folder_is_refused() {
+        let worktree = TempDir::new().unwrap();
+        write(worktree.path(), "elsewhere/a.md", "---\ntype: gotcha\n---\nBody\n");
+        fs::create_dir(worktree.path().join(".archer")).unwrap();
+        symlink(worktree.path().join("elsewhere"), worktree.path().join(NOTES_DIR)).unwrap();
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).starts_with(".archer/notes: is a symbolic link"));
+    }
+
+    #[test]
+    fn a_symlinked_folder_above_the_notes_is_refused() {
+        let worktree = TempDir::new().unwrap();
+        write(worktree.path(), "elsewhere/notes/a.md", "---\ntype: gotcha\n---\nBody\n");
+        symlink(worktree.path().join("elsewhere"), worktree.path().join(".archer")).unwrap();
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).starts_with(".archer: is a symbolic link"));
+    }
+
+    #[test]
+    fn a_note_that_is_not_a_regular_file_is_refused() {
+        let worktree = worktree();
+        let fifo = worktree.path().join(".archer/notes/pipe.md");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(only_problem(&notes), ".archer/notes/pipe.md: is not a regular file");
+    }
+
+    #[test]
+    fn a_note_of_exactly_16_kib_is_read() {
+        let worktree = worktree();
+        let header = "---\ntype: gotcha\n---\n";
+        let text = format!("{header}{}", "x".repeat(16 * 1024 - header.len()));
+        write(worktree.path(), ".archer/notes/a.md", &text);
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.problems, []);
+        assert_eq!(notes.notes.len(), 1);
+    }
+
+    #[test]
+    fn a_note_over_16_kib_is_refused() {
+        let worktree = worktree();
+        let header = "---\ntype: gotcha\n---\n";
+        let text = format!("{header}{}", "x".repeat(16 * 1024 - header.len() + 1));
+        write(worktree.path(), ".archer/notes/a.md", &text);
+
+        let notes = load_notes(worktree.path());
+
+        assert!(only_problem(&notes).contains("a.md: is larger than 16 KiB"));
+    }
+
+    #[test]
+    fn at_most_2000_notes_are_read_the_first_by_path() {
+        let worktree = worktree();
+        for index in 0..2001 {
+            write(
+                worktree.path(),
+                &format!(".archer/notes/{index:04}.md"),
+                "---\ntype: gotcha\n---\nBody\n",
+            );
+        }
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.notes.len(), 2000);
+        assert_eq!(notes.notes.last().unwrap().name, "1999");
+        let problems: Vec<String> = notes.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            problems,
+            [".archer/notes: holds 2001 notes; only the first 2000 by path are read"]
+        );
+    }
+
+    #[test]
+    fn links_take_the_name_before_an_alias_or_heading() {
+        let worktree = worktree();
+        write(
+            worktree.path(),
+            ".archer/notes/a.md",
+            "---\ntype: gotcha\n---\nSee [[plain]], [[aliased|the alias]], [[headed#Why]],\n\
+             [[ spaced ]], [[plain]] again, [[]] and [[broken\nlink]].\n",
+        );
+
+        let notes = load_notes(worktree.path());
+
+        assert_eq!(notes.notes[0].links, ["plain", "aliased", "headed", "spaced"]);
+    }
+
+    fn note(path: &str, scope: &[&str], links: &[&str]) -> Note {
+        let name = path.rsplit('/').next().unwrap().strip_suffix(".md").unwrap();
+        Note {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            scope: scope.iter().map(|pattern| Glob::new(pattern).unwrap()).collect(),
+            kind: NoteKind::Invariant,
+            tags: Vec::new(),
+            body: String::new(),
+            links: links.iter().map(|&link| link.to_owned()).collect(),
+        }
+    }
+
+    fn paths<'a>(notes: &[&'a Note]) -> Vec<&'a str> {
+        notes.iter().map(|note| note.path.as_str()).collect()
+    }
+
+    #[test]
+    fn scoped_gives_notes_whose_scope_matches_a_changed_path_in_path_order() {
+        let notes = [
+            note("n/payments.md", &["payments/**"], &[]),
+            note("n/api.md", &["api/*.py", "web/**"], &[]),
+            note("n/docs.md", &["docs/"], &[]),
+        ];
+
+        let found = scoped(&notes, &["web/app.ts", "payments/refund.py"]);
+
+        assert_eq!(paths(&found), ["n/api.md", "n/payments.md"]);
+    }
+
+    #[test]
+    fn a_note_without_scope_is_never_scoped() {
+        let notes = [note("n/general.md", &[], &[])];
+
+        let found = scoped(&notes, &["anything.rs", "src/lib.rs"]);
+
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn linked_follows_one_hop_and_leaves_out_the_starting_notes() {
+        let notes = [
+            note("n/a.md", &[], &["b", "c", "missing"]),
+            note("n/b.md", &[], &["a", "d"]),
+            note("n/c.md", &[], &[]),
+            note("n/d.md", &[], &[]),
+        ];
+
+        let found = linked(&notes, &[&notes[0], &notes[1]]);
+
+        assert_eq!(paths(&found), ["n/c.md", "n/d.md"]);
+    }
+
+    #[test]
+    fn linked_gives_each_note_once() {
+        let notes =
+            [note("n/a.md", &[], &["c"]), note("n/b.md", &[], &["c"]), note("n/c.md", &[], &[])];
+
+        let found = linked(&notes, &[&notes[0], &notes[1]]);
+
+        assert_eq!(paths(&found), ["n/c.md"]);
+    }
+
+    #[test]
+    fn a_shared_name_links_to_the_shortest_path_then_the_first_by_path() {
+        let notes = [
+            note("n/from.md", &[], &["dup", "tie"]),
+            note("n/deeper/dup.md", &[], &[]),
+            note("n/dup.md", &[], &[]),
+            note("n/y/tie.md", &[], &[]),
+            note("n/x/tie.md", &[], &[]),
+        ];
+
+        let found = linked(&notes, &[&notes[0]]);
+
+        assert_eq!(paths(&found), ["n/dup.md", "n/x/tie.md"]);
+    }
+
+    #[test]
+    fn note_kinds_serialize_as_their_frontmatter_names() {
+        for kind in NoteKind::ALL {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+    }
+}

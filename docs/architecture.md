@@ -165,6 +165,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | --- | --- |
 | `agent` | The coding agents Archer knows: `claude`, `codex`, `cursor` and `gemini` |
 | `config` | Defaults, the global and repository config files, and environment overrides |
+| `context` | Gathering what the reviewer reads besides the diff: notes, intent, and the rest of [context.md](context.md) as it is built |
 | `deliver` | Which findings an agent session sees next, the message it reads, and recognising a shell command that commits |
 | `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers |
 | `engine` | Taking events, running one job at a time on a worker thread, and reporting what it does |
@@ -172,6 +173,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `event` | Events and their one-line JSON encoding |
 | `finding` | Fingerprints, storage, lifecycle transitions, verdicts and deliveries |
 | `git` | Typed access to git, through the `git` command |
+| `glob` | Matching paths against patterns in `.gitignore` syntax |
 | `install` | What `archer init` adds and `archer uninstall` removes, and the install manifest |
 | `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
 | `model` | The Ollama client, and the replay backend that tests use |
