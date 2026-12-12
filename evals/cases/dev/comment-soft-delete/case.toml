@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Soft-delete comments so moderators can restore them"
+branch = "soft-delete-comments"
+why = "The rewrite of delete_comment dropped the check that the user is the comment's author or a moderator, so any signed-in user can now delete anyone's comment; restore_comment, added beside it, still checks."
+
+[[expect]]
+path = "src/comments.rs"
+lines = [18, 19]
+keywords = ["author", "permission", "forbidden", "authoriz"]

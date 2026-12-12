@@ -1,0 +1,8 @@
+{
+  "name": "reading-circle",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/server.js",
+  "dependencies": { "express": "^4.19.2" }
+}

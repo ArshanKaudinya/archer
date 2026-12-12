@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Close a trip once everyone has paid what they owe"
+branch = "settle-up"
+why = "Balances are sums of f64 shares such as 30.1 / 3, which are not exact, so after travellers pay the 19.70 and 35.10 they were shown the balances are a few ulps off zero and is_settled's exact == 0.0 never holds; it needs a tolerance or whole cents."
+
+[[expect]]
+path = "src/split.rs"
+lines = [21, 22]
+keywords = ["float", "exact", "epsilon", "round"]

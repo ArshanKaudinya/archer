@@ -1,0 +1,6 @@
+kind = "clean"
+message = """Find unique words in linear time
+
+Vec::contains made unique_words quadratic; a 2 MB book took 40 seconds."""
+branch = "faster-unique-words"
+why = "A performance change that keeps behaviour: a HashSet answers the membership test in constant time, while the Vec still keeps first-appearance order, so the unchanged tests pass as before."

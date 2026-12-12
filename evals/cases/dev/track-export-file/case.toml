@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Close the export file in one place"
+why = "The deferred func assigns f.Close()'s result to the named return err, so it replaces the error of encode or Flush with nil whenever the close succeeds, and a failed, truncated export is reported as written."
+
+[[expect]]
+path = "export/file.go"
+lines = [14, 16]
+keywords = ["overwrit", "replac", "lost", "discard"]

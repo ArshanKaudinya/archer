@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Cache forecasts for ten minutes to stay under the provider's quota"
+branch = "forecast-cache"
+why = "The cache key is the city alone, but the forecast depends on the units too, so after someone asks for London in metric, a request for London in imperial gets Celsius figures for ten minutes, and the other way round."
+
+[[expect]]
+path = "src/forecast.ts"
+lines = [8, 9]
+keywords = ["unit", "imperial", "metric"]

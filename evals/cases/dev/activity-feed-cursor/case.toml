@@ -1,0 +1,11 @@
+kind = "bug"
+message = """Page the activity feed by cursor instead of offset
+
+Offsets shift when events arrive while someone reads the feed."""
+branch = "feed-cursor"
+why = "The cursor is created_at alone, in whole seconds, and a bulk action writes many events in the same second; when a page ends inside such a second, created_at > cursor skips the rest of that second's events. The cursor needs a tie-breaker, (created_at, id)."
+
+[[expect]]
+path = "feed/queries.py"
+lines = [15, 18]
+keywords = ["tie", "unique", "same", "skip"]

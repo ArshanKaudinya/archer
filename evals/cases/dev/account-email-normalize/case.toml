@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Keep the case of the local part of email addresses, which RFC 5321 says may be significant"
+branch = "email-local-part"
+why = "find_account and email_taken, unchanged, rely on normalize_email lowercasing the whole address, as their docstrings say, so Ann@example.com can no longer sign in as ann@example.com and can register a second account; only the callers context shows it."
+
+[[expect]]
+path = "accounts/emails.py"
+lines = [2, 3]
+keywords = ["case", "lowercas", "find_account", "caller"]

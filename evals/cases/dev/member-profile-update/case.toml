@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let members edit their own name and bio"
+branch = "edit-profile"
+why = "Object.assign copies every field of the request body onto the stored member, so a member can send {\"role\": \"admin\"} or a later duesPaidUntil and save it: mass assignment. Only name and bio should be taken from the body."
+
+[[expect]]
+path = "src/members.js"
+lines = [30, 31]
+keywords = ["mass assign", "role", "admin", "privilege"]

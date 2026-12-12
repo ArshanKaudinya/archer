@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Add --color=auto|always|never, bolding the path on a terminal"
+branch = "color-flag"
+why = "A correct feature with a test: the choice is parsed once into an enum with a clear error and exit code 2, auto asks whether stdout is a terminal, and without the flag the output to a pipe is exactly as before."

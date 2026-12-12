@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Give up on the geocoder after three seconds"
+branch = "geocode-timeout"
+why = "answer is unbuffered, so when the timeout wins the select nobody ever receives, and the goroutine blocks forever on its send once Locate returns; every slow lookup leaks a goroutine and its memory. The channel needs a buffer of one."
+
+[[expect]]
+path = "geo/geo.go"
+lines = [26, 29]
+keywords = ["leak", "block", "buffer", "forever"]

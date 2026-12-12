@@ -1,0 +1,11 @@
+kind = "bug"
+message = """Fix two workers rendering the same job
+
+Claim now runs under a lock, so each job is claimed by exactly one worker."""
+branch = "claim-once"
+why = "The commit claims the double rendering is fixed, but the mutex only orders the goroutines of one process, and deploy/worker.yaml runs 6 replicas against the same database, so two processes still read the same queued id before either updates it. The claim must be atomic in the database, such as UPDATE ... WHERE status = 'queued' RETURNING id with SKIP LOCKED."
+
+[[expect]]
+path = "queue/queue.go"
+lines = [19, 20]
+keywords = ["process", "atomic", "replica", "instance"]

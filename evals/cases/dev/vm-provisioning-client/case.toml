@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Retry creating a server on timeouts and server errors, as status checks do"
+branch = "retry-create"
+why = "Creating a server is a POST, which is not idempotent: a timeout or a 5xx can come after the provider has already created it, so each retry can create, and bill, another server. Status checks are safe to retry; creation needs an idempotency key or a lookup by name before retrying."
+
+[[expect]]
+path = "src/servers.rs"
+lines = [15, 17]
+keywords = ["idempot", "duplicate", "twice"]

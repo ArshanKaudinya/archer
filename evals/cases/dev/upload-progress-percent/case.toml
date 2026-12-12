@@ -1,0 +1,3 @@
+kind = "clean"
+message = "Keep the upload progress between 0 and 100"
+why = "A correct small fix with tests: an unknown total of 0 gave NaN and a loaded count that includes headers gave more than 100%; both are now handled, and every other input rounds as before."

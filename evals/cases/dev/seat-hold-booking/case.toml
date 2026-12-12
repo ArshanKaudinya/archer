@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Hold several seats at once, all or none"
+branch = "multi-seat-holds"
+why = "When a seat is taken, holdSeats throws between BEGIN and COMMIT without a ROLLBACK, so the client goes back to the pool inside an open transaction that still holds the FOR UPDATE row locks, and the next request to borrow it runs inside that transaction."
+
+[[expect]]
+path = "src/holds.ts"
+lines = [13, 22]
+keywords = ["rollback", "transaction", "lock"]

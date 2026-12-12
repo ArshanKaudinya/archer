@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Escape search terms in catalogue search URLs"
+branch = "escape-search"
+why = "A correct bug fix with a test: a query holding & or # used to cut the URL short, and urlencode now escapes it, while plain queries give exactly the same URL as before, as the unchanged test checks."

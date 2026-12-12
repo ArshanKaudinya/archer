@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Add --since to print only recent releases"
+branch = "changelog-since"
+why = "A correct agent-style feature with tests: --since is parsed once into a date with a clear argparse error, the filter is inclusive as its help and test say, and without the flag the output is unchanged."

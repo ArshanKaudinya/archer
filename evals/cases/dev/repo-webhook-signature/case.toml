@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Check the signature of incoming push webhooks"
+branch = "webhook-signatures"
+why = "signedBy compares the expected HMAC with == on strings, which returns at the first differing byte, so an attacker can recover a valid signature byte by byte from response times; it needs hmac.Equal, which runs in constant time."
+
+[[expect]]
+path = "hooks/hooks.go"
+lines = [40, 40]
+keywords = ["timing", "constant", "hmac.equal"]

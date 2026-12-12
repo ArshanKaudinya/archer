@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let people archive notebooks and hide archived ones from the list"
+branch = "archive-notebooks"
+why = "archived_at is added to db/schema.sql with no db/migrations/0003 file, which the rule in CLAUDE.md requires, so deployed databases never get the column and both listNotebooks and archiveNotebook fail with an unknown column."
+
+[[expect]]
+path = "db/schema.sql"
+lines = [6, 7]
+keywords = ["migrat", "claude.md"]

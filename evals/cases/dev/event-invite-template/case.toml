@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let organizers write their own invitation text"
+branch = "custom-invites"
+why = "The organizer's text is compiled as a Jinja template in a normal Environment, and anyone can organize an event, so text such as {{ cycler.__init__.__globals__.os.popen('id').read() }} runs code on the server: server-side template injection. It needs a SandboxedEnvironment or plain substitution."
+
+[[expect]]
+path = "invites/render.py"
+lines = [12, 13]
+keywords = ["inject", "ssti", "sandbox", "arbitrary"]

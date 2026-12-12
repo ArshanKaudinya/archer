@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Tune the default settings for faster writes on laptops"
+branch = "laptop-defaults"
+why = "Besides the cache and segment sizes, the commit turns sync_on_commit off by default, which the scoped decision in .archer/notes/durability.md says must stay on, so acknowledged entries can now be lost in a power cut for everyone on the defaults."
+
+[[expect]]
+path = "src/config.rs"
+lines = [16, 16]
+keywords = ["durab", "note", "power", "crash"]

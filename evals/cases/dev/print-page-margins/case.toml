@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let people choose the page margin, or print borderless"
+branch = "margins"
+why = "Borderless printing passes a margin of 0, and opts.margin || DEFAULTS.margin treats that falsy 0 as missing, so every borderless poster is printed with a 10 mm border; it needs ?? instead."
+
+[[expect]]
+path = "src/layout.js"
+lines = [9, 9]
+keywords = ["zero", "falsy", "nullish", "borderless"]

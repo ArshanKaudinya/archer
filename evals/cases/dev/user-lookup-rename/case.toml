@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Rename GetUsr to FindUser, UsrRecord to User and ErrNoUsr to ErrNoUser"
+branch = "rename-user"
+why = "A pure rename across three files: every use of the three names changes and nothing else does, so behaviour is identical and the package still builds."

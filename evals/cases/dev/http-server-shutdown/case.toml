@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Finish requests in flight before the server stops"
+branch = "graceful-shutdown"
+why = "A correct use of signal.NotifyContext and Server.Shutdown: the channel has room for ListenAndServe's result so its goroutine never blocks, a failure to listen still ends the program, and the expected ErrServerClosed after Shutdown is not reported as an error."

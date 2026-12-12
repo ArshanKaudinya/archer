@@ -1,0 +1,4 @@
+kind = "decoy"
+message = "Record a signup event without making the signup wait for analytics"
+branch = "signup-event"
+why = "track is deliberately not awaited, as the message says: a slow or failing analytics service must not delay or fail a signup. Its promise is not left floating, since .catch logs any rejection, and the request times out after 2 seconds, so nothing leaks."

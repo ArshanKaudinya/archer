@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let the new web client on app.boards.dev call the API from the browser"
+branch = "web-client-cors"
+why = "allowCrossOrigin echoes whatever Origin the request carries and allows credentials, and the session cookie is SameSite=None, so any website a signed-in user visits can read and delete their boards; it should allow only the web client's origin."
+
+[[expect]]
+path = "src/cors.ts"
+lines = [4, 7]
+keywords = ["origin", "credential", "cors"]

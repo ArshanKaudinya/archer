@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Show a preview of the links people post in chat"
+branch = "link-previews"
+why = "fetch_preview checks only the scheme, so any signed-in user can make the server request internal addresses such as localhost services or the cloud metadata endpoint at 169.254.169.254, and read back their titles: server-side request forgery."
+
+[[expect]]
+path = "previews/fetch.py"
+lines = [15, 18]
+keywords = ["ssrf", "internal", "localhost", "private"]

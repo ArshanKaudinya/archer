@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Tag bookmarks and filter the list by tag"
+branch = "bookmark-tags"
+why = "A correct agent-style feature with tests: tags are normalized once on the way in and the filter normalizes its argument the same way, invalid tags are refused before an id is taken, and list() without a tag returns everything as before."
