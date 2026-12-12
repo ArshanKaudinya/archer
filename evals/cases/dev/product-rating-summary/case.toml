@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Count only verified purchases in a product's average rating"
+why = "The emptiness check still runs on all reviews, so a product whose reviews are all unverified reaches total / len(verified) with an empty list and raises ZeroDivisionError on its page."
+
+[[expect]]
+path = "catalog/ratings.py"
+lines = [14, 16]
+keywords = ["empty", "zero", "no verified", "unverified"]

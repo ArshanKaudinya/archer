@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Stop joining the digits of a price split by spaces"
+branch = "strict-prices"
+why = "\"12 34\" was read as 1234, and the fix now strips only a leading currency symbol, so commas stay and \"1,299.50\" becomes NaN and is refused, which the unchanged test of thousands separators in src/price.test.ts shows."
+
+[[expect]]
+path = "src/price.ts"
+lines = [5, 5]
+keywords = ["comma", "thousand", "separator", "test"]

@@ -1,0 +1,3 @@
+kind = "clean"
+message = "Quote CSV fields that hold quotes or line breaks"
+why = "A correct bug fix following RFC 4180: a field with a comma, quote, CR or LF is wrapped in quotes with its own quotes doubled, and the new tests check both."

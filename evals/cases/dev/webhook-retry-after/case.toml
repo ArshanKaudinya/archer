@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Wait as long as the receiver asks when it rate-limits us"
+why = "Retry-After is a number of seconds, but retryDelayMs returns it unchanged as milliseconds, so a receiver asking for 30 seconds is retried after 30 ms."
+
+[[expect]]
+path = "src/deliver.js"
+lines = [8, 10]
+keywords = ["second", "1000", "unit"]

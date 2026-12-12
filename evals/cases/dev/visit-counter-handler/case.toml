@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Count unique visitors by their visitor cookie"
+why = "Track runs on every request's goroutine and writes c.visitors after releasing the mutex, so concurrent requests write the map at once, a data race that crashes the server with concurrent map writes."
+
+[[expect]]
+path = "stats/stats.go"
+lines = [24, 26]
+keywords = ["race", "lock", "mutex", "concurrent"]

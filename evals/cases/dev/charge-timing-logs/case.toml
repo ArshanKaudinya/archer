@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Log how long each charge takes, and the client settings when one fails"
+why = "options includes apiKey, and log.error serializes every field into the log line, so each failed charge writes the payment provider's secret key to the logs."
+
+[[expect]]
+path = "src/payments.ts"
+lines = [22, 22]
+keywords = ["api key", "apikey", "secret", "credential"]

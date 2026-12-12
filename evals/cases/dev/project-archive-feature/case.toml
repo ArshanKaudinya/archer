@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let owners archive a project and hide archived projects from the list"
+branch = "archive-projects"
+why = "archive_project looks the project up with g.store.get instead of _owned, unlike the delete handler beside it, so any signed-in user can archive anyone's project by id."
+
+[[expect]]
+path = "projects/api.py"
+lines = [31, 34]
+keywords = ["owner", "authoriz", "_owned", "any user"]

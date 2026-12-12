@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let team owners invite members with a link"
+branch = "invite-links"
+why = "The invite token, the only secret guarding a team, comes from Math.random, which is not a cryptographic generator and whose output can be predicted, so an attacker can guess live invite links; it needs crypto.randomBytes or randomUUID."
+
+[[expect]]
+path = "src/invites.ts"
+lines = [6, 6]
+keywords = ["math.random", "predictable", "crypto", "guess"]

@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Limit how fast each client can call the gateway"
+branch = "rate-limit"
+why = "as_secs drops the fraction of a second and refilled_at moves to now on every call, so a client calling more often than once a second never earns a token back and is refused forever once its burst is spent."
+
+[[expect]]
+path = "src/limiter.rs"
+lines = [27, 31]
+keywords = ["as_secs", "truncat", "fraction", "never refill"]

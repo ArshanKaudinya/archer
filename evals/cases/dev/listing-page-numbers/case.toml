@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Count pages from 1, as the site shows them"
+branch = "page-numbers"
+why = "page now counts from 1, but render and next_page in src/listings.rs still count from 0, so the first request shows the first page and its next link, ?page=1, shows the same page again; only the callers context shows it."
+
+[[expect]]
+path = "src/paging.rs"
+lines = [3, 4]
+keywords = ["caller", "zero", "0-based", "render"]

@@ -1,0 +1,4 @@
+kind = "decoy"
+message = "Place keys with FNV-1a, as the Python workers do"
+branch = "fnv-sharding"
+why = "hash *= prime32 overflows on purpose: FNV-1a is defined modulo 2^32 and Go's unsigned multiplication wraps, as the reference vectors in the test confirm; looping over bytes rather than runes is also what FNV-1a specifies, and the modulo of a uint32 cannot be negative."

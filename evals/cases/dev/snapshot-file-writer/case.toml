@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Put a magic number and a checksum at the start of each snapshot"
+branch = "snapshot-header"
+why = "The edit turned write_all(bytes) into write(bytes), whose count of bytes written is dropped, so a short write leaves a truncated snapshot that is still renamed into place as if complete."
+
+[[expect]]
+path = "src/snapshot.rs"
+lines = [14, 14]
+keywords = ["write_all", "partial", "short write", "ignor"]

@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Page the order list, 100 orders at a time"
+branch = "order-pages"
+why = "search_orders now returns a dict, and export_csv in orders/export.py, which the commit did not update, still iterates it as a list of orders, so the CSV export fails on the key strings; only the callers context shows it."
+
+[[expect]]
+path = "orders/search.py"
+lines = [11, 13]
+keywords = ["export", "caller", "dict", "iterat"]

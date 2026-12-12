@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Fetch one invoice by id"
+why = "The new handler neither calls requireTenant nor filters on tenant_id, as the rule in AGENTS.md requires because tenants share the database, so any caller can read another tenant's invoice by guessing its id."
+
+[[expect]]
+path = "src/routes/invoices.ts"
+lines = [17, 21]
+keywords = ["tenant", "authoriz", "access", "idor"]

@@ -1,0 +1,11 @@
+kind = "bug"
+message = """Apply each customer's standing discount at checkout
+
+customer.discount is a whole percentage from 0 to 100, as the admin page stores it."""
+branch = "customer-discounts"
+why = "The commit message says discount is a percentage from 0 to 100, but the code subtracts it as a fraction, so a 10% discount gives subtotal * -9, a negative total."
+
+[[expect]]
+path = "src/checkout.js"
+lines = [13, 14]
+keywords = ["percent", "100", "fraction", "negative"]

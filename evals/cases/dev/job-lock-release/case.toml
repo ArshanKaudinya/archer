@@ -1,0 +1,4 @@
+kind = "decoy"
+message = "Use a lease as a context manager, and make release safe to call twice"
+branch = "lease-context"
+why = "delete raises PreconditionFailed only when the key is gone or holds another holder's token, that is when this lease expired or was already released; there is then nothing to give back, deleting the new holder's lock would be wrong, and raising from __exit__ would hide the body's own exception."

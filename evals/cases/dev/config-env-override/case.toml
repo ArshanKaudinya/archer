@@ -1,0 +1,3 @@
+kind = "clean"
+message = "Let environment variables override the config file"
+why = "A correct feature with tests: WithEnv has a value receiver, so it changes and returns a copy, LookupEnv tells an unset variable from an empty one, and Load applies it only after the file parsed."

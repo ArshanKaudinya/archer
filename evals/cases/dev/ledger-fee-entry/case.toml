@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Charge the monthly account fee"
+branch = "monthly-fee"
+why = "ChargeFee inserts the fee entry without changing accounts.balance_cents, which the scoped note in .archer/notes says every insert must do in the same transaction, so cached balances and overdraft checks ignore every fee."
+
+[[expect]]
+path = "ledger/ledger.go"
+lines = [26, 30]
+keywords = ["balance", "invariant", "transaction"]

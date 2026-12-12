@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Show how far an import has got after each batch"
+branch = "import-progress"
+why = "done / total is integer division, which is 0 until the import finishes, so percent reports 0% for every batch but the last instead of 25%, 50% and 75%."
+
+[[expect]]
+path = "src/progress.rs"
+lines = [24, 24]
+keywords = ["integer division", "truncat", "zero", "always 0"]

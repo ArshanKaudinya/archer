@@ -1,0 +1,3 @@
+kind = "clean"
+message = "Share one date formatter between invoices and shipping labels"
+why = "A behaviour-preserving refactor: the two private copies of formatDate were identical, and both modules now import that same function from src/dates.ts."

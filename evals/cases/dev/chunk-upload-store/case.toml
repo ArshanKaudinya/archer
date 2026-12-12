@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Store uploaded chunks on disk"
+branch = "chunked-uploads"
+why = "When io.Copy fails, as it does whenever a client drops mid-upload, Save returns without closing the file, so each failed chunk leaks a file descriptor until the server runs out of them."
+
+[[expect]]
+path = "store/chunks.go"
+lines = [27, 28]
+keywords = ["close", "leak", "descriptor", "handle"]

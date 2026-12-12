@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Store the cart cookie in a format that keeps Python types"
+why = "The cart cookie comes from the client, and pickle.loads on it runs whatever the client pickled, so anyone can execute code on the server by sending a crafted cookie."
+
+[[expect]]
+path = "shop/cart.py"
+lines = [15, 15]
+keywords = ["pickle", "deserializ", "untrusted", "code execution"]
