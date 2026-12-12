@@ -14,6 +14,8 @@ CLAUDE.md
 AGENTS.md
 CLAUDE.local.md
 .claude/
+# On a case-insensitive file system `AGENTS.md` also matches this user doc.
+!/docs/agents.md
 
 # Secrets and local environment
 .env
