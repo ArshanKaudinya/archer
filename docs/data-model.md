@@ -90,8 +90,8 @@ A second `archer` that cannot take the lock attaches to the running engine inste
 
 ## Database
 
-SQLite, one file per user. Each connection sets `journal_mode=WAL`, `foreign_keys=ON` and
-`busy_timeout=5000`. The engine and the CLI open it at the same time.
+SQLite, one file per user. Each connection sets `journal_mode=WAL`, `synchronous=NORMAL`,
+`foreign_keys=ON` and `busy_timeout=5000`. The engine and the CLI open it at the same time.
 
 - Every write transaction starts with `BEGIN IMMEDIATE`, so concurrent writers queue on
   `busy_timeout` instead of failing on a stale snapshot.
