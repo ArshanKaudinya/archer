@@ -1,5 +1,6 @@
 //! Configuration: defaults, the global and repository files, and environment overrides.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -9,6 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::context::analyzers::Analyzer;
 use crate::escape;
 use crate::glob::Glob;
 use crate::paths::{Paths, repo_config};
@@ -22,6 +24,7 @@ const DEFAULT_WAIT_SECS: u64 = 540;
 const DEFAULT_GITHUB_ISSUES: bool = false;
 const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
+const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
 
 const MODEL_URL_SCHEME: &str = "http://";
 const TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=86_400;
@@ -31,6 +34,7 @@ const MAX_FINDINGS_PER_COMMIT_RANGE: RangeInclusive<u32> = 1..=50;
 /// would stop it.
 const WAIT_SECS_RANGE: RangeInclusive<u64> = 10..=570;
 const MAX_EXTRA_INSTRUCTIONS: usize = 32;
+const ANALYZER_TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 5..=600;
 
 const MODEL_NAME_VAR: &str = "ARCHER_MODEL";
 const MODEL_URL_VAR: &str = "ARCHER_MODEL_URL";
@@ -50,6 +54,8 @@ pub struct Config {
     pub notes: NotesConfig,
     /// Instruction files to read besides the ones agents read.
     pub instructions: InstructionsConfig,
+    /// Which analyzers run, and for how long.
+    pub analyzers: AnalyzersConfig,
 }
 
 /// The `[model]` table.
@@ -95,6 +101,15 @@ pub struct NotesConfig {
 pub struct InstructionsConfig {
     /// Patterns of more instruction files to read, at most 32.
     pub extra: Vec<Glob>,
+}
+
+/// The `[analyzers]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzersConfig {
+    /// Analyzers never to run.
+    pub disabled: BTreeSet<Analyzer>,
+    /// How long one analyzer may take.
+    pub timeout: Duration,
 }
 
 /// Something in a config file that was ignored rather than rejected.
@@ -330,6 +345,9 @@ fn resolve(
         if let Some(instructions) = user.instructions {
             settings.apply_instructions(instructions, &origin);
         }
+        if let Some(analyzers) = user.analyzers {
+            settings.apply_analyzers(analyzers, &origin);
+        }
     }
 
     if let Some((file, text)) = repo {
@@ -362,6 +380,10 @@ fn resolve(
         if let Some(instructions) = repo.instructions {
             settings.apply_instructions(instructions, &origin);
         }
+        if let Some(AnalyzersTable { disabled, timeout_secs }) = repo.analyzers {
+            settings.repo_disabled_analyzers.apply(disabled, &origin);
+            settings.analyzer_timeout_secs.apply(timeout_secs, &origin);
+        }
     }
 
     settings.model_name.apply(env(MODEL_NAME_VAR), &Origin::Env(MODEL_NAME_VAR));
@@ -391,6 +413,7 @@ struct UserFile {
     context: Option<ContextTable>,
     notes: Option<NotesTable>,
     instructions: Option<InstructionsTable>,
+    analyzers: Option<AnalyzersTable>,
 }
 
 /// Untrusted: it arrives with `git clone`, so what only the user may set is kept only to
@@ -403,6 +426,7 @@ struct RepoFile {
     context: Option<toml::Table>,
     notes: Option<RepoNotesTable>,
     instructions: Option<InstructionsTable>,
+    analyzers: Option<AnalyzersTable>,
 }
 
 #[derive(Deserialize)]
@@ -447,6 +471,13 @@ struct InstructionsTable {
     extra: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnalyzersTable {
+    disabled: Option<Vec<String>>,
+    timeout_secs: Option<u64>,
+}
+
 struct Setting<T> {
     value: T,
     origin: Origin,
@@ -475,6 +506,10 @@ struct Settings {
     notes_dir: Setting<String>,
     embed_model: Setting<String>,
     extra_instructions: Setting<Vec<String>>,
+    disabled_analyzers: Setting<Vec<String>>,
+    /// Kept apart from the user's own list, which a repository may add to but never empty.
+    repo_disabled_analyzers: Setting<Vec<String>>,
+    analyzer_timeout_secs: Setting<u64>,
 }
 
 impl Default for Settings {
@@ -490,6 +525,9 @@ impl Default for Settings {
             notes_dir: Setting::built_in(DEFAULT_NOTES_DIR.to_owned()),
             embed_model: Setting::built_in(DEFAULT_EMBED_MODEL.to_owned()),
             extra_instructions: Setting::built_in(Vec::new()),
+            disabled_analyzers: Setting::built_in(Vec::new()),
+            repo_disabled_analyzers: Setting::built_in(Vec::new()),
+            analyzer_timeout_secs: Setting::built_in(DEFAULT_ANALYZER_TIMEOUT_SECS),
         }
     }
 }
@@ -525,6 +563,12 @@ impl Settings {
         self.extra_instructions.apply(extra, origin);
     }
 
+    fn apply_analyzers(&mut self, table: AnalyzersTable, origin: &Origin) {
+        let AnalyzersTable { disabled, timeout_secs } = table;
+        self.disabled_analyzers.apply(disabled, origin);
+        self.analyzer_timeout_secs.apply(timeout_secs, origin);
+    }
+
     fn validate(self) -> Result<Config, ConfigError> {
         let Self {
             model_name,
@@ -537,6 +581,9 @@ impl Settings {
             notes_dir,
             embed_model,
             extra_instructions,
+            disabled_analyzers,
+            repo_disabled_analyzers,
+            analyzer_timeout_secs,
         } = self;
         let name = check(
             "model.name",
@@ -593,6 +640,14 @@ impl Settings {
             "must be empty, to turn the search off, or a model name with no whitespace".to_owned(),
         )?;
         let extra_instructions = parse_extra_instructions(extra_instructions)?;
+        let mut disabled = parse_analyzers(disabled_analyzers)?;
+        disabled.extend(parse_analyzers(repo_disabled_analyzers)?);
+        let analyzer_timeout_secs = check(
+            "analyzers.timeout_secs",
+            analyzer_timeout_secs,
+            |secs| ANALYZER_TIMEOUT_SECS_RANGE.contains(secs),
+            in_range(&ANALYZER_TIMEOUT_SECS_RANGE),
+        )?;
         Ok(Config {
             model: ModelConfig {
                 name,
@@ -610,6 +665,10 @@ impl Settings {
                 embed_model: Some(embed_model).filter(|name| !name.is_empty()),
             },
             instructions: InstructionsConfig { extra: extra_instructions },
+            analyzers: AnalyzersConfig {
+                disabled,
+                timeout: Duration::from_secs(analyzer_timeout_secs),
+            },
         })
     }
 }
@@ -652,6 +711,27 @@ fn parse_extra_instructions(setting: Setting<Vec<String>>) -> Result<Vec<Glob>, 
         .collect()
 }
 
+fn parse_analyzers(setting: Setting<Vec<String>>) -> Result<BTreeSet<Analyzer>, ConfigError> {
+    let Setting { value: names, origin } = setting;
+    names
+        .iter()
+        .map(|name| {
+            Analyzer::ALL.into_iter().find(|analyzer| analyzer.name() == name).ok_or_else(|| {
+                let known: Vec<&str> = Analyzer::ALL.into_iter().map(Analyzer::name).collect();
+                ConfigError::Invalid {
+                    key: "analyzers.disabled",
+                    value: format!("{names:?}"),
+                    origin: origin.clone(),
+                    requirement: format!(
+                        "{name:?} is not an analyzer; every entry must be one of {}",
+                        known.join(", ")
+                    ),
+                }
+            })
+        })
+        .collect()
+}
+
 fn is_inside_repository(dir: &str) -> bool {
     !dir.is_empty() && !dir.starts_with('/') && dir.split('/').all(|component| component != "..")
 }
@@ -671,11 +751,13 @@ fn in_range<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig, InstructionsConfig,
-        Loaded, ModelConfig, NotesConfig, Origin, UserOnlyReason, load_from, resolve,
+        AnalyzersConfig, Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig,
+        InstructionsConfig, Loaded, ModelConfig, NotesConfig, Origin, UserOnlyReason, load_from,
+        resolve,
     };
+    use crate::context::analyzers::Analyzer;
     use crate::glob::Glob;
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -705,6 +787,10 @@ mod tests {
                 embed_model: Some("nomic-embed-text".to_owned()),
             },
             instructions: InstructionsConfig { extra: Vec::new() },
+            analyzers: AnalyzersConfig {
+                disabled: BTreeSet::new(),
+                timeout: Duration::from_secs(120),
+            },
         }
     }
 
@@ -941,6 +1027,119 @@ mod tests {
                  glob pattern \"\" is empty; write a path or pattern such as \"docs/**\""
             ),
         );
+    }
+
+    #[test]
+    fn analyzer_settings_have_their_defaults() {
+        let config = resolve(None, None, env(&[])).unwrap().config;
+
+        assert_eq!(config.analyzers.disabled, BTreeSet::new());
+        assert_eq!(config.analyzers.timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn global_file_sets_the_analyzer_settings() {
+        let loaded =
+            global_only("[analyzers]\ndisabled = [\"semgrep\", \"tsc\"]\ntimeout_secs = 30\n")
+                .unwrap();
+
+        assert_eq!(loaded.warnings, []);
+        assert_eq!(
+            loaded.config.analyzers,
+            AnalyzersConfig {
+                disabled: BTreeSet::from([Analyzer::Semgrep, Analyzer::Tsc]),
+                timeout: Duration::from_secs(30),
+            }
+        );
+    }
+
+    #[test]
+    fn every_analyzer_can_be_disabled_by_its_name() {
+        let names = Analyzer::ALL.map(|analyzer| format!("\"{analyzer}\"")).join(", ");
+
+        let config = global_only(&format!("[analyzers]\ndisabled = [{names}]\n")).unwrap().config;
+
+        assert_eq!(config.analyzers.disabled, BTreeSet::from(Analyzer::ALL));
+    }
+
+    #[test]
+    fn an_unknown_analyzer_is_refused_with_the_names_archer_knows() {
+        assert_global_rejects_with(
+            "[analyzers]\ndisabled = [\"ruff\", \"eslnt\"]\n",
+            &format!(
+                "invalid analyzers.disabled = [\"ruff\", \"eslnt\"] from {GLOBAL}: \"eslnt\" is \
+                 not an analyzer; every entry must be one of ruff, gitleaks, semgrep, eslint, tsc, \
+                 clippy"
+            ),
+        );
+        assert_global_rejects("[analyzers]\ndisabled = [\"Ruff\"]\n", "analyzers.disabled");
+    }
+
+    #[test]
+    fn analyzer_timeout_must_be_within_bounds() {
+        let key = "analyzers.timeout_secs";
+        assert_global_rejects("[analyzers]\ntimeout_secs = 4\n", key);
+        assert_global_accepts("[analyzers]\ntimeout_secs = 5\n");
+        assert_global_accepts("[analyzers]\ntimeout_secs = 600\n");
+        assert_global_rejects("[analyzers]\ntimeout_secs = 601\n", key);
+    }
+
+    #[test]
+    fn a_repository_file_sets_the_analyzer_settings_without_a_warning() {
+        let loaded = repo_only("[analyzers]\ndisabled = [\"clippy\"]\ntimeout_secs = 60\n");
+
+        assert_eq!(loaded.warnings, []);
+        assert_eq!(loaded.config.analyzers.disabled, BTreeSet::from([Analyzer::Clippy]));
+        assert_eq!(loaded.config.analyzers.timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_repository_file_adds_disabled_analyzers_but_never_turns_one_back_on() {
+        let loaded = resolve(
+            Some((Path::new(GLOBAL), "[analyzers]\ndisabled = [\"semgrep\"]\n")),
+            Some((Path::new(REPO), "[analyzers]\ndisabled = []\n")),
+            env(&[]),
+        )
+        .unwrap();
+        let added = resolve(
+            Some((Path::new(GLOBAL), "[analyzers]\ndisabled = [\"semgrep\"]\n")),
+            Some((Path::new(REPO), "[analyzers]\ndisabled = [\"eslint\"]\n")),
+            env(&[]),
+        )
+        .unwrap();
+
+        assert_eq!(loaded.config.analyzers.disabled, BTreeSet::from([Analyzer::Semgrep]));
+        assert_eq!(
+            added.config.analyzers.disabled,
+            BTreeSet::from([Analyzer::Semgrep, Analyzer::Eslint])
+        );
+    }
+
+    #[test]
+    fn an_unknown_analyzer_in_a_repository_file_names_that_file() {
+        let error = resolve(
+            None,
+            Some((Path::new(REPO), "[analyzers]\ndisabled = [\"\\u001b[2J\"]\n")),
+            env(&[]),
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            matches!(&error, ConfigError::Invalid { key: "analyzers.disabled", origin: Origin::File(file), .. } if file == Path::new(REPO)),
+            "{error:?}"
+        );
+        assert!(!message.contains('\u{1b}'), "{message}");
+    }
+
+    #[test]
+    fn an_unknown_key_in_the_analyzers_table_is_an_error() {
+        let error = global_only("[analyzers]\nenabled = [\"ruff\"]\n").unwrap_err();
+
+        let message = error.to_string();
+        assert!(matches!(error, ConfigError::Parse { .. }), "{error:?}");
+        assert!(message.contains("enabled"), "{message}");
+        assert!(message.contains("timeout_secs"), "{message}");
     }
 
     #[test]

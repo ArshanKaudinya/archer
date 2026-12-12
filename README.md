@@ -153,6 +153,8 @@ Next: run `archer` in a terminal and commit as usual.
 `init` adds two git hooks, and adds Archer's hooks to Claude Code's personal settings for
 this worktree, `.claude/settings.local.json`, which git ignores. It keeps any hooks and
 settings you already have. [docs/commands.md](docs/commands.md#archer-init) lists every case.
+If the repository uses eslint, tsc or clippy, `init` also says so: those tools run code from
+the repository, so Archer runs them only after you run `archer trust` there.
 
 **4. Start Archer in a second terminal.** It runs from any directory and serves all your
 repositories. Leave it open.

@@ -23,6 +23,7 @@ Every command:
 | [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
 | [`archer snooze`](#archer-snooze) | Hides a finding for a while |
 | [`archer review`](#archer-review) | Asks for a review of a commit, a range or your uncommitted changes |
+| [`archer trust`](#archer-trust) | Lets Archer run this repository's own tools, which run its code |
 | [`archer uninstall`](#archer-uninstall) | Removes everything `archer init` added |
 | [`archer notify`, `archer hook`](#plumbing) | Run by the hooks, not by you |
 
@@ -79,6 +80,17 @@ The exclude file is shown where it is, relative to the worktree when it is insid
 settings to add by hand, or when it is read-only or has other hard links. When there is
 no `archer` on `PATH`, where Claude Code looks for the command its hooks run, it installs
 them anyway and says that Claude Code cannot run them until there is.
+
+Last, when the repository is not [trusted](#archer-trust) and sets up eslint, tsc or clippy,
+`init` names the ones it found, because Archer runs them only in a trusted repository:
+
+```text
+This repository uses eslint, tsc and clippy. Run `archer trust` to let Archer run them; they run code from the repository.
+```
+
+It looks only at the top of the worktree: eslint is set up by an `eslint.config.*` or
+`.eslintrc*` file, or by `eslintConfig` in `package.json`; tsc by `tsconfig.json`; and clippy
+by `Cargo.toml`. A `package.json` that is a symbolic link, or larger than 1 MiB, is not read.
 
 ### The git hooks
 
@@ -164,11 +176,14 @@ repository.
   add by hand; `settings_not_replaceable` with its `path` and the `detail` of why;
   `similar_claude_hook` with its `path`, the `event` and the `command` that looks like
   Archer's; and `archer_not_on_path`.
+- `untrusted_tools` takes the place of the line about `archer trust`: the tools it would
+  name, such as `["eslint", "tsc"]`, or `[]`.
 
 **Exit status:** 1 when the directory is not in a git worktree, the hooks directory does
 not exist or is outside the repository, a `<hook>.archer-chained` already exists, the
-Claude Code settings are not valid JSON or have a key of the wrong type, or a file cannot
-be written. All but the last are found before anything changes.
+Claude Code settings are not valid JSON or have a key of the wrong type, Archer's database
+cannot be read to see whether the repository is trusted, or a file cannot be written. All
+but the last are found before anything changes.
 
 ## `archer`
 
@@ -238,6 +253,7 @@ engine    running
 model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready
 queue     empty
 findings  1 open in this repository
+trust     not trusted · see `archer trust`
 ```
 
 | Line | Shows |
@@ -247,19 +263,22 @@ findings  1 open in this repository
 | `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty` |
 | `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
 | `findings` | Findings in this repository that are open, delivered, or snoozed with the snooze ended, as `archer findings` lists them; `none yet` before the first review; or `not in a repository` |
+| `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC, or `` not trusted · see `archer trust` `` |
 
 It starts nothing, pulls no model, and creates no database or lock file.
 
 **JSON:**
 
 ```json
-{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "running": 0, "failed": 0}, "findings": {"open": 1}}
+{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "running": 0, "failed": 0}, "findings": {"open": 1}, "trust": {"trusted": false, "since": null}}
 ```
 
 - `model.detail` is the error's message when `ready` is `false`.
 - `queue.last_failure` is `{"target": …, "error": …}` when a job has failed, with the
   target as the database stores it.
 - `findings` is `null` outside a repository, and `{"open": 0}` before the first review.
+- `trust` is `null` outside a repository. `since` is when the repository was trusted, in
+  Unix milliseconds, or `null` when it is not.
 
 **Exit status:** 0 whatever it finds. 1 only when it cannot look, for example when `HOME`
 is not set or the database cannot be read.
@@ -451,6 +470,38 @@ With no target and nothing uncommitted, it prints
 
 **Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
 range is empty, or the request could not be saved.
+
+## `archer trust`
+
+```text
+archer trust [--revoke] [--json]
+```
+
+Lets Archer run this repository's own tools when it builds the context for a review:
+eslint, tsc and clippy. They run code from the repository, so Archer leaves them out until
+you trust it ([context.md](context.md#analyzers) says why). The choice is stored in
+Archer's database, never in the repository, and covers every worktree of the clone.
+
+```text
+Archer will run this repository's own tools (eslint, tsc, clippy) when it builds review context. They run code from the repository. Undo with `archer trust --revoke`.
+```
+
+Run again, it changes nothing and says since when, as a day in UTC:
+`This repository is already trusted, since 2026-12-12.`
+
+`--revoke` takes it back: `Archer will no longer run this repository's own tools.`, or
+`This repository was not trusted.` when there was nothing to take back. It creates no
+database.
+
+**JSON:** `since` is when the repository was trusted, in Unix milliseconds, and `null`
+when it is not:
+
+```json
+{"v": 1, "repo": "/Users/ana/src/shop", "trusted": true, "since": 1765532400000, "changed": true}
+```
+
+**Exit status:** 1 when the directory is not in a git worktree or the database cannot be
+used.
 
 ## `archer uninstall`
 

@@ -132,9 +132,23 @@ their warnings on the changed lines to the reviewer.
 | ruff, gitleaks, semgrep | Always, when installed | They only read code and their own configuration |
 | eslint, tsc, clippy | Only in a repository you trust | They run code from the repository: eslint loads its JavaScript configuration, tsc and eslint run from `node_modules`, and clippy compiles build scripts and macros |
 
-To let Archer run the second group in a repository, run `archer trust` there. Your choice is
-stored in Archer's database, never in the repository, so cloning a repository can never
-make Archer run its code. `archer trust --revoke` takes it back.
+To let Archer run the second group in a repository, run this there:
+
+```sh
+archer trust
+```
+
+Your choice is stored in Archer's database, never in the repository, so cloning a
+repository can never make Archer run its code. It covers every worktree of the clone. To
+take it back:
+
+```sh
+archer trust --revoke
+```
+
+`archer status` says whether the repository you are in is trusted, and `archer init` names
+the second group's tools it finds set up in an untrusted one. To never run an analyzer, list
+it in `analyzers.disabled` (see [configuration.md](configuration.md#keys)).
 
 Each analyzer checks the changed files as they are in the commit under review, read from
 git, and finds its own configuration in your worktree:
@@ -166,8 +180,9 @@ What Archer keeps of their output:
 Analyzers are found on your `PATH` and run directly, never through a shell. Folders in
 `PATH` given as relative paths, such as `.`, and folders inside the repository under review
 or its git directory, such as an activated `.venv/bin` or `node_modules/.bin`, are skipped,
-so a repository can never put a program of its own in their place. Each analyzer has a time limit for all the files it
-checks, and Archer reads at most 4 MiB of its output.
+so a repository can never put a program of its own in their place. Each analyzer has a time
+limit for all the files it checks, `analyzers.timeout_secs` (120 seconds by default), and
+Archer reads at most 4 MiB of its output.
 
 A missing analyzer is never an error. `archer context` lists each analyzer that had changed
 files to check but gave no warnings on them, and why: it is not installed, it is turned off,

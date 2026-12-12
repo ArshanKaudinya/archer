@@ -10,6 +10,7 @@ use archer_core::finding::{self, Category, NewFinding, Origin, Pass, Severity, S
 use archer_core::queue::{self, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
+use archer_core::trust;
 
 const SHA_A: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 const SHA_B: &str = "1b2e1d63ff1b2e1d63ff1b2e1d63ff1b2e1d63ff";
@@ -167,7 +168,8 @@ fn with_nothing_set_up_it_says_what_to_start_and_creates_nothing() {
             "engine    not running · start it with `archer`\n\
              model     qwen2.5-coder:14b at {} · not reachable · start Ollama with `ollama serve`\n\
              queue     empty\n\
-             findings  none yet\n",
+             findings  none yet\n\
+             trust     not trusted · see `archer trust`\n",
             sandbox.model_url
         )
     );
@@ -191,6 +193,7 @@ fn with_nothing_set_up_json_parses_and_says_the_same() {
     assert!(json["model"]["detail"].as_str().unwrap().contains("cannot connect"), "{json}");
     assert_eq!(json["queue"], serde_json::json!({ "queued": 0, "running": 0, "failed": 0 }));
     assert_eq!(json["findings"], serde_json::json!({ "open": 0 }));
+    assert_eq!(json["trust"], serde_json::json!({ "trusted": false, "since": null }));
 }
 
 #[test]
@@ -205,7 +208,8 @@ fn it_counts_jobs_and_findings_and_shows_the_last_failure_on_one_line() {
     assert_eq!(lines[2], "queue         0 running, 0 queued, 1 failed");
     assert_eq!(lines[3], r"last failure  9fceb02: git failed:\nfatal: \u{001B}[31mbad object");
     assert_eq!(lines[4], "findings      1 open in this repository");
-    assert_eq!(lines.len(), 5, "{text}");
+    assert_eq!(lines[5], "trust         not trusted · see `archer trust`");
+    assert_eq!(lines.len(), 6, "{text}");
 }
 
 #[test]
@@ -239,4 +243,25 @@ fn outside_a_repository_findings_are_not_counted() {
 
     assert_eq!(text.lines().last(), Some("findings      not in a repository"));
     assert_eq!(json["findings"], serde_json::Value::Null);
+    assert_eq!(json["trust"], serde_json::Value::Null);
+}
+
+#[test]
+fn a_trusted_repository_says_since_when() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.database().parent().unwrap()).unwrap();
+    let mut store = Store::open(&sandbox.database()).unwrap();
+    let git_dir = fs::canonicalize(sandbox.repo().join(".git")).unwrap();
+    let monday = Timestamp::from_millis(1_765_532_400_000);
+    let repo = queue::register_repo(&mut store, &git_dir, monday).unwrap();
+    trust::grant(&mut store, repo, monday).unwrap();
+
+    let text = sandbox.status();
+    let json = sandbox.status_json();
+
+    assert_eq!(text.lines().last(), Some("trust     trusted since 2025-12-12"));
+    assert_eq!(
+        json["trust"],
+        serde_json::json!({ "trusted": true, "since": 1_765_532_400_000_i64 })
+    );
 }

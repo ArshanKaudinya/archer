@@ -45,6 +45,8 @@ enum Command {
     Init(command::init::Args),
     /// Remove everything `archer init` added.
     Uninstall(command::uninstall::Args),
+    /// Let Archer run this repository's own tools, which run its code, or stop it.
+    Trust(command::trust::Args),
     /// Record a git event. Run by the git hooks `archer init` installs.
     #[command(hide = true)]
     Notify(command::notify::Args),
@@ -66,6 +68,7 @@ fn main() -> ExitCode {
         Some(Command::Snooze(args)) => command::snooze::run(args, &mut out),
         Some(Command::Init(args)) => command::init::run(args, &mut out),
         Some(Command::Uninstall(args)) => command::uninstall::run(args, &mut out),
+        Some(Command::Trust(args)) => command::trust::run(args, &mut out),
         Some(Command::Notify(args)) => command::notify::run(args, &mut out),
         // A hook reports through its exit status and never fails.
         Some(Command::Hook(args)) => return command::hook::run(args, &mut out),

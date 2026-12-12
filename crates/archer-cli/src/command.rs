@@ -10,6 +10,7 @@ pub(crate) mod review;
 pub(crate) mod show;
 pub(crate) mod snooze;
 pub(crate) mod status;
+pub(crate) mod trust;
 pub(crate) mod uninstall;
 
 use std::env;
@@ -19,10 +20,12 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use archer_core::context::analyzers::Analyzer;
 use archer_core::escape;
 use archer_core::finding::{Finding, FindingError, FindingId, InvalidFindingId, State};
 use archer_core::git::{GitError, Repo};
 use archer_core::paths::Paths;
+use archer_core::queue;
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 
@@ -67,6 +70,19 @@ fn open_existing_store() -> Result<Option<Store>, Failure> {
         return Ok(None);
     }
     Ok(Some(Store::open(&database)?))
+}
+
+/// Since when `repo` has been trusted to run its own tools, or `None` if it is not.
+fn trusted_since(store: &Store, repo: &Repo) -> Result<Option<Timestamp>, Failure> {
+    match queue::find_repo(store, repo.common_dir())? {
+        Some(id) => Ok(archer_core::trust::trusted_since(store, id)?),
+        None => Ok(None),
+    }
+}
+
+/// The analyzers that run code from the repository, and so run only where it is trusted.
+fn repository_code_analyzers() -> impl Iterator<Item = Analyzer> {
+    Analyzer::ALL.into_iter().filter(|analyzer| analyzer.runs_repository_code())
 }
 
 /// Appends one line about `failure` to the log, for commands run by hooks, which have no
@@ -164,9 +180,34 @@ fn display_worktree(worktree: &Path) -> String {
     escape::for_display(&shown.to_string_lossy()).into_owned()
 }
 
+/// The day `at` falls on in UTC, as `YYYY-MM-DD`.
+fn utc_day(at: Timestamp) -> String {
+    const MS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
+    let (year, month, day) = civil_date(at.as_millis().div_euclid(MS_PER_DAY));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The proleptic Gregorian date `days` days after 1970-01-01, by Howard Hinnant's
+/// `civil_from_days`.
+fn civil_date(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_id;
+    use archer_core::time::Timestamp;
+
+    use super::{parse_id, utc_day};
 
     #[test]
     fn an_id_may_be_written_with_or_without_a_hash() {
@@ -178,5 +219,15 @@ mod tests {
         for text in ["", "#", "##43", "43#", "x43", "#-1", "0"] {
             assert!(parse_id(text).is_err(), "{text:?} was accepted");
         }
+    }
+
+    #[test]
+    fn a_day_is_written_in_utc() {
+        let day = |millis: i64| utc_day(Timestamp::from_millis(millis));
+
+        assert_eq!(day(0), "1970-01-01");
+        assert_eq!(day(1_765_583_999_999), "2025-12-12");
+        assert_eq!(day(1_765_584_000_000), "2025-12-13");
+        assert_eq!(day(-1), "1969-12-31");
     }
 }

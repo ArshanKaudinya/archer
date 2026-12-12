@@ -205,6 +205,7 @@ fn json_prints_the_report() {
     assert_eq!(report["changes"][0]["kind"], "wrote");
     assert_eq!(report["changes"][0]["hook"], "post-commit");
     assert_eq!(report["notices"], serde_json::json!([]));
+    assert_eq!(report["untrusted_tools"], serde_json::json!([]));
 }
 
 #[test]
@@ -542,4 +543,90 @@ fn init_without_archer_on_path_installs_and_says_claude_code_will_not_find_it() 
         "{stdout}"
     );
     assert!(sandbox.settings().is_file());
+}
+
+/// The last line `init` printed in `sandbox`.
+fn last_init_line(sandbox: &Sandbox) -> String {
+    sandbox.archer_ok(&["init"]).lines().last().unwrap().to_owned()
+}
+
+#[test]
+fn init_names_each_tool_it_would_run_once_trusted() {
+    let cases = [
+        ("eslint.config.js", "export default [];\n", "eslint"),
+        (".eslintrc.json", "{}\n", "eslint"),
+        ("package.json", "{\"name\": \"shop\", \"eslintConfig\": {}}\n", "eslint"),
+        ("tsconfig.json", "{}\n", "tsc"),
+        ("Cargo.toml", "[package]\nname = \"shop\"\n", "clippy"),
+    ];
+    for (file, content, tool) in cases {
+        let sandbox = Sandbox::new();
+        fs::write(sandbox.repo().join(file), content).unwrap();
+
+        assert_eq!(
+            last_init_line(&sandbox),
+            format!(
+                "This repository uses {tool}. Run `archer trust` to let Archer run it; it runs \
+                 code from the repository."
+            ),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn init_names_every_tool_found_in_one_hint() {
+    let sandbox = Sandbox::new();
+    for file in ["eslint.config.mjs", "tsconfig.json", "Cargo.toml"] {
+        fs::write(sandbox.repo().join(file), "").unwrap();
+    }
+
+    assert_eq!(
+        last_init_line(&sandbox),
+        "This repository uses eslint, tsc and clippy. Run `archer trust` to let Archer run \
+         them; they run code from the repository."
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&sandbox.archer_ok(&["init", "--json"])).unwrap();
+    assert_eq!(report["untrusted_tools"], serde_json::json!(["eslint", "tsc", "clippy"]));
+}
+
+#[test]
+fn init_gives_no_hint_in_a_trusted_repository() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.repo().join("Cargo.toml"), "").unwrap();
+    sandbox.archer_ok(&["trust"]);
+
+    let stdout = sandbox.archer_ok(&["init"]);
+    let report: serde_json::Value =
+        serde_json::from_str(&sandbox.archer_ok(&["init", "--json"])).unwrap();
+
+    assert!(!stdout.contains("archer trust"), "{stdout}");
+    assert_eq!(report["untrusted_tools"], serde_json::json!([]));
+}
+
+#[test]
+fn init_gives_no_hint_without_the_tools_configuration() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.repo().join("package.json"), "{\"name\": \"shop\"}\n").unwrap();
+    fs::create_dir(sandbox.repo().join("tsconfig.json")).unwrap();
+
+    let stdout = sandbox.archer_ok(&["init"]);
+
+    assert!(!stdout.contains("archer trust"), "{stdout}");
+}
+
+#[test]
+fn init_does_not_follow_a_linked_package_json() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.root.join("elsewhere.json"), "{\"eslintConfig\": {}}\n").unwrap();
+    std::os::unix::fs::symlink(
+        sandbox.root.join("elsewhere.json"),
+        sandbox.repo().join("package.json"),
+    )
+    .unwrap();
+
+    let stdout = sandbox.archer_ok(&["init"]);
+
+    assert!(!stdout.contains("archer trust"), "{stdout}");
 }

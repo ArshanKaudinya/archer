@@ -18,7 +18,7 @@ use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use serde_json::{Value, json};
 
-use super::{ACTIONABLE, current_repo, is_snooze_running};
+use super::{ACTIONABLE, current_repo, is_snooze_running, trusted_since, utc_day};
 use crate::output::{Failure, Message, Output};
 
 /// Long enough for a local server to answer, short enough not to keep a person waiting.
@@ -41,6 +41,7 @@ struct Status {
     /// `None` until the engine has created the database.
     queue: Option<Queue>,
     findings: Findings,
+    trust: Trust,
 }
 
 struct Queue {
@@ -58,6 +59,13 @@ enum Findings {
     NotInRepository,
     NoDatabase,
     Open(usize),
+}
+
+/// Whether the repository the command runs in lets Archer run its own tools.
+enum Trust {
+    NotInRepository,
+    NotTrusted,
+    TrustedSince(Timestamp),
 }
 
 pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
@@ -82,8 +90,15 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         (Some(_), None) => Findings::NoDatabase,
         (Some(repo), Some(store)) => Findings::Open(open_findings(store, repo)?),
     };
+    let trust = match (&repo, &store) {
+        (None, _) => Trust::NotInRepository,
+        (Some(_), None) => Trust::NotTrusted,
+        (Some(repo), Some(store)) => {
+            trusted_since(store, repo)?.map_or(Trust::NotTrusted, Trust::TrustedSince)
+        }
+    };
 
-    let status = Status { engine_running, model, model_check, queue, findings };
+    let status = Status { engine_running, model, model_check, queue, findings, trust };
     if out.is_json() {
         out.json(&to_json(&status))?;
     } else {
@@ -130,6 +145,13 @@ fn to_lines(status: &Status) -> Vec<String> {
         rows.push(("last failure", failure_text(failure)));
     }
     rows.push(("findings", findings_text(&status.findings)));
+    match status.trust {
+        Trust::NotInRepository => {}
+        Trust::NotTrusted => rows.push(("trust", "not trusted · see `archer trust`".to_owned())),
+        Trust::TrustedSince(since) => {
+            rows.push(("trust", format!("trusted since {}", utc_day(since))));
+        }
+    }
 
     let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0) + 2;
     rows.into_iter().map(|(label, value)| format!("{label:<width$}{value}")).collect()
@@ -207,12 +229,19 @@ fn to_json(status: &Status) -> Value {
         Findings::Open(count) => json!({ "open": count }),
     };
 
+    let trust = match status.trust {
+        Trust::NotInRepository => Value::Null,
+        Trust::NotTrusted => json!({ "trusted": false, "since": null }),
+        Trust::TrustedSince(since) => json!({ "trusted": true, "since": since }),
+    };
+
     json!({
         "v": 1,
         "engine": { "running": status.engine_running },
         "model": model,
         "queue": queue,
         "findings": findings,
+        "trust": trust,
     })
 }
 
@@ -245,9 +274,10 @@ mod tests {
     use archer_core::config::ModelConfig;
     use archer_core::model::ModelError;
     use archer_core::queue::{JobCounts, Target};
+    use archer_core::time::Timestamp;
     use serde_json::json;
 
-    use super::{Findings, LastFailure, Queue, Status, to_json, to_lines, truncated};
+    use super::{Findings, LastFailure, Queue, Status, Trust, to_json, to_lines, truncated};
 
     const SHA: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 
@@ -270,6 +300,7 @@ mod tests {
                 last_failure: None,
             }),
             findings: Findings::Open(3),
+            trust: Trust::TrustedSince(Timestamp::from_millis(1_765_532_400_000)),
         }
     }
 
@@ -280,11 +311,12 @@ mod tests {
             model_check: Err(ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() }),
             queue: None,
             findings: Findings::NoDatabase,
+            trust: Trust::NotTrusted,
         }
     }
 
     #[test]
-    fn a_healthy_setup_reads_as_four_aligned_lines() {
+    fn a_healthy_setup_reads_as_five_aligned_lines() {
         assert_eq!(
             to_lines(&healthy()),
             [
@@ -292,6 +324,7 @@ mod tests {
                 "model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready",
                 "queue     1 running, 2 queued, 0 failed",
                 "findings  3 open in this repository",
+                "trust     trusted since 2025-12-12",
             ]
         );
     }
@@ -306,6 +339,7 @@ mod tests {
                  start Ollama with `ollama serve`",
                 "queue     empty",
                 "findings  none yet",
+                "trust     not trusted · see `archer trust`",
             ]
         );
     }
@@ -321,6 +355,7 @@ mod tests {
                 }),
             }),
             findings: Findings::NotInRepository,
+            trust: Trust::NotInRepository,
             ..healthy()
         };
 
@@ -363,6 +398,7 @@ mod tests {
     fn json_gives_counts_the_model_detail_and_null_findings_outside_a_repository() {
         let mut status = nothing_set_up();
         status.findings = Findings::NotInRepository;
+        status.trust = Trust::NotInRepository;
 
         assert_eq!(
             to_json(&status),
@@ -378,6 +414,7 @@ mod tests {
                 },
                 "queue": { "queued": 0, "running": 0, "failed": 0 },
                 "findings": null,
+                "trust": null,
             })
         );
     }
@@ -403,6 +440,12 @@ mod tests {
             json!({ "name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true })
         );
         assert_eq!(json["findings"], json!({ "open": 3 }));
+        assert_eq!(json["trust"], json!({ "trusted": true, "since": 1_765_532_400_000_i64 }));
+    }
+
+    #[test]
+    fn json_says_an_untrusted_repository_has_no_since() {
+        assert_eq!(to_json(&nothing_set_up())["trust"], json!({ "trusted": false, "since": null }));
     }
 
     #[test]

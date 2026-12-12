@@ -34,6 +34,10 @@ embed_model = "nomic-embed-text"
 
 [instructions]
 extra = []
+
+[analyzers]
+disabled = []
+timeout_secs = 120
 ```
 
 ## Precedence
@@ -62,9 +66,13 @@ below.
 | `notes.dir` | `".archer/notes"` | A non-empty path relative to the repository, with no leading `/` and no `..` component | Where notes live in the repository |
 | `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed. Only from the global file |
 | `instructions.extra` | `[]` | At most 32 patterns in `.gitignore` syntax | More instruction files for the reviewer to read |
+| `analyzers.disabled` | `[]` | Names of analyzers: `ruff`, `gitleaks`, `semgrep`, `eslint`, `tsc` or `clippy` | Analyzers never to run. A repository file adds to this list, and never takes one off it |
+| `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks |
 
-How the reviewer uses the `context`, `notes` and `instructions` settings is described in
-[context.md](context.md).
+How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
+described in [context.md](context.md). Whether eslint, tsc and clippy may run in a
+repository is not a setting: it is your choice with [`archer trust`](commands.md#archer-trust),
+kept in Archer's database.
 
 Parsing is strict:
 
@@ -95,14 +103,16 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
   - the `[context]` table, because `context.github_issues` turns on the network;
   - `notes.embed_model`, because it chooses a model.
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
-  It can only adjust the `[delivery]` settings, `notes.dir` and `instructions.extra`.
+  It can only adjust the `[delivery]` settings, `notes.dir`, `instructions.extra`, the
+  analyzers' time limit, and turn analyzers off. It cannot turn back on an analyzer your
+  global file turns off, and it cannot trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   stops with an error instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your
   dotfiles.
 - **Size is capped.** Anything other than a regular file, or a file larger than 64 KiB, is
   refused. Archer never reads more than 64 KiB of it.
-- An unknown table, or an unknown key in `[delivery]`, `[notes]` or `[instructions]`, is
-  still an error, as in the global file.
+- An unknown table, or an unknown key in `[delivery]`, `[notes]`, `[instructions]` or
+  `[analyzers]`, is still an error, as in the global file.
 - Text from the file is shown in errors and warnings with control characters escaped, so it
   cannot send escape sequences to your terminal.

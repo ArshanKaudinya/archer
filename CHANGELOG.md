@@ -47,6 +47,11 @@ Linux best-effort, and Claude Code as the only agent.
 - Settings for what the reviewer reads: `context.github_issues`, `notes.dir`,
   `notes.embed_model` and `instructions.extra`. A repository's file cannot turn on the
   network or choose the embedding model.
+- `archer trust` lets Archer run a repository's own eslint, tsc and clippy, which run code
+  from the repository, and `archer trust --revoke` stops it. `archer status` says whether the
+  repository is trusted, and `archer init` names the tools it would run. The
+  `analyzers.disabled` and `analyzers.timeout_secs` settings turn analyzers off and limit
+  how long each runs.
 - A `.archerignore` file at the root of a repository, in `.gitignore` syntax, lists files
   Archer never reviews.
 - `--json` output for every command.
