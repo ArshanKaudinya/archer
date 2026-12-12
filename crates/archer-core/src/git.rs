@@ -1,6 +1,7 @@
 //! Typed access to git, run through the `git` command.
 
 mod files;
+mod history;
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 pub use files::{Blob, BlobError, BlobId, BlobReader, TreeFile, TreeFiles};
+pub use history::{LineHistoryError, PastCommit};
 
 const STDERR_LIMIT: usize = 2048;
 const TEMPORARY_INDEX_PREFIX: &str = "archer-temporary-index";

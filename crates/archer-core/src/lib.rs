@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod config;
+pub mod context;
 pub mod deliver;
 pub mod diff;
 pub mod engine;
