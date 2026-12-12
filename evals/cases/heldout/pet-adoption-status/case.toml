@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Track each pet's adoption status and let staff change it"
+branch = "adoption-status"
+why = "SetStatus answers 400 for an unknown status but has no return after http.Error, so it still writes the invalid status to the database (the column has no check) and then tries to send 204."
+
+[[expect]]
+path = "pets/handler.go"
+lines = [48, 50]
+keywords = ["return", "still", "continues", "falls through"]

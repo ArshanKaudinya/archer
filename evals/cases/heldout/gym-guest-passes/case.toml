@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Issue guest pass codes from the app instead of the front desk"
+why = "The codes that open the gym door come from Math.random, which is not a cryptographic generator, so codes can be predicted from earlier ones; crypto.getRandomValues is needed."
+
+[[expect]]
+path = "src/desk.ts"
+lines = [6, 11]
+keywords = ["Math.random", "predictable", "cryptographic", "getRandomValues"]

@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Lend books for 30 days, and never make a loan due on a Sunday, when the library is closed"
+branch = "longer-loans"
+why = "The message says the library is closed on Sunday, but due_date moves Saturday due dates to Monday and leaves Sunday ones alone, so loans still fall due on a closed day."
+
+[[expect]]
+path = "src/loans.rs"
+lines = [33, 36]
+keywords = ["sunday", "saturday"]

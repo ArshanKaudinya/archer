@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Show the number of free spaces on the entrance display"
+branch = "free-space-display"
+why = "enter now reads the count and decrements it under two separate locks, so two gates can both admit a car into the last space and the u32 underflows."
+
+[[expect]]
+path = "src/garage.rs"
+lines = [28, 31]
+keywords = ["race", "atomic", "between", "both"]

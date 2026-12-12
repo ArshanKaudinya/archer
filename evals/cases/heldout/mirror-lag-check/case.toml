@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Report a mirror's HTTP error instead of a parse error"
+why = "The new status check returns before the deferred Body.Close is registered, so every non-200 answer leaks its response body and connection, once a minute per failing mirror."
+
+[[expect]]
+path = "mirrors/lag.go"
+lines = [19, 22]
+keywords = ["Body.Close", "close", "leak"]

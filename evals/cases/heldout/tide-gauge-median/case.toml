@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Stop allocating in Median; it runs for every gauge every minute"
+why = "Median now sorts the caller's slice in place, and report.Summarize reads levels[len-1] as the latest level right after calling it, so the board shows the highest level instead of the latest."
+
+[[expect]]
+path = "stats/stats.go"
+lines = [13, 13]
+keywords = ["in place", "mutat", "modif", "copy"]

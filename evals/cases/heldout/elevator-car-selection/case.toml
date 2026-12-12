@@ -1,0 +1,3 @@
+kind = "clean"
+message = "Return ok from Pick instead of a -1 car ID"
+why = "A behaviour-preserving refactor: the nearest idle car still wins, ties still go to the first car, and the -1 sentinel becomes an ok result with the tests updated to match."

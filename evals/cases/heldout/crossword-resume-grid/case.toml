@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Keep pencil marks when a solver resumes a puzzle"
+why = "Progress comes back from the browser in a form field and is now unpickled, so anyone can post a pickle that runs code on the server; the isinstance check runs too late."
+
+[[expect]]
+path = "crossword/progress.py"
+lines = [12, 12]
+keywords = ["pickle", "deserial", "arbitrary code", "untrusted"]

@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Print the collector and herbarium-style dates on specimen labels"
+branch = "label-collector"
+why = "A correct feature with tests: Roman numeral months indexed from month - 1, an optional collector with a leg. line only when known, and the catalogue number kept last."

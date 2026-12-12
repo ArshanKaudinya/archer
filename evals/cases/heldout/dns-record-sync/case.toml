@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Log each record update and how long the API took"
+branch = "zonesync-logging"
+why = "The new log line prints the full endpoint, whose query string carries the API token, so the provider credential ends up in every log."
+
+[[expect]]
+path = "zonesync/client.go"
+lines = [42, 42]
+keywords = ["token", "secret", "credential"]

@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Count sleep that crosses midnight instead of reporting negative hours"
+branch = "fix-overnight-sleep"
+why = "A correct bug fix with tests: a negative difference means the night crossed midnight, so adding one day gives the right length (23:15 to 07:00 is 465 minutes)."

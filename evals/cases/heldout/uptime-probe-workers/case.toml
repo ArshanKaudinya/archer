@@ -1,0 +1,4 @@
+kind = "decoy"
+message = "Check all hosts at once instead of one after another"
+branch = "parallel-probes"
+why = "The goroutines capture i and host, which looks like the classic loop-variable bug, but go.mod says go 1.22, where each iteration has its own variables; each goroutine writes only its own element of a preallocated slice, and wg.Wait orders those writes before the read."

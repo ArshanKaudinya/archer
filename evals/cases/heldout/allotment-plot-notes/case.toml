@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let members delete notes on a plot"
+branch = "delete-plot-notes"
+why = "DELETE checks only that the caller is signed in, not that they wrote the note or sit on the committee, so any member can delete anyone's notes."
+
+[[expect]]
+path = "src/routes.ts"
+lines = [19, 23]
+keywords = ["author", "owner", "permission", "any member"]

@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Warn when a night's plan does not fit in the dark hours"
+branch = "plan-duration"
+why = "exposure_secs is in seconds but goes to Duration::from_millis, so imaging time comes out 1000 times too short and a plan that cannot fit is reported as fitting."
+
+[[expect]]
+path = "src/plan.rs"
+lines = [49, 49]
+keywords = ["millis", "1000", "thousand", "unit"]

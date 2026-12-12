@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let visitors type their own font preview text"
+branch = "custom-preview-text"
+why = "The visitor's text from the query string is put inside single quotes in a shell=True command, so a quote in it runs any command on the server."
+
+[[expect]]
+path = "fonts/preview.py"
+lines = [12, 13]
+keywords = ["shell", "injection", "quote", "escap"]

@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Show the average episode length on a podcast's page"
+why = "A podcast starts with no episodes, and the average divides by len(podcast.episodes), so the summary of every new podcast raises ZeroDivisionError."
+
+[[expect]]
+path = "podcasts/stats.py"
+lines = [10, 10]
+keywords = ["empty", "zero", "no episodes"]

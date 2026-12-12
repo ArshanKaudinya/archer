@@ -1,0 +1,8 @@
+{
+  "name": "pottery-studio-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sitemap": "node scripts/build-sitemap.js"
+  }
+}

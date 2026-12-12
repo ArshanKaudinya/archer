@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Add a language switcher that returns to the page you were on"
+branch = "language-switcher"
+why = "The back parameter goes straight into Location, so /language?set=en&back=https://evil.example is an open redirect on the museum's domain."
+
+[[expect]]
+path = "src/server.js"
+lines = [11, 20]
+keywords = ["open redirect", "arbitrary", "external", "other site"]

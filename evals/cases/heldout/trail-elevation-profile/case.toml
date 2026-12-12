@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Read elevations from the track and report the total ascent"
+branch = "total-ascent"
+why = "ascent_m sums the absolute change between points, so every descent is counted as climbing; only the positive differences should be added."
+
+[[expect]]
+path = "src/stats.rs"
+lines = [23, 26]
+keywords = ["abs", "descent", "downhill", "negative"]

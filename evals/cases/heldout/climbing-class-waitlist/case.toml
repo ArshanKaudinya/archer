@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Put climbers on a waitlist when a class is full, and give them freed places"
+branch = "class-waitlist"
+why = "cancel promotes waitlist.pop(), the climber who joined the waitlist last, instead of the one who has waited longest; the new test has only one waiting climber, so it passes."
+
+[[expect]]
+path = "gym/classes.py"
+lines = [40, 41]
+keywords = ["pop(0)", "first", "last", "earliest"]

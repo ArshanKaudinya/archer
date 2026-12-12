@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Alert when a bay's humidity leaves its range"
+branch = "humidity-alerts"
+why = "The humidity check joins its two bounds with && instead of ||, so it can never be true and no humidity alert is ever raised."
+
+[[expect]]
+path = "climate/alerts.go"
+lines = [25, 25]
+keywords = ["never", "&&", "||", "both"]

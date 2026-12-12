@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Chart hive weight in grams so small nectar flows show up"
+branch = "weight-in-grams"
+why = "hive_weight now returns grams, but the unchanged alerts.py still compares it with kilogram thresholds, so every 1.5 g change raises a swarm alert and the low-stores alert never fires."
+
+[[expect]]
+path = "hives/scale.py"
+lines = [10, 12]
+keywords = ["alerts", "kilogram", "_kg", "swarm"]

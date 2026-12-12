@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Tolerate stray whitespace and caps lock from handheld scanners"
+branch = "lenient-scans"
+why = "The note says barcodes are case-sensitive and kx7Q2 and KX7Q2 are different tubes; upper-casing the key makes the second registration fail and can match a scan to another patient's tube."
+
+[[expect]]
+path = "lab/samples.py"
+lines = [11, 12]
+keywords = ["case-sensitive", "case sensitive", "upper", "normali"]

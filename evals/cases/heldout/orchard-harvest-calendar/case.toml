@@ -1,0 +1,4 @@
+kind = "decoy"
+message = "Show the first and last picking days of the season"
+branch = "season-span"
+why = "sort() with no comparator looks like the lexicographic-sort bug, but every date is a validated zero-padded YYYY-MM-DD string, for which lexicographic order is chronological order."

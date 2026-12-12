@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Simplify loading the sightings journal"
+why = "load now turns every read error, not just a missing file, into an empty tally, so a journal that cannot be read (permissions, invalid UTF-8) is silently overwritten by the next record."
+
+[[expect]]
+path = "src/journal.rs"
+lines = [10, 11]
+keywords = ["unwrap_or_default", "ignor", "overwrit", "swallow"]

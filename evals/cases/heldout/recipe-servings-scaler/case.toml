@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let cooks pick how many servings a recipe makes"
+branch = "servings-picker"
+why = "scaleRecipe's factor is recipe.servings / servings, the wrong way round, so cooking for 8 from a recipe for 4 halves every quantity instead of doubling it."
+
+[[expect]]
+path = "src/scale.ts"
+lines = [8, 8]
+keywords = ["invert", "backwards", "halv", "wrong way"]

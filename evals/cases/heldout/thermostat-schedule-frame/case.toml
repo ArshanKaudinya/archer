@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Send the daily heating schedule to the thermostat"
+branch = "schedule-frame"
+why = "AGENTS.md says every multi-byte field is little-endian and the firmware applies whatever it gets; the new schedule frame encodes start minutes and temperatures with to_be_bytes, so 06:30 at 21.5 C arrives as a different time and temperature."
+
+[[expect]]
+path = "src/frame.rs"
+lines = [45, 46]
+keywords = ["endian", "to_be_bytes", "to_le_bytes", "byte order"]

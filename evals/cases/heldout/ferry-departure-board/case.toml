@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Show only the next few sailings on the pier display, soonest first"
+branch = "pier-display-limit"
+why = "The filter changed from >= to >, so a sailing due in the current minute disappears while its ramp is still down, which the unchanged departures.test.ts requires to be listed."
+
+[[expect]]
+path = "src/departures.ts"
+lines = [18, 18]
+keywords = ["test", ">=", "current minute", "this minute"]
