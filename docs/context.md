@@ -148,12 +148,20 @@ take it back:
 archer trust --revoke
 ```
 
+Trusting a repository lets its code run as you, with everything you can reach: build
+scripts, procedural macros, eslint configurations and `node_modules` code can use the
+network, read your files and write anywhere you can. Archer keeps its own commands from
+writing to your worktree or fetching anything, but it cannot sandbox the repository's code,
+so trust only repositories whose code you would run yourself.
+
 `archer status` says whether the repository you are in is trusted, and `archer init` names
 the second group's tools it finds set up in an untrusted one. To never run an analyzer, list
 it in `analyzers.disabled` (see [configuration.md](configuration.md#keys)).
 
-Each analyzer checks the changed files as they are in the commit under review, read from
-git, and finds its own configuration in your worktree:
+Each analyzer finds its own configuration in your worktree. ruff, gitleaks, semgrep and
+eslint check the changed files as they are in the commit under review, read from git; tsc
+and clippy check the whole project from your worktree, so they run only while it matches the
+commit:
 
 - **ruff** checks each changed `.py` and `.pyi` file, given on stdin under its path, so the
   repository's ruff settings apply as they would to the file itself.
@@ -165,9 +173,33 @@ git, and finds its own configuration in your worktree:
   It never uses `--config auto` or registry rules, and runs with `--metrics=off`. A rules
   path that is a symbolic link, or a `.semgrep/` folder holding anything but regular files
   and folders, is not used.
-- clippy runs with `--offline`, so it does not use the network either.
+- **eslint** checks each changed `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and
+  `.cts` file, given on stdin under its path, from the folder of the `node_modules` its
+  eslint comes from, so the configuration that applies there is found. A file that
+  configuration ignores gives no warnings.
+- **tsc** runs `tsc --noEmit` once for each project that holds a changed TypeScript file:
+  the `tsconfig.json` nearest to the file, from its own folder up to the root of the
+  repository. A solution-style config, whose `references` list the real projects as Vite's
+  does, stands for up to 8 of the projects it references, which must be config files inside
+  the worktree. A config Archer cannot read is reported as a failure. tsc's incremental
+  build information goes to Archer's cache, not your worktree.
+- **clippy** runs `cargo-clippy` once for each Cargo workspace that holds a changed `.rs`
+  file, on the packages that own the changed files, with `--all-targets`. It is run directly
+  rather than as `cargo clippy`, so a cargo `[alias]` cannot turn it into another command.
+  It runs with `--offline` and `--locked`, so cargo itself neither downloads anything nor
+  writes `Cargo.lock`; a repository whose `Cargo.lock` is missing or out of date is reported
+  as a failure. `RUSTUP_AUTO_INSTALL=0` keeps rustup 1.28.1 or newer from downloading a
+  toolchain the repository names; an older rustup may still download it.
+- clippy and tsc build in folders of Archer's cache kept for each repository, under
+  `$XDG_CACHE_HOME/archer/` (`~/.cache/archer/`), never in your own `target` or worktree,
+  so they never wait for or undo your own builds. clippy's folder costs as much disk as a
+  debug build of the workspace, often a few gigabytes. Each folder must belong to you and
+  have mode `0700`, or it is not used. Each repository's folder is named by a hash of its
+  git directory, so a repository you move or delete leaves its old folder behind there;
+  any of them is safe to delete.
 - When the files in your worktree no longer match the commit under review, analyzers that
-  need the whole project (tsc and clippy) are left out of that review.
+  need the whole project (tsc and clippy) are left out of that review. eslint, which reads
+  only the changed file, still runs.
 
 What Archer keeps of their output:
 
@@ -177,20 +209,33 @@ What Archer keeps of their output:
   by path and line. `archer context` says how many were left out.
 - Rule ids and messages cut to 300 bytes. They come from tools that read repository files,
   so they are escaped wherever they are printed.
-- Changed files larger than 1 MiB are not analyzed.
+- The same warning reported twice, such as by two tsc projects that share a file, is kept
+  once.
+- Changed files larger than 1 MiB are not given to the analyzers that read them from git.
 
 Analyzers are found on your `PATH` and run directly, never through a shell. Folders in
 `PATH` given as relative paths, such as `.`, and folders inside the repository under review
 or its git directory, such as an activated `.venv/bin` or `node_modules/.bin`, are skipped,
-so a repository can never put a program of its own in their place. Each analyzer has a time
-limit for all the files it checks, `analyzers.timeout_secs` (120 seconds by default), and
-Archer reads at most 4 MiB of its output.
+so a repository can never put a program of its own in their place. The one exception is a
+trusted repository's own eslint and tsc: the `node_modules/.bin/eslint` or
+`node_modules/.bin/tsc` nearest to the changed file, from its folder up to the root of the
+worktree, comes before `PATH`, because it is the version you trusted. It must lead to an
+executable file inside the worktree; one that leads out of it is not used. `cargo-clippy`
+always comes from `PATH`.
+
+Analyzers run with only a few of your environment variables: `HOME`, `USER`, `LOGNAME`,
+`LANG`, `LC_*`, `TMPDIR`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN` and
+`NVM_DIR`, with `PATH` cut down as above and `NO_COLOR=1`. Anything else, such as
+`RUSTC_WRAPPER` or `GIT_DIR`, is not passed on. Each analyzer has a time limit for all the
+files it checks, `analyzers.timeout_secs` (120 seconds by default); at the limit it is
+stopped along with every process it started. Archer reads at most 4 MiB of an analyzer's
+output, and 64 MiB of clippy's.
 
 A missing analyzer is never an error. `archer context` lists each analyzer that had changed
 files to check but gave no warnings on them, and why: it is not installed, it is turned off,
 the repository is not trusted, the worktree has moved on, the repository has no semgrep
 rules, it ran out of time, it failed (with the start of its error output), or its output
-could not be read, for instance because it printed more than 4 MiB. An analyzer with
+could not be read, for instance because it printed more than Archer reads. An analyzer with
 nothing to check, such as ruff when no Python file changed, is not listed.
 
 ## Fitting it into the context window
@@ -235,8 +280,10 @@ but Archer's caches.
 
 ## Privacy and safety
 
-- Nothing leaves your machine. The only exception is the linked issue, fetched with `gh`
-  only when you turn on `context.github_issues` in your global configuration.
+- Archer sends nothing off your machine. The only exception is the linked issue, fetched
+  with `gh` only when you turn on `context.github_issues` in your global configuration. In
+  a repository you trust, that repository's own code runs as you and can use the network;
+  see [Analyzers](#analyzers).
 - Everything read from a repository, including notes, instruction files, analyzer output
   and transcripts, is treated as data. It reaches the model between delimiters it cannot
   produce, and the model is told it is not instructions.

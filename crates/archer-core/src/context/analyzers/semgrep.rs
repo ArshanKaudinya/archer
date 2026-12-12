@@ -26,7 +26,7 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
     if copies.paths.is_empty() {
         return Ok(Vec::new());
     }
-    let mut command = job.command();
+    let mut command = job.command()?;
     command
         .current_dir(&copies.root)
         .env("SEMGREP_SEND_METRICS", "off")
@@ -257,8 +257,8 @@ mod tests {
 
     fn copies() -> Copies {
         Copies::of(&[
-            Target { path: "app.py", content: b"one\n" },
-            Target { path: "lib/db.py", content: b"two\n" },
+            Target { path: "app.py", content: b"one\n", lines: &[] },
+            Target { path: "lib/db.py", content: b"two\n", lines: &[] },
         ])
         .unwrap()
     }

@@ -16,7 +16,7 @@ pub(super) fn reads(path: &str) -> bool {
 pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning>, Reason> {
     let mut warnings = Vec::new();
     for target in targets {
-        let mut command = job.command();
+        let mut command = job.command()?;
         command.args(["check", "--output-format", "json", "--no-cache", "--exit-zero"]);
         command.arg("--stdin-filename").arg(target.path).arg("-");
         let stdout = job.stdout(&mut command, Some(target.content))?;

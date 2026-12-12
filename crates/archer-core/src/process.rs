@@ -70,9 +70,38 @@ pub(crate) fn run(
     input: Option<&[u8]>,
     limits: Limits,
 ) -> Result<Finished, Failure> {
+    run_stopping(command, input, limits, Stop::Program)
+}
+
+/// [`run`], with the program in a process group of its own, all of which is killed at the
+/// time limit, so that the processes it started, such as compilers and workers, stop with it.
+#[cfg(unix)]
+pub(crate) fn run_as_group(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    limits: Limits,
+) -> Result<Finished, Failure> {
+    run_stopping(command, input, limits, Stop::Group)
+}
+
+/// Which processes the time limit stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// The program alone.
+    Program,
+    /// The program and every process in the process group it leads.
+    Group,
+}
+
+fn run_stopping(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    limits: Limits,
+    stop: Stop,
+) -> Result<Finished, Failure> {
     let stdout =
         Capped { captured: Captured { bytes: Vec::new(), cut: false }, limit: limits.stdout_bytes };
-    let streamed = stream(command, input, limits.time, stdout, limits.stderr_bytes)?;
+    let streamed = stream_stopping(command, input, limits.time, stdout, limits.stderr_bytes, stop)?;
     let Some(status) = streamed.status else { return Err(Failure::TimedOut) };
     Ok(Finished { status, stdout: streamed.stdout.captured, stderr: streamed.stderr })
 }
@@ -87,12 +116,46 @@ pub(crate) fn stream<S: Sink>(
     stdout: S,
     stderr_bytes: usize,
 ) -> Result<Streamed<S>, Failure> {
+    stream_stopping(command, input, time, stdout, stderr_bytes, Stop::Program)
+}
+
+fn stream_stopping<S: Sink>(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    time: Duration,
+    stdout: S,
+    stderr_bytes: usize,
+    stop: Stop,
+) -> Result<Streamed<S>, Failure> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
+    #[cfg(unix)]
+    if stop == Stop::Group {
+        std::os::unix::process::CommandExt::process_group(command, 0);
+    }
     let deadline = Instant::now().checked_add(time);
     let mut child = command.spawn().map_err(Failure::Spawn)?;
+    let group = (stop == Stop::Group).then(|| child.id());
+    let streamed = collect(&mut child, input, deadline, stdout, stderr_bytes, group);
+    if let (Err(Failure::TimedOut), Some(group)) = (&streamed, group) {
+        // Whatever still holds the pipes open is in the group.
+        kill_group(group);
+    }
+    streamed
+}
+
+/// Feeds `input` to `child`, drains its output, and waits for it until `deadline`, when it
+/// is killed, with its process `group` if it has one.
+fn collect<S: Sink>(
+    child: &mut Child,
+    input: Option<&[u8]>,
+    deadline: Option<Instant>,
+    stdout: S,
+    stderr_bytes: usize,
+    group: Option<u32>,
+) -> Result<Streamed<S>, Failure> {
     let written = match (child.stdin.take(), input) {
         (Some(mut stdin), Some(input)) => {
             let input = input.to_vec();
@@ -107,7 +170,7 @@ pub(crate) fn stream<S: Sink>(
         Capped { captured: Captured { bytes: Vec::new(), cut: false }, limit: stderr_bytes };
     let stderr = in_background(move || drain(stderr_pipe, stderr));
 
-    let status = wait_until(&mut child, deadline).map_err(Failure::Io)?;
+    let status = wait_until(child, deadline, group).map_err(Failure::Io)?;
     let readers_deadline = match status {
         Some(_) => deadline,
         None => Instant::now().checked_add(GRACE_AFTER_KILL),
@@ -161,9 +224,13 @@ fn finish<T>(receiver: &Receiver<T>, deadline: Option<Instant>) -> Result<T, Fai
     })
 }
 
-/// Waits for `child` to exit, or kills it at `deadline` and returns `None`. No deadline
-/// means waiting as long as it takes.
-fn wait_until(child: &mut Child, deadline: Option<Instant>) -> io::Result<Option<ExitStatus>> {
+/// Waits for `child` to exit, or kills it, with its process `group` if it has one, at
+/// `deadline` and returns `None`. No deadline means waiting as long as it takes.
+fn wait_until(
+    child: &mut Child,
+    deadline: Option<Instant>,
+    group: Option<u32>,
+) -> io::Result<Option<ExitStatus>> {
     let Some(deadline) = deadline else {
         return child.wait().map(Some);
     };
@@ -180,6 +247,9 @@ fn wait_until(child: &mut Child, deadline: Option<Instant>) -> io::Result<Option
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            if let Some(group) = group {
+                kill_group(group);
+            }
             // Killing fails only when the program has just exited, which the wait reaps.
             let _ = child.kill();
             child.wait()?;
@@ -187,6 +257,14 @@ fn wait_until(child: &mut Child, deadline: Option<Instant>) -> io::Result<Option
         }
         thread::sleep(pause.min(left));
         pause = (pause * 2).min(LONGEST_POLL);
+    }
+}
+
+/// Kills every process in the process group `group`. It fails only when none is left.
+#[cfg(unix)]
+fn kill_group(group: u32) {
+    if let Some(group) = i32::try_from(group).ok().and_then(rustix::process::Pid::from_raw) {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
 }
 
@@ -317,6 +395,20 @@ mod tests {
         assert!(streamed.status.is_none());
         assert_eq!(streamed.stdout.0, b"partial");
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_group_past_its_time_limit_is_killed_with_the_processes_it_started() {
+        let folder = tempfile::tempdir().expect("temporary folder");
+        let marker = folder.path().join("marker");
+        let script = format!("(sleep 3; touch '{}') & exec sleep 30", marker.display());
+        let limits = Limits { time: Duration::from_millis(1500), ..LONG_ENOUGH };
+
+        let failure = run_as_group(&mut sh(&script), None, limits).unwrap_err();
+
+        assert!(matches!(failure, Failure::TimedOut), "{failure:?}");
+        thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "a process the program started outlived it");
     }
 
     #[test]

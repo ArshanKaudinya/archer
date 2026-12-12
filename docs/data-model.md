@@ -28,6 +28,7 @@ that read and write it, see [commands.md](commands.md).
 | Spool             | `$XDG_STATE_HOME/archer/spool.jsonl`                            | Events the engine has not taken yet                      |
 | Draining spool    | `$XDG_STATE_HOME/archer/spool.draining`                         | Events a drain took from the spool and has not finished  |
 | Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
+| Analyzer builds   | `$XDG_CACHE_HOME/archer/<hash>/` (`~/.cache/archer/`)           | clippy's and tsc's build folders, one per repository, named by a hash of its git common dir; safe to delete |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
 | Notes             | `<repo>/.archer/notes/*.md`                                     | See [Notes](#notes); safe to commit                      |
 | Install manifest  | `<git common dir>/archer/manifest.json`                         | See [Install manifest](#install-manifest)                |
@@ -35,7 +36,7 @@ that read and write it, see [commands.md](commands.md).
 
 The same paths are used on macOS and Linux. Only the `paths` module resolves them. An XDG
 variable that is unset, empty or relative falls back to the path in parentheses, under `HOME`.
-Archer creates its data and state directories with mode `0700`.
+Archer creates its data, state and cache directories with mode `0700`.
 
 ## Events
 

@@ -1,4 +1,4 @@
-//! Where Archer keeps its files: config, data and state directories.
+//! Where Archer keeps its files: config, data, state and cache directories.
 
 use std::ffi::OsString;
 use std::fs::DirBuilder;
@@ -15,6 +15,7 @@ pub struct Paths {
     config: PathBuf,
     data: PathBuf,
     state: PathBuf,
+    cache: PathBuf,
 }
 
 /// Why Archer's directories could not be resolved or created.
@@ -71,6 +72,7 @@ impl Paths {
             config: base_dir("XDG_CONFIG_HOME", ".config")?.join(APP_DIR),
             data: base_dir("XDG_DATA_HOME", ".local/share")?.join(APP_DIR),
             state: base_dir("XDG_STATE_HOME", ".local/state")?.join(APP_DIR),
+            cache: base_dir("XDG_CACHE_HOME", ".cache")?.join(APP_DIR),
         })
     }
 
@@ -115,6 +117,13 @@ impl Paths {
     #[must_use]
     pub fn log(&self) -> PathBuf {
         self.state.join("archer.log")
+    }
+
+    /// Where Archer keeps what it can rebuild, such as analyzers' build output. Deleting it
+    /// loses nothing.
+    #[must_use]
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache
     }
 
     /// Creates the data directory and its parents with mode `0700` if they do not exist.
@@ -189,12 +198,14 @@ mod tests {
             ("XDG_CONFIG_HOME", "/xdg/config"),
             ("XDG_DATA_HOME", "/xdg/data"),
             ("XDG_STATE_HOME", "/xdg/state"),
+            ("XDG_CACHE_HOME", "/xdg/cache"),
         ]))
         .unwrap();
 
         assert_eq!(paths.config_file(), PathBuf::from("/xdg/config/archer/config.toml"));
         assert_eq!(paths.database(), PathBuf::from("/xdg/data/archer/archer.db"));
         assert_eq!(paths.engine_lock(), PathBuf::from("/xdg/state/archer/engine.lock"));
+        assert_eq!(paths.cache_dir(), Path::new("/xdg/cache/archer"));
     }
 
     #[test]
@@ -204,6 +215,7 @@ mod tests {
         assert_eq!(paths.config_file(), PathBuf::from("/home/ana/.config/archer/config.toml"));
         assert_eq!(paths.database(), PathBuf::from("/home/ana/.local/share/archer/archer.db"));
         assert_eq!(paths.engine_lock(), PathBuf::from("/home/ana/.local/state/archer/engine.lock"));
+        assert_eq!(paths.cache_dir(), Path::new("/home/ana/.cache/archer"));
     }
 
     #[test]
@@ -213,6 +225,7 @@ mod tests {
             ("XDG_CONFIG_HOME", ""),
             ("XDG_DATA_HOME", ""),
             ("XDG_STATE_HOME", ""),
+            ("XDG_CACHE_HOME", ""),
         ]))
         .unwrap();
 
@@ -226,6 +239,7 @@ mod tests {
             ("XDG_CONFIG_HOME", "config"),
             ("XDG_DATA_HOME", "./data"),
             ("XDG_STATE_HOME", "state/dir"),
+            ("XDG_CACHE_HOME", "cache"),
         ]))
         .unwrap();
 
@@ -259,10 +273,12 @@ mod tests {
             ("XDG_CONFIG_HOME", "/xdg/config"),
             ("XDG_DATA_HOME", "/xdg/data"),
             ("XDG_STATE_HOME", "/xdg/state"),
+            ("XDG_CACHE_HOME", "/xdg/cache"),
         ]));
         let one_xdg_missing = Paths::from_vars(env(&[
             ("XDG_CONFIG_HOME", "/xdg/config"),
             ("XDG_DATA_HOME", "/xdg/data"),
+            ("XDG_STATE_HOME", "/xdg/state"),
         ]));
 
         assert!(all_xdg_set.is_ok());

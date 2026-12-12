@@ -12,7 +12,7 @@ use super::{Job, Reason, Severity, Target, Warning, unparsable};
 pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning>, Reason> {
     let mut warnings = Vec::new();
     for target in targets {
-        let mut command = job.command();
+        let mut command = job.command()?;
         command.args([
             "stdin",
             "--no-banner",

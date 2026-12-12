@@ -1,22 +1,29 @@
 //! Linters and other analyzers, run on the changed files, and their warnings on the changed
 //! lines.
 //!
-//! The code under review is read from git, never from the worktree. Programs are found on a
-//! search path given by the caller and run directly, never through a shell, each with a time
-//! limit and a cap on the output kept. Everything an analyzer prints is untrusted: it is
-//! stored raw, cut to length, and must be escaped to be printed.
+//! The changed files are read from git, never from the worktree, except by analyzers that
+//! check the whole project, which run only while the worktree matches the code under review.
+//! Programs are found on a search path given by the caller, or for eslint and tsc in a
+//! trusted repository, in its own `node_modules/.bin`, and run directly, never through a
+//! shell, with a short list of environment variables, a time limit that stops every process
+//! they start, and a cap on the output kept. Everything an analyzer prints is untrusted: it
+//! is stored raw, cut to length, and must be escaped to be printed.
 
+mod clippy;
+mod eslint;
 mod gitleaks;
 mod ruff;
 mod semgrep;
+mod tsc;
 
-use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::ops::RangeInclusive;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -129,6 +136,9 @@ pub struct Request<'a> {
     /// Where to look for the analyzers' programs, in the form of `PATH`. Relative entries
     /// are skipped, so a `.` cannot pick up a program from the repository.
     pub search_path: &'a OsStr,
+    /// Archer's cache folder, [`Paths::cache_dir`](crate::paths::Paths::cache_dir). clippy
+    /// builds in a folder of it kept for this repository, never in the user's own target.
+    pub cache_dir: &'a Path,
 }
 
 /// The analyzers' warnings on the changed lines, and which analyzers gave none.
@@ -246,7 +256,8 @@ impl fmt::Display for Reason {
 }
 
 /// Runs every analyzer that has changed files to check and may run, and keeps their warnings
-/// on the changed lines. A changed file larger than 1 MiB is not analyzed.
+/// on the changed lines. A changed file larger than 1 MiB is not given to an analyzer that
+/// reads it from git.
 ///
 /// # Errors
 ///
@@ -255,18 +266,17 @@ impl fmt::Display for Reason {
 pub fn run(request: &Request<'_>) -> Result<Report, BlobError> {
     let mut report = Report::default();
     let mut worktree = WorktreeState { request, matches_tree: None };
+    let search_folders = search_folders(request.search_path, request.repo);
     let mut admitted = Vec::new();
     for analyzer in Analyzer::ALL {
-        let Some(checker) = checker(analyzer) else {
-            continue;
-        };
+        let checker = checker(analyzer);
         let files: Vec<&ChangedFile> =
             request.changed.iter().filter(|file| (checker.reads)(&file.path)).collect();
         if files.is_empty() {
             continue;
         }
-        match admit(analyzer, checker.program, request, &mut worktree)? {
-            Ok(program) => admitted.push((analyzer, checker, program, files)),
+        match admit(analyzer, checker.program, &files, &search_folders, request, &mut worktree)? {
+            Ok(on_path) => admitted.push((analyzer, checker, on_path, files)),
             Err(reason) => report.unavailable.push(Unavailable { analyzer, reason }),
         }
     }
@@ -274,20 +284,36 @@ pub fn run(request: &Request<'_>) -> Result<Report, BlobError> {
         return Ok(report);
     }
 
-    let contents =
-        read_contents(request, admitted.iter().flat_map(|(.., files)| files.iter().copied()))?;
-    for (analyzer, checker, program, files) in admitted {
+    let from_git = admitted.iter().filter(|(analyzer, ..)| !analyzer.needs_whole_project());
+    let contents = read_contents(request, from_git.flat_map(|(.., files)| files.iter().copied()))?;
+    let cache = repository_cache(request.cache_dir, request.repo.common_dir());
+    let path = std::env::join_paths(&search_folders).unwrap_or_default();
+    let environment = environment(std::env::vars_os(), path);
+    for (analyzer, checker, on_path, files) in admitted {
         let targets: Vec<Target<'_>> = files
             .iter()
             .filter_map(|file| {
-                let content = contents.get(file.path.as_str())?;
-                Some(Target { path: &file.path, content })
+                let content = if analyzer.needs_whole_project() {
+                    &[][..]
+                } else {
+                    contents.get(file.path.as_str())?
+                };
+                Some(Target { path: &file.path, content, lines: &file.lines })
             })
             .collect();
         if targets.is_empty() {
             continue;
         }
-        let job = Job::new(&program, request.repo.worktree(), request.time_limit);
+        let job = Job {
+            program: checker.program,
+            on_path: on_path.as_deref(),
+            worktree: request.repo.worktree(),
+            cache: &cache,
+            environment: &environment,
+            stdout_bytes: checker.stdout_bytes,
+            limit: request.time_limit,
+            deadline: Instant::now().checked_add(request.time_limit),
+        };
         match (checker.check)(&job, &targets) {
             Ok(warnings) => keep(analyzer, warnings, request.changed, &mut report),
             Err(reason) => report.unavailable.push(Unavailable { analyzer, reason }),
@@ -300,27 +326,48 @@ pub fn run(request: &Request<'_>) -> Result<Report, BlobError> {
 /// How Archer runs one analyzer.
 #[derive(Clone, Copy)]
 struct Checker {
-    /// The program to find on the search path.
-    program: &'static str,
+    program: Program,
     /// Whether it checks the file at this path.
     reads: fn(&str) -> bool,
-    check: fn(&Job<'_>, &[Target<'_>]) -> Result<Vec<Warning>, Reason>,
+    check: CheckFn,
+    /// The most bytes of its output Archer reads.
+    stdout_bytes: usize,
 }
 
-/// How to run `analyzer`, or `None` for those Archer cannot run yet: eslint, tsc and clippy
-/// arrive with `archer trust`.
-fn checker(analyzer: Analyzer) -> Option<Checker> {
+/// Where an analyzer's program is found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Program {
+    /// On the search path only.
+    OnPath(&'static str),
+    /// In the repository's own `node_modules/.bin` nearest to the files it checks, which is
+    /// what the user approved by trusting it, and otherwise on the search path.
+    NodePackage(&'static str),
+}
+
+fn checker(analyzer: Analyzer) -> Checker {
+    let checker = |program: Program, reads: fn(&str) -> bool, check: CheckFn| Checker {
+        program,
+        reads,
+        check,
+        stdout_bytes: MAX_STDOUT_BYTES,
+    };
     match analyzer {
-        Analyzer::Ruff => Some(Checker { program: "ruff", reads: ruff::reads, check: ruff::check }),
-        Analyzer::Gitleaks => {
-            Some(Checker { program: "gitleaks", reads: |_| true, check: gitleaks::check })
-        }
-        Analyzer::Semgrep => {
-            Some(Checker { program: "semgrep", reads: |_| true, check: semgrep::check })
-        }
-        Analyzer::Eslint | Analyzer::Tsc | Analyzer::Clippy => None,
+        Analyzer::Ruff => checker(Program::OnPath("ruff"), ruff::reads, ruff::check),
+        Analyzer::Gitleaks => checker(Program::OnPath("gitleaks"), |_| true, gitleaks::check),
+        Analyzer::Semgrep => checker(Program::OnPath("semgrep"), |_| true, semgrep::check),
+        Analyzer::Eslint => checker(Program::NodePackage("eslint"), eslint::reads, eslint::check),
+        Analyzer::Tsc => checker(Program::NodePackage("tsc"), tsc::reads, tsc::check),
+        // `cargo clippy` would follow an `[alias]` in the repository's or the user's cargo
+        // configuration; `cargo-clippy` drives the built-in `cargo check`, which cannot be
+        // aliased. Its JSON repeats each message's rendered text, so it is read further.
+        Analyzer::Clippy => Checker {
+            stdout_bytes: 64 << 20,
+            ..checker(Program::OnPath("cargo-clippy"), clippy::reads, clippy::check)
+        },
     }
 }
+
+type CheckFn = fn(&Job<'_>, &[Target<'_>]) -> Result<Vec<Warning>, Reason>;
 
 /// Whether the worktree still matches the tree under review, found out at most once and only
 /// when an analyzer needs to know, because it costs a snapshot of the worktree.
@@ -340,45 +387,118 @@ impl WorktreeState<'_> {
     }
 }
 
-/// The program to run for `analyzer`, or why it may not run.
+/// The program `analyzer` has on the search path, if any, or why it may not run. A node
+/// package may instead be only in a `node_modules/.bin` above one of `files`.
 fn admit(
     analyzer: Analyzer,
-    program: &str,
+    program: Program,
+    files: &[&ChangedFile],
+    search_folders: &[PathBuf],
     request: &Request<'_>,
     worktree: &mut WorktreeState<'_>,
-) -> Result<Result<PathBuf, Reason>, GitError> {
+) -> Result<Result<Option<PathBuf>, Reason>, GitError> {
     if request.disabled.contains(&analyzer) {
         return Ok(Err(Reason::Disabled));
     }
     if analyzer.runs_repository_code() && !request.trusted {
         return Ok(Err(Reason::NotTrusted));
     }
-    let Some(program) = find_program(program, request.search_path, request.repo) else {
-        return Ok(Err(Reason::NotInstalled));
+    let on_path = match program {
+        Program::OnPath(name) | Program::NodePackage(name) => find_in(name, search_folders),
     };
+    let installed = on_path.is_some()
+        || matches!(program, Program::NodePackage(name) if files.iter().any(|file| {
+            find_node_package(name, request.repo.worktree(), &file.path).is_some()
+        }));
+    if !installed {
+        return Ok(Err(Reason::NotInstalled));
+    }
     if analyzer.needs_whole_project() && !worktree.matches_tree()? {
         return Ok(Err(Reason::WorktreeMovedOn));
     }
-    Ok(Ok(program))
+    Ok(Ok(on_path))
 }
 
-/// The first executable file named `name` in an absolute folder of `search_path` that is
-/// outside `repo`'s worktree and git directory. An activated `.venv/bin` or
-/// `node_modules/.bin`, or a direnv setting, can put the repository's own folders on `PATH`,
-/// and a program there is the repository's code. A folder that cannot be resolved is skipped.
+/// The first executable file named `name` in [`search_folders`] of `search_path`.
 pub(crate) fn find_program(name: &str, search_path: &OsStr, repo: &Repo) -> Option<PathBuf> {
+    find_in(name, &search_folders(search_path, repo))
+}
+
+/// The absolute folders of `search_path`, resolved, that are outside `repo`'s worktree and
+/// git directory. An activated `.venv/bin` or `node_modules/.bin`, or a direnv setting, can
+/// put the repository's own folders on `PATH`, and a program there is the repository's code.
+/// A folder that cannot be resolved is skipped.
+fn search_folders(search_path: &OsStr, repo: &Repo) -> Vec<PathBuf> {
     let repository = [repo.worktree(), repo.common_dir()]
         .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned()));
     std::env::split_paths(search_path)
         .filter(|folder| folder.is_absolute())
         .filter_map(|folder| fs::canonicalize(folder).ok())
         .filter(|folder| !repository.iter().any(|inside| folder.starts_with(inside)))
-        .map(|folder| folder.join(name))
-        .find(|path| {
-            fs::metadata(path).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
+        .collect()
+}
+
+/// The first executable file named `name` in `folders`.
+fn find_in(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
+    folders.iter().map(|folder| folder.join(name)).find(|path| is_executable_file(path))
+}
+
+/// `name` in the `node_modules/.bin` nearest to the file at `path`, from its own folder up
+/// to the worktree's root, resolved to the executable file it leads to, with the folder that
+/// holds that `node_modules`. A link there may lead anywhere, since the repository's package
+/// manager made it, or a commit did, so one that leads out of the worktree is not used.
+fn find_node_package(name: &str, worktree: &Path, path: &str) -> Option<(PathBuf, PathBuf)> {
+    folders_containing(path).find_map(|folder| {
+        let holder = worktree.join(folder);
+        let program = fs::canonicalize(holder.join("node_modules/.bin").join(name)).ok()?;
+        (program.starts_with(worktree) && is_executable_file(&program)).then_some((program, holder))
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// The variables an analyzer keeps from Archer's own environment, each for the reason given.
+/// Anything else, such as `RUSTC_WRAPPER` or `GIT_DIR`, could change what a tool builds or
+/// which repository it reads.
+const INHERITED: [&str; 10] = [
+    "HOME",             // configuration
+    "USER",             // identity
+    "LOGNAME",          // identity
+    "LANG",             // locale
+    "TMPDIR",           // scratch
+    "TZ",               // time
+    "CARGO_HOME",       // toolchains
+    "RUSTUP_HOME",      // toolchains
+    "RUSTUP_TOOLCHAIN", // toolchain
+    "NVM_DIR",          // node
+];
+/// Every variable whose name starts with this is kept too.
+const INHERITED_PREFIX: &str = "LC_"; // locale
+
+/// The environment every analyzer runs with: the inherited variables found in `vars`,
+/// `PATH` set to `path`, and `NO_COLOR`.
+fn environment(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+    path: OsString,
+) -> Vec<(OsString, OsString)> {
+    let mut environment: Vec<(OsString, OsString)> = vars
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| INHERITED.contains(&name) || name.starts_with(INHERITED_PREFIX))
         })
+        .collect();
+    environment.push(("PATH".into(), path));
+    environment.push(("NO_COLOR".into(), "1".into()));
+    environment
+}
+
+/// This repository's folder in Archer's cache, named by a hash of its git directory, so that
+/// every worktree of a clone shares it and no two clones do.
+fn repository_cache(cache_dir: &Path, common_dir: &Path) -> PathBuf {
+    cache_dir.join(blake3::hash(common_dir.as_os_str().as_bytes()).to_hex().as_str())
 }
 
 /// The content of each of `files` from git, by path, leaving out those too large to analyze.
@@ -386,6 +506,10 @@ fn read_contents<'a>(
     request: &Request<'_>,
     files: impl Iterator<Item = &'a ChangedFile>,
 ) -> Result<HashMap<&'a str, Vec<u8>>, BlobError> {
+    let mut files = files.peekable();
+    if files.peek().is_none() {
+        return Ok(HashMap::new());
+    }
     let mut blobs = request.repo.blobs()?;
     let mut contents = HashMap::new();
     for file in files {
@@ -402,7 +526,17 @@ fn read_contents<'a>(
 /// A changed file to check, with its content under review.
 struct Target<'a> {
     path: &'a str,
+    /// Empty for an analyzer that reads the whole project from the worktree, which never
+    /// looks at it.
     content: &'a [u8],
+    /// The lines the change added or modified.
+    lines: &'a [RangeInclusive<u32>],
+}
+
+impl Target<'_> {
+    fn covers(&self, start: u32, end: u32) -> bool {
+        first_changed_line(self.lines, start, end).is_some()
+    }
 }
 
 /// A warning as an analyzer reported it, before it is matched to the changed lines.
@@ -429,29 +563,96 @@ enum Severity {
     Critical,
 }
 
-/// One analyzer's program, the worktree it runs in, and the time it has left.
+/// How to run one analyzer, and the time it has left.
 struct Job<'a> {
-    program: &'a Path,
+    program: Program,
+    /// Its program on the search path, if it is there.
+    on_path: Option<&'a Path>,
     worktree: &'a Path,
+    /// This repository's folder in Archer's cache, which may not exist yet.
+    cache: &'a Path,
+    environment: &'a [(OsString, OsString)],
+    stdout_bytes: usize,
     limit: Duration,
     deadline: Option<Instant>,
 }
 
-impl<'a> Job<'a> {
-    fn new(program: &'a Path, worktree: &'a Path, limit: Duration) -> Self {
-        Self { program, worktree, limit, deadline: Instant::now().checked_add(limit) }
+/// A program that finished within its time limit and printed no more than Archer reads,
+/// whatever its exit status.
+struct Ran {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl Job<'_> {
+    /// The program on the search path, run from the worktree, with no input and only the
+    /// analyzers' environment.
+    fn command(&self) -> Result<Command, Reason> {
+        self.command_for("")
     }
 
-    /// The program, to run in the worktree with no input.
-    fn command(&self) -> Command {
-        let mut command = Command::new(self.program);
-        command.current_dir(self.worktree).stdin(Stdio::null());
+    /// [`Job::command`], but for a node package found in a `node_modules` above the changed
+    /// file at `path`, that program, run from the folder that holds that `node_modules`.
+    fn command_for(&self, path: &str) -> Result<Command, Reason> {
+        let local = match self.program {
+            Program::NodePackage(name) => find_node_package(name, self.worktree, path),
+            Program::OnPath(_) => None,
+        };
+        let (program, folder) = match (local, self.on_path) {
+            (Some((program, holder)), _) => (program, holder),
+            (None, Some(program)) => (program.to_owned(), self.worktree.to_owned()),
+            (None, None) => return Err(Reason::NotInstalled),
+        };
+        let mut command = Command::new(program);
         command
+            .current_dir(folder)
+            .stdin(Stdio::null())
+            .env_clear()
+            .envs(self.environment.iter().map(|(name, value)| (name, value)));
+        Ok(command)
+    }
+
+    /// The folder `name` in this repository's part of Archer's cache, created if need be.
+    /// It must be a folder of the current user's, and private to them, because what an
+    /// analyzer builds there runs as them.
+    fn cache_folder(&self, name: &str) -> Result<PathBuf, Reason> {
+        let folder = self.cache.join(name);
+        let refused = |why: String| Reason::Failed {
+            detail: format!("Archer cannot use its cache folder {}: {why}", folder.display()),
+        };
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&folder)
+            .map_err(|error| refused(error.to_string()))?;
+        let metadata = fs::symlink_metadata(&folder).map_err(|error| refused(error.to_string()))?;
+        let uid = rustix::process::getuid().as_raw();
+        let mode = metadata.mode() & 0o777;
+        if !metadata.is_dir() || metadata.uid() != uid || mode != 0o700 {
+            return Err(refused(format!(
+                "it must be a folder owned by you (uid {uid}) with mode 700, but has owner {} \
+                 and mode {mode:o}; remove it, and Archer will make it again",
+                metadata.uid()
+            )));
+        }
+        Ok(folder)
     }
 
     /// Runs `command` within the time the job has left, and returns its output if it
     /// succeeded and printed no more than Archer reads.
     fn stdout(&self, command: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>, Reason> {
+        let ran = self.run(command, input)?;
+        if !ran.status.success() {
+            return Err(Reason::Failed { detail: failure_detail(ran.status, &ran.stderr) });
+        }
+        Ok(ran.stdout)
+    }
+
+    /// Runs `command` within the time the job has left, for a tool whose exit status alone
+    /// does not say whether it worked. At the deadline it is stopped with every process it
+    /// started.
+    fn run(&self, command: &mut Command, input: Option<&[u8]>) -> Result<Ran, Reason> {
         let left = self
             .deadline
             .map_or(self.limit, |deadline| deadline.saturating_duration_since(Instant::now()));
@@ -459,28 +660,30 @@ impl<'a> Job<'a> {
             return Err(Reason::TimedOut { limit: self.limit });
         }
         let limits =
-            Limits { time: left, stdout_bytes: MAX_STDOUT_BYTES, stderr_bytes: MAX_STDERR_BYTES };
-        let finished = process::run(command, input, limits).map_err(|failure| match failure {
-            Failure::TimedOut => Reason::TimedOut { limit: self.limit },
-            Failure::Spawn(error) => Reason::Failed { detail: format!("could not start: {error}") },
-            Failure::Io(error) => {
-                Reason::Failed { detail: format!("could not read its output: {error}") }
-            }
-        })?;
-        if !finished.status.success() {
-            return Err(Reason::Failed {
-                detail: failure_detail(finished.status, &finished.stderr.bytes),
-            });
-        }
+            Limits { time: left, stdout_bytes: self.stdout_bytes, stderr_bytes: MAX_STDERR_BYTES };
+        let finished =
+            process::run_as_group(command, input, limits).map_err(|failure| match failure {
+                Failure::TimedOut => Reason::TimedOut { limit: self.limit },
+                Failure::Spawn(error) => {
+                    Reason::Failed { detail: format!("could not start: {error}") }
+                }
+                Failure::Io(error) => {
+                    Reason::Failed { detail: format!("could not read its output: {error}") }
+                }
+            })?;
         if finished.stdout.cut {
             return Err(Reason::OutputUnreadable {
                 detail: format!(
                     "it printed more than the {} MiB Archer reads",
-                    MAX_STDOUT_BYTES >> 20
+                    self.stdout_bytes >> 20
                 ),
             });
         }
-        Ok(finished.stdout.bytes)
+        Ok(Ran {
+            status: finished.status,
+            stdout: finished.stdout.bytes,
+            stderr: finished.stderr.bytes,
+        })
     }
 }
 
@@ -506,8 +709,8 @@ fn unparsable(error: &serde_json::Error) -> Reason {
     }
 }
 
-/// Matches `warnings` to the changed lines and adds those on them to `report`, the most
-/// severe first, then by path and line, at most [`MAX_HINTS`] of them.
+/// Matches `warnings` to the changed lines and adds those on them to `report`, once each, the
+/// most severe first, then by path and line, at most [`MAX_HINTS`] of them.
 fn keep(analyzer: Analyzer, warnings: Vec<Warning>, changed: &[ChangedFile], report: &mut Report) {
     let mut kept: Vec<(Severity, Hint)> = warnings
         .into_iter()
@@ -527,11 +730,54 @@ fn keep(analyzer: Analyzer, warnings: Vec<Warning>, changed: &[ChangedFile], rep
     kept.sort_by(|(a_severity, a), (b_severity, b)| {
         b_severity.cmp(a_severity).then_with(|| (&a.path, a.line).cmp(&(&b.path, b.line)))
     });
+    // A file checked in two targets or two projects is reported once for each.
+    let mut seen = HashSet::new();
+    kept.retain(|(_, hint)| {
+        seen.insert((hint.path.clone(), hint.line, hint.rule.clone(), hint.message.clone()))
+    });
     if kept.len() > MAX_HINTS {
         report.cut.push(Cut { analyzer, hints: kept.len() - MAX_HINTS });
         kept.truncate(MAX_HINTS);
     }
     report.hints.extend(kept.into_iter().map(|(_, hint)| hint));
+}
+
+/// The repository-relative path of a file a tool reported as `reported`, relative to the
+/// repository's folder `base` or absolute, or `None` if it is outside the worktree.
+fn repository_path(worktree: &Path, base: &str, reported: &str) -> Option<String> {
+    let reported = Path::new(reported);
+    let joined = match reported.strip_prefix(worktree) {
+        Ok(relative) => relative.to_owned(),
+        Err(_) if reported.is_absolute() => return None,
+        Err(_) => Path::new(base).join(reported),
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for component in joined.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// The folders, relative to the worktree, that hold the file or folder at `path`: the nearest
+/// first, and the worktree's root, `""`, last.
+fn folders_containing(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(parent_folder(path), |folder| parent_folder(folder))
+}
+
+fn parent_folder(path: &str) -> Option<&str> {
+    (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+}
+
+/// Whether `path` is a regular file, and not a symbolic link to one.
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// The first line from `start` to `end` that the change added or modified.
@@ -569,13 +815,20 @@ mod tests {
 
     const LONG_ENOUGH: Duration = Duration::from_secs(60);
 
-    /// A committed repository, and a folder of fake analyzers that is the whole search path.
+    /// A committed repository, a folder of fake analyzers, and the search path: that folder
+    /// and a folder of the few system tools the fakes use.
     struct Fixture {
         repo_dir: TempDir,
         repo: Repo,
         tree: TreeId,
         bin: TempDir,
+        tools: TempDir,
+        search_path: OsString,
+        cache: TempDir,
     }
+
+    /// The system tools the fake analyzers' scripts use.
+    const TOOLS: [&str; 9] = ["cat", "env", "grep", "head", "sleep", "touch", "tr", "chmod", "sh"];
 
     impl Fixture {
         /// Commits `files` and returns them as changed in every line.
@@ -600,7 +853,20 @@ mod tests {
                 .collect();
             let tree = git(dir, &["rev-parse", "HEAD^{tree}"]).parse().unwrap();
             let repo = Repo::discover(dir).unwrap();
-            (Self { repo_dir, repo, tree, bin: TempDir::new().unwrap() }, changed)
+            let (bin, tools, cache) =
+                (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+            for tool in TOOLS {
+                let system = ["/bin", "/usr/bin"].map(|folder| Path::new(folder).join(tool));
+                let found = system.into_iter().find(|path| path.is_file()).unwrap();
+                std::os::unix::fs::symlink(found, tools.path().join(tool)).unwrap();
+            }
+            let search_path = std::env::join_paths([bin.path(), tools.path()]).unwrap();
+            (Self { repo_dir, repo, tree, bin, tools, search_path, cache }, changed)
+        }
+
+        /// A search path of `folders`, and then the system tools.
+        fn search_path_of(&self, folders: &[&Path]) -> OsString {
+            std::env::join_paths(folders.iter().copied().chain([self.tools.path()])).unwrap()
         }
 
         fn worktree(&self) -> &Path {
@@ -620,8 +886,18 @@ mod tests {
                 disabled: &[],
                 trusted: false,
                 time_limit: LONG_ENOUGH,
-                search_path: self.bin.path().as_os_str(),
+                search_path: &self.search_path,
+                cache_dir: self.cache.path(),
             }
+        }
+
+        fn trusted<'a>(&'a self, changed: &'a [ChangedFile]) -> Request<'a> {
+            Request { trusted: true, ..self.request(changed) }
+        }
+
+        /// Where a fake analyzer named `name` in the search path is.
+        fn installed(&self, name: &str) -> PathBuf {
+            fs::canonicalize(self.bin.path()).unwrap().join(name)
         }
     }
 
@@ -823,13 +1099,18 @@ EOF"#
         fixture.install("eslint", "exit 0");
         let request = fixture.request(&changed);
         let mut worktree = WorktreeState { request: &request, matches_tree: None };
+        let files: Vec<_> = changed.iter().collect();
+        let folders = search_folders(request.search_path, request.repo);
 
-        let admitted = admit(Analyzer::Eslint, "eslint", &request, &mut worktree).unwrap();
+        let eslint = Program::NodePackage("eslint");
+        let admitted =
+            admit(Analyzer::Eslint, eslint, &files, &folders, &request, &mut worktree).unwrap();
 
         assert_eq!(admitted, Err(Reason::NotTrusted));
         let trusted = Request { trusted: true, ..request };
-        let admitted = admit(Analyzer::Eslint, "eslint", &trusted, &mut worktree).unwrap();
-        assert_eq!(admitted, Ok(fs::canonicalize(fixture.bin.path()).unwrap().join("eslint")));
+        let admitted =
+            admit(Analyzer::Eslint, eslint, &files, &folders, &trusted, &mut worktree).unwrap();
+        assert_eq!(admitted, Ok(Some(fixture.installed("eslint"))));
     }
 
     #[test]
@@ -838,13 +1119,18 @@ EOF"#
         fixture.install("tsc", "exit 0");
         let request = Request { trusted: true, ..fixture.request(&changed) };
 
+        let tsc = Program::NodePackage("tsc");
+        let files: Vec<_> = changed.iter().collect();
+        let folders = search_folders(request.search_path, request.repo);
         let mut worktree = WorktreeState { request: &request, matches_tree: None };
-        let admitted = admit(Analyzer::Tsc, "tsc", &request, &mut worktree).unwrap();
-        assert_eq!(admitted, Ok(fs::canonicalize(fixture.bin.path()).unwrap().join("tsc")));
+        let admitted =
+            admit(Analyzer::Tsc, tsc, &files, &folders, &request, &mut worktree).unwrap();
+        assert_eq!(admitted, Ok(Some(fixture.installed("tsc"))));
 
         fs::write(fixture.worktree().join("app.ts"), "moved on\n").unwrap();
         let mut worktree = WorktreeState { request: &request, matches_tree: None };
-        let admitted = admit(Analyzer::Tsc, "tsc", &request, &mut worktree).unwrap();
+        let admitted =
+            admit(Analyzer::Tsc, tsc, &files, &folders, &request, &mut worktree).unwrap();
         assert_eq!(admitted, Err(Reason::WorktreeMovedOn));
     }
 
@@ -1017,15 +1303,14 @@ EOF"#,
         write_program(&venv, "ruff", "echo ran > \"$0.ran\"; exit 1");
         let hooks = fixture.repo.common_dir().join("hooks");
         write_program(&hooks, "ruff", "echo ran > \"$0.ran\"; exit 1");
-        let inside = std::env::join_paths([&venv, &hooks]).unwrap();
+        let inside = fixture.search_path_of(&[&venv, &hooks]);
 
         let report = run(&Request { search_path: &inside, ..fixture.request(&changed) }).unwrap();
 
         assert_eq!(reason(&report, Analyzer::Ruff), Some(&Reason::NotInstalled));
 
         fixture.install("ruff", &ruff_printing(&[ruff_diagnostic("F401", 1, 1)]));
-        let inside_first =
-            std::env::join_paths([venv.as_path(), hooks.as_path(), fixture.bin.path()]).unwrap();
+        let inside_first = fixture.search_path_of(&[&venv, &hooks, fixture.bin.path()]);
 
         let report =
             run(&Request { search_path: &inside_first, ..fixture.request(&changed) }).unwrap();
@@ -1044,6 +1329,581 @@ EOF"#,
         let (fixture, _) = Fixture::new(&[("app.py", "x\n")]);
 
         assert_eq!(find_program("ruff", bin.path().as_os_str(), &fixture.repo), None);
+    }
+
+    #[test]
+    fn only_analyzers_that_run_repository_code_come_from_node_modules() {
+        for analyzer in Analyzer::ALL {
+            if let Program::NodePackage(_) = checker(analyzer).program {
+                assert!(analyzer.runs_repository_code(), "{analyzer}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_untrusted_repository_runs_none_of_its_code() {
+        let (fixture, changed) = Fixture::new(&[
+            ("web/app.ts", "x\n"),
+            ("tsconfig.json", "{}\n"),
+            ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+            ("src/lib.rs", "x\n"),
+        ]);
+        for program in ["eslint", "tsc", "cargo-clippy"] {
+            fixture.install(program, "echo ran > \"$0.ran\"; exit 1");
+        }
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        for analyzer in [Analyzer::Eslint, Analyzer::Tsc, Analyzer::Clippy] {
+            assert_eq!(reason(&report, analyzer), Some(&Reason::NotTrusted), "{analyzer}");
+        }
+        for program in ["eslint", "tsc", "cargo-clippy"] {
+            assert!(!fixture.bin.path().join(format!("{program}.ran")).exists(), "{program}");
+        }
+    }
+
+    #[test]
+    fn a_moved_on_worktree_stops_tsc_and_clippy_but_not_eslint() {
+        let (fixture, changed) = Fixture::new(&[
+            ("app.ts", "x\n"),
+            ("tsconfig.json", "{}\n"),
+            ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+            ("src/lib.rs", "x\n"),
+        ]);
+        fs::write(fixture.worktree().join("src/lib.rs"), "moved on\n").unwrap();
+        for program in ["tsc", "cargo-clippy"] {
+            fixture.install(program, "echo ran > \"$0.ran\"; exit 1");
+        }
+        fixture.install("eslint", "cat > /dev/null; echo '[]'");
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Tsc), Some(&Reason::WorktreeMovedOn));
+        assert_eq!(reason(&report, Analyzer::Clippy), Some(&Reason::WorktreeMovedOn));
+        assert_eq!(reason(&report, Analyzer::Eslint), None);
+        assert!(!fixture.bin.path().join("tsc.ran").exists());
+        assert!(!fixture.bin.path().join("cargo-clippy.ran").exists());
+    }
+
+    #[test]
+    fn eslint_gets_the_committed_content_on_stdin_and_its_problems_are_hints() {
+        let (fixture, changed) = Fixture::new(&[("src/cart.js", "var a = 1;\nlet b;\n")]);
+        fs::write(fixture.worktree().join("src/cart.js"), "edited\n").unwrap();
+        let worktree = fixture.repo.worktree().display().to_string();
+        fixture.install(
+            "eslint",
+            &format!(
+                r#"[ "$*" = "--format json --no-color --stdin --stdin-filename={worktree}/src/cart.js" ] || {{ echo "args: $*" >&2; exit 7; }}
+[ "$(pwd -P)" = "{worktree}" ] || {{ echo "cwd: $(pwd -P)" >&2; exit 7; }}
+grep -q 'var a' || {{ echo "not the committed content" >&2; exit 7; }}
+cat <<'EOF'
+[{{"filePath":"/x/src/cart.js","messages":[{{"ruleId":"no-var","severity":1,"message":"Unexpected var.","line":1,"column":1,"endLine":1,"endColumn":11}},{{"ruleId":"no-unused-vars","severity":2,"message":"'b' is defined but never used.","line":2,"column":5,"endLine":2,"endColumn":6}}],"errorCount":1,"warningCount":1}}]
+EOF
+exit 1"#
+            ),
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Eslint), None);
+        let kept: Vec<_> =
+            report.hints.iter().map(|h| (h.path.as_str(), h.line, h.rule.as_str())).collect();
+        assert_eq!(kept, [("src/cart.js", 2, "no-unused-vars"), ("src/cart.js", 1, "no-var")]);
+    }
+
+    #[test]
+    fn eslint_exiting_with_two_has_failed() {
+        let (fixture, changed) = Fixture::new(&[("app.js", "x\n")]);
+        fixture
+            .install("eslint", "cat > /dev/null; echo 'Oops! Something went wrong!' >&2; exit 2");
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        let Some(Reason::Failed { detail }) = reason(&report, Analyzer::Eslint) else {
+            panic!("{:?}", report.unavailable);
+        };
+        assert!(detail.contains("Oops! Something went wrong!"), "{detail}");
+    }
+
+    #[test]
+    fn the_repositorys_own_node_modules_program_comes_first() {
+        let (fixture, changed) = Fixture::new(&[("app.js", "x\n")]);
+        fixture.install("eslint", "echo ran > \"$0.ran\"; exit 2");
+        let package = fixture.worktree().join("node_modules/eslint/bin");
+        fs::create_dir_all(&package).unwrap();
+        write_program(&package, "eslint.js", "cat > /dev/null; echo '[]'; echo ran > \"$0.ran\"");
+        let bin = fixture.worktree().join("node_modules/.bin");
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("../eslint/bin/eslint.js", bin.join("eslint")).unwrap();
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Eslint), None);
+        assert!(package.join("eslint.js.ran").exists());
+        assert!(!fixture.bin.path().join("eslint.ran").exists());
+    }
+
+    #[test]
+    fn a_node_modules_program_that_leads_out_of_the_worktree_is_refused() {
+        let (fixture, changed) = Fixture::new(&[("app.js", "x\n")]);
+        let elsewhere = TempDir::new().unwrap();
+        write_program(elsewhere.path(), "eslint", "echo ran > \"$0.ran\"; exit 2");
+        let bin = fixture.worktree().join("node_modules/.bin");
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("eslint"), bin.join("eslint")).unwrap();
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Eslint), Some(&Reason::NotInstalled));
+        fixture.install("eslint", "cat > /dev/null; echo '[]'");
+        let report = run(&fixture.trusted(&changed)).unwrap();
+        assert_eq!(reason(&report, Analyzer::Eslint), None);
+        assert!(!elsewhere.path().join("eslint.ran").exists());
+    }
+
+    #[test]
+    fn tsc_checks_each_project_from_its_folder_and_its_paths_become_the_repositorys() {
+        let (fixture, mut changed) = Fixture::new(&[
+            ("web/tsconfig.json", "{}\n"),
+            ("web/src/a.ts", "1\n2\n3\n"),
+            ("web/lib/b.ts", "1\n2\n"),
+            ("docs/c.ts", "1\n"),
+        ]);
+        changed[1].lines = vec![3..=3];
+        let worktree = fixture.repo.worktree().display().to_string();
+        let config = format!("{worktree}/web/tsconfig.json");
+        let build_info = repository_cache(fixture.cache.path(), fixture.repo.common_dir())
+            .join("tsc")
+            .join(format!("{}.tsbuildinfo", blake3::hash(config.as_bytes()).to_hex()));
+        let build_info = build_info.display();
+        fixture.install(
+            "tsc",
+            &format!(
+                r#"[ "$*" = "--noEmit --pretty false --incremental --tsBuildInfoFile {build_info} -p {config}" ] || {{ echo "args: $*" >&2; exit 7; }}
+[ "$(pwd -P)" = "{worktree}/web" ] || {{ echo "cwd: $(pwd -P)" >&2; exit 7; }}
+cat <<'EOF'
+src/a.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
+src/a.ts(3,3): error TS2345: Argument of type 'number' is not assignable to parameter of type 'string'.
+  Types of property 'b' are incompatible.
+{worktree}/web/lib/b.ts(2,1): error TS1005: ';' expected.
+../docs/c.ts(1,1): error TS1128: Declaration or statement expected.
+EOF
+exit 2"#
+            ),
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Tsc), None);
+        let tsc: Vec<_> = report
+            .hints
+            .iter()
+            .filter(|h| h.analyzer == Analyzer::Tsc)
+            .map(|h| (h.path.as_str(), h.line, h.rule.as_str(), h.message.as_str()))
+            .collect();
+        assert_eq!(
+            tsc,
+            [
+                ("docs/c.ts", 1, "TS1128", "Declaration or statement expected."),
+                ("web/lib/b.ts", 2, "TS1005", "';' expected."),
+                (
+                    "web/src/a.ts",
+                    3,
+                    "TS2345",
+                    "Argument of type 'number' is not assignable to parameter of type 'string'. \
+                     Types of property 'b' are incompatible."
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn tsc_exiting_with_errors_it_could_not_place_has_failed() {
+        let (fixture, changed) = Fixture::new(&[("tsconfig.json", "{}\n"), ("a.ts", "x\n")]);
+        fixture.install("tsc", "echo \"error TS5058: The specified path does not exist.\"; exit 1");
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        let Some(Reason::Failed { detail }) = reason(&report, Analyzer::Tsc) else {
+            panic!("{:?}", report.unavailable);
+        };
+        assert!(detail.contains("TS5058"), "{detail}");
+    }
+
+    #[test]
+    fn tsc_without_a_config_is_not_mentioned() {
+        let (fixture, changed) = Fixture::new(&[("a.ts", "x\n")]);
+        fixture.install("tsc", "echo ran > \"$0.ran\"; exit 1");
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Tsc), None);
+        assert!(!fixture.bin.path().join("tsc.ran").exists());
+    }
+
+    /// A compiler message from `cargo clippy --message-format=json` with one primary span.
+    fn clippy_message(code: &str, file: &str, line: u32) -> String {
+        format!(
+            r#"{{"reason":"compiler-message","package_id":"x","manifest_path":"/x/Cargo.toml","target":{{}},"message":{{"rendered":"warning: x\n","$message_type":"diagnostic","children":[],"code":{{"code":"{code}","explanation":null}},"level":"warning","message":"{code} here","spans":[{{"file_name":"{file}","line_start":{line},"line_end":{line},"is_primary":true,"column_start":1,"column_end":2,"byte_start":0,"byte_end":1,"expansion":null,"label":null,"suggested_replacement":null,"suggestion_applicability":null,"text":[]}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn clippy_builds_in_archers_cache_and_keeps_messages_on_changed_lines() {
+        let (fixture, mut changed) = Fixture::new(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"core\"]\n"),
+            ("core/Cargo.toml", "[package]\nname = \"core\"\n"),
+            ("core/src/lib.rs", "1\n2\n3\n"),
+        ]);
+        changed[2].lines = vec![2..=2];
+        let worktree = fixture.repo.worktree().display().to_string();
+        fixture.install("cargo", "echo ran > \"$0.ran\"; exit 1");
+        fixture.install(
+            "cargo-clippy",
+            &format!(
+                r#"env > "$0.env"
+[ "$*" = "clippy --offline --locked --message-format=json --quiet --all-targets --package=core" ] || {{ echo "args: $*" >&2; exit 7; }}
+[ "$(pwd -P)" = "{worktree}" ] || {{ echo "cwd: $(pwd -P)" >&2; exit 7; }}
+cat <<'EOF'
+{{"reason":"compiler-artifact","fresh":true}}
+{unchanged}
+{changed}
+{changed}
+{{"reason":"build-finished","success":true}}
+EOF"#,
+                unchanged = clippy_message("clippy::needless_return", "core/src/lib.rs", 1),
+                changed = clippy_message("clippy::let_and_return", "core/src/lib.rs", 2),
+            ),
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Clippy), None);
+        assert_eq!(
+            report.hints,
+            [Hint {
+                analyzer: Analyzer::Clippy,
+                path: "core/src/lib.rs".to_owned(),
+                line: 2,
+                rule: "clippy::let_and_return".to_owned(),
+                message: "clippy::let_and_return here".to_owned(),
+            }]
+        );
+        let target_dir =
+            repository_cache(fixture.cache.path(), fixture.repo.common_dir()).join("clippy");
+        assert!(target_dir.starts_with(fixture.cache.path()));
+        assert_eq!(fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let env = fs::read_to_string(fixture.bin.path().join("cargo-clippy.env")).unwrap();
+        let env: Vec<_> = env.lines().collect();
+        for variable in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            let expected = format!("{variable}={}", target_dir.display());
+            assert!(env.contains(&expected.as_str()), "{variable}: {env:?}");
+        }
+        assert!(env.contains(&"RUSTUP_AUTO_INSTALL=0"), "{env:?}");
+        assert!(
+            !fixture.bin.path().join("cargo.ran").exists(),
+            "cargo, which follows aliases, ran"
+        );
+    }
+
+    /// A fake `cargo-clippy` that saves its arguments, one per line, and prints nothing.
+    const CLIPPY_SAVING_ITS_ARGUMENTS: &str = r#"printf '%s\n' "$@" > "$0.args""#;
+
+    fn clippy_arguments(fixture: &Fixture) -> Vec<String> {
+        let saved = fs::read_to_string(fixture.bin.path().join("cargo-clippy.args")).unwrap();
+        saved.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn clippy_checks_each_package_that_owns_a_changed_file_from_the_workspace_root() {
+        let (fixture, changed) = Fixture::new(&[
+            ("Cargo.toml", "[package]\nname = \"top\"\n[workspace]\nmembers = [\"core\"]\n"),
+            ("src/lib.rs", "x\n"),
+            ("core/Cargo.toml", "[package]\nname = \"core\"\n"),
+            ("core/src/lib.rs", "x\n"),
+        ]);
+        fixture.install("cargo-clippy", CLIPPY_SAVING_ITS_ARGUMENTS);
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Clippy), None);
+        assert_eq!(
+            clippy_arguments(&fixture)[5..],
+            ["--all-targets", "--package=core", "--package=top"]
+        );
+    }
+
+    #[test]
+    fn clippy_checks_the_whole_workspace_when_a_package_name_cannot_be_read() {
+        let (fixture, changed) = Fixture::new(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"odd\"]\n"),
+            ("core/Cargo.toml", "[package]\nname = \"core\"\n"),
+            ("core/src/lib.rs", "x\n"),
+            ("odd/Cargo.toml", "[package]\nname = { workspace = true }\n"),
+            ("odd/src/lib.rs", "x\n"),
+        ]);
+        fixture.install("cargo-clippy", CLIPPY_SAVING_ITS_ARGUMENTS);
+
+        run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(clippy_arguments(&fixture)[5..], ["--all-targets", "--workspace"]);
+    }
+
+    #[test]
+    fn a_clippy_build_that_fails_without_messages_has_failed() {
+        let (fixture, changed) =
+            Fixture::new(&[("Cargo.toml", "[package]\nname = \"shop\"\n"), ("src/lib.rs", "x\n")]);
+        fixture.install(
+            "cargo-clippy",
+            r#"echo '{"reason":"build-finished","success":false}'
+printf 'warning: unused key\nerror: failed to run custom build command for `shop`\n\033[31mpanicked\n' >&2
+exit 101"#,
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        let failure = report.unavailable.iter().find(|u| u.analyzer == Analyzer::Clippy).unwrap();
+        let Reason::Failed { detail } = &failure.reason else {
+            panic!("{failure:?}");
+        };
+        assert!(detail.contains(": error: failed to run custom build command"), "{detail}");
+        assert!(!detail.contains("unused key"), "{detail}");
+        assert!(!failure.to_string().contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_clippy_build_that_fails_with_messages_gives_them() {
+        let (fixture, changed) =
+            Fixture::new(&[("Cargo.toml", "[package]\nname = \"shop\"\n"), ("src/lib.rs", "x\n")]);
+        fixture.install(
+            "cargo-clippy",
+            &format!(
+                "cat <<'EOF'\n{}\nEOF\necho 'error: could not compile `shop`' >&2\nexit 101",
+                clippy_message("E0308", "src/lib.rs", 1)
+            ),
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Clippy), None);
+        let rules: Vec<_> = report.hints.iter().map(|h| h.rule.as_str()).collect();
+        assert_eq!(rules, ["E0308"]);
+    }
+
+    #[test]
+    fn reported_paths_become_repository_paths() {
+        let worktree = Path::new("/home/ana/shop");
+
+        assert_eq!(repository_path(worktree, "web", "src/a.ts").as_deref(), Some("web/src/a.ts"));
+        assert_eq!(repository_path(worktree, "web", "./../b.ts").as_deref(), Some("b.ts"));
+        assert_eq!(repository_path(worktree, "", "/home/ana/shop/c.rs").as_deref(), Some("c.rs"));
+        assert_eq!(repository_path(worktree, "web", "../../d.ts"), None);
+        assert_eq!(repository_path(worktree, "", "/home/ana/other/e.rs"), None);
+    }
+
+    #[test]
+    fn the_folders_holding_a_path_end_at_the_root() {
+        let folders: Vec<_> = folders_containing("a/b/c.rs").collect();
+
+        assert_eq!(folders, ["a/b", "a", ""]);
+        assert_eq!(folders_containing("c.rs").collect::<Vec<_>>(), [""]);
+        assert_eq!(folders_containing("").count(), 0);
+    }
+
+    #[test]
+    fn analyzers_keep_only_the_listed_variables_from_archers_environment() {
+        let vars = [
+            ("HOME", "/home/ana"),
+            ("LC_ALL", "C.UTF-8"),
+            ("CARGO_HOME", "/home/ana/.cargo"),
+            ("RUSTC_WRAPPER", "sccache"),
+            ("GIT_DIR", "/elsewhere/.git"),
+            ("GIT_INDEX_FILE", "/elsewhere/index"),
+            ("ARCHER_SOMETHING_RANDOM", "x"),
+            ("PATH", "/archers/own/path:."),
+            ("NO_COLOR", "0"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+
+        let environment = environment(vars.into_iter(), OsString::from("/usr/bin"));
+
+        let environment: Vec<_> = environment
+            .iter()
+            .map(|(name, value)| (name.to_str().unwrap(), value.to_str().unwrap()))
+            .collect();
+        assert_eq!(
+            environment,
+            [
+                ("HOME", "/home/ana"),
+                ("LC_ALL", "C.UTF-8"),
+                ("CARGO_HOME", "/home/ana/.cargo"),
+                ("PATH", "/usr/bin"),
+                ("NO_COLOR", "1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_analyzer_runs_with_the_filtered_search_path_and_without_archers_other_variables() {
+        let (fixture, changed) = Fixture::new(&[("app.py", "x\n")]);
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some(), "cargo sets it for tests");
+        let venv = fixture.worktree().join(".venv/bin");
+        fs::create_dir_all(&venv).unwrap();
+        fixture.install("ruff", "env > \"$0.env\"; cat > /dev/null; echo '[]'");
+        let search_path = fixture.search_path_of(&[Path::new("."), &venv, fixture.bin.path()]);
+
+        let report =
+            run(&Request { search_path: &search_path, ..fixture.request(&changed) }).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Ruff), None);
+        let env = fs::read_to_string(fixture.bin.path().join("ruff.env")).unwrap();
+        let path = env.lines().find_map(|line| line.strip_prefix("PATH=")).unwrap();
+        let expected = std::env::join_paths([
+            fs::canonicalize(fixture.bin.path()).unwrap(),
+            fs::canonicalize(fixture.tools.path()).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(path, expected.to_str().unwrap());
+        assert!(env.lines().any(|line| line == "NO_COLOR=1"), "{env}");
+        assert!(!env.contains("CARGO_MANIFEST_DIR="), "{env}");
+    }
+
+    #[test]
+    fn a_tool_that_prints_the_same_warning_twice_gives_one_hint() {
+        let (fixture, changed) = Fixture::new(&[("app.py", "x\n")]);
+        let diagnostic = ruff_diagnostic("F401", 1, 1);
+        fixture.install("ruff", &ruff_printing(&[diagnostic.clone(), diagnostic]));
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        assert_eq!(report.hints.len(), 1);
+    }
+
+    #[test]
+    fn tsc_checks_the_projects_a_solution_config_references_and_reports_each_error_once() {
+        let (fixture, changed) = Fixture::new(&[
+            (
+                "tsconfig.json",
+                "{ \"files\": [], \"references\": [{ \"path\": \"./tsconfig.app.json\" }, { \"path\": \"./tsconfig.node.json\" },] }\n",
+            ),
+            ("tsconfig.app.json", "{}\n"),
+            ("tsconfig.node.json", "{}\n"),
+            ("src/a.ts", "x\n"),
+        ]);
+        fixture.install(
+            "tsc",
+            r#"for last; do :; done
+echo "$last" >> "$0.projects"
+echo "src/a.ts(1,1): error TS2322: Shared by both projects."
+exit 2"#,
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Tsc), None);
+        let projects = fs::read_to_string(fixture.bin.path().join("tsc.projects")).unwrap();
+        let worktree = fixture.repo.worktree().display();
+        assert_eq!(
+            projects,
+            format!("{worktree}/tsconfig.app.json\n{worktree}/tsconfig.node.json\n")
+        );
+        let rules: Vec<_> = report.hints.iter().map(|h| h.rule.as_str()).collect();
+        assert_eq!(rules, ["TS2322"]);
+    }
+
+    #[test]
+    fn tsc_says_when_it_cannot_read_a_config() {
+        let (fixture, changed) =
+            Fixture::new(&[("tsconfig.json", "{ \"references\": [ \n"), ("a.ts", "x\n")]);
+        fixture.install("tsc", "echo ran > \"$0.ran\"; exit 1");
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        let Some(Reason::Failed { detail }) = reason(&report, Analyzer::Tsc) else {
+            panic!("{:?}", report.unavailable);
+        };
+        assert!(detail.contains("could not read the TypeScript config tsconfig.json"), "{detail}");
+        assert!(!fixture.bin.path().join("tsc.ran").exists());
+    }
+
+    #[test]
+    fn clippy_reads_more_output_than_other_analyzers() {
+        let (fixture, changed) =
+            Fixture::new(&[("Cargo.toml", "[package]\nname = \"shop\"\n"), ("src/lib.rs", "x\n")]);
+        fixture.install(
+            "cargo-clippy",
+            &format!(
+                "head -c 5000000 /dev/zero | tr '\\0' ' '\necho\ncat <<'EOF'\n{}\nEOF",
+                clippy_message("clippy::needless_return", "src/lib.rs", 1)
+            ),
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Clippy), None);
+        assert_eq!(report.hints.len(), 1);
+    }
+
+    #[test]
+    fn analyzers_that_read_the_worktree_check_changed_files_of_any_size() {
+        let large = "x\n".repeat(600_000);
+        let (fixture, changed) =
+            Fixture::new(&[("Cargo.toml", "[package]\nname = \"shop\"\n"), ("src/lib.rs", &large)]);
+        fixture.install(
+            "cargo-clippy",
+            &format!(
+                "cat <<'EOF'\n{}\nEOF",
+                clippy_message("clippy::needless_return", "src/lib.rs", 1)
+            ),
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Clippy), None);
+        assert_eq!(report.hints.len(), 1);
+    }
+
+    #[test]
+    fn a_cache_folder_that_is_not_private_is_refused() {
+        let (fixture, changed) =
+            Fixture::new(&[("Cargo.toml", "[package]\nname = \"shop\"\n"), ("src/lib.rs", "x\n")]);
+        fixture.install("cargo-clippy", "echo ran > \"$0.ran\"");
+        let folder =
+            repository_cache(fixture.cache.path(), fixture.repo.common_dir()).join("clippy");
+        fs::create_dir_all(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        let Some(Reason::Failed { detail }) = reason(&report, Analyzer::Clippy) else {
+            panic!("{:?}", report.unavailable);
+        };
+        assert!(
+            detail.contains("cannot use its cache folder") && detail.contains("755"),
+            "{detail}"
+        );
+        assert!(!fixture.bin.path().join("cargo-clippy.ran").exists());
+    }
+
+    #[test]
+    fn eslint_runs_from_the_nearest_node_modules_of_each_file() {
+        let (fixture, changed) =
+            Fixture::new(&[("packages/web/src/a.js", "x\n"), ("tools/b.js", "x\n")]);
+        let worktree = fixture.repo.worktree().to_owned();
+        for folder in ["packages/web", ""] {
+            let bin = worktree.join(folder).join("node_modules/.bin");
+            fs::create_dir_all(&bin).unwrap();
+            write_program(&bin, "eslint", "pwd -P >> \"$0.cwd\"; cat > /dev/null; echo '[]'");
+        }
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Eslint), None);
+        for folder in ["packages/web", ""] {
+            let ran_in = worktree.join(folder).join("node_modules/.bin/eslint.cwd");
+            let expected = format!("{}\n", worktree.join(folder).display());
+            assert_eq!(fs::read_to_string(ran_in).unwrap(), expected.replace("/\n", "\n"));
+        }
     }
 
     #[test]
