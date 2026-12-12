@@ -362,11 +362,12 @@ table is for.
 ```sql
 -- Every answer the model gave, under its request's identity, so no call is made twice.
 CREATE TABLE call_cache (
-    key           TEXT    PRIMARY KEY,   -- model::request_key, plus the answer cap and the model digest
-    model         TEXT    NOT NULL,      -- the exact model digest
+    key           TEXT    PRIMARY KEY,   -- blake3 of model::request_key and the exact model
+    model         TEXT    NOT NULL,      -- the exact model: name, tag and digest
     answer        TEXT    NOT NULL,      -- the raw answer, before validation
     prompt_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
+    stop          TEXT    NOT NULL CHECK (stop IN ('finished', 'token_limit')),
     created_at    INTEGER NOT NULL,
     used_at       INTEGER NOT NULL
 );
@@ -450,6 +451,12 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   fingerprint.
 - **Old findings are deliverable.** `gate` is `deliver` on every finding stored before
   version 3, because each was already delivered under the rules of its time.
+- **Answers are kept by request.** `call_cache.key` is the blake3 of `model::request_key`
+  followed by the exact model, so a model pulled again under the same tag, with another
+  digest, never reuses another's answers. `stop` keeps why the model stopped, so an answer
+  cut off at its cap is cut off again when it is replayed. A hit sets `used_at` at most once a
+  day, and the engine deletes the answers unused for 30 days with the code index, when it
+  starts and then once a day. [review.md](review.md#the-call-cache) says how it is used.
 - `model_calls.chunk` is null for `whole_change_plan` and `whole_change`, which read the
   whole job, not one chunk. Its token counts are null when the call failed before the
   server answered.

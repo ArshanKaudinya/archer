@@ -1,10 +1,11 @@
 -- Every answer the model gave, under its request's identity, so no call is made twice.
 CREATE TABLE call_cache (
-    key           TEXT    PRIMARY KEY,   -- model::request_key, plus the answer cap and the model digest
-    model         TEXT    NOT NULL,      -- the exact model digest
+    key           TEXT    PRIMARY KEY,   -- blake3 of model::request_key and the exact model
+    model         TEXT    NOT NULL,      -- the exact model: name, tag and digest
     answer        TEXT    NOT NULL,      -- the raw answer, before validation
     prompt_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
+    stop          TEXT    NOT NULL CHECK (stop IN ('finished', 'token_limit')),
     created_at    INTEGER NOT NULL,
     used_at       INTEGER NOT NULL
 );

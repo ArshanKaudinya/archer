@@ -422,7 +422,9 @@ mod tests {
     use crate::git::{CommitId, Repo};
     use crate::index;
     use crate::ipc::{self, SEND_DEADLINE, send, spool_append};
-    use crate::model::{ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key};
+    use crate::model::{
+        AnsweredBy, ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key,
+    };
     use crate::queue::{JobId, Target};
     use crate::review;
 
@@ -498,7 +500,7 @@ mod tests {
             prompt_tokens: 500,
             output_tokens: 40,
             stop: StopReason::Finished,
-            timings: Timings::default(),
+            answered_by: AnsweredBy::Model(Timings::default()),
         };
         Replay::new(MODEL, [(key, response)])
     }

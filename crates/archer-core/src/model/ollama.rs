@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use ureq::http::Response;
 
 use super::{
-    Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, StopReason, Timings,
+    AnsweredBy, Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, StopReason,
+    Timings,
 };
 
 const KEEP_ALIVE: &str = "15m";
@@ -68,11 +69,11 @@ impl Backend for Ollama {
             prompt_tokens: reply.prompt_eval_count,
             output_tokens: reply.eval_count,
             stop,
-            timings: Timings {
+            answered_by: AnsweredBy::Model(Timings {
                 load: reply.load_duration.map(Duration::from_nanos),
                 prompt: reply.prompt_eval_duration.map(Duration::from_nanos),
                 output: reply.eval_duration.map(Duration::from_nanos),
-            },
+            }),
         })
     }
 
@@ -533,11 +534,11 @@ mod tests {
                 prompt_tokens: 34,
                 output_tokens: 12,
                 stop: StopReason::Finished,
-                timings: Timings {
+                answered_by: AnsweredBy::Model(Timings {
                     load: Some(Duration::from_millis(1500)),
                     prompt: Some(Duration::from_millis(250)),
                     output: Some(Duration::from_nanos(3_000_000_001)),
-                },
+                }),
             }
         );
         let _tags = requests.recv().unwrap();
@@ -619,7 +620,10 @@ mod tests {
         let response = chat(&ollama, &json!({})).unwrap();
 
         assert_eq!(response.stop, StopReason::Finished);
-        assert_eq!(response.timings, Timings { load: None, prompt: None, output: None });
+        assert_eq!(
+            response.answered_by,
+            AnsweredBy::Model(Timings { load: None, prompt: None, output: None })
+        );
     }
 
     #[test]

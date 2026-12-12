@@ -51,7 +51,7 @@ Linux best-effort, and Claude Code as the only agent.
 - Reviews check changes against the rules in `CLAUDE.md`, `AGENTS.md`, Cursor, Copilot and contributor files.
 - Notes in `.archer/notes/`: markdown files whose scope puts them in every review of the files they cover.
 - Notes are also found by meaning when `nomic-embed-text` is installed in Ollama.
-- Reviews read past open and rejected findings on the changed files, with the reasons given.
+- Reviews read past open and rejected findings on the changed files, with the reasons given, leaving out the reviewed change's own.
 - Reviews read the warnings of ruff, gitleaks and semgrep on the changed lines, when installed.
 - `archer trust` lets Archer run a repository's own eslint, tsc and clippy; `--revoke` stops it.
 - `archer context` shows exactly what a review would read, and `--prompt` the messages the model gets.
@@ -60,6 +60,7 @@ Linux best-effort, and Claude Code as the only agent.
 - Settings `notes.dir`, `notes.embed_model`, `instructions.extra`, `analyzers.disabled` and `analyzers.timeout_secs`.
 - `archer status` says whether the repository is trusted, and `archer init` names the tools that need trust.
 - A README with a quickstart, and docs for the commands, agents, configuration, context and data model.
+- A review that is retried, or run again on an unchanged commit, reuses the model's earlier answers. The `review.cache` setting turns this off, and the engine's line for a review, and its `job_finished` JSON, say how many calls the cache answered.
 
 ### Changed
 

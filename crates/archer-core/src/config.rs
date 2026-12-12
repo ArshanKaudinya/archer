@@ -25,6 +25,7 @@ const DEFAULT_GITHUB_ISSUES: bool = false;
 const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_REVIEW_CACHE: bool = true;
 
 const MODEL_URL_SCHEME: &str = "http://";
 const TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=86_400;
@@ -56,6 +57,8 @@ pub struct Config {
     pub instructions: InstructionsConfig,
     /// Which analyzers run, and for how long.
     pub analyzers: AnalyzersConfig,
+    /// How the review engine asks the model.
+    pub review: ReviewConfig,
 }
 
 /// The `[model]` table.
@@ -112,6 +115,13 @@ pub struct AnalyzersConfig {
     pub timeout: Duration,
 }
 
+/// The `[review]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewConfig {
+    /// Whether a review call the model answered before is answered from the call cache.
+    pub cache: bool,
+}
+
 /// Something in a config file that was ignored rather than rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigWarning {
@@ -146,6 +156,8 @@ pub enum UserOnlyReason {
     ChoosesAModel,
     /// It makes Archer use the network.
     TurnsOnTheNetwork,
+    /// It can make your reviews take longer.
+    SlowsReviews,
 }
 
 impl fmt::Display for UserOnlyReason {
@@ -153,6 +165,7 @@ impl fmt::Display for UserOnlyReason {
         f.write_str(match self {
             Self::ChoosesAModel => "chooses a model or where your code is sent",
             Self::TurnsOnTheNetwork => "turns on the network",
+            Self::SlowsReviews => "can make your reviews take longer",
         })
     }
 }
@@ -385,6 +398,9 @@ fn resolve(
         if let Some(analyzers) = user.analyzers {
             settings.apply_analyzers(analyzers, &origin);
         }
+        if let Some(review) = user.review {
+            settings.apply_review(review, &origin);
+        }
     }
 
     if let Some((file, text)) = repo {
@@ -398,6 +414,7 @@ fn resolve(
         for (table, keys, reason) in [
             ("model", repo.model, UserOnlyReason::ChoosesAModel),
             ("context", repo.context, UserOnlyReason::TurnsOnTheNetwork),
+            ("review", repo.review, UserOnlyReason::SlowsReviews),
         ] {
             warnings.extend(
                 keys.into_iter()
@@ -453,6 +470,7 @@ struct UserFile {
     notes: Option<NotesTable>,
     instructions: Option<InstructionsTable>,
     analyzers: Option<AnalyzersTable>,
+    review: Option<ReviewTable>,
 }
 
 /// Untrusted: it arrives with `git clone`, so what only the user may set is kept only to
@@ -466,6 +484,7 @@ struct RepoFile {
     notes: Option<RepoNotesTable>,
     instructions: Option<InstructionsTable>,
     analyzers: Option<AnalyzersTable>,
+    review: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -517,6 +536,12 @@ struct AnalyzersTable {
     timeout_secs: Option<u64>,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewTable {
+    cache: Option<bool>,
+}
+
 struct Setting<T> {
     value: T,
     origin: Origin,
@@ -549,6 +574,7 @@ struct Settings {
     /// Kept apart from the user's own list, which a repository may add to but never empty.
     repo_disabled_analyzers: Setting<Vec<String>>,
     analyzer_timeout_secs: Setting<u64>,
+    review_cache: Setting<bool>,
 }
 
 impl Default for Settings {
@@ -567,6 +593,7 @@ impl Default for Settings {
             disabled_analyzers: Setting::built_in(Vec::new()),
             repo_disabled_analyzers: Setting::built_in(Vec::new()),
             analyzer_timeout_secs: Setting::built_in(DEFAULT_ANALYZER_TIMEOUT_SECS),
+            review_cache: Setting::built_in(DEFAULT_REVIEW_CACHE),
         }
     }
 }
@@ -608,6 +635,11 @@ impl Settings {
         self.analyzer_timeout_secs.apply(timeout_secs, origin);
     }
 
+    fn apply_review(&mut self, table: ReviewTable, origin: &Origin) {
+        let ReviewTable { cache } = table;
+        self.review_cache.apply(cache, origin);
+    }
+
     fn validate(self) -> Result<Config, ConfigError> {
         let Self {
             model_name,
@@ -623,6 +655,7 @@ impl Settings {
             disabled_analyzers,
             repo_disabled_analyzers,
             analyzer_timeout_secs,
+            review_cache,
         } = self;
         let name = check(
             "model.name",
@@ -679,14 +712,8 @@ impl Settings {
             "must be empty, to turn the search off, or a model name with no whitespace".to_owned(),
         )?;
         let extra_instructions = parse_extra_instructions(extra_instructions)?;
-        let mut disabled = parse_analyzers(disabled_analyzers)?;
-        disabled.extend(parse_analyzers(repo_disabled_analyzers)?);
-        let analyzer_timeout_secs = check(
-            "analyzers.timeout_secs",
-            analyzer_timeout_secs,
-            |secs| ANALYZER_TIMEOUT_SECS_RANGE.contains(secs),
-            in_range(&ANALYZER_TIMEOUT_SECS_RANGE),
-        )?;
+        let analyzers =
+            validate_analyzers(disabled_analyzers, repo_disabled_analyzers, analyzer_timeout_secs)?;
         Ok(Config {
             model: ModelConfig {
                 name,
@@ -704,12 +731,26 @@ impl Settings {
                 embed_model: Some(embed_model).filter(|name| !name.is_empty()),
             },
             instructions: InstructionsConfig { extra: extra_instructions },
-            analyzers: AnalyzersConfig {
-                disabled,
-                timeout: Duration::from_secs(analyzer_timeout_secs),
-            },
+            analyzers,
+            review: ReviewConfig { cache: review_cache.value },
         })
     }
+}
+
+fn validate_analyzers(
+    disabled: Setting<Vec<String>>,
+    repo_disabled: Setting<Vec<String>>,
+    timeout_secs: Setting<u64>,
+) -> Result<AnalyzersConfig, ConfigError> {
+    let mut disabled = parse_analyzers(disabled)?;
+    disabled.extend(parse_analyzers(repo_disabled)?);
+    let timeout_secs = check(
+        "analyzers.timeout_secs",
+        timeout_secs,
+        |secs| ANALYZER_TIMEOUT_SECS_RANGE.contains(secs),
+        in_range(&ANALYZER_TIMEOUT_SECS_RANGE),
+    )?;
+    Ok(AnalyzersConfig { disabled, timeout: Duration::from_secs(timeout_secs) })
 }
 
 fn check<T: fmt::Debug>(
@@ -791,8 +832,8 @@ fn in_range<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
 mod tests {
     use super::{
         AnalyzersConfig, Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig,
-        InstructionsConfig, Loaded, ModelConfig, NotesConfig, Origin, UserOnlyReason, load_from,
-        resolve,
+        InstructionsConfig, Loaded, ModelConfig, NotesConfig, Origin, ReviewConfig, UserOnlyReason,
+        load_from, resolve,
     };
     use crate::context::analyzers::Analyzer;
     use crate::glob::Glob;
@@ -830,6 +871,7 @@ mod tests {
                 disabled: BTreeSet::new(),
                 timeout: Duration::from_secs(120),
             },
+            review: ReviewConfig { cache: true },
         }
     }
 
@@ -1199,6 +1241,35 @@ mod tests {
         assert!(matches!(error, ConfigError::Parse { .. }), "{error:?}");
         assert!(message.contains("enabled"), "{message}");
         assert!(message.contains("timeout_secs"), "{message}");
+    }
+
+    #[test]
+    fn the_global_file_turns_the_call_cache_off() {
+        let loaded = global_only("[review]\ncache = false\n").unwrap();
+
+        assert_eq!(loaded.warnings, []);
+        assert!(!loaded.config.review.cache);
+    }
+
+    #[test]
+    fn the_call_cache_setting_in_a_repository_file_is_ignored_with_a_warning() {
+        let loaded = repo_only("[review]\ncache = false\n");
+
+        assert_eq!(loaded.config, defaults());
+        assert_eq!(loaded.warnings, [ignored("review.cache", UserOnlyReason::SlowsReviews)]);
+        assert_eq!(
+            loaded.warnings[0].to_string(),
+            "ignored `review.cache` in /src/shop/.archer/config.toml: it can make your reviews \
+             take longer, so it is read only from your global config"
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_in_the_review_table_is_an_error() {
+        let error = global_only("[review]\ncached = false\n").unwrap_err();
+
+        assert!(matches!(error, ConfigError::Parse { .. }), "{error:?}");
+        assert!(error.to_string().contains("expected `cache`"), "{error}");
     }
 
     #[test]

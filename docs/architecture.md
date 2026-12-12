@@ -181,7 +181,8 @@ built the context engine that every review reads. Against the design above:
   its target's context exactly as `archer context` does, and makes one model call per
   planned call, with that call's messages. The model's output is validated strictly, each
   finding is grounded in the diff of its own call, and the call's prompt bytes and token
-  count refine the model's bytes-per-token ratio. A source that fails, such as an analyzer
+  count refine the model's bytes-per-token ratio. Every review call's answer is cached on
+  its exact request, so a retried review makes no call twice. A source that fails, such as an analyzer
   out of time or the model unable to extract rules, is reported and the review goes on.
   Triage, the other passes, refutation and the gate are not built.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
@@ -208,7 +209,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `index` | The code index: definitions, references and imports of every supported file, keyed by git blob |
 | `install` | What `archer init` adds and `archer uninstall` removes, and the install manifest |
 | `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
-| `model` | The Ollama client, and the replay backend that tests use |
+| `model` | The Ollama client, the replay backend that tests use, and the call cache that answers a review call made before |
 | `number` | Printing numbers, such as `16,384` |
 | `paths` | Where Archer keeps its files |
 | `process` | Running another program with a time limit and capped output, and stopping everything it started (private) |

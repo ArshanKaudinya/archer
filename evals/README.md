@@ -9,7 +9,8 @@ repeatable. The design is in [docs/review.md](../docs/review.md#measuring-it-the
 
 It needs the local model server running with the model pulled, as Archer itself does. It
 takes a while: each review takes up to a few minutes on a 14B model, and every case is
-reviewed 3 times. From the root of this repository:
+reviewed 3 times. The runner turns Archer's call cache off (`review.cache = false`), so each
+run asks the model. From the root of this repository:
 
 ```sh
 cargo build --release -p archer-cli -p archer-evals

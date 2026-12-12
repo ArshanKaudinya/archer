@@ -37,7 +37,7 @@ left out from the bottom of this order up (see
 | `callers` | Up to 5 places that use each changed symbol, with 3 lines either side | The code index; `git grep -w` for other languages |
 | `rules` | The rules from instruction files that cover the changed files | [Instruction files](#instruction-files) |
 | `static_analysis` | Warnings that linters report on the changed lines | [Analyzers](#analyzers) |
-| `past_findings` | Open and rejected findings on the changed files, with the reasons given | Archer's findings |
+| `past_findings` | Open and rejected findings on the changed files, with the reasons given, except the change's own | [Past findings](#past-findings) |
 | `tests` | The tests that cover the changed files, and whether this change touched them | Test file naming, imports and references in the code index |
 | `related_notes` | Notes linked from the scoped ones, and notes found by search | [Notes](#notes) |
 | `definitions` | Signatures of the functions and types the changed lines call | The code index |
@@ -329,6 +329,27 @@ rules, its configuration in the repository could make it read files outside it, 
 out of time, it failed (with the start of its error output), or its output
 could not be read, for instance because it printed more than Archer reads. An analyzer with
 nothing to check, such as ruff when no Python file changed, is not listed.
+
+## Past findings
+
+For each changed file, the reviewer reads up to 10 of the repository's findings on it that
+are open, delivered, accepted, snoozed or rejected: rejected ones first, with the reason of
+their latest rejection, then the most recently updated. A rejected finding tells the model
+what not to raise again; an open one, what is already reported.
+
+The change's own findings are left out:
+
+- for a commit, the findings in that commit;
+- for a range, the findings in any commit of the range;
+- for uncommitted changes, the findings last reported by the review of the same snapshot,
+  the same files against the same `HEAD`. A finding does not record which snapshot it came
+  from, so the job that reviewed that snapshot stands for it. Findings of an earlier,
+  different snapshot of the worktree are still shown.
+
+So a second review of an unchanged target, such as `archer review --force`, sends the same
+prompts as the first, and the [call cache](review.md#the-call-cache) answers every call
+without asking the model. A finding the model gives again is stored as the same finding,
+and a rejected one stays suppressed.
 
 ## Fitting it into the context window
 

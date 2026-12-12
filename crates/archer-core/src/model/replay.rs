@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::{
-    Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, StopReason, Timings,
-    request_key,
+    AnsweredBy, Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, StopReason,
+    Timings, request_key,
 };
 
 const FIXTURE_VERSION: u32 = 1;
@@ -190,7 +190,7 @@ impl From<RecordedResponse> for ChatResponse {
                 RecordedStop::Finished => StopReason::Finished,
                 RecordedStop::TokenLimit => StopReason::TokenLimit,
             },
-            timings: Timings::default(),
+            answered_by: AnsweredBy::Model(Timings::default()),
         }
     }
 }
@@ -212,7 +212,7 @@ mod tests {
             prompt_tokens: 10,
             output_tokens: 2,
             stop: StopReason::Finished,
-            timings: Timings::default(),
+            answered_by: AnsweredBy::Model(Timings::default()),
         }
     }
 
@@ -280,7 +280,7 @@ mod tests {
 
         let response = replay.chat(&request(&schema)).unwrap();
         assert_eq!(response.stop, StopReason::TokenLimit);
-        assert_eq!(response.timings, Timings::default());
+        assert_eq!(response.answered_by, AnsweredBy::Model(Timings::default()));
     }
 
     #[test]

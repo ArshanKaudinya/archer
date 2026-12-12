@@ -5,24 +5,55 @@ use std::collections::HashMap;
 
 use super::item::{Item, Source};
 use crate::diff::{escape_for_prompt, escape_path};
-use crate::finding::{self, FindingError, PastFinding, State};
-use crate::queue::RepoId;
+use crate::finding::{self, Finding, FindingError, PastFinding, State};
+use crate::git::CommitId;
+use crate::queue::{JobId, RepoId};
 use crate::store::Store;
 
 const MAX_FINDINGS_PER_PATH: usize = 10;
 const MAX_LINE_BYTES: usize = 300;
 const CUT_MARK: char = '…';
 
+/// The findings of the change under review itself. They are left out of its past findings,
+/// so a review of an unchanged target sends the same prompts as the one before it, and the
+/// call cache answers them all.
+#[derive(Debug, Clone, Copy)]
+pub enum Own<'a> {
+    /// Findings in any of these commits: the reviewed commit, or every commit of a range.
+    Commits(&'a [CommitId]),
+    /// Findings last reported by the review of the same uncommitted changes, `None` when
+    /// they were never reviewed. A snapshot names its tree and base, which a finding does not
+    /// record, so the job that reviewed that snapshot stands for it.
+    Snapshot(Option<JobId>),
+}
+
+impl Own<'_> {
+    fn contains(self, finding: &Finding) -> bool {
+        match self {
+            Own::Commits(commits) => {
+                finding.commit.as_ref().is_some_and(|commit| commits.contains(commit))
+            }
+            Own::Snapshot(job) => finding.commit.is_none() && job == Some(finding.job),
+        }
+    }
+}
+
 /// One item for each path in `changed` that has findings of `repo` which are open,
-/// delivered, accepted, snoozed or rejected, in the order of `changed`. Each lists at most
-/// 10 of them, rejected ones first with the reason of their latest rejection, then the most
-/// recently updated.
+/// delivered, accepted, snoozed or rejected, and not `own`, in the order of `changed`. Each
+/// lists at most 10 of them, rejected ones first with the reason of their latest rejection,
+/// then the most recently updated.
 ///
 /// # Errors
 ///
 /// Fails if the database fails or a finding's row is malformed.
-pub fn gather(store: &Store, repo: RepoId, changed: &[&str]) -> Result<Vec<Item>, FindingError> {
-    let found = finding::live_or_rejected_on(store, repo, changed)?;
+pub fn gather(
+    store: &Store,
+    repo: RepoId,
+    changed: &[&str],
+    own: Own<'_>,
+) -> Result<Vec<Item>, FindingError> {
+    let mut found = finding::live_or_rejected_on(store, repo, changed)?;
+    found.retain(|past| !own.contains(&past.finding));
     let mut by_path: HashMap<&str, Vec<&PastFinding>> = HashMap::new();
     for past in &found {
         by_path.entry(past.finding.path.as_str()).or_default().push(past);
@@ -102,6 +133,8 @@ mod tests {
     const T0: Timestamp = Timestamp::from_millis(1_765_532_461_000);
     const COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
     const REFUND: &str = "payments/refund.py";
+    /// A review of a commit no finding here is in.
+    const ANOTHER_COMMIT: Own<'static> = Own::Commits(&[]);
 
     fn at(offset_ms: i64) -> Timestamp {
         Timestamp::from_millis(T0.as_millis() + offset_ms)
@@ -175,6 +208,39 @@ mod tests {
     }
 
     #[test]
+    fn leaves_out_the_findings_of_the_reviewed_commits() {
+        let (mut db, repo, origin) = shop();
+        add(&mut db, &origin, &on(REFUND, "In the reviewed commit", "x = 1"), at(0));
+        let reviewed: CommitId = COMMIT.parse().unwrap();
+        let other: CommitId = "1111111111111111111111111111111111111111".parse().unwrap();
+
+        let of_the_commit =
+            gather(&db, repo, &[REFUND], Own::Commits(std::slice::from_ref(&reviewed)));
+        let of_a_range = gather(&db, repo, &[REFUND], Own::Commits(&[other.clone(), reviewed]));
+        let of_another = gather(&db, repo, &[REFUND], Own::Commits(&[other]));
+
+        assert_eq!(of_the_commit.unwrap(), []);
+        assert_eq!(of_a_range.unwrap(), []);
+        assert_eq!(of_another.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn leaves_out_the_findings_of_the_same_snapshot_only() {
+        let (mut db, repo, origin) = shop();
+        let uncommitted = Origin { commit: None, ..origin.clone() };
+        add(&mut db, &uncommitted, &on(REFUND, "Uncommitted", "x = 1"), at(0));
+        add(&mut db, &origin, &on(REFUND, "Committed", "x = 2"), at(1));
+
+        let same = gather(&db, repo, &[REFUND], Own::Snapshot(Some(origin.job))).unwrap();
+        let never_reviewed = gather(&db, repo, &[REFUND], Own::Snapshot(None)).unwrap();
+
+        let titles = |items: &[Item]| texts(items)[0].matches("- open").count();
+        assert_eq!(titles(&same), 1, "{same:?}");
+        assert!(texts(&same)[0].contains("Committed"));
+        assert_eq!(titles(&never_reviewed), 2);
+    }
+
+    #[test]
     fn lists_live_and_rejected_findings_and_leaves_out_fixed_and_stale_ones() {
         let (mut db, repo, origin) = shop();
         for (i, state) in State::ALL.into_iter().enumerate() {
@@ -183,7 +249,7 @@ mod tests {
             force_state(&mut db, id, state);
         }
 
-        let items = gather(&db, repo, &[REFUND]).unwrap();
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
 
         let titles: Vec<&str> = texts(&items)[0]
             .lines()
@@ -216,7 +282,7 @@ mod tests {
         resolve(&mut db, rejected, Verdict::Rejected, "Checked upstream", Actor::User, None, at(2))
             .unwrap();
 
-        let items = gather(&db, repo, &[REFUND]).unwrap();
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
 
         assert_eq!(
             texts(&items),
@@ -241,7 +307,7 @@ mod tests {
         resolve(&mut db, old_rejected, Verdict::Rejected, "no", Actor::User, None, at(4)).unwrap();
         resolve(&mut db, new_rejected, Verdict::Rejected, "no", Actor::User, None, at(5)).unwrap();
 
-        let items = gather(&db, repo, &[REFUND]).unwrap();
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
 
         let titles: Vec<&str> = texts(&items)[0]
             .lines()
@@ -260,7 +326,7 @@ mod tests {
             .unwrap();
         resolve(&mut db, id, Verdict::Rejected, "Latest reason", Actor::User, None, at(3)).unwrap();
 
-        let items = gather(&db, repo, &[REFUND]).unwrap();
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
 
         assert!(texts(&items)[0].ends_with("\n  reason: Latest reason"), "{items:?}");
     }
@@ -273,7 +339,7 @@ mod tests {
         resolve(&mut db, id, Verdict::Accepted, "Real after all", Actor::User, None, at(2))
             .unwrap();
 
-        let items = gather(&db, repo, &[REFUND]).unwrap();
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
 
         assert_eq!(
             texts(&items),
@@ -288,7 +354,7 @@ mod tests {
         let (_, blog) = origin_in(&mut db, "/home/ana/src/blog/.git");
         add(&mut db, &blog, &on(REFUND, "Other repository", "b"), at(0));
 
-        assert!(gather(&db, repo, &[REFUND]).unwrap().is_empty());
+        assert!(gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap().is_empty());
     }
 
     #[test]
@@ -297,7 +363,8 @@ mod tests {
         add(&mut db, &origin, &on("a.py", "In a", "a"), at(0));
         add(&mut db, &origin, &on("b.py", "In b", "b"), at(0));
 
-        let items = gather(&db, repo, &["b.py", "clean.py", "a.py", "b.py"]).unwrap();
+        let items =
+            gather(&db, repo, &["b.py", "clean.py", "a.py", "b.py"], ANOTHER_COMMIT).unwrap();
 
         let paths: Vec<&[String]> = items.iter().map(Item::paths).collect();
         assert_eq!(paths, [["b.py".to_owned()], ["a.py".to_owned()]]);
@@ -310,7 +377,7 @@ mod tests {
             add(&mut db, &origin, &on(REFUND, &format!("Finding {i:02}"), &format!("x{i}")), at(i));
         }
 
-        let items = gather(&db, repo, &[REFUND]).unwrap();
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
 
         let titles: Vec<&str> = texts(&items)[0]
             .lines()
@@ -326,7 +393,7 @@ mod tests {
         let evidence = format!("s = \"{}\"", "é".repeat(400));
         add(&mut db, &origin, &on(REFUND, "Long evidence", &evidence), at(0));
 
-        let items = gather(&db, repo, &[REFUND]).unwrap();
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
 
         let evidence_line = texts(&items)[0].lines().nth(1).unwrap();
         assert!(evidence_line.len() <= 300, "{} bytes", evidence_line.len());
@@ -351,7 +418,7 @@ mod tests {
         )
         .unwrap();
 
-        let items = gather(&db, repo, &[REFUND]).unwrap();
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
 
         assert_eq!(
             texts(&items),
@@ -366,7 +433,7 @@ mod tests {
         let path = "odd\tname.py";
         add(&mut db, &origin, &on(path, "Odd", "a"), at(0));
 
-        let items = gather(&db, repo, &[path]).unwrap();
+        let items = gather(&db, repo, &[path], ANOTHER_COMMIT).unwrap();
 
         assert_eq!(items[0].title(), "Past findings on odd\\tname.py");
         assert_eq!(items[0].paths(), [path]);

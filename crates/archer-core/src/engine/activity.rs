@@ -1,6 +1,6 @@
 //! What the engine reports as it works, for the CLI to print as a line or as JSON.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -116,6 +116,11 @@ pub enum Activity {
         /// Why.
         detail: String,
     },
+    /// Pruning the call cache failed. The engine goes on, and tries again a day later.
+    CallCachePruneFailed {
+        /// Why.
+        detail: String,
+    },
 }
 
 /// What kind of event arrived.
@@ -226,18 +231,7 @@ impl fmt::Display for Activity {
                 write!(f, "review   {}  {}", short(target), name(worktree))
             }
             Activity::JobFinished { target, outcome, summary, .. } => {
-                let target = short(target);
-                match outcome {
-                    Outcome::Done => {
-                        found(f, &target, summary.as_ref().unwrap_or(&ReviewSummary::default()))
-                    }
-                    Outcome::RetryAt(_) => {
-                        write!(f, "retry    {target}  failed for now; it will be tried again")
-                    }
-                    Outcome::Failed => {
-                        write!(f, "failed   {target}  the review failed and will not be retried")
-                    }
-                }
+                finished(f, &short(target), *outcome, summary.as_ref())
             }
             Activity::SnoozesReopened { count } => write!(
                 f,
@@ -255,6 +249,28 @@ impl fmt::Display for Activity {
                 "warning  could not prune the code index: {}; it is tried again in a day",
                 for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
+            Activity::CallCachePruneFailed { detail } => write!(
+                f,
+                "warning  could not prune the call cache: {}; it is tried again in a day",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+        }
+    }
+}
+
+fn finished(
+    f: &mut fmt::Formatter<'_>,
+    target: &str,
+    outcome: Outcome,
+    summary: Option<&ReviewSummary>,
+) -> fmt::Result {
+    match outcome {
+        Outcome::Done => found(f, target, summary.unwrap_or(&ReviewSummary::default())),
+        Outcome::RetryAt(_) => {
+            write!(f, "retry    {target}  failed for now; it will be tried again")
+        }
+        Outcome::Failed => {
+            write!(f, "failed   {target}  the review failed and will not be retried")
         }
     }
 }
@@ -270,11 +286,21 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
     .map(|(count, what)| format!("{count} {what}"))
     .collect();
     let counts = if counts.is_empty() { "nothing".to_owned() } else { counts.join(", ") };
-    let calls = match summary.calls {
+    let mut calls = match summary.calls {
         0 => "no model call".to_owned(),
         1 => "1 call".to_owned(),
         calls => format!("{calls} calls"),
     };
+    if summary.cached > 0 {
+        let _ = write!(calls, ", {} cached", summary.cached);
+    }
+    match summary.cache_errors {
+        0 => {}
+        1 => calls.push_str(", 1 cache error"),
+        errors => {
+            let _ = write!(calls, ", {errors} cache errors");
+        }
+    }
     write!(f, "found    {counts}  in {target} ({calls})")?;
     let context = &summary.context;
     if context.items > 0 {
@@ -361,6 +387,20 @@ mod tests {
         assert_eq!(
             finished.to_string(),
             "found    2 new, 1 updated, 1 suppressed  in 9fceb02 (1 call)"
+        );
+    }
+
+    #[test]
+    fn a_finished_review_says_how_many_calls_the_cache_answered_and_failed() {
+        let summary = ReviewSummary { calls: 3, cached: 2, ..ReviewSummary::default() };
+        let failing = ReviewSummary { calls: 2, cache_errors: 1, ..ReviewSummary::default() };
+        let failed = ReviewSummary { calls: 2, cached: 1, cache_errors: 2, ..failing.clone() };
+
+        assert_eq!(finished_with(summary), "found    nothing  in 9fceb02 (3 calls, 2 cached)");
+        assert_eq!(finished_with(failing), "found    nothing  in 9fceb02 (2 calls, 1 cache error)");
+        assert_eq!(
+            finished_with(failed),
+            "found    nothing  in 9fceb02 (2 calls, 1 cached, 2 cache errors)"
         );
     }
 
@@ -510,7 +550,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&finished).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"truncated":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}}}}}}"#
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"truncated":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}}}}}}"#
             )
         );
         assert_eq!(
@@ -545,6 +585,16 @@ mod tests {
             failed.to_string(),
             "warning  could not prune the code index: disk I/O error\\u{001B}[2J; it is tried \
              again in a day"
+        );
+        let failed = Activity::CallCachePruneFailed { detail: "disk full\u{1b}[2J".to_owned() };
+        assert_eq!(
+            failed.to_string(),
+            "warning  could not prune the call cache: disk full\\u{001B}[2J; it is tried again \
+             in a day"
+        );
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            r#"{"kind":"call_cache_prune_failed","detail":"disk full\u001b[2J"}"#
         );
     }
 

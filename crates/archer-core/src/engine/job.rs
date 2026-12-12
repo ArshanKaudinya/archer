@@ -19,9 +19,9 @@ use crate::escape;
 use crate::finding::{self, FindingError, Origin, Stored};
 use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
-use crate::model::{Backend, ModelError};
+use crate::model::{Backend, Cached, ModelError};
 use crate::queue::{self, Job, JobId, QueueError, Target};
-use crate::review::{self, ContextSummary, Dropped, Recovery, ReviewError};
+use crate::review::{self, ContextSummary, Dropped, Recovery, Review, ReviewError};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -78,8 +78,13 @@ pub struct ReviewSummary {
     /// Changed files left out as lockfiles, vendored, binary or generated, or because
     /// `.archerignore` matched them.
     pub skipped: usize,
-    /// Model calls made, including retries.
+    /// Model calls, including retries and those the call cache answered.
     pub calls: u32,
+    /// Calls the call cache answered with the model's earlier answer to the same request.
+    pub cached: u32,
+    /// Reads and writes of the call cache that failed: a read that fails asks the model, and
+    /// a write that fails leaves the answer out of the cache.
+    pub cache_errors: u32,
     /// Findings stored as new.
     pub inserted: usize,
     /// Findings that were already stored and moved to this review.
@@ -226,7 +231,7 @@ fn review_and_store(
 ) -> Result<ReviewSummary, Failure> {
     let repo = Repo::discover(&job.worktree)?;
     let context = context_of(store, reviewer, &repo, job, started)?;
-    let review = review::review(reviewer.backend, &context)?;
+    let (review, cache_errors) = run_review(store, reviewer, &context, started)?;
     let now = finished();
     let backend = reviewer.backend;
     if let Some(measurement) =
@@ -246,6 +251,8 @@ fn review_and_store(
         files: reviewed_files.len(),
         skipped: context.skipped_files.len(),
         calls: review.calls,
+        cached: review.cached_calls,
+        cache_errors,
         dropped: review
             .dropped
             .iter()
@@ -279,6 +286,23 @@ fn review_and_store(
         }
     }
     Ok(summary)
+}
+
+/// Reviews `context` through the call cache, unless the config turns it off, and counts the
+/// cache's reads and writes that failed. Only review calls are cached here: the rules of
+/// instruction files have their own cache.
+fn run_review(
+    store: &mut Store,
+    reviewer: &Reviewer<'_>,
+    context: &Context,
+    now: Timestamp,
+) -> Result<(Review, u32), ReviewError> {
+    if !reviewer.config.review.cache {
+        return Ok((review::review(reviewer.backend, context)?, 0));
+    }
+    let cached = Cached::new(reviewer.backend, store, now);
+    let review = review::review(&cached, context)?;
+    Ok((review, cached.errors()))
 }
 
 /// The patterns in the `.archerignore` at the root of `tree`, none when there is no such
@@ -497,7 +521,9 @@ mod tests {
     use super::*;
     use crate::finding::{Actor, Filter, Finding, Verdict};
     use crate::git::CommitId;
-    use crate::model::{ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key};
+    use crate::model::{
+        AnsweredBy, ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key,
+    };
     use crate::paths::Paths;
     use crate::queue::{JobState, NewJob, Priority, RepoId, Request as JobRequest};
     use crate::review::Messages;
@@ -672,7 +698,7 @@ mod tests {
             prompt_tokens: 500,
             output_tokens: 40,
             stop: StopReason::Finished,
-            timings: Timings::default(),
+            answered_by: AnsweredBy::Model(Timings::default()),
         }
     }
 
@@ -852,7 +878,8 @@ mod tests {
     fn each_review_adds_its_prompt_bytes_and_tokens_to_the_models_token_ratio() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let setting = Setting::new();
+        let mut setting = Setting::new();
+        setting.config.review.cache = false;
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
         let messages = context.messages(call);
@@ -873,6 +900,75 @@ mod tests {
         let ratio = token_ratio::read(&store, MODEL).unwrap();
         assert!(ratio.is_measured());
         assert_eq!(ratio.tokens(2 * bytes), 2 * u64::from(tokens));
+    }
+
+    fn token_ratio_row(store: &Store) -> (i64, i64) {
+        store
+            .read(|conn| {
+                let query = "SELECT bytes, tokens FROM token_ratios";
+                Ok(conn.query_row(query, [], |row| Ok((row.get(0)?, row.get(1)?)))?)
+            })
+            .unwrap()
+    }
+
+    fn review_requests(backend: &Recorded) -> usize {
+        let requests = backend.requests.lock().unwrap();
+        requests.iter().filter(|(_, user, _)| !user.starts_with("<instruction-file>")).count()
+    }
+
+    #[test]
+    fn a_forced_review_of_an_unchanged_commit_with_findings_asks_the_model_nothing() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
+        let messages = context.messages(call);
+        let bytes = messages.system.len() + messages.user.len();
+        let tokens = u32::try_from(bytes / 3).unwrap();
+        let answer = ChatResponse { prompt_tokens: tokens, ..response(&answer_with_finding()) };
+        let replay = Replay::new(MODEL, [(key(&messages, 0), answer)]);
+        let backend = Recorded { replay, requests: Mutex::default() };
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        let first = setting.run(&mut store, &backend, &first, &|| FINISHED).unwrap();
+        let measured = token_ratio_row(&store);
+
+        let again = claim(&mut store, repo, dir.path(), target);
+        let again = setting.run(&mut store, &backend, &again, &|| FINISHED).unwrap();
+
+        assert_eq!(review_requests(&backend), 1, "only the first review asked the model");
+        let (first, again) = (first.review.unwrap(), again.review.unwrap());
+        assert_eq!((first.calls, first.cached, first.cache_errors, first.inserted), (1, 0, 0, 1));
+        assert_eq!((again.calls, again.cached, again.cache_errors, again.updated), (1, 1, 0, 1));
+        assert_eq!(findings(&store).len(), 1);
+        assert_eq!(token_ratio_row(&store), measured, "the cached answer is not measured again");
+    }
+
+    #[test]
+    fn with_the_cache_off_every_review_asks_the_model() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.review.cache = false;
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let backend =
+            Recorded { replay: answering(&context, |_| nothing()), requests: Mutex::default() };
+
+        for _ in 0..2 {
+            let job = claim(&mut store, repo, dir.path(), target.clone());
+            let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+            assert_eq!(ran.review.unwrap().cached, 0);
+        }
+
+        assert_eq!(review_requests(&backend), 2);
+        let kept: i64 = store
+            .read(|conn| {
+                Ok(conn.query_row("SELECT count(*) FROM call_cache", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(kept, 0);
     }
 
     #[test]
@@ -897,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_finding_is_shown_to_the_model_and_suppressed_if_found_again() {
+    fn a_rejected_finding_is_shown_to_a_later_review_and_suppressed_if_found_again() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
         let setting = Setting::new();
@@ -917,9 +1013,16 @@ mod tests {
             FINISHED,
         )
         .unwrap();
+        let third = commit_file(
+            dir.path(),
+            "calc.py",
+            &format!("def total(items: list):\n    {EVIDENCE}\n"),
+            "Type the items",
+        );
+        let later = Target::Commit(third);
 
-        let again_context = setting.context(&mut store, dir.path(), &target);
-        let again = claim(&mut store, repo, dir.path(), target);
+        let again_context = setting.context(&mut store, dir.path(), &later);
+        let again = claim(&mut store, repo, dir.path(), later);
         let backend = answering(&again_context, |messages| {
             assert!(
                 messages.user.contains("<context source=\"past_findings\"")

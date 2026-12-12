@@ -1,12 +1,14 @@
-//! Model backends: the Ollama client and the replay backend used by tests, for chat and for
-//! embeddings.
+//! Model backends: the Ollama client, the replay backend used by tests and the call cache,
+//! for chat and for embeddings.
 
+mod cached;
 mod ollama;
 mod replay;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub(crate) use cached::Cached;
 pub(crate) use ollama::with_default_tag;
 pub use ollama::{Ollama, OllamaEmbedder};
 pub use replay::{Replay, ReplayEmbedder};
@@ -55,8 +57,18 @@ pub struct ChatResponse {
     pub output_tokens: u32,
     /// Why the model stopped writing.
     pub stop: StopReason,
-    /// How long the server took, as far as it said.
-    pub timings: Timings,
+    /// Whether the model wrote the answer now, or the call cache kept it from earlier.
+    pub answered_by: AnsweredBy,
+}
+
+/// What gave an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnsweredBy {
+    /// The model, in the time the server reported.
+    Model(Timings),
+    /// The call cache, which kept the model's earlier answer to the same request. Its token
+    /// counts are those of that answer.
+    Cache,
 }
 
 /// Why a model stopped writing its answer.

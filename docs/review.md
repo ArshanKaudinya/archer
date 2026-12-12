@@ -228,22 +228,44 @@ findings while losing at most 5% of true ones. Otherwise it is turned off by def
 
 ## The call cache
 
-The cache is a `Backend` wrapper. Each answer is stored under the request's identity:
-`model::request_key` (system, user, schema, temperature, seed, window and answer cap), plus
-the model's exact digest. It stores the raw answer, invalid ones included, and
-validates it again on read.
+The cache is a `Backend` wrapper, `model::Cached`. Each answer is stored under the
+request's identity: `model::request_key` (system, user, schema, temperature, seed, window and
+answer cap), plus the model's exact digest. It stores the raw answer, invalid ones included,
+its token counts and why the model stopped, and the review validates it again on read.
 
 As a result:
 - a prompt edit changes the request, so only the calls it touches are made again;
 - a change to validation or grounding needs no new key;
 - a job retried after a crash makes no call twice, seed retries included.
 
-Cached answers never feed the bytes-per-token ratio again. A job stores the ratio it
-planned with, so a resumed job plans the same calls. A target's own findings are left out
-of its `past_findings`, so a second review of an unchanged commit sends the same prompts.
+Only review calls are cached. The engine wraps the model where a job reviews, not
+everywhere: extracting the rules of instruction files has its own cache, by the file's
+hash, and `archer context` makes no review calls. The setting `review.cache = false` in your
+global config turns the cache off; the eval runner does, so every run asks the model.
 
-Rows record their model, size and use. A row unused for 30 days, or whose model is no
-longer installed, is pruned with the code index.
+A cached answer says so (`AnsweredBy::Cache`) and carries no timings. It never feeds the
+bytes-per-token ratio again, because the call that measured it already did. A review counts
+the calls the cache answered, and the engine's line for the job shows them. A job stores the
+ratio it planned with, so a resumed job plans the same calls. A target's own findings are
+left out of its `past_findings`, so a second review of an unchanged commit sends the same
+prompts.
+
+The cache only saves time, so it never fails a review. A read that fails asks the model, and
+a write that fails leaves the answer out of the cache but still uses it. Both are counted in
+the job's summary as `cache_errors`. Model errors are never cached.
+
+**The job's own connection.** The wrapper borrows the database connection the job already
+holds, behind a lock, for the length of the review. A second connection would be one more
+thing to open and fail, and the job does not touch the database while the model answers.
+
+Rows record their model and use. A hit sets `used_at` at most once a day, as the code index
+does, and a row unused for 30 days is pruned with the code index, when the engine starts and
+then once a day.
+
+**Decision: pruned by age only.** The design also pruned rows whose model is no longer
+installed. Knowing that means asking the model server for its models, a call the prune
+does not otherwise need, and a model removed and pulled again keeps its digest, so its rows
+are still good. A row of a removed model costs only its few kilobytes until it ages out.
 
 ## Data
 

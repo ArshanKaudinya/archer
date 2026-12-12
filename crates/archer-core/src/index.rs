@@ -69,10 +69,12 @@ const ROWS_PER_TRANSACTION: usize = 20_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// `used_at` is refreshed at most once a day, so indexing an unchanged tree writes nothing.
-const USE_RECORDED_EVERY_MS: i64 = DAY_MS;
+/// The call cache refreshes its rows on the same schedule.
+pub(crate) const USE_RECORDED_EVERY_MS: i64 = DAY_MS;
 
-/// How long a blob may go unused before [`prune`] deletes its index.
-const PRUNED_AFTER_UNUSED_MS: i64 = 30 * DAY_MS;
+/// How long a blob may go unused before [`prune`] deletes its index. The call cache keeps
+/// its rows as long, and is pruned with the index.
+pub(crate) const PRUNED_AFTER_UNUSED_MS: i64 = 30 * DAY_MS;
 
 /// What a definition is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

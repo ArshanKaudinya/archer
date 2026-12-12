@@ -19,7 +19,7 @@ use crate::context::{Context, LeftOut, Unavailable};
 use crate::diff::{FileDiff, render};
 use crate::escape;
 use crate::finding::{Category, NewFinding, Pass, Severity};
-use crate::model::{Backend, ChatRequest, ModelError, Sampling, StopReason};
+use crate::model::{AnsweredBy, Backend, ChatRequest, ModelError, Sampling, StopReason};
 use grounding::{Grounded, Location};
 
 /// The version of the correctness prompt and its schema, stored with every finding. Raise it
@@ -55,15 +55,19 @@ pub struct Review {
     pub dropped: Vec<Dropped>,
     /// What the review read besides the diff, in brief.
     pub context: ContextSummary,
-    /// Model calls made, including retries.
+    /// Model calls, including retries and those the call cache answered.
     pub calls: u32,
+    /// Calls the call cache answered with the model's earlier answer to the same request.
+    pub cached_calls: u32,
     /// Tokens the model read, over all calls.
     pub prompt_tokens: u64,
-    /// Bytes of the system and user messages of the calls whose prompt the model read whole:
-    /// the text `whole_prompt_tokens` counted, without the chat template around it.
+    /// Bytes of the system and user messages of the calls the model answered now and whose
+    /// prompt it read whole: the text `whole_prompt_tokens` counted, without the chat template
+    /// around it.
     pub whole_prompt_bytes: u64,
     /// Tokens the model read in those calls. A prompt it may have cut is left out of both,
-    /// because its count is not that of its bytes.
+    /// because its count is not that of its bytes, and so is a cached answer, which was
+    /// measured when the model gave it.
     pub whole_prompt_tokens: u64,
     /// Tokens the model wrote, over all calls.
     pub output_tokens: u64,
@@ -508,14 +512,18 @@ fn ask(
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
         let response = backend.chat(&request(messages, seed, context_tokens))?;
+        let cached = response.answered_by == AnsweredBy::Cache;
         review.calls += 1;
+        review.cached_calls += u32::from(cached);
         review.prompt_tokens += u64::from(response.prompt_tokens);
         review.output_tokens += u64::from(response.output_tokens);
         if fills_window(response.prompt_tokens, context_tokens) {
             return Ok(Asked::Truncated { prompt_tokens: response.prompt_tokens });
         }
-        review.whole_prompt_bytes += bytes;
-        review.whole_prompt_tokens += u64::from(response.prompt_tokens);
+        if !cached {
+            review.whole_prompt_bytes += bytes;
+            review.whole_prompt_tokens += u64::from(response.prompt_tokens);
+        }
         let problem = match response.stop {
             StopReason::TokenLimit => format!("cut off at the {ANSWER_TOKENS}-token answer cap"),
             StopReason::Finished => match parse_answer(&response.content) {
@@ -648,7 +656,9 @@ mod tests {
     use super::*;
     use crate::context::item::Source;
     use crate::diff::parse;
-    use crate::model::{ChatResponse, Replay, Timings, request_key};
+    use crate::model::{AnsweredBy, Cached, ChatResponse, Replay, Timings, request_key};
+    use crate::store::Store;
+    use crate::time::Timestamp;
 
     const REFUND_DIFF: &str = r#"diff --git a/payments/refund.py b/payments/refund.py
 index 1111111..2222222 100644
@@ -675,7 +685,7 @@ index 1111111..2222222 100644
             prompt_tokens: 1000,
             output_tokens: 50,
             stop: StopReason::Finished,
-            timings: Timings::default(),
+            answered_by: AnsweredBy::Model(Timings::default()),
         }
     }
 
@@ -1027,6 +1037,91 @@ index 1111111..2222222 100644
         assert!(matches!(result, Err(ReviewError::Model(ModelError::NoRecording { .. }))));
     }
 
+    /// A model that answers from recordings and counts the calls it answers.
+    struct Counting {
+        replay: Replay,
+        calls: Mutex<usize>,
+    }
+
+    impl Counting {
+        /// Answers the call of `REFUND_DIFF` without context with seed `i` with `answers[i]`.
+        fn new(answers: &[String]) -> Counting {
+            let files = parse(REFUND_DIFF).unwrap();
+            let messages = call_messages(&files, &[]);
+            let recordings = SEEDS.into_iter().zip(answers).map(|(seed, content)| {
+                (request_key(&request(&messages, seed, CONTEXT_TOKENS)), response(content))
+            });
+            Counting {
+                replay: Replay::new("model@sha256:test", recordings),
+                calls: Mutex::default(),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    impl Backend for Counting {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            *self.calls.lock().unwrap() += 1;
+            self.replay.chat(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
+    /// Reviews `REFUND_DIFF` in one call without context, asking `model` through the call
+    /// cache in `store`.
+    fn review_cached(store: &mut Store, model: &dyn Backend) -> Review {
+        let files = parse(REFUND_DIFF).unwrap();
+        let messages = call_messages(&files, &[]);
+        let planned = Planned {
+            files: &files,
+            messages: &messages,
+            applying: &[],
+            top_level: &TopLevel::new(),
+        };
+        let budget = Budget { context_tokens: CONTEXT_TOKENS };
+        let cached = Cached::new(model, store, Timestamp::from_millis(1_765_532_400_000));
+        let mut review = Review::default();
+        review_call(&cached, &planned, &budget, &mut review).unwrap();
+        assert_eq!(cached.errors(), 0);
+        review
+    }
+
+    #[test]
+    fn a_review_retried_with_another_seed_is_answered_wholly_from_the_cache_the_second_time() {
+        let valid = answer(&[claim("payments/refund.py", 43, 43, "if amount <= order.total:")]);
+        let model = Counting::new(&["not json".to_owned(), valid]);
+        let mut store = Store::open_in_memory().unwrap();
+
+        let first = review_cached(&mut store, &model);
+        let second = review_cached(&mut store, &model);
+
+        assert_eq!(model.calls(), 2, "the second review made no model call");
+        assert_eq!(first.findings.len(), 1);
+        assert_eq!(second.findings, first.findings);
+        assert_eq!((first.calls, first.cached_calls), (2, 0));
+        assert_eq!((second.calls, second.cached_calls), (2, 2));
+    }
+
+    #[test]
+    fn a_cached_answer_does_not_measure_the_token_ratio_again() {
+        let model = Counting::new(&[answer(&[])]);
+        let mut store = Store::open_in_memory().unwrap();
+
+        let first = review_cached(&mut store, &model);
+        let second = review_cached(&mut store, &model);
+
+        assert!(first.whole_prompt_bytes > 0);
+        assert_eq!(first.whole_prompt_tokens, 1000);
+        assert_eq!((second.whole_prompt_bytes, second.whole_prompt_tokens), (0, 0));
+        assert_eq!((second.prompt_tokens, second.output_tokens), (1000, 50));
+    }
+
     /// A model server on which a prompt of some bytes takes `tokens_of` them, which cuts a
     /// prompt longer than the window to the window, as Ollama does, and answers every call
     /// with `answer`. It keeps the user message of each call.
@@ -1054,7 +1149,7 @@ index 1111111..2222222 100644
                 prompt_tokens: tokens.min(request.sampling.context_tokens),
                 output_tokens: 50,
                 stop: StopReason::Finished,
-                timings: Timings::default(),
+                answered_by: AnsweredBy::Model(Timings::default()),
             })
         }
 

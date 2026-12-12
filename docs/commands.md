@@ -229,8 +229,10 @@ archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 10:35:09Z found    1 new  in 3c697c4 (1 call) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
 ```
 
-A finished review says what it stored, how many model calls it made, how many context items
-it read, the diff included, and how many it left out of every call for lack of room. After
+A finished review says what it stored, how many model calls it made, how many of them the
+call cache answered (`2 calls, 2 cached`) and how many reads or writes of that cache failed
+(`1 cache error`), how many context items it read, the diff included, and how many it left
+out of every call for lack of room. After
 a `;` comes the first source it could not build, as `archer context` lists it under
 "Unavailable", cut to 120 characters; `archer context` shows the rest.
 
@@ -253,8 +255,9 @@ lock, the next start replaces the socket, and a review that was cut off runs aga
 
 The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
 `config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `job_started`,
-`job_finished`, `snoozes_reopened`, `index_pruned` and `index_prune_failed`.
-`config_invalid`, `config_warning` and `index_prune_failed` carry the message as `detail`,
+`job_finished`, `snoozes_reopened`, `index_pruned`, `index_prune_failed` and
+`call_cache_prune_failed`. `config_invalid`, `config_warning`, `index_prune_failed` and
+`call_cache_prune_failed` carry the message as `detail`,
 and `index_pruned` counts the file versions it deleted as `files`. An `event_accepted`
 line counts what the event did to the queue: `queued` new jobs, finished jobs for the same
 target `requeued` (as a forced review does), jobs `merged` into the existing job for the
@@ -269,7 +272,9 @@ In text these read `1 queued`, `queued again`, `joined the existing review`,
 `already reviewed` and `1 cancelled`, joined with commas, or `nothing to queue`.
 
 A `job_finished` line has the job's `outcome`, and for a finished review a `summary`: the
-changed `files` reviewed and `skipped`, the model `calls`, the findings `inserted`,
+changed `files` reviewed and `skipped`, the model `calls`, of which the
+[call cache](review.md#the-call-cache) answered `cached`, the reads and writes of that cache
+that failed as `cache_errors` (the review goes on without it), the findings `inserted`,
 `updated`, `suppressed` as rejected before, and `dropped` because their evidence was not in
 the diff of their call; the calls `truncated`, not reviewed because the model server may have
 cut their prompt even when asked again smaller (see
@@ -277,7 +282,7 @@ cut their prompt even when asked again smaller (see
 read:
 
 ```json
-{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 1, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "truncated": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}}, "at": 1765532109000}
+{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 1, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "truncated": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and

@@ -216,12 +216,18 @@ impl Work {
             .stdin(Stdio::null())
     }
 
+    /// Writes the global config: the model when one is named, and the call cache off, so
+    /// that every run asks the model rather than replaying the run before it.
     fn write_config(&self, model: Option<&str>) -> Result<(), RunError> {
-        let Some(model) = model else { return Ok(()) };
-        let mut table = toml::Table::new();
-        table.insert("name".to_owned(), toml::Value::String(model.to_owned()));
         let mut config = toml::Table::new();
-        config.insert("model".to_owned(), toml::Value::Table(table));
+        if let Some(model) = model {
+            let mut table = toml::Table::new();
+            table.insert("name".to_owned(), toml::Value::String(model.to_owned()));
+            config.insert("model".to_owned(), toml::Value::Table(table));
+        }
+        let mut review = toml::Table::new();
+        review.insert("cache".to_owned(), toml::Value::Boolean(false));
+        config.insert("review".to_owned(), toml::Value::Table(review));
         let path = self.root.join("config/archer/config.toml");
         fs::write(&path, config.to_string()).map_err(io_error("write", &path))
     }

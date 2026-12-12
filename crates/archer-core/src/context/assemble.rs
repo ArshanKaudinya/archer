@@ -737,7 +737,21 @@ impl Sources<'_> {
                 return None;
             }
         };
-        match past_findings::gather(store, repo_id, self.changed) {
+        let own = if self.change.commits.is_empty() {
+            match queue::find_job(store, repo_id, self.request.target) {
+                Ok(job) => past_findings::Own::Snapshot(job.map(|job| job.id)),
+                Err(error) => {
+                    missing.unavailable(
+                        Source::PastFindings,
+                        format_args!("they could not be read: {error}"),
+                    );
+                    return Some(repo_id);
+                }
+            }
+        } else {
+            past_findings::Own::Commits(&self.change.commits)
+        };
+        match past_findings::gather(store, repo_id, self.changed, own) {
             Ok(found) => items.extend(found),
             Err(error) => {
                 missing.unavailable(
@@ -1591,8 +1605,8 @@ mod tests {
     use super::*;
     use crate::finding::{self, Category, NewFinding, Origin, Pass, Severity};
     use crate::model::{
-        ChatRequest, ChatResponse, Embedder, Embeddings, Replay, Sampling, StopReason, Timings,
-        request_key,
+        AnsweredBy, ChatRequest, ChatResponse, Embedder, Embeddings, Replay, Sampling, StopReason,
+        Timings, request_key,
     };
     use crate::paths::Paths;
     use crate::queue::{Enqueued, NewJob, Priority};
@@ -1814,7 +1828,7 @@ mod tests {
             prompt_tokens: 100,
             output_tokens: 20,
             stop: StopReason::Finished,
-            timings: Timings::default(),
+            answered_by: AnsweredBy::Model(Timings::default()),
         };
         Replay::new(MODEL, [(request_key(&request), response)])
     }

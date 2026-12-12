@@ -369,7 +369,7 @@ mod tests {
 
     use super::*;
     use crate::context::instructions::{InstructionFile, Scope, applicable};
-    use crate::model::{ChatResponse, Replay, Timings, request_key};
+    use crate::model::{AnsweredBy, ChatResponse, Replay, Timings, request_key};
 
     const MODEL: &str = "model@sha256:test";
     const FILE: &str = "# Rules\n\nNo unwrap outside tests.\nAsk before deleting data.\n";
@@ -394,7 +394,7 @@ mod tests {
             prompt_tokens: 100,
             output_tokens: 20,
             stop: StopReason::Finished,
-            timings: Timings::default(),
+            answered_by: AnsweredBy::Model(Timings::default()),
         }
     }
 

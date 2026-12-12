@@ -38,6 +38,9 @@ extra = []
 [analyzers]
 disabled = []
 timeout_secs = 120
+
+[review]
+cache = true
 ```
 
 ## Precedence
@@ -71,6 +74,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `instructions.extra` | `[]` | At most 32 patterns in `.gitignore` syntax | More instruction files for the reviewer to read | Yes, and its list replaces yours: the files are read as data, like every instruction file |
 | `analyzers.disabled` | `[]` | Names of analyzers: `ruff`, `gitleaks`, `semgrep`, `eslint`, `tsc` or `clippy` | Analyzers never to run | Only to add to your list, never to take one off it: turning an analyzer off only makes Archer run less |
 | `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks | Only to lower yours: the lower of the two applies, so a repository cannot keep its tools running longer than you allow |
+| `review.cache` | `true` | `true` or `false` | Answer a review call the model has answered before from the [call cache](review.md#the-call-cache), so a retried or repeated review makes no call twice. Turn it off to have the model answer every call, as when measuring prompts | No: turning it off can only make your reviews take longer, and, as with `analyzers.timeout_secs`, a repository may not do that |
 
 How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
 described in [context.md](context.md). Whether eslint, tsc and clippy may run in a
@@ -109,7 +113,8 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
   - the `[model]` table, because it chooses a model, so a repository can never choose the
     model or redirect your code to another server (the environment variables work too);
   - the `[context]` table, because `context.github_issues` turns on the network;
-  - `notes.embed_model`, because it chooses a model.
+  - `notes.embed_model`, because it chooses a model;
+  - the `[review]` table, because `review.cache = false` can make your reviews take longer.
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
   It can only adjust the `[delivery]` settings, `notes.dir` and `instructions.extra`,
   lower the analyzers' time limit, and turn analyzers off. It cannot raise the time limit
