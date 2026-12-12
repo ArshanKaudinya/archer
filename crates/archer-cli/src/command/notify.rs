@@ -4,7 +4,6 @@
 //! exits 0. A failure goes to the log instead.
 
 use std::io::{self, Read};
-use std::time::Instant;
 
 use archer_core::agent::Agent;
 use archer_core::event::{self, Event, EventError, EventKind};
@@ -133,10 +132,7 @@ fn notify(paths: &Paths, notice: Notice) -> Result<(), Failure> {
             // `rewrite_events` copies everything but the kind from this event.
             let base = Event::new(repo.worktree().to_owned(), EventKind::TurnEnd, at)?;
             let events = event::rewrite_events(&from_source(base, agent, session)?, pairs)?;
-            let start = Instant::now();
-            for event in &events {
-                ipc::send(paths, event, SEND_DEADLINE.saturating_sub(start.elapsed()))?;
-            }
+            ipc::send_all(paths, &events, SEND_DEADLINE)?;
         }
     }
     Ok(())

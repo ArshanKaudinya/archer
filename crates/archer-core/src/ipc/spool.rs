@@ -1,15 +1,24 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::{Deadline, DrainError, EngineLock, IpcError, PRIVATE_FILE_MODE, decode};
+use super::{DrainError, EngineLock, IpcError, PRIVATE_FILE_MODE};
 use crate::event::{Event, EventError, MAX_LINE_BYTES};
 use crate::paths::Paths;
 
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Whether a drain could take what the spool held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drained {
+    /// Every spooled event was handed over.
+    All,
+    /// A writer held the spool's lock, so the events in the spool wait for the next drain.
+    SpoolLocked,
+}
 
 /// Appends `event` to the spool as one whole line, creating the file with mode `0600`.
 /// Many writers may append at once. A drain holds the lock only while it moves the spool's
@@ -23,7 +32,7 @@ const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// [`IpcError::SpoolBusy`] when a drain held the lock past `deadline`, and
 /// [`IpcError::SpoolAppend`] when the spool cannot be opened, locked or written.
 pub fn spool_append(path: &Path, event: &Event, deadline: Duration) -> Result<(), IpcError> {
-    let deadline = Deadline::after(deadline);
+    let give_up = Instant::now() + deadline;
     let append_error = |source| IpcError::SpoolAppend { path: path.to_path_buf(), source };
     let line = format!("\n{}\n", event.to_line());
     let mut file = OpenOptions::new()
@@ -35,10 +44,13 @@ pub fn spool_append(path: &Path, event: &Event, deadline: Duration) -> Result<()
     loop {
         match file.try_lock_shared() {
             Ok(()) => break,
-            Err(TryLockError::WouldBlock) => match deadline.remaining() {
-                Ok(remaining) => thread::sleep(remaining.min(LOCK_POLL_INTERVAL)),
-                Err(_) => return Err(IpcError::SpoolBusy { path: path.to_path_buf() }),
-            },
+            Err(TryLockError::WouldBlock) => {
+                let left = give_up.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(IpcError::SpoolBusy { path: path.to_path_buf() });
+                }
+                thread::sleep(left.min(LOCK_POLL_INTERVAL));
+            }
             Err(TryLockError::Error(source)) => return Err(append_error(source)),
         }
     }
@@ -49,17 +61,18 @@ pub fn spool_append(path: &Path, event: &Event, deadline: Duration) -> Result<()
     written
 }
 
-/// Passes every spooled event to `handle` and returns how many lines were handled.
+/// Passes every spooled event to `handle`.
 ///
 /// First, a draining file left by a crash or a failed `handle` is handled. Then, if no
 /// writer holds the spool's lock, the spool's content is appended to the draining file and
 /// the spool is truncated, never removed, so a writer waiting for the lock appends to the
 /// same file afterwards. When a writer holds the lock, the spool is left for the next
-/// drain. Last, without the lock, each line of the draining file is handled and the file is
-/// removed. A crash part way handles some events twice, which is harmless.
+/// drain, and this returns [`Drained::SpoolLocked`]. Last, without the lock, each line of
+/// the draining file is handled and the file is removed. A crash part way handles some
+/// events twice, which is harmless.
 ///
-/// Empty lines are skipped and not counted. A line that is not a valid event, including one
-/// over [`MAX_LINE_BYTES`], is passed as an error and the drain goes on.
+/// Empty lines are skipped. A line that is not a valid event, including one over
+/// [`MAX_LINE_BYTES`], is passed as an error and the drain goes on.
 ///
 /// # Errors
 ///
@@ -67,36 +80,35 @@ pub fn spool_append(path: &Path, event: &Event, deadline: Duration) -> Result<()
 /// file, so the next drain hands all of its events over again.
 /// [`DrainError::Spool`] when the spool or the draining file cannot be opened, read,
 /// written, truncated or removed.
-pub fn spool_drain<E>(
+pub(crate) fn spool_drain<E>(
     _lock: &mut EngineLock,
     paths: &Paths,
     mut handle: impl FnMut(Result<Event, EventError>) -> Result<(), E>,
-) -> Result<usize, DrainError<E>> {
+) -> Result<Drained, DrainError<E>> {
     let draining = paths.spool_draining();
-    let mut handled = handle_draining(&draining, &mut handle)?;
-    if move_aside(&paths.spool(), &draining)? {
-        handled += handle_draining(&draining, &mut handle)?;
-    }
-    Ok(handled)
+    handle_draining(&draining, &mut handle)?;
+    let drained = move_aside(&paths.spool(), &draining)?;
+    handle_draining(&draining, &mut handle)?;
+    Ok(drained)
 }
 
-/// Moves the spool's content to the end of `draining` under the spool's exclusive lock.
-/// Returns whether there was any, and `false` when a writer holds the lock.
-fn move_aside(spool: &Path, draining: &Path) -> Result<bool, IpcError> {
+/// Moves the spool's content, if any, to the end of `draining` under the spool's exclusive
+/// lock.
+fn move_aside(spool: &Path, draining: &Path) -> Result<Drained, IpcError> {
     let spool_error = |source| IpcError::SpoolDrain { path: spool.to_path_buf(), source };
     let draining_error = |source| IpcError::SpoolDrain { path: draining.to_path_buf(), source };
     let mut source = match OpenOptions::new().read(true).write(true).open(spool) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Drained::All),
         Err(error) => return Err(spool_error(error)),
     };
     match source.try_lock() {
         Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(false),
+        Err(TryLockError::WouldBlock) => return Ok(Drained::SpoolLocked),
         Err(TryLockError::Error(error)) => return Err(spool_error(error)),
     }
     if source.metadata().map_err(spool_error)?.len() == 0 {
-        return Ok(false);
+        return Ok(Drained::All);
     }
     let mut target = OpenOptions::new()
         .append(true)
@@ -110,38 +122,72 @@ fn move_aside(spool: &Path, draining: &Path) -> Result<bool, IpcError> {
     // closing ours alone would keep writers waiting until then. A failed unlock still ends
     // at the close.
     let _ = source.unlock();
-    Ok(true)
+    Ok(Drained::All)
 }
 
 /// Passes each line of `draining` to `handle`, then removes the file. Stops at the first
-/// error from `handle`, keeping the file.
+/// error from `handle`, keeping in the file only that line and those after it.
 fn handle_draining<E>(
     draining: &Path,
     handle: &mut impl FnMut(Result<Event, EventError>) -> Result<(), E>,
-) -> Result<usize, DrainError<E>> {
+) -> Result<(), DrainError<E>> {
     let draining_error = |source| IpcError::SpoolDrain { path: draining.to_path_buf(), source };
     let file = match File::open(draining) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(draining_error(error).into()),
     };
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
-    let mut handled = 0;
+    let mut handled_bytes = 0;
     while let Some(length) = read_capped_line(&mut reader, &mut line).map_err(draining_error)? {
-        if length == 0 {
-            continue;
+        if length > 0 {
+            let decoded = if length > MAX_LINE_BYTES {
+                Err(EventError::TooLong { bytes: length })
+            } else {
+                decode(&line)
+            };
+            if let Err(source) = handle(decoded) {
+                if handled_bytes > 0 {
+                    // Should this fail, the whole file stays, and the next drain hands its
+                    // handled events over again, which is harmless.
+                    let _ = keep_from(draining, handled_bytes);
+                }
+                return Err(DrainError::Handle { path: draining.to_path_buf(), source });
+            }
         }
-        handle(if length > MAX_LINE_BYTES {
-            Err(EventError::TooLong { bytes: length })
-        } else {
-            decode(&line)
-        })
-        .map_err(|source| DrainError::Handle { path: draining.to_path_buf(), source })?;
-        handled += 1;
+        handled_bytes += length as u64 + 1;
     }
     fs::remove_file(draining).map_err(draining_error)?;
-    Ok(handled)
+    Ok(())
+}
+
+/// Replaces `draining` with its content from byte `offset` on. The new content is written
+/// to a temporary file beside it and renamed over it, so a crash leaves one whole version.
+fn keep_from(draining: &Path, offset: u64) -> io::Result<()> {
+    let mut temporary = draining.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let mut source = File::open(draining)?;
+    source.seek(SeekFrom::Start(offset))?;
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(&temporary)?;
+    let kept = io::copy(&mut source, &mut target).and_then(|_| fs::rename(&temporary, draining));
+    if kept.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    kept
+}
+
+/// Decodes one line of the spool, without its `\n`.
+fn decode(line: &[u8]) -> Result<Event, EventError> {
+    let text = std::str::from_utf8(line)
+        .map_err(|error| EventError::Json { detail: format!("the line is not UTF-8: {error}") })?;
+    Event::from_line(text)
 }
 
 /// Reads the next line into `line` without its `\n`, keeping at most `MAX_LINE_BYTES + 1`
@@ -183,7 +229,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{spool_append, spool_drain};
+    use super::{Drained, spool_append, spool_drain};
     use crate::event::{Event, EventError, EventKind, MAX_LINE_BYTES};
     use crate::ipc::EngineLock;
     use crate::ipc::{DrainError, IpcError};
@@ -214,15 +260,15 @@ mod tests {
         .unwrap()
     }
 
-    fn drain_all(paths: &Paths) -> (usize, Vec<Result<Event, EventError>>) {
+    fn drain_all(paths: &Paths) -> (Drained, Vec<Result<Event, EventError>>) {
         let mut handled = Vec::new();
         let mut lock = EngineLock::try_acquire(paths).unwrap().unwrap();
-        let count = spool_drain(&mut lock, paths, |result| {
+        let drained = spool_drain(&mut lock, paths, |result| {
             handled.push(result);
             Ok::<(), Infallible>(())
         })
         .unwrap();
-        (count, handled)
+        (drained, handled)
     }
 
     #[test]
@@ -243,9 +289,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
 
-        let (count, handled) = drain_all(&paths);
+        let (drained, handled) = drain_all(&paths);
 
-        assert_eq!(count, 0);
+        assert_eq!(drained, Drained::All);
         assert!(handled.is_empty());
         assert!(!paths.spool().exists());
         assert!(!paths.spool_draining().exists());
@@ -258,13 +304,13 @@ mod tests {
         spool_append(&paths.spool(), &event(1), PATIENT).unwrap();
         spool_append(&paths.spool(), &event(2), PATIENT).unwrap();
 
-        let (count, handled) = drain_all(&paths);
+        let (drained, handled) = drain_all(&paths);
 
-        assert_eq!(count, 2);
+        assert_eq!(drained, Drained::All);
         assert_eq!(handled, vec![Ok(event(1)), Ok(event(2))]);
         assert_eq!(fs::read(paths.spool()).unwrap(), b"");
         assert!(!paths.spool_draining().exists());
-        assert_eq!(drain_all(&paths).0, 0);
+        assert_eq!(drain_all(&paths).1, vec![]);
     }
 
     #[test]
@@ -283,9 +329,9 @@ mod tests {
         ];
         fs::write(paths.spool(), lines.join(&b'\n')).unwrap();
 
-        let (count, handled) = drain_all(&paths);
+        let (_, handled) = drain_all(&paths);
 
-        assert_eq!(count, 6);
+        assert_eq!(handled.len(), 6);
         assert_eq!(handled[0], Ok(event(1)));
         assert!(matches!(handled[1], Err(EventError::Json { .. })));
         assert_eq!(handled[2], Err(EventError::TooLong { bytes: MAX_LINE_BYTES + 10 }));
@@ -302,9 +348,9 @@ mod tests {
         fs::write(paths.spool(), r#"{"v":1,"kind":"turn_e"#).unwrap();
 
         spool_append(&paths.spool(), &event(1), PATIENT).unwrap();
-        let (count, handled) = drain_all(&paths);
+        let (_, handled) = drain_all(&paths);
 
-        assert_eq!(count, 2);
+        assert_eq!(handled.len(), 2);
         assert!(matches!(handled[0], Err(EventError::Json { .. })));
         assert_eq!(handled[1], Ok(event(1)));
     }
@@ -316,9 +362,8 @@ mod tests {
         spool_append(&paths.spool_draining(), &event(1), PATIENT).unwrap();
         spool_append(&paths.spool(), &event(2), PATIENT).unwrap();
 
-        let (count, handled) = drain_all(&paths);
+        let (_, handled) = drain_all(&paths);
 
-        assert_eq!(count, 2);
         assert_eq!(handled, vec![Ok(event(1)), Ok(event(2))]);
         assert!(!paths.spool_draining().exists());
         assert_eq!(fs::read(paths.spool()).unwrap(), b"");
@@ -341,17 +386,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_handler_keeps_the_events_for_the_next_drain() {
+    fn a_failed_handler_keeps_only_the_events_not_yet_handled_for_the_next_drain() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
-        for at in 1..=3 {
-            spool_append(&paths.spool(), &event(at), PATIENT).unwrap();
-        }
+        let lines = [event(1).to_line(), "not an event".to_owned(), event(2).to_line()];
+        fs::write(paths.spool(), format!("\n{}\n", lines.join("\n\n"))).unwrap();
+        spool_append(&paths.spool(), &event(3), PATIENT).unwrap();
         let mut lock = EngineLock::try_acquire(&paths).unwrap().unwrap();
 
         let mut attempted = Vec::new();
         let result = spool_drain(&mut lock, &paths, |result| {
-            let event = result.unwrap();
+            let Ok(event) = result else { return Ok(()) };
             attempted.push(event.clone());
             if event == self::event(2) { Err("database is locked") } else { Ok(()) }
         });
@@ -364,14 +409,15 @@ mod tests {
         assert_eq!(attempted, vec![event(1), event(2)]);
         assert!(paths.spool_draining().exists());
         drop(lock);
-        let (count, handled) = drain_all(&paths);
-        assert_eq!(count, 3);
-        assert_eq!(handled, vec![Ok(event(1)), Ok(event(2)), Ok(event(3))]);
-        assert!(!paths.spool_draining().exists());
+        let (_, handled) = drain_all(&paths);
+        assert_eq!(handled, vec![Ok(event(2)), Ok(event(3))]);
+        let left: Vec<_> =
+            fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(!left.iter().any(|name| name.to_string_lossy().contains("draining")), "{left:?}");
     }
 
     #[test]
-    fn a_drain_skips_a_spool_a_writer_holds_but_still_handles_a_leftover_draining_file() {
+    fn a_drain_skips_a_spool_a_writer_holds_says_so_and_still_handles_a_leftover_draining_file() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
         spool_append(&paths.spool_draining(), &event(1), PATIENT).unwrap();
@@ -379,13 +425,13 @@ mod tests {
         let stuck_writer = File::open(paths.spool()).unwrap();
         stuck_writer.lock_shared().unwrap();
 
-        let (count, handled) = drain_all(&paths);
+        let (drained, handled) = drain_all(&paths);
 
-        assert_eq!(count, 1);
+        assert_eq!(drained, Drained::SpoolLocked);
         assert_eq!(handled, vec![Ok(event(1))]);
         assert!(!paths.spool_draining().exists());
         stuck_writer.unlock().unwrap();
-        assert_eq!(drain_all(&paths).1, vec![Ok(event(2))]);
+        assert_eq!(drain_all(&paths), (Drained::All, vec![Ok(event(2))]));
     }
 
     #[test]

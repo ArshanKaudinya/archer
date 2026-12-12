@@ -37,7 +37,7 @@ pub enum Activity {
         /// Why, as the model backend said.
         detail: String,
     },
-    /// An event from the socket changed the queue, or needed no change.
+    /// An event changed the queue, or needed no change.
     EventAccepted {
         /// What happened.
         event: EventType,
@@ -60,17 +60,10 @@ pub enum Activity {
         /// Why, as the last attempt failed.
         detail: String,
     },
-    /// An event from the socket can never be accepted, and was dropped.
+    /// An event can never be accepted, or a spooled line is not an event, and it was dropped.
     EventRejected {
         /// Why.
         detail: String,
-    },
-    /// Events were taken from the spool.
-    SpoolDrained {
-        /// Lines taken, rejected ones included.
-        events: usize,
-        /// Lines that were not valid events, or named something that is not there.
-        rejected: usize,
     },
     /// A review began.
     JobStarted {
@@ -189,13 +182,6 @@ impl fmt::Display for Activity {
             ),
             Activity::EventRejected { detail } => {
                 write!(f, "rejected {}", for_display_truncated(detail, MAX_DETAIL_CHARS))
-            }
-            Activity::SpoolDrained { events, rejected } => {
-                write!(f, "spool    {events} {} taken", plural(*events, "event", "events"))?;
-                if *rejected > 0 {
-                    write!(f, ", {rejected} rejected")?;
-                }
-                Ok(())
             }
             Activity::JobStarted { target, worktree, .. } => {
                 write!(f, "review   {}  {}", short(target), name(worktree))

@@ -1,23 +1,24 @@
 //! End-to-end checks of `archer review`.
 
 use std::fs::{self, DirBuilder};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use archer_core::event::{Event, EventKind, ReviewTarget};
 use archer_core::queue::{self, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 
-const SPOOLED: &str =
-    "Archer isn't running, so the request was saved. Run `archer` to review it.\n";
+/// What `archer review` prints when no engine answered its wake-up.
+fn saved(target: &str) -> String {
+    format!(
+        "Saved the request. Archer will review {target} when it is running; start it with \
+         `archer` if it isn't.\n"
+    )
+}
 
 /// A git repository, a home and a state directory of its own, removed when dropped.
 struct Sandbox {
@@ -120,38 +121,14 @@ impl Sandbox {
     }
 }
 
-/// Listens on the socket the engine would use and acknowledges one event with the bytes the
-/// engine writes, handing the event to the test. Every wait is bounded.
-fn fake_engine(state_home: &Path) -> mpsc::Receiver<Event> {
+/// Listens on the socket the engine would use until dropped. A running engine takes each
+/// connection as a wake-up; this one never accepts, which a client cannot tell apart.
+fn fake_engine(state_home: &Path) -> UnixListener {
     let dir = state_home.join("archer");
     DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
     let socket = dir.join("archer.sock");
     assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error)
-                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(error) => panic!("no client connected: {error}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
-        let event = Event::from_line(line.strip_suffix('\n').unwrap()).unwrap();
-        (&stream).write_all(b"ok\n").unwrap();
-        sender.send(event).unwrap();
-    });
-    receiver
+    UnixListener::bind(&socket).unwrap()
 }
 
 impl Drop for Sandbox {
@@ -182,7 +159,7 @@ fn a_review_of_head_is_spooled_for_that_commit() {
 
     let output = sandbox.review(&["HEAD"]);
 
-    assert_eq!(stdout(&output), SPOOLED);
+    assert_eq!(stdout(&output), saved(&head[..7]));
     let (target, force) = spooled_target(&sandbox);
     assert!(matches!(&target, ReviewTarget::Commit(id) if id.as_str() == head), "{target:?}");
     assert!(!force);
@@ -198,7 +175,7 @@ fn a_range_is_spooled_with_both_ends_resolved() {
 
     let output = sandbox.review(&["main~2..", "--force"]);
 
-    assert_eq!(stdout(&output), SPOOLED);
+    assert_eq!(stdout(&output), saved(&format!("{}..{}", &first[..7], &third[..7])));
     let (target, force) = spooled_target(&sandbox);
     assert!(
         matches!(&target, ReviewTarget::Range { base, head }
@@ -216,7 +193,7 @@ fn uncommitted_changes_are_spooled_as_a_worktree_review() {
 
     let output = sandbox.review(&[]);
 
-    assert_eq!(stdout(&output), SPOOLED);
+    assert_eq!(stdout(&output), saved("your uncommitted changes"));
     assert_eq!(spooled_target(&sandbox).0, ReviewTarget::Worktree);
 }
 
@@ -283,14 +260,14 @@ fn json_output_names_the_target_and_where_it_went() {
 
     assert_eq!(
         commit,
-        serde_json::json!({ "v": 1, "target": { "commit": second }, "delivered": "spool" })
+        serde_json::json!({ "v": 1, "target": { "commit": second }, "engine": "no_answer" })
     );
     assert_eq!(
         range,
         serde_json::json!({
             "v": 1,
             "target": { "range": { "base": first, "head": second } },
-            "delivered": "spool"
+            "engine": "no_answer"
         })
     );
     assert_eq!(
@@ -312,21 +289,22 @@ fn json_errors_are_printed_as_json() {
 }
 
 #[test]
-fn a_review_taken_by_a_running_engine_is_reported_as_sent() {
+fn a_review_that_wakes_a_running_engine_is_reported_as_sent() {
     let sandbox = Sandbox::new();
     let head = sandbox.commit("First");
-    let engine = fake_engine(&sandbox.root.join("s"));
+    let _engine = fake_engine(&sandbox.root.join("s"));
 
     let output = sandbox.review(&["HEAD"]);
 
     assert_eq!(stdout(&output), format!("Sent {} to Archer for review.\n", &head[..7]));
-    let event = engine.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(
-        matches!(event.kind(), EventKind::Review { target: ReviewTarget::Commit(id), force: false }
-            if id.as_str() == head),
-        "{event:?}"
+    let (target, force) = spooled_target(&sandbox);
+    assert!(matches!(&target, ReviewTarget::Commit(id) if id.as_str() == head), "{target:?}");
+    assert!(!force);
+    let as_json = sandbox.review(&["--json", "HEAD"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&as_json)).unwrap(),
+        serde_json::json!({ "v": 1, "target": { "commit": head }, "engine": "woken" })
     );
-    assert_eq!(sandbox.spooled(), []);
 }
 
 #[test]
@@ -349,8 +327,8 @@ fn a_commit_already_reviewed_is_not_sent_again_unless_forced() {
     );
     assert_eq!(sandbox.spooled(), []);
 
-    assert_eq!(stdout(&sandbox.review(&["HEAD"])), SPOOLED);
-    assert_eq!(stdout(&sandbox.review(&["--force", "HEAD~1"])), SPOOLED);
+    assert_eq!(stdout(&sandbox.review(&["HEAD"])), saved(&second[..7]));
+    assert_eq!(stdout(&sandbox.review(&["--force", "HEAD~1"])), saved(&first[..7]));
     let spooled: Vec<String> = sandbox
         .spooled()
         .iter()

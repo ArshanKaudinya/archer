@@ -1,8 +1,9 @@
 //! The engine: takes events, runs jobs and stores what the reviews find.
 //!
-//! One engine runs per user. The caller's thread takes events from the socket and the
-//! spool and turns them into jobs; one worker thread runs the jobs. Everything either thread
-//! does is reported to the caller's thread as [`Activity`].
+//! One engine runs per user. The caller's thread drains events from the spool, whenever
+//! the socket wakes it and every 5 seconds, and turns them into jobs; one worker thread runs
+//! the jobs. Everything either thread does is reported to the caller's thread as
+//! [`Activity`].
 
 mod accept;
 mod activity;
@@ -21,7 +22,7 @@ pub use self::job::{JobError, Outcome, ReviewSummary};
 use self::worker::{Backoff, RECONNECT, Worker};
 use crate::event::Event;
 use crate::finding::{self, FindingError};
-use crate::ipc::{DrainError, EngineLock, Incoming, IpcError, Listener, spool_drain};
+use crate::ipc::{DrainError, Drained, EngineLock, IpcError, Listener, spool_drain};
 use crate::model::{Backend, ModelError};
 use crate::paths::{Paths, PathsError};
 use crate::queue::{self, Enqueued, QueueError};
@@ -33,8 +34,12 @@ use crate::time::Timestamp;
 /// starting, because the child holds a copy of the lock's descriptor until it execs.
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
 
-/// How often the spool is drained and due snoozes are reopened.
+/// How often the spool is drained and due snoozes are reopened, even with no wake-up.
 const TICK: Duration = Duration::from_secs(5);
+
+/// How soon a drain that found a writer holding the spool's lock tries again. A writer holds
+/// it for one write.
+const SPOOL_LOCKED_RETRY: Duration = Duration::from_millis(50);
 
 /// The longest the loop thread waits before it looks at the worker's activity and at
 /// [`Stop`] again.
@@ -52,14 +57,14 @@ pub enum Start {
     AlreadyRunning,
 }
 
-/// A started engine: it holds the engine lock and its socket accepts events, which wait
-/// until [`Engine::run`] takes them.
+/// A started engine: it holds the engine lock and its socket takes wake-ups. Events wait in
+/// the spool until [`Engine::run`] drains it.
 pub struct Engine {
     lock: EngineLock,
     paths: Paths,
     store: Store,
     worker_store: Store,
-    incoming: Receiver<Incoming>,
+    wakeups: Receiver<()>,
     connect: Connect,
     budget: Budget,
     reconnect: Backoff,
@@ -125,8 +130,9 @@ pub enum EngineError {
 }
 
 /// Takes the engine lock, opens the database, requeues jobs a crash left running and binds
-/// the socket. It does not connect to the model, so the engine takes events even while the
-/// model server is down.
+/// the socket. Binding comes before [`Engine::run`]'s first drain, so an event spooled in
+/// between also wakes the engine. It does not connect to the model, so the engine takes
+/// events even while the model server is down.
 ///
 /// # Errors
 ///
@@ -139,13 +145,13 @@ pub fn start(paths: &Paths, connect: Connect, budget: Budget) -> Result<Start, E
     let mut store = Store::open(&paths.database())?;
     let worker_store = Store::open(&paths.database())?;
     queue::requeue_interrupted(&mut store, Timestamp::now())?;
-    let incoming = Listener::bind(&lock, paths)?.spawn()?;
+    let wakeups = Listener::bind(&lock, paths)?.spawn()?;
     Ok(Start::Started(Engine {
         lock,
         paths: paths.clone(),
         store,
         worker_store,
-        incoming,
+        wakeups,
         connect,
         budget,
         reconnect: RECONNECT,
@@ -181,7 +187,7 @@ impl Engine {
             paths,
             mut store,
             worker_store,
-            incoming,
+            wakeups,
             connect,
             budget,
             reconnect,
@@ -211,7 +217,7 @@ impl Engine {
             wake: &wake,
             waiting: false,
         };
-        let served = serve(&mut ingest, &incoming, &activities, &stop, &mut report);
+        let served = serve(&mut ingest, &wakeups, &activities, &stop, &mut report);
 
         stop.stop();
         drop(wake);
@@ -236,19 +242,28 @@ struct Ingest<'a> {
 /// Returns when stopped, when the worker thread ends, or at the first fatal error.
 fn serve(
     ingest: &mut Ingest<'_>,
-    incoming: &Receiver<Incoming>,
+    wakeups: &Receiver<()>,
     activities: &Receiver<Activity>,
     stop: &Stop,
     report: &mut impl FnMut(&Activity),
 ) -> Result<(), EngineError> {
     let mut next_tick = Instant::now();
+    let mut next_drain = Instant::now();
     loop {
-        if Instant::now() >= next_tick {
-            ingest.tick(report)?;
-            next_tick = Instant::now() + TICK;
+        let now = Instant::now();
+        if now >= next_tick {
+            ingest.reopen_due_snoozes(report)?;
+            next_tick = now + TICK;
+            next_drain = now;
         }
-        match incoming.recv_timeout(next_tick.saturating_duration_since(Instant::now()).min(POLL)) {
-            Ok(received) => ingest.take(received, report)?,
+        if now >= next_drain {
+            next_drain = match ingest.drain(report)? {
+                NextDrain::AtTick => next_tick,
+                NextDrain::Soon => Instant::now() + SPOOL_LOCKED_RETRY,
+            };
+        }
+        match wakeups.recv_timeout(next_drain.saturating_duration_since(Instant::now()).min(POLL)) {
+            Ok(()) => next_drain = Instant::now(),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err(EngineError::ListenerStopped),
         }
@@ -265,81 +280,57 @@ fn serve(
     }
 }
 
-impl Ingest<'_> {
-    fn take(
-        &mut self,
-        received: Incoming,
-        report: &mut impl FnMut(&Activity),
-    ) -> Result<(), EngineError> {
-        match accept_and_wake(self.store, self.wake, &received.event) {
-            Ok(accepted) => {
-                let count = |wanted: fn(&Enqueued) -> bool| {
-                    accepted.queued.iter().filter(|(_, enqueued)| wanted(enqueued)).count()
-                };
-                let activity = Activity::EventAccepted {
-                    event: EventType::from(received.event.kind()),
-                    repo: received.event.repo().to_owned(),
-                    queued: count(|enqueued| matches!(enqueued, Enqueued::New(_))),
-                    requeued: count(|enqueued| matches!(enqueued, Enqueued::Requeued(_))),
-                    merged: count(|enqueued| matches!(enqueued, Enqueued::Merged(_))),
-                    already_reviewed: count(|enqueued| {
-                        matches!(enqueued, Enqueued::AlreadyDone(_))
-                    }),
-                    cancelled: accepted.cancelled.len(),
-                };
-                received.ack();
-                self.waiting = false;
-                report(&activity);
-            }
-            Err(AcceptError::Rejected { detail }) => {
-                received.ack();
-                report(&Activity::EventRejected { detail });
-            }
-            // Unacknowledged, the sender spools the event, and a later drain retries it.
-            Err(AcceptError::Transient { detail }) => {
-                drop(received);
-                self.wait_for(detail, report);
-            }
-            Err(AcceptError::Fatal { detail }) => {
-                return Err(EngineError::DatabaseUnusable { detail });
-            }
-        }
-        Ok(())
-    }
+/// When the spool is drained again, unless a wake-up comes first.
+enum NextDrain {
+    AtTick,
+    Soon,
+}
 
-    fn tick(&mut self, report: &mut impl FnMut(&Activity)) -> Result<(), EngineError> {
-        let (mut events, mut rejected, mut any_accepted) = (0, 0, false);
-        let drained = spool_drain(self.lock, self.paths, |line| {
-            let Ok(event) = line else {
-                events += 1;
-                rejected += 1;
-                return Ok(());
+impl Ingest<'_> {
+    /// Accepts every spooled event and reports what became of each.
+    fn drain(&mut self, report: &mut impl FnMut(&Activity)) -> Result<NextDrain, EngineError> {
+        let Ingest { lock, paths, store, wake, waiting } = self;
+        let drained = spool_drain(lock, paths, |line| {
+            let event = match line {
+                Ok(event) => event,
+                Err(error) => {
+                    report(&Activity::EventRejected { detail: error.to_string() });
+                    return Ok(());
+                }
             };
-            match accept_and_wake(self.store, self.wake, &event) {
-                Ok(_) => any_accepted = true,
-                Err(AcceptError::Rejected { .. }) => rejected += 1,
-                Err(AcceptError::Transient { detail }) => return Err(DrainStop::Waiting(detail)),
-                Err(AcceptError::Fatal { detail }) => return Err(DrainStop::Fatal(detail)),
+            match accept_and_wake(store, wake, &event) {
+                Ok(accepted) => {
+                    *waiting = false;
+                    report(&accepted_activity(&event, &accepted));
+                    Ok(())
+                }
+                Err(AcceptError::Rejected { detail }) => {
+                    report(&Activity::EventRejected { detail });
+                    Ok(())
+                }
+                Err(AcceptError::Transient { detail }) => Err(DrainStop::Waiting(detail)),
+                Err(AcceptError::Fatal { detail }) => Err(DrainStop::Fatal(detail)),
             }
-            events += 1;
-            Ok(())
         });
-        if any_accepted {
-            self.waiting = false;
-        }
         match drained {
-            Ok(_) if events > 0 => report(&Activity::SpoolDrained { events, rejected }),
-            Ok(_) => {}
+            Ok(Drained::All) => Ok(NextDrain::AtTick),
+            Ok(Drained::SpoolLocked) => Ok(NextDrain::Soon),
             // The draining file is kept, and the next drain takes all of its events again.
             Err(DrainError::Handle { source: DrainStop::Waiting(detail), .. }) => {
                 self.wait_for(detail, report);
+                Ok(NextDrain::AtTick)
             }
             Err(DrainError::Handle { source: DrainStop::Fatal(detail), .. }) => {
-                return Err(EngineError::DatabaseUnusable { detail });
+                Err(EngineError::DatabaseUnusable { detail })
             }
-            Err(DrainError::Spool(error)) => return Err(error.into()),
+            Err(DrainError::Spool(error)) => Err(error.into()),
         }
+    }
 
+    fn reopen_due_snoozes(
+        &mut self,
+        report: &mut impl FnMut(&Activity),
+    ) -> Result<(), EngineError> {
         match finding::reopen_due_snoozes(self.store, Timestamp::now()) {
             Ok(0) => {}
             Ok(count) => report(&Activity::SnoozesReopened { count }),
@@ -363,6 +354,21 @@ impl Ingest<'_> {
 enum DrainStop {
     Waiting(String),
     Fatal(String),
+}
+
+fn accepted_activity(event: &Event, accepted: &Accepted) -> Activity {
+    let count = |wanted: fn(&Enqueued) -> bool| {
+        accepted.queued.iter().filter(|(_, enqueued)| wanted(enqueued)).count()
+    };
+    Activity::EventAccepted {
+        event: EventType::from(event.kind()),
+        repo: event.repo().to_owned(),
+        queued: count(|enqueued| matches!(enqueued, Enqueued::New(_))),
+        requeued: count(|enqueued| matches!(enqueued, Enqueued::Requeued(_))),
+        merged: count(|enqueued| matches!(enqueued, Enqueued::Merged(_))),
+        already_reviewed: count(|enqueued| matches!(enqueued, Enqueued::AlreadyDone(_))),
+        cancelled: accepted.cancelled.len(),
+    }
 }
 
 fn accept_and_wake(
@@ -407,7 +413,7 @@ mod tests {
     use crate::event::EventKind;
     use crate::finding::{Filter, State};
     use crate::git::{CommitId, DiffSpec, Repo};
-    use crate::ipc::{Sent, send, spool_append};
+    use crate::ipc::{self, SEND_DEADLINE, send, spool_append};
     use crate::model::{ChatRequest, ChatResponse, Replay, request_key};
     use crate::queue::{JobId, Target};
     use crate::review;
@@ -625,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn an_event_sent_to_the_engine_is_acknowledged_and_its_review_is_stored() {
+    fn an_event_sent_to_a_running_engine_is_accepted_and_its_review_is_stored() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, worktree, commit) = repo_with_bug();
@@ -637,7 +643,7 @@ mod tests {
 
         let reviewed = engine.until(is_job_finished);
         let job = job_of(&reviewed[1]);
-        assert_eq!(sent, Sent::Engine);
+        assert_eq!(sent, ipc::Wake::Woken);
         assert_eq!(
             ready,
             [
@@ -719,19 +725,131 @@ mod tests {
     }
 
     #[test]
-    fn an_event_spooled_before_the_start_is_reviewed_at_the_start() {
+    fn an_event_sent_with_no_engine_running_is_accepted_once_at_the_start_and_reviewed() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+
+        let sent = send(&paths, &commit_event(dir.path(), &commit), SEND_DEADLINE).unwrap();
+        let mut engine =
+            Running::new(started(&paths, connect_to(finds_the_bug(dir.path(), &commit))));
+
+        let seen = engine.until(is_job_finished);
+        assert_eq!(sent, ipc::Wake::NoAnswer);
+        let accepted: Vec<&Activity> = seen.iter().filter(|a| is_event_accepted(a)).collect();
+        assert_eq!(accepted, [&accepted_commit(dir.path(), 1, 0, 0)]);
+        assert_eq!(seen.last(), Some(&found_the_bug(job_of(seen.last().unwrap()), &commit)));
+        let after = marked(&mut engine, &paths, dir.path());
+        assert!(!after.iter().any(is_event_accepted), "accepted again: {after:?}");
+        engine.stop();
+    }
+
+    /// Sends a turn end from `dir` and returns every activity before its acceptance. Events
+    /// are accepted in the order they were spooled, so anything an earlier drain left behind
+    /// shows up here.
+    fn marked(engine: &mut Running, paths: &Paths, dir: &Path) -> Vec<Activity> {
+        let marker = Event::new(dir.to_owned(), EventKind::TurnEnd, Timestamp::now()).unwrap();
+        send(paths, &marker, PATIENCE).unwrap();
+        let mut seen = engine.until(|activity| {
+            matches!(activity, Activity::EventAccepted { event: EventType::TurnEnd, .. })
+        });
+        seen.pop();
+        seen
+    }
+
+    /// Waits until the drain at the start has accepted an event spooled before it, so that
+    /// the next drain without a wake-up is a whole tick away.
+    fn past_the_first_drain(paths: &Paths, dir: &Path, commit: &CommitId) -> Running {
+        paths.create_state_dir().unwrap();
+        spool_append(&paths.spool(), &commit_event(dir, commit), PATIENCE).unwrap();
+        let mut engine = Running::new(started(paths, Box::new(|| Err(unreachable()))));
+        engine.until(is_event_accepted);
+        engine
+    }
+
+    #[test]
+    fn a_running_engine_accepts_a_sent_event_long_before_its_next_tick() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let mut engine = past_the_first_drain(&paths, dir.path(), &commit);
+
+        let sent_at = Instant::now();
+        let sent = send(&paths, &commit_event(dir.path(), &commit), SEND_DEADLINE).unwrap();
+        let seen = engine.until(is_event_accepted);
+        let took = sent_at.elapsed();
+
+        assert_eq!(sent, ipc::Wake::Woken);
+        assert_eq!(seen.last(), Some(&accepted_commit(dir.path(), 0, 1, 0)));
+        assert!(took < Duration::from_secs(1), "accepted {took:?} after it was sent");
+        engine.stop();
+    }
+
+    #[test]
+    fn a_burst_of_senders_has_each_event_accepted_exactly_once() {
+        const SENDERS: usize = 50;
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        engine.until(|activity| matches!(activity, Activity::Listening { .. }));
+
+        thread::scope(|scope| {
+            for _ in 0..SENDERS {
+                scope.spawn(|| send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap());
+            }
+        });
+        let mut seen = Vec::new();
+        while seen.iter().filter(|a| is_event_accepted(a)).count() < SENDERS {
+            seen.extend(engine.until(is_event_accepted));
+        }
+        seen.extend(marked(&mut engine, &paths, dir.path()));
+
+        let accepted: Vec<&Activity> = seen.iter().filter(|a| is_event_accepted(a)).collect();
+        assert_eq!(accepted.len(), SENDERS, "{seen:?}");
+        assert_eq!(accepted[0], &accepted_commit(dir.path(), 1, 0, 0));
+        assert!(accepted[1..].iter().all(|a| **a == accepted_commit(dir.path(), 0, 1, 0)));
+        engine.stop();
+    }
+
+    #[test]
+    fn the_socket_is_bound_before_the_first_drain() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
         paths.create_state_dir().unwrap();
         spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
 
-        let mut engine =
-            Running::new(started(&paths, connect_to(finds_the_bug(dir.path(), &commit))));
+        let engine = started(&paths, Box::new(|| Err(unreachable())));
 
-        let seen = engine.until(is_job_finished);
-        assert!(seen.contains(&Activity::SpoolDrained { events: 1, rejected: 0 }), "{seen:?}");
-        assert_eq!(seen.last(), Some(&found_the_bug(job_of(seen.last().unwrap()), &commit)));
+        assert!(std::os::unix::net::UnixStream::connect(paths.socket()).is_ok());
+        assert!(!fs::read(paths.spool()).unwrap().is_empty(), "drained before run");
+        let mut engine = Running::new(engine);
+        assert_eq!(
+            engine.until(is_event_accepted).last(),
+            Some(&accepted_commit(dir.path(), 1, 0, 0))
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn a_drain_that_finds_a_writer_holding_the_spool_tries_again_soon() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let mut engine = past_the_first_drain(&paths, dir.path(), &commit);
+        let writer = fs::File::open(paths.spool()).unwrap();
+        writer.lock_shared().unwrap();
+
+        send(&paths, &commit_event(dir.path(), &commit), SEND_DEADLINE).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let released = Instant::now();
+        writer.unlock().unwrap();
+        let seen = engine.until(is_event_accepted);
+        let took = released.elapsed();
+
+        assert_eq!(seen.last(), Some(&accepted_commit(dir.path(), 0, 1, 0)));
+        assert!(took < TICK / 2, "accepted {took:?} after the writer let go");
         engine.stop();
     }
 
@@ -854,7 +972,7 @@ mod tests {
         let mut engine = Running::new(started(&paths, connect));
         assert_eq!(
             send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap(),
-            Sent::Engine
+            ipc::Wake::Woken
         );
         let locked = Instant::now();
         while held.lock().unwrap().is_none() {
@@ -882,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_event_is_acknowledged_and_reported_and_the_engine_goes_on() {
+    fn a_rejected_event_is_reported_and_the_engine_goes_on() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let not_a_repo = TempDir::new().unwrap();
@@ -893,15 +1011,30 @@ mod tests {
 
         let sent = send(&paths, &turn_end, PATIENCE).unwrap();
 
-        assert_eq!(sent, Sent::Engine);
+        assert_eq!(sent, ipc::Wake::Woken);
         let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
         let Some(Activity::EventRejected { detail }) = seen.last() else { unreachable!() };
         assert!(detail.contains("not a directory inside a git worktree"), "{detail}");
         assert_eq!(
             send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap(),
-            Sent::Engine
+            ipc::Wake::Woken
         );
         engine.until(|activity| matches!(activity, Activity::EventAccepted { .. }));
+        engine.stop();
+    }
+
+    #[test]
+    fn a_spooled_line_that_is_not_an_event_is_reported_as_rejected() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        paths.create_state_dir().unwrap();
+        fs::write(paths.spool(), "not an event\n").unwrap();
+
+        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+
+        let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
+        let Some(Activity::EventRejected { detail }) = seen.last() else { unreachable!() };
+        assert!(detail.contains("not a valid event"), "{detail}");
         engine.stop();
     }
 

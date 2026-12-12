@@ -135,7 +135,7 @@ impl Sandbox {
     }
 
     /// Listens on the engine's socket, as a running engine does, until dropped. It never
-    /// acknowledges, so events still go to the spool.
+    /// accepts, which a client that only connects cannot tell apart.
     fn engine_socket(&self) -> UnixListener {
         let dir = self.root.join("s/archer");
         DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();

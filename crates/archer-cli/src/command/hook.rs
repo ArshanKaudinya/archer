@@ -22,7 +22,7 @@ use archer_core::deliver::{self, Batch, Encoding};
 use archer_core::event::{Event, EventKind};
 use archer_core::git::{CommitId, GitError, NotARepositoryReason, Repo};
 use archer_core::install::{self, ClaudeEvent};
-use archer_core::ipc::{self, SEND_DEADLINE, Sent};
+use archer_core::ipc::{self, SEND_DEADLINE, Wake};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, Job, JobState, QueueError, Target};
 use archer_core::store::{Store, StoreError};
@@ -194,8 +194,8 @@ fn tool_use(paths: &Paths, input: &ToolUse) -> Result<Outcome, Failure> {
     let event = Event::new(repo.worktree().to_owned(), EventKind::Commit(head.clone()), now)?
         .with_agent(Agent::Claude)
         .with_session(session.session_id.clone())?;
-    let sent = ipc::send(paths, &event, SEND_DEADLINE)?;
-    if sent != Sent::Engine && !engine_listening(paths) {
+    let wake = ipc::send(paths, &event, SEND_DEADLINE)?;
+    if !engine_runs(wake, &paths.socket()) {
         return Ok(Outcome::Done);
     }
 
@@ -237,11 +237,17 @@ fn made_during(committed_ms: i64, now: Timestamp, duration: Option<Duration>) ->
     committed_ms >= now.as_millis().saturating_sub(window_ms)
 }
 
-/// Whether an engine accepts connections on the socket. The engine drops a client that
-/// sends nothing, so this changes nothing. Unlike probing the engine lock, it never makes an
-/// engine that is starting believe another one runs.
-fn engine_listening(paths: &Paths) -> bool {
-    UnixStream::connect(paths.socket()).is_ok()
+/// Whether an engine runs, after `wake` tried to wake it. A busy engine can miss the
+/// wake-up's few milliseconds, so no answer is checked again without a time limit.
+fn engine_runs(wake: Wake, socket: &Path) -> bool {
+    wake == Wake::Woken || engine_listening(socket)
+}
+
+/// Whether an engine accepts connections on `socket`. The engine takes a connection as a
+/// wake-up, which costs it one look at an empty spool. Unlike probing the engine lock, it
+/// never makes an engine that is starting believe another one runs.
+fn engine_listening(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
 }
 
 /// Polls, without writing, until the review of `head` has finished, the engine has stopped,
@@ -264,7 +270,7 @@ fn wait_for_review(
             Err(failure) => return Err(failure),
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || !engine_listening(paths) {
+        if left.is_zero() || !engine_listening(&paths.socket()) {
             return Ok(None);
         }
         thread::sleep(POLL_INTERVAL.min(left));
@@ -405,11 +411,31 @@ fn read_stdin() -> Result<Vec<u8>, Message> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::net::UnixListener;
     use std::time::Duration;
 
+    use archer_core::ipc::Wake;
     use archer_core::time::Timestamp;
 
-    use super::{ClaudeEvent, Stop, ToolUse, made_during, parse};
+    use super::{ClaudeEvent, Stop, ToolUse, engine_runs, made_during, parse};
+
+    #[test]
+    fn an_engine_too_busy_to_answer_the_wake_up_still_counts_as_running() {
+        let dir = std::env::temp_dir().join(format!("archer-hook-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("archer.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let busy = engine_runs(Wake::NoAnswer, &socket);
+        let woken = engine_runs(Wake::Woken, &socket);
+        drop(listener);
+        let stopped = engine_runs(Wake::NoAnswer, &socket);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!((busy, woken, stopped), (true, true, false));
+    }
 
     fn parse_words(args: &str) -> Result<ClaudeEvent, String> {
         let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();

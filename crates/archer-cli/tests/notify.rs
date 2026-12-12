@@ -1,7 +1,7 @@
 //! End-to-end checks of `archer notify`, the command git hooks run.
 
 use std::fs::{self, DirBuilder};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -101,9 +101,9 @@ impl Sandbox {
     }
 }
 
-/// Listens on the socket the engine would use and acknowledges one event with the bytes the
-/// engine writes, handing the event to the test. Every wait is bounded.
-fn fake_engine(state_home: &Path) -> mpsc::Receiver<Event> {
+/// Listens on the socket the engine would use and, at the first connection, hands the
+/// test what the spool holds then, as the engine would drain it. Every wait is bounded.
+fn fake_engine(state_home: &Path) -> mpsc::Receiver<String> {
     let dir = state_home.join("archer");
     DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
     let socket = dir.join("archer.sock");
@@ -113,9 +113,9 @@ fn fake_engine(state_home: &Path) -> mpsc::Receiver<Event> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let stream = loop {
+        loop {
             match listener.accept() {
-                Ok((stream, _)) => break stream,
+                Ok(_) => break,
                 Err(error)
                     if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
                 {
@@ -123,14 +123,8 @@ fn fake_engine(state_home: &Path) -> mpsc::Receiver<Event> {
                 }
                 Err(error) => panic!("no client connected: {error}"),
             }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
-        let event = Event::from_line(line.strip_suffix('\n').unwrap()).unwrap();
-        (&stream).write_all(b"ok\n").unwrap();
-        sender.send(event).unwrap();
+        }
+        sender.send(fs::read_to_string(dir.join("spool.jsonl")).unwrap_or_default()).unwrap();
     });
     receiver
 }
@@ -235,16 +229,20 @@ fn a_commit_is_recorded_quickly() {
 }
 
 #[test]
-fn a_commit_is_delivered_to_a_running_engine_and_not_spooled() {
+fn a_commit_is_spooled_before_a_running_engine_is_woken() {
     let sandbox = Sandbox::new();
     let head = sandbox.commit("First");
     let engine = fake_engine(&sandbox.root.join("s"));
 
     sandbox.notify(&sandbox.repo(), &["commit"], "");
 
-    let event = engine.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head), "{event:?}");
-    assert_eq!(sandbox.spooled(), []);
+    let spool_at_wake_up = engine.recv_timeout(Duration::from_secs(5)).unwrap();
+    let events = sandbox.spooled();
+    assert!(
+        matches!(&events[..], [event] if matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head)),
+        "{events:?}"
+    );
+    assert!(spool_at_wake_up.contains(&head), "{spool_at_wake_up:?}");
     assert_eq!(sandbox.log(), "");
 }
 

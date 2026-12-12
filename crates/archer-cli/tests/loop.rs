@@ -2,8 +2,8 @@
 //! repository with Archer installed reaches the running engine through the git hook, a stub
 //! Ollama server reviews it, the finding is stored, and Claude Code's hooks deliver it.
 //!
-//! The 50 ms budget of `archer notify` is measured by an ignored test, because a debug build
-//! is slower. Run it on a release build:
+//! The 50 ms budget of `archer notify` is measured by ignored tests, with the engine stopped
+//! and running, because a debug build is slower. Run them on a release build:
 //!
 //! ```sh
 //! cargo test --release -p archer-cli --test loop -- --ignored --nocapture
@@ -513,7 +513,9 @@ fn a_commit_made_while_the_engine_is_down_is_reviewed_when_it_starts() {
     assert!(sandbox.spool().contains(&head), "spool: {}", sandbox.spool());
 
     let mut engine = sandbox.start_engine();
-    engine.wait_for("drain of the spool", |line| line["kind"] == "spool_drained");
+    engine.wait_for("the spooled commit", |line| {
+        line["kind"] == "event_accepted" && line["event"] == "commit" && line["queued"] == 1
+    });
     engine.wait_for("start of the commit's review", |line| {
         line["kind"] == "job_started" && line["target"] == head
     });
@@ -530,12 +532,9 @@ fn a_commit_made_while_the_engine_is_down_is_reviewed_when_it_starts() {
     assert_eq!(sandbox.log(), "");
 }
 
-#[test]
-#[ignore = "times a release build: cargo test --release -p archer-cli --test loop -- --ignored --nocapture"]
-fn notify_commit_takes_under_50_ms_at_the_median() {
-    let model = StubModel::start();
-    let sandbox = Sandbox::new(&model.url);
-    sandbox.install();
+/// Runs `archer notify commit` 20 times after a warm-up and returns the median and the
+/// slowest run.
+fn time_notify_commit(sandbox: &Sandbox) -> (Duration, Duration) {
     let notify = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_archer"));
         sandbox.isolated(&mut command).args(["notify", "commit"]).stdin(Stdio::null());
@@ -550,9 +549,42 @@ fn notify_commit_takes_under_50_ms_at_the_median() {
 
     let mut times: Vec<Duration> = (0..20).map(|_| notify()).collect();
     times.sort();
-    let median = (times[9] + times[10]) / 2;
+    ((times[9] + times[10]) / 2, times[19])
+}
 
-    println!("archer notify commit: median {median:?} over 20 runs, slowest {:?}", times[19]);
+#[test]
+#[ignore = "times a release build: cargo test --release -p archer-cli --test loop -- --ignored --nocapture"]
+fn notify_commit_takes_under_50_ms_at_the_median() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+
+    let (median, slowest) = time_notify_commit(&sandbox);
+
+    println!(
+        "archer notify commit, engine stopped: median {median:?} over 20 runs, slowest {slowest:?}"
+    );
     assert!(median < Duration::from_millis(50), "median {median:?}");
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+#[ignore = "times a release build: cargo test --release -p archer-cli --test loop -- --ignored --nocapture"]
+fn notify_commit_takes_under_50_ms_at_the_median_while_the_engine_runs() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let mut engine = sandbox.start_engine();
+    engine.wait_for("model ready line", |line| line["kind"] == "model_ready");
+
+    let (median, slowest) = time_notify_commit(&sandbox);
+
+    println!(
+        "archer notify commit, engine running: median {median:?} over 20 runs, slowest {slowest:?}"
+    );
+    assert!(median < Duration::from_millis(50), "median {median:?}");
+    for _ in 0..21 {
+        engine.wait_for("each commit", |line| line["kind"] == "event_accepted");
+    }
     assert_eq!(sandbox.log(), "");
 }

@@ -7,13 +7,12 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
-use crate::event::{Event, EventError, MAX_LINE_BYTES};
 use crate::paths::{Paths, PathsError};
 
-pub use socket::{Incoming, Listener, SEND_DEADLINE, Sent, send};
-pub use spool::{spool_append, spool_drain};
+pub use socket::{Listener, SEND_DEADLINE, Wake, send, send_all};
+pub use spool::spool_append;
+pub(crate) use spool::{Drained, spool_drain};
 
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
@@ -123,7 +122,7 @@ pub enum IpcError {
 
 /// Why [`spool_drain`] stopped.
 #[derive(Debug, thiserror::Error)]
-pub enum DrainError<E> {
+pub(crate) enum DrainError<E> {
     /// The spool or the draining file could not be used.
     #[error(transparent)]
     Spool(#[from] IpcError),
@@ -183,36 +182,6 @@ impl Drop for EngineLock {
     }
 }
 
-/// A total time limit for a sequence of steps, each of which would otherwise get the whole
-/// timeout to itself.
-struct Deadline {
-    start: Instant,
-    budget: Duration,
-}
-
-impl Deadline {
-    fn after(budget: Duration) -> Self {
-        Self { start: Instant::now(), budget }
-    }
-
-    fn remaining(&self) -> io::Result<Duration> {
-        self.budget
-            .checked_sub(self.start.elapsed())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| io::ErrorKind::TimedOut.into())
-    }
-}
-
-/// Decodes one line, without its `\n`, from the socket or the spool.
-fn decode(line: &[u8]) -> Result<Event, EventError> {
-    if line.len() > MAX_LINE_BYTES {
-        return Err(EventError::TooLong { bytes: line.len() });
-    }
-    let text = std::str::from_utf8(line)
-        .map_err(|error| EventError::Json { detail: format!("the line is not UTF-8: {error}") })?;
-    Event::from_line(text)
-}
-
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -223,8 +192,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
-    use super::{EngineLock, decode};
-    use crate::event::{EventError, MAX_LINE_BYTES};
+    use super::EngineLock;
     use crate::paths::Paths;
 
     fn paths_in(dir: &Path) -> Paths {
@@ -278,14 +246,5 @@ mod tests {
 
         let mode = fs::metadata(paths.engine_lock()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-    }
-
-    #[test]
-    fn decode_rejects_non_utf8_and_overlong_lines() {
-        assert!(matches!(decode(b"{\"v\":1,\xff}"), Err(EventError::Json { .. })));
-        assert_eq!(
-            decode(&vec![b'a'; MAX_LINE_BYTES + 1]),
-            Err(EventError::TooLong { bytes: MAX_LINE_BYTES + 1 })
-        );
     }
 }

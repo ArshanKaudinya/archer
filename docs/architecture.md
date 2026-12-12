@@ -50,7 +50,8 @@ git hooks / agent hooks / CLI
   for a commit that was amended or rebased away is cancelled.
 - One worker thread runs one job at a time, so one model call runs at a time. While the
   model server is unreachable, jobs wait in the queue without spending an attempt.
-- When Archer is not running, hooks append events to a spool file that is replayed on the
+- Every event is appended to a spool file, and the sender then wakes the engine through
+  its socket to drain it. When Archer is not running, the spool keeps the events until its
   next start.
 
 ### Context engine

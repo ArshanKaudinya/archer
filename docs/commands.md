@@ -208,7 +208,7 @@ lock, the next start replaces the socket, and a review that was cut off runs aga
 ```
 
 The kinds are `listening`, `model_ready`, `model_unavailable`, `event_accepted`,
-`events_waiting`, `event_rejected`, `spool_drained`, `job_started`, `job_finished` and
+`events_waiting`, `event_rejected`, `job_started`, `job_finished` and
 `snoozes_reopened`. An `event_accepted` line counts what the event did to the queue:
 `queued` new jobs, finished jobs for the same target `requeued` (as a forced review
 does), jobs `merged` into the existing job for the same target, targets
@@ -420,35 +420,37 @@ A finished review is not repeated unless you pass `--force`: when Archer's datab
 a finished review of the commit or range, it prints
 `3c697c4 was already reviewed. Add --force to review it again.` and sends nothing.
 
-If the engine is running, it takes the request at once, and the engine decides what to do
-with it, as its own output shows:
+The request is saved first. If the engine is running, it is woken to take the request at
+once, and it decides what to do with it, as its own output shows:
 
 ```text
 Sent 3c697c4 to Archer for review.
 ```
 
 A range prints `Sent 4abc2bb..3c697c4 to Archer for review.`, and your uncommitted changes
-`Sent your uncommitted changes to Archer for review.` When the engine is not running, the
-request is saved for its next start:
-`` Archer isn't running, so the request was saved. Run `archer` to review it. `` With no
-target and nothing uncommitted, it prints `Nothing to review: no uncommitted changes.` and
-sends nothing.
+`Sent your uncommitted changes to Archer for review.` When no engine answers the wake-up,
+because none is running or it is too busy to answer at once, the request still waits in the
+spool:
+`` Saved the request. Archer will review 3c697c4 when it is running; start it with `archer` if it isn't. ``
+With no target and nothing uncommitted, it prints
+`Nothing to review: no uncommitted changes.` and sends nothing.
 
 **JSON:**
 
 ```json
-{"v": 1, "target": {"commit": "3c697c4b19ecc7206f4cb0844a344912f78fba25"}, "delivered": "engine"}
+{"v": 1, "target": {"commit": "3c697c4b19ecc7206f4cb0844a344912f78fba25"}, "engine": "woken"}
 ```
 
 - `target` is shaped like an event's target: `{"commit": …}`,
   `{"range": {"base": …, "head": …}}` or `{"worktree": null}`, with full commit ids. See
   [data-model.md](data-model.md#events).
-- `delivered` is `engine` when the engine took the request, or `spool` when it was saved.
-- With nothing to review, `"nothing_to_review": true` replaces `delivered`, and for a
+- `engine` is `woken` when a running engine was told to take the request, or `no_answer`
+  when no engine answered. Either way the request is saved.
+- With nothing to review, `"nothing_to_review": true` replaces `engine`, and for a
   commit or range already reviewed, `"already_reviewed": true` does.
 
 **Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
-range is empty, or the request could be neither sent nor saved.
+range is empty, or the request could not be saved.
 
 ## `archer uninstall`
 
@@ -511,10 +513,11 @@ archer notify [--agent <claude|codex|cursor|gemini>] [--session <id>] rewrite <a
 ```
 
 The git hooks `archer init` installs run it: `post-commit` runs `notify commit`, and
-`post-rewrite` runs `notify rewrite`, passing git's `<old> <new>` lines on stdin. It sends
-the event to the engine, or saves it when the engine is not running. `--agent` and
-`--session` name the agent and session that caused it, for agent adapters. How an event
-reaches the engine is in [data-model.md](data-model.md#getting-an-event-to-the-engine).
+`post-rewrite` runs `notify rewrite`, passing git's `<old> <new>` lines on stdin. It saves
+the event, then wakes the engine if it is running, so the cost is the same either way.
+`--agent` and `--session` name the agent and session that caused it, for agent adapters.
+How an event reaches the engine is in
+[data-model.md](data-model.md#getting-an-event-to-the-engine).
 
 It prints nothing, whatever its arguments; only `--help` prints. Arguments after the
 event's own are ignored, in case a later git passes more. When something goes wrong, it

@@ -121,8 +121,8 @@ findings.
 
 - Unit tests sit beside the code. End-to-end tests run the real binary.
 - `crates/archer-cli/tests/loop.rs` is the end-to-end check of the whole loop, from a commit
-  to a finding delivered to Claude Code, against a stub model server; its ignored test
-  measures the 50 ms hook budget on a release build with
+  to a finding delivered to Claude Code, against a stub model server; its ignored tests
+  measure the 50 ms hook budget on a release build, with the engine stopped and running, with
   `cargo test --release -p archer-cli --test loop -- --ignored --nocapture`.
 - A bug fix starts with a failing test.
 - Tests check behaviour, not implementation details.

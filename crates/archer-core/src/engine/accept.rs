@@ -25,22 +25,22 @@ pub(crate) struct Accepted {
 /// Why an event made no change to the queue.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum AcceptError {
-    /// The event can never be accepted, so retrying it is useless; the engine acknowledges
-    /// it and reports why.
+    /// The event can never be accepted, so retrying it is useless; the engine drops it and
+    /// reports why.
     #[error("the event was rejected: {detail}")]
     Rejected {
         /// What was wrong, escaped and on one line.
         detail: String,
     },
-    /// A temporary failure such as a busy database; the engine does not acknowledge, so the
-    /// sender spools and it is retried.
+    /// A temporary failure such as a busy database; the event stays in the spool and is
+    /// retried.
     #[error("the event could not be accepted yet and will be retried: {detail}")]
     Transient {
         /// What failed, escaped and on one line.
         detail: String,
     },
     /// The database is damaged or belongs to another version of Archer, and no event can be
-    /// accepted until the user acts; the engine does not acknowledge, and stops.
+    /// accepted until the user acts; the event stays in the spool, and the engine stops.
     #[error("no event can be accepted: {detail}")]
     Fatal {
         /// What failed, escaped and on one line.

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use archer_core::event::{Event, EventKind, ReviewTarget};
 use archer_core::git::{CommitId, Repo};
-use archer_core::ipc::{self, Sent};
+use archer_core::ipc::{self, Wake};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, JobState, Target};
 use archer_core::time::Timestamp;
@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::open_existing_store;
 use crate::output::{Failure, Message, Output};
 
-/// How long a person waits for the engine to take the request before it is spooled. A hook
-/// gets far less, but a person can spare this to see the request taken at once.
+/// How long a person waits to record the request in the spool, which a drain locks for a
+/// moment. A hook gets far less, but a person can spare this rather than see it fail.
 const SEND_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Arguments of `archer review`.
@@ -60,22 +60,24 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 
     let kind = EventKind::Review { target: target.clone(), force: args.force };
     let event = Event::new(repo.worktree().to_owned(), kind, Timestamp::now())?;
-    let sent = ipc::send(&paths, &event, SEND_DEADLINE)?;
+    let wake = ipc::send(&paths, &event, SEND_DEADLINE)?;
 
     if out.is_json() {
-        let delivered = match sent {
-            Sent::Engine => "engine",
-            Sent::Spooled => "spool",
+        let engine = match wake {
+            Wake::Woken => "woken",
+            Wake::NoAnswer => "no_answer",
         };
-        out.json(&json!({ "v": 1, "target": target_json(&target), "delivered": delivered }))?;
+        out.json(&json!({ "v": 1, "target": target_json(&target), "engine": engine }))?;
     } else {
-        match sent {
-            Sent::Engine => {
+        match wake {
+            Wake::Woken => {
                 out.line(format_args!("Sent {} to Archer for review.", describe(&target)))?;
             }
-            Sent::Spooled => out.line(
-                "Archer isn't running, so the request was saved. Run `archer` to review it.",
-            )?,
+            Wake::NoAnswer => out.line(format_args!(
+                "Saved the request. Archer will review {} when it is running; start it with \
+                 `archer` if it isn't.",
+                describe(&target)
+            ))?,
         }
     }
     Ok(())

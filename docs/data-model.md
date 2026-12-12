@@ -70,22 +70,24 @@ Every commit id in one event has the same length: 40 hex characters (SHA-1) or 6
 
 ### Getting an event to the engine
 
-Two rules make this safe: every event is idempotent, and the spool is the fallback for
-every failure.
+Two rules make this safe and fast:
 
-1. `archer notify` connects to the socket, writes the line and waits for the engine's
-   one-line acknowledgement. The engine sends that only after the job is committed to the
-   database.
-2. If any step fails, or has not finished within 30 ms, `notify` appends the line to the
-   spool, waiting at most until 40 ms for the spool's lock. Recording an event twice is
-   harmless.
-3. `notify` exits 0 in every case, within 50 ms.
+1. **The spool is the only way in.** Every sender (`archer notify`, `archer review` and
+   `archer hook`) appends the event to the spool, whether or not the engine runs. Every
+   event is idempotent, so recording one twice is harmless.
+2. **The socket is only a wake-up.** After spooling, the sender connects to the socket and
+   closes the connection at once, writing nothing and reading nothing. Each connection
+   makes the engine drain the spool, so a running engine takes the event within
+   milliseconds. A sender of several events, such as a long rewrite, appends them all and
+   wakes the engine once. When no connection is made in time, no engine is running, or one
+   is too busy to answer; either way the event waits in the spool.
 
-Every wait in `notify` has a time limit, including the connection: on Linux, `connect`
-sleeps without one while the engine's backlog is full, so it runs on a thread that
-`notify` stops waiting for. The engine holds at most 32 received events that it has not
-yet committed. Past that it stops accepting, and new clients time out or are refused, and
-spool.
+A hook therefore costs the same whether or not the engine runs. `notify` waits at most
+35 ms for the spool's lock and 5 ms for the connection, and exits 0 in every case, within
+50 ms. On Linux, `connect` sleeps without a time limit while the engine's backlog is full,
+so it runs on a thread that `notify` stops waiting for. The kernel completes a connection
+without waiting for the engine to accept it, so 5 ms is a hundred times what it normally
+takes.
 
 The spool is shared by many writers and one reader:
 
@@ -93,27 +95,33 @@ The spool is shared by many writers and one reader:
   lock, writes `\n`, the line and `\n` in one write, unlocks, then closes the file. The
   leading `\n` ends any partial line left by a write that failed, so that line costs only
   itself.
-- The engine drains the spool when it starts and every 5 seconds after that. Only the
-  holder of the engine lock drains, so `spool.draining` needs no lock of its own. A drain
-  has three steps:
+- The engine drains the spool when it starts, on every connection to its socket, and every
+  5 seconds as a safety net. It binds the socket before its first drain, so an event
+  spooled in between also wakes it. Connections that arrive during a drain cause one more
+  drain, not one each. Only the holder of the engine lock drains, so `spool.draining`
+  needs no lock of its own. A drain has three steps:
   1. If `spool.draining` exists, a crash or a failed enqueue interrupted the last drain.
      Handle it as in step 3.
   2. Try to take an exclusive lock on `spool.jsonl` without waiting. If a writer holds the
-     lock, leave the spool for the next drain. Otherwise append its content to
+     lock, leave the spool and drain again 50 ms later. Otherwise append its content to
      `spool.draining` (created with mode `0600`), truncate `spool.jsonl` to zero, and
      release the lock. The lock is held for a copy, not for the enqueueing, so a waiting
      writer is delayed by milliseconds however many events were spooled.
   3. Without a lock, enqueue each line of `spool.draining`, then delete it. If an enqueue
-     fails, stop and keep `spool.draining`; the next drain enqueues all of it again.
+     fails, stop, and rewrite `spool.draining` to hold only that line and those after it:
+     they are written to `spool.draining.tmp`, which is renamed over it. The next drain
+     enqueues only those. Should the rewrite fail, the whole file stays, and the next drain
+     enqueues all of it again.
 - `spool.jsonl` is never renamed or deleted. A writer that was waiting for the lock
   therefore appends to the same file after the truncation, and nothing is lost.
 - A crash of the engine or of `notify` loses nothing. At worst, some events are enqueued
   twice, which is harmless. Nothing is synced to disk, as with the database's
   `synchronous=NORMAL`, so a power loss can lose the last few seconds of spooled events.
 - One case drops an event by design: if a drain holds the spool's lock past `notify`'s
-  40 ms, which happens only when the engine is stopped part way through step 2, `notify`
+  35 ms, which happens only when the engine is stopped part way through step 2, `notify`
   gives up rather than block the commit.
-- Empty lines are skipped. A line that fails to parse is logged and skipped. Neither ever
+- Each event taken is reported as accepted or rejected in the engine's output. Empty lines
+  are skipped. A line that fails to parse is reported as rejected and skipped. Neither ever
   stops a drain.
 
 ### One engine per user
