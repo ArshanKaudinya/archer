@@ -5,7 +5,7 @@ parts fit together, see [architecture.md](architecture.md).
 
 ## Toolchain
 
-- Rust stable, edition 2024. The minimum supported version is 1.85; CI checks it.
+- Rust stable, edition 2024. The minimum supported version is 1.89; CI checks it.
 - [`rust-toolchain.toml`](../rust-toolchain.toml) selects the toolchain and installs
   `rustfmt` and `clippy` when you use `rustup`.
 - Raising the minimum version means changing `rust-version` in the root `Cargo.toml` and the
