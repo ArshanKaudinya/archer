@@ -905,12 +905,7 @@ fn main() {
             count(&store, "imports"),
         );
         store
-            .write(|tx| {
-                Ok(tx.execute_batch(
-                    "UPDATE indexed_blobs SET indexer_version = 0;
-                     CREATE TEMP TABLE old_ids AS SELECT id FROM indexed_blobs;",
-                )?)
-            })
+            .write(|tx| Ok(tx.execute_batch("UPDATE indexed_blobs SET indexer_version = 0;")?))
             .expect("age the rows");
 
         let upgraded = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH)
@@ -922,8 +917,11 @@ fn main() {
         assert_eq!((after.summary().parsed, after.summary().reused), (0, 3));
         let current = Language::Rust.grammar().indexer_version;
         assert_eq!(count(&store, &format!("indexed_blobs WHERE indexer_version = {current}")), 3);
-        assert_eq!(count(&store, "indexed_blobs WHERE id IN (SELECT id FROM old_ids)"), 0);
-        assert_eq!(count(&store, "definitions WHERE blob_id IN (SELECT id FROM old_ids)"), 0);
+        assert_eq!(count(&store, "indexed_blobs"), 3);
+        for rows in ["definitions", "symbol_references", "imports"] {
+            let orphans = format!("{rows} WHERE blob_id NOT IN (SELECT id FROM indexed_blobs)");
+            assert_eq!(count(&store, &orphans), 0, "{rows} of replaced blobs remain");
+        }
         assert_eq!(count(&store, "definitions"), definitions);
         assert_eq!(count(&store, "symbol_references"), references);
         assert_eq!(count(&store, "imports"), imports);
