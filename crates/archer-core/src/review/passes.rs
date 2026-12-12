@@ -168,11 +168,19 @@ mod tests {
     ];
 
     fn prompt_hash(definition: &Definition) -> String {
-        let mut hasher = blake3::Hasher::new();
-        let schema = definition.schema.to_string();
-        let prompt = [include_str!("../../prompts/reviewer.md"), definition.instructions, &schema];
         let focus = definition.focus.iter().map(|(_, line)| *line);
-        for part in prompt.into_iter().chain(focus) {
+        hash_of(definition.instructions, definition.schema, focus)
+    }
+
+    fn hash_of<'a>(
+        instructions: &'a str,
+        schema: &Value,
+        focus: impl Iterator<Item = &'a str>,
+    ) -> String {
+        let mut hasher = blake3::Hasher::new();
+        let schema = schema.to_string();
+        let prompt = [include_str!("../../prompts/reviewer.md"), instructions, schema.as_str()];
+        for part in prompt.into_iter().chain(focus.collect::<Vec<_>>()) {
             hasher.update(&(part.len() as u64).to_le_bytes());
             hasher.update(part.as_bytes());
         }
@@ -195,5 +203,36 @@ mod tests {
                 definition.pass
             );
         }
+    }
+
+    /// The version and hash of the whole-change pass's plan. Nothing stores its version, so
+    /// it lives here: raise it with every change to the plan's prompt.
+    const PLAN_PINNED: (u32, &str) =
+        (1, "5ed6253df262a7e53729f23c7058d1b3d2c8c0ce81efa817c01739e5720eff4d");
+
+    /// The version and hash of the whole-change pass's answer, whose version its findings
+    /// store.
+    const ANSWER_PINNED: (u32, &str) =
+        (1, "1530631d1bf2fbeb76daf61a16520783fbace5e32bf971e4aca6e79c8f8b89f7");
+
+    #[test]
+    fn a_whole_change_call_whose_prompt_changes_gets_a_new_prompt_version() {
+        use super::super::whole_change::{ANSWER, PLAN_INSTRUCTIONS, PLAN_SCHEMA};
+        let (version, hash) = PLAN_PINNED;
+        let actual = hash_of(PLAN_INSTRUCTIONS, &PLAN_SCHEMA, std::iter::empty());
+        assert!(
+            actual == hash,
+            "the prompt of the whole_change_plan call changed: pin version {} and the hash \
+             {actual} in PLAN_PINNED",
+            version + 1
+        );
+        let (version, hash) = ANSWER_PINNED;
+        let actual = prompt_hash(&ANSWER);
+        assert!(
+            (ANSWER.prompt_version, actual.as_str()) == (version, hash),
+            "the prompt of the whole_change call changed: raise its prompt_version in \
+             review/whole_change.rs past {version}, then pin the new version here with the hash \
+             {actual}"
+        );
     }
 }

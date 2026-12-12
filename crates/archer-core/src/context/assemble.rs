@@ -168,6 +168,9 @@ pub struct Context {
     /// gathers when the review merges its findings.
     #[serde(skip)]
     pub(crate) warnings: Vec<Hint>,
+    /// The notes read from the worktree, which the whole-change pass's lookups search.
+    #[serde(skip)]
+    pub(crate) notes: Vec<Note>,
 }
 
 impl Context {
@@ -189,7 +192,7 @@ impl Context {
 }
 
 /// How large each model call is.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Sizing {
     /// The model's context window, shared by the prompt and the answer.
     pub context_tokens: u32,
@@ -197,10 +200,11 @@ pub struct Sizing {
     pub answer_tokens: u32,
     /// How many bytes of prompt make a token, exactly as planned with. Shown as
     /// [`Sizing::shown_bytes_per_token`].
-    #[serde(serialize_with = "shown_bytes_per_token")]
-    pub bytes_per_token: f64,
+    #[serde(rename = "bytes_per_token", serialize_with = "shown_bytes_per_token")]
+    pub ratio: TokenRatio,
     /// Where that ratio came from.
-    pub ratio: RatioSource,
+    #[serde(rename = "ratio")]
+    pub ratio_source: RatioSource,
 }
 
 impl Sizing {
@@ -208,7 +212,7 @@ impl Sizing {
     /// 2^-20, whose last digits mean nothing to a reader.
     #[must_use]
     pub fn shown_bytes_per_token(&self) -> f64 {
-        three_decimals(self.bytes_per_token)
+        three_decimals(self.ratio.bytes_per_token())
     }
 }
 
@@ -216,12 +220,11 @@ fn three_decimals(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's `serialize_with` lends the field")]
 fn shown_bytes_per_token<S: serde::Serializer>(
-    bytes_per_token: &f64,
+    ratio: &TokenRatio,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.serialize_f64(three_decimals(*bytes_per_token))
+    serializer.serialize_f64(three_decimals(ratio.bytes_per_token()))
 }
 
 /// Where the bytes per token a context was planned with came from.
@@ -310,13 +313,7 @@ impl SkippedFile {
     /// Why, as the Context JSON names it.
     #[must_use]
     pub fn reason_name(&self) -> &'static str {
-        match self.reason {
-            SkipReason::Lockfile => "lockfile",
-            SkipReason::Vendored => "vendored",
-            SkipReason::Binary => "binary",
-            SkipReason::Generated => "generated",
-            SkipReason::Ignored => "ignored",
-        }
+        self.reason.name()
     }
 }
 
@@ -340,7 +337,7 @@ pub struct LeftOut {
 }
 
 /// The most links from scoped notes that one review follows to the notes they name.
-const MAX_FOLLOWED_LINKS: usize = 200;
+pub(crate) const MAX_FOLLOWED_LINKS: usize = 200;
 
 /// How long the slow steps of [`assemble`] may take, besides each analyzer's own limit.
 #[derive(Debug, Clone, Copy)]
@@ -374,8 +371,10 @@ fn ratio_to_plan_with(
     if let Some(planned) = request.planned_ratio {
         return Ok((planning_ratio(planned), RatioSource::Planned));
     }
-    let shared = token_ratio::read(store, &request.config.model.name)?;
-    let source = if shared.is_measured() { RatioSource::Measured } else { RatioSource::Default };
+    let (shared, source) = match token_ratio::read(store, &request.config.model.name)? {
+        Some(measured) => (measured, RatioSource::Measured),
+        None => (TokenRatio::DEFAULT, RatioSource::Default),
+    };
     Ok((planning_ratio(shared.bytes_per_token()), source))
 }
 
@@ -442,8 +441,8 @@ fn assemble_within(
         budget: Sizing {
             context_tokens,
             answer_tokens: window.answer_tokens,
-            bytes_per_token: ratio.bytes_per_token(),
-            ratio: source,
+            ratio,
+            ratio_source: source,
         },
         items: Vec::new(),
         calls: Vec::new(),
@@ -455,6 +454,7 @@ fn assemble_within(
         triage: Triage::default(),
         tasks: Vec::new(),
         warnings: Vec::new(),
+        notes: Vec::new(),
     };
     let changed: Vec<&str> =
         files.iter().filter(|file| !file.hunks.is_empty()).map(FileDiff::path).collect();
@@ -515,6 +515,7 @@ fn assemble_within(
     context.triage = triage;
     context.tasks = tasks;
     context.warnings = warnings;
+    context.notes = loaded.notes;
     (context.unavailable, context.left_out) = missing.sorted();
     Ok(context)
 }
@@ -1201,7 +1202,7 @@ fn is_trusted(
 }
 
 /// A note as the reviewer reads it: its type and tags, then its body.
-fn note_item(source: Source, note: &Note, paths: Vec<String>) -> Item {
+pub(crate) fn note_item(source: Source, note: &Note, paths: Vec<String>) -> Item {
     let mut text = format!("type: {}", note.kind.as_str());
     if !note.tags.is_empty() {
         let tags: Vec<_> = note.tags.iter().map(|tag| escape_for_prompt(tag)).collect();
@@ -2040,7 +2041,11 @@ mod tests {
         assert!(context.skipped_files.is_empty());
         assert_eq!(context.target, Target::Commit(fixture.head.clone()));
         assert_eq!(
-            (context.budget.context_tokens, context.budget.answer_tokens, context.budget.ratio),
+            (
+                context.budget.context_tokens,
+                context.budget.answer_tokens,
+                context.budget.ratio_source
+            ),
             (WINDOW, 2048, RatioSource::Default)
         );
     }
@@ -2135,7 +2140,7 @@ mod tests {
                 .any(|detail| detail.starts_with("gitleaks was left out, because it failed")),
             "{analysis:?}"
         );
-        assert_eq!(context.budget.ratio, RatioSource::Default);
+        assert_eq!(context.budget.ratio_source, RatioSource::Default);
     }
 
     #[test]
@@ -2147,9 +2152,12 @@ mod tests {
 
         let context = fixture.assemble(Err(&down));
 
-        assert_eq!(context.budget.ratio, RatioSource::Measured);
-        assert!((context.budget.bytes_per_token - 3.1).abs() < 1e-6, "to the nearest 2^-20");
-        assert_ne!(context.budget.bytes_per_token.to_string(), "3.1");
+        assert_eq!(context.budget.ratio_source, RatioSource::Measured);
+        assert!(
+            (context.budget.ratio.bytes_per_token() - 3.1).abs() < 1e-6,
+            "to the nearest 2^-20"
+        );
+        assert_ne!(context.budget.ratio.bytes_per_token().to_string(), "3.1");
         let shown = serde_json::to_value(context.budget).unwrap();
         assert_eq!(shown["bytes_per_token"], json!(3.1), "rounded to 3 decimals");
         assert_eq!(format!("{:?}", context.budget.shown_bytes_per_token()), "3.1");

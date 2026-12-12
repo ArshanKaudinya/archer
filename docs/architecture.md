@@ -191,13 +191,18 @@ built the context engine that every review reads. Against the design above:
   pass's task. The security pass runs only when a changed file is neither a test nor prose.
   The intent pass runs only when the intent holds a request from the agent's user or a
   linked issue, or on a call that reads a scoped note.
+  A risky or cross-file change then gets the whole-change pass: the model reads the whole
+  diff and plans up to 4 lookups, which Archer answers from the reviewed commit, the code
+  index, the notes and the line history, and a second call reports what the change breaks
+  elsewhere, grounded in the whole diff. The lookups borrow the job's database connection
+  from the call cache between model calls.
   The findings of every call and pass about the same lines are merged into one, which
   mentions the analyzers' warnings on its lines. A job records every model call it made,
   even when it fails, each pass's own report of each finding it stored, and the candidates
   it discarded, and plans a run of it again with the bytes per token it planned with first.
   The gate stores each finding as `deliver` or `report` by
   `delivery.min_severity`, after merging, so by its merged severity, and only `deliver`
-  findings reach an agent. The whole-change pass and refutation are not built.
+  findings reach an agent. Refutation is not built.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the

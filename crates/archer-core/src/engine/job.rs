@@ -1,7 +1,7 @@
 //! Running one claimed job: assemble its context, review, store, and record the outcome in
 //! the queue.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
@@ -24,9 +24,10 @@ use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
 use crate::model::{AnsweredBy, Backend, Cached, ModelError, Timings};
 use crate::queue::{self, Job, JobId, QueueError, Target};
+use crate::review::lookup::{self, Lookup};
 use crate::review::{
     self, CallOutcome, ContextSummary, Dropped, Found, ModelCall, Recovery, Review, ReviewError,
-    Stage, Triage, Unfinished, triage,
+    Triage, Unfinished, triage,
 };
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -225,9 +226,7 @@ fn context_of(
 ) -> Result<Context, Failure> {
     let planned_ratio = queue::planned_ratio(store, job.id)?;
     let config = reviewer.config;
-    let model = &config.model;
-    let embedder =
-        || NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout);
+    let embedder = || note_embedder(config);
     let request = Request {
         repo,
         target: &job.target,
@@ -244,7 +243,7 @@ fn context_of(
     };
     let mut context = context::assemble(store, &request, &mut |_| {})?;
     if planned_ratio.is_none() {
-        queue::keep_planned_ratio(store, job.id, context.budget.bytes_per_token)?;
+        queue::keep_planned_ratio(store, job.id, context.budget.ratio.bytes_per_token())?;
     }
     match context.model_outage.take() {
         Some(error) => Err(Failure::ModelOutage(error)),
@@ -281,7 +280,7 @@ fn review_and_store(
         });
     }
     let context = context_of(store, reviewer, &repo, job, started)?;
-    let (review, cache_errors) = match run_review(store, reviewer, &context, started) {
+    let (review, cache_errors) = match run_review(store, reviewer, &repo, &context, started) {
         Ok(ran) => ran,
         Err(Unfinished { error, calls }) => {
             keep_failed_calls(store, reviewer, job.id, &calls, finished());
@@ -328,7 +327,9 @@ fn review_and_store(
             + review
                 .dropped
                 .iter()
-                .filter(|dropped| matches!(dropped, Dropped::InvalidAnswer { .. }))
+                .filter(|dropped| {
+                    matches!(dropped, Dropped::InvalidAnswer { .. } | Dropped::Refused { .. })
+                })
                 .count(),
         context: review.context.clone(),
         triage: context.triage.clone(),
@@ -520,9 +521,7 @@ fn keep_calls(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     for call in calls {
-        let (stage, chunk) = match call.stage {
-            Stage::Pass { pass, chunk } => (pass.as_str(), Some(chunk)),
-        };
+        let (stage, chunk) = (call.stage.name(), call.stage.chunk());
         let reply = call.reply.as_ref().ok();
         let timings = match reply.map(|reply| reply.answered_by) {
             Some(AnsweredBy::Model(timings)) => timings,
@@ -576,7 +575,9 @@ fn keep_discarded(
         let (candidate, reason) = match dropped {
             Dropped::Ungrounded(candidate) => (candidate, "ungrounded"),
             Dropped::UnknownPath(candidate) => (candidate, "unknown_path"),
-            Dropped::Truncated { .. } | Dropped::InvalidAnswer { .. } => continue,
+            Dropped::Truncated { .. } | Dropped::InvalidAnswer { .. } | Dropped::Refused { .. } => {
+                continue;
+            }
         };
         keep.execute(params![
             id.0,
@@ -597,20 +598,35 @@ fn keep_discarded(
     Ok(())
 }
 
+/// Connects to the model `config` searches notes by meaning with, for the context and for
+/// the whole-change pass's lookups alike.
+fn note_embedder(config: &Config) -> Result<NoteEmbedder, ModelError> {
+    let model = &config.model;
+    NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout)
+}
+
 /// Reviews `context` through the call cache, unless the config turns it off, and counts the
 /// cache's reads and writes that failed. Only review calls are cached here: the rules of
-/// instruction files have their own cache.
+/// instruction files have their own cache. The whole-change pass's lookups read `repo` and
+/// the job's own connection, between model calls.
 fn run_review(
     store: &mut Store,
     reviewer: &Reviewer<'_>,
+    repo: &Repo,
     context: &Context,
     now: Timestamp,
 ) -> Result<(Review, u32), Unfinished> {
-    if !reviewer.config.review.cache {
-        return Ok((review::review(reviewer.backend, context)?, 0));
+    let config = reviewer.config;
+    let embedder = || note_embedder(config);
+    let sources = lookup::Sources::new(repo, &context.target, &context.notes, &embedder, now);
+    if !config.review.cache {
+        let store = RefCell::new(store);
+        let lookups = |lookup: &Lookup| sources.run(&mut store.borrow_mut(), lookup);
+        return Ok((review::review(reviewer.backend, context, &lookups)?, 0));
     }
     let cached = Cached::new(reviewer.backend, store, now);
-    let review = review::review(&cached, context)?;
+    let lookups = |lookup: &Lookup| cached.with_store(|store| sources.run(store, lookup));
+    let review = review::review(&cached, context, &lookups)?;
     Ok((review, cached.errors()))
 }
 
@@ -698,21 +714,9 @@ fn kind(failure: &Failure) -> Kind {
             | GitError::GitNotFound,
         )
         // Rules or notes would be missing from a review now, and never added after.
-        | Failure::ModelOutage(_)
-        | Failure::Review(ReviewError::Model(
-            ModelError::Unreachable { .. }
-            | ModelError::Transport { .. }
-            | ModelError::Timeout { .. }
-            // The user may still pull the model.
-            | ModelError::ModelNotFound { .. },
-        )) => Kind::Transient,
+        | Failure::ModelOutage(_) => Kind::Transient,
 
-        // A server error or rate limit may pass; any other status repeats for the same request.
-        Failure::Review(ReviewError::Model(ModelError::Http { status, .. }))
-            if *status == 429 || *status >= 500 =>
-        {
-            Kind::Transient
-        }
+        Failure::Review(ReviewError::Model(error)) if error.may_pass() => Kind::Transient,
 
         Failure::Git(
             // Git ran and refused; it answers the same way until the user acts.
@@ -731,16 +735,8 @@ fn kind(failure: &Failure) -> Kind {
         | Failure::Review(
             // Both seeds gave invalid output, and a retry would repeat them.
             ReviewError::InvalidOutput { .. }
-            | ReviewError::Model(
-                ModelError::InvalidResponse { .. }
-                | ModelError::Http { .. }
-                // The replay backend answers the same request the same way.
-                | ModelError::NoRecording { .. }
-                // A backend's URL and fixtures do not change while it runs.
-                | ModelError::InvalidUrl { .. }
-                | ModelError::FixtureIo { .. }
-                | ModelError::InvalidFixture { .. },
-            ),
+            // `ModelError::may_pass` says which a retry would repeat.
+            | ReviewError::Model(_),
         )
         | Failure::Finding(
             FindingError::InvalidFinding { .. }
@@ -1238,7 +1234,7 @@ mod tests {
         let backend = Replay::new(MODEL, recordings);
         let bytes: usize = measured.iter().map(|&(bytes, _)| bytes).sum();
         let tokens: u32 = measured.iter().map(|&(_, tokens)| tokens).sum();
-        assert!(!token_ratio::read(&store, MODEL).unwrap().is_measured());
+        assert_eq!(token_ratio::read(&store, MODEL).unwrap(), None);
         assert!(2 * u64::from(tokens) >= 2000, "two reviews measure enough tokens to use");
 
         for _ in 0..2 {
@@ -1247,8 +1243,7 @@ mod tests {
             assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
         }
 
-        let ratio = token_ratio::read(&store, MODEL).unwrap();
-        assert!(ratio.is_measured());
+        let ratio = token_ratio::read(&store, MODEL).unwrap().unwrap();
         assert_eq!(ratio.tokens(2 * bytes), 2 * u64::from(tokens));
     }
 
@@ -2979,5 +2974,103 @@ mod tests {
             json!({"skip": null, "tags": ["cross_file", "public_api"], "risk": 1})
         );
         assert_eq!(alone.triage, Triage::default(), "a private signature in one file");
+    }
+
+    /// Answers every pass of every call with no finding, the whole-change pass's plan with
+    /// one lookup, and its answer with `answer`.
+    struct WholeChangeFinding {
+        answer: String,
+    }
+
+    impl Backend for WholeChangeFinding {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let (_, task) = request.user.rsplit_once("<task pass=\"").unwrap();
+            let content = match task.split_once('"').unwrap().0 {
+                "whole_change_plan" => {
+                    json!({"lookups": [{"find_references": {"name": "refund"}}]}).to_string()
+                }
+                "whole_change" => self.answer.clone(),
+                _ => nothing(),
+            };
+            Ok(response(&content))
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+    }
+
+    #[test]
+    fn a_cross_file_change_gets_a_whole_change_finding_stored_with_its_calls() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[
+                ("src/pay.rs", "pub fn refund(amount: u32) -> u32 {\n    amount\n}\n"),
+                ("src/orders.rs", "pub fn cancel(total: u32) -> u32 {\n    refund(total)\n}\n"),
+            ],
+            "Start",
+        );
+        let commit = commit_files(
+            dir.path(),
+            &[
+                ("src/pay.rs", "pub fn refund(amount: u64) -> u64 {\n    amount\n}\n"),
+                ("src/orders.rs", "pub fn cancel(total: u32) -> u64 {\n    refund(total)\n}\n"),
+            ],
+            INTENT,
+        );
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let backend = WholeChangeFinding {
+            answer: json!({"findings": [{
+                "path": "src/pay.rs",
+                "evidence": "pub fn refund(amount: u64) -> u64 {",
+                "line_start": 1,
+                "line_end": 1,
+                "title": "cancel still passes a u32 to refund",
+                "body": "src/orders.rs:2 passes the u32 total to refund, which no longer compiles.",
+                "category": "contract",
+                "severity": "high",
+                "confidence": 0.9,
+            }]})
+            .to_string(),
+        };
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(commit));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let summary = ran.review.unwrap();
+        assert!(summary.triage.tags.contains(&Tag::CrossFile), "{:?}", summary.triage);
+        assert_eq!(summary.passes_not_reviewed, 0);
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.path.as_str(), stored.pass), ("src/pay.rs", Pass::WholeChange));
+        let reports: Vec<String> = store
+            .read(|conn| {
+                let mut reports =
+                    conn.prepare("SELECT pass FROM finding_reports WHERE finding_id = ?1")?;
+                let reports = reports.query_map([stored.id.0], |row| row.get(0))?;
+                Ok(reports.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        let calls: Vec<(String, Option<i64>, String)> = store
+            .read(|conn| {
+                let mut calls = conn.prepare(
+                    "SELECT stage, chunk, outcome FROM model_calls
+                     WHERE job_id = ?1 AND stage LIKE 'whole_change%' ORDER BY id",
+                )?;
+                let calls = calls
+                    .query_map([job.id.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(calls.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(reports, ["whole_change"]);
+        assert_eq!(
+            calls,
+            [
+                ("whole_change_plan".to_owned(), None, "answered".to_owned()),
+                ("whole_change".to_owned(), None, "answered".to_owned()),
+            ]
+        );
     }
 }

@@ -237,11 +237,10 @@ recipe becomes `archer-finding-v2`, and migration 3 recomputes the stored finger
 
 ## Whole-change pass
 
+Built. It runs once per job, after every call's passes and before the merge.
+
 **When it runs:** the risk is 2 or more, or the change has the `cross_file` tag. A small
 change confined to one file skips it.
-
-**What it gets:** the changed symbols, the callers, the rules, the scoped notes and the
-findings so far.
 
 **What it looks for:**
 
@@ -252,26 +251,105 @@ findings so far.
 - broken project rules or recorded decisions.
 
 It makes two calls, both through `format`, so they work with any model and are cached like
-any other call:
+any other call. Both have the passes' system message (`reviewer.md`), and both user
+messages start the same way:
 
-1. **Plan.** The model asks for at most 4 lookups.
-2. **Answer.** Archer runs the lookups deterministically. The model then gets their
-   results as context items, and returns findings.
+- the diff of the whole change, every piece the passes' calls reviewed, rendered as they
+  render it, or as much of it as fits, in diff order. When pieces are left out, a
+  `<context source="diff" title="Left out of the diff">` item names their files, the first
+  10 of them;
+- the scoped notes, the changed symbols, the callers and the rules, packed by the order of
+  [context.md](context.md#fitting-it-into-the-context-window). Scoped notes within their
+  quarter of the window are never dropped, as in the passes' calls; the other items are
+  dropped as that order says when they do not fit;
+- the findings so far, one line each with its file, lines, category, pass and title, as a
+  `past_findings` item titled `Findings of this review so far`.
+
+Its window is the passes' window at the bytes per token they were planned with, or, when a
+pass's prompt was cut, at the stricter ratio that prompt showed. The room is shared out in
+this order:
+
+1. the system message, the delimiters and the longer of its two tasks;
+2. the lookups: a quarter of the window, but no more than a quarter of what step 1 leaves;
+3. what is never dropped: the scoped notes and room for the `Left out of the diff` item;
+4. the diff: the first piece may take all that is left, and the pieces after it up to half;
+5. the other items and the findings so far, in what remains.
+
+When step 1 alone leaves no room, or step 3 leaves none for the first piece of the diff,
+the pass does not run: it asks nothing and is recorded as a pass skipped for want of room
+for the diff, counted in `passes_not_reviewed`, not in `truncated`, because nothing was
+cut. A change with no diff at all, every file skipped, is passed over without a record.
+
+1. **Plan** (`<task pass="whole_change_plan">`, `prompts/whole_change_plan.md`). The model
+   answers `{"lookups": [...]}`, at most 4 or none.
+2. **Answer** (`<task pass="whole_change">`, `prompts/whole_change.md`). Archer runs the
+   lookups deterministically, with no model, and the second call adds one `lookup` item per
+   lookup, in the plan's order, before its task. The lookups share the quarter of the
+   window kept for them evenly, and a result longer than its share is cut at a line; one
+   whose title alone is longer is left out. The model returns findings with the shared
+   findings schema, in the categories `contract`, `logic`, `security` and `rule`. The
+   intent is the intent pass's to check: this pass does not read it.
 
 | Lookup | Returns |
 | --- | --- |
-| `read_file(path, start, end)` | up to 200 lines of a file in the reviewed commit |
-| `find_references(name)` | up to 20 places that use a name, from the code index |
-| `search_notes(query)` | up to 3 notes |
-| `line_history(path, start, end)` | up to 5 earlier commits on those lines |
+| `read_file(path, start, end)` | up to 200 numbered lines of a file in the reviewed commit, each cut to 240 bytes |
+| `find_references(name)` | up to 20 places that use a name, from the code index, each with its line |
+| `search_notes(query)` | up to 3 notes: those whose scope matches the query as a path, then the notes they link to (the first 200 links), then those found by meaning when the embedding model is configured |
+| `line_history(path, start, end)` | up to 5 earlier commits on those lines, leaving out the commits under review |
+
+Every lookup reads what the passes' sources read, with the same rules. Files come from the
+reviewed commit through git, never the worktree, one `git cat-file` process serving every
+read of the pass, and must be regular files by their mode in the tree: a path that is
+absolute, has an empty, `.` or `..` part, or names a symbolic link, a folder or a submodule
+is not read, nor is a file over 1 MiB or not UTF-8 text. A file the review leaves out, a
+lockfile, a vendored or generated file or one `.archerignore` matches, by the same rule the
+diff is filtered with, is answered `not found: the review leaves this file out: <rule>`;
+`find_references` leaves out uses in such files and says how many. The code index is the
+one the context built for the reviewed tree; a lookup parses nothing new. Notes are those
+the context read from the worktree when the review began. Everything is escaped for the
+prompt. A lookup that finds nothing or asks for what it may not read, such as a path
+outside the repository, a range past the end of the file or a name the index does not
+know, is answered with a `not found:` item saying why, never an error. Uncommitted changes
+have no line history yet.
+
+A `not found` is not proof, and the answers say so. `find_references` names the languages
+the index reads, and says the index is incomplete for the name when files in those languages
+are too large, too slow, missing from the clone or not parsed yet. `search_notes` says
+`search by meaning unavailable` when the embedding model is configured but not installed or
+cannot be reached, rather than that no note matches; the same query gets the same answer
+each time.
+
+Its findings are grounded against the diff it showed, which is the whole job's diff unless
+it was cut, not one call's. So a finding about a changed line in a file that another call
+reviewed is kept, and one that quotes only a lookup's result is dropped. The evidence must
+be the changed line that needs a counterpart (the changed signature, the schema line), and
+the body names where the counterpart should be. Its findings then merge with the passes'
+and go on to the gate.
+
+The pass never fails a job that can complete without it, but it does not hide a model
+server that a later try may reach:
+
+| What happens | What the job does |
+| --- | --- |
+| a plan or an answer breaks its schema twice, five lookups included | goes on; counted in `passes_not_reviewed` |
+| a prompt reaches into the answer's room | goes on; counted in `truncated`; not asked again smaller |
+| the model server answers with an error that asking again would repeat: an HTTP status other than 429 or 5xx, such as a server that rejects the plan's `oneOf` schema, or an answer it cannot read | goes on; counted in `passes_not_reviewed`, and the call is in `model_calls` as `failed` |
+| the model server cannot be reached, breaks the connection, times out, answers 429 or 5xx, or lacks the model | fails, as a pass would, and the job is retried, losing the passes' findings of this try; the run's `model_calls`, the whole-change calls included, are kept as for any failed run |
+
+Each call's prompt version starts at 1 and is pinned in the hash test with the passes'. A
+finding stores the answer's, kept in `ANSWER`; nothing stores the plan's, so it is kept only
+beside its hash in that test.
 
 **Decision: plan then answer, not native tool calling.** With `format` set, the model
 cannot emit a tool call on that turn. qwen2.5-coder also often writes tool calls as plain
 text. Two structured calls are deterministic, cacheable, and work with every model.
 
-Its findings are grounded against the whole job's diff, not one call's. The evidence must be
-the changed line that needs a counterpart (the changed signature, the schema line), and the
-body names where the counterpart should be.
+**Decision: the lookups read the job's own connection.** The code index and the note
+vectors are in the database the call cache already borrows, so the cache lends it to the
+lookups between model calls, rather than the review opening a second connection.
+
+`archer context --prompt` cannot show this pass's prompts, because they depend on the
+passes' findings and on the lookups the model asks for; it shows the passes' calls only.
 
 ## Gate
 

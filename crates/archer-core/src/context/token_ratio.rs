@@ -37,22 +37,15 @@ const MAX_RATIO: u64 = 6;
 const DEFAULT_RATIO: u64 = 3;
 
 /// How many bytes of prompt make one token for a model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenRatio {
     bytes: u64,
     tokens: u64,
-    measured: bool,
 }
 
 impl TokenRatio {
     /// Three bytes per token, which code averages, for a model not measured yet.
-    pub const DEFAULT: TokenRatio = TokenRatio { bytes: DEFAULT_RATIO, tokens: 1, measured: false };
-
-    /// Whether the ratio was measured for the model, rather than the default.
-    #[must_use]
-    pub fn is_measured(self) -> bool {
-        self.measured
-    }
+    pub const DEFAULT: TokenRatio = TokenRatio { bytes: DEFAULT_RATIO, tokens: 1 };
 
     /// How many bytes make one token.
     #[must_use]
@@ -78,6 +71,14 @@ impl TokenRatio {
         u64::try_from(scaled.div_ceil(u128::from(self.bytes))).unwrap_or(u64::MAX)
     }
 
+    /// Of `self` and `other`, the one that estimates more tokens for the same bytes.
+    #[must_use]
+    pub(crate) fn stricter(self, other: TokenRatio) -> TokenRatio {
+        let own = u128::from(self.bytes) * u128::from(other.tokens);
+        let others = u128::from(other.bytes) * u128::from(self.tokens);
+        if others < own { other } else { self }
+    }
+
     /// `bytes` over `tokens`, clamped into the sane range.
     pub(crate) fn clamped(bytes: u64, tokens: u64) -> TokenRatio {
         let (bytes, tokens) =
@@ -88,7 +89,7 @@ impl TokenRatio {
             } else {
                 (bytes, tokens)
             };
-        TokenRatio { bytes, tokens, measured: true }
+        TokenRatio { bytes, tokens }
     }
 }
 
@@ -170,18 +171,16 @@ fn next_row(row: Option<(u64, u64)>, measurement: Measurement) -> (u64, u64) {
     (bytes, tokens)
 }
 
-/// The ratio measured for `model`, or [`TokenRatio::DEFAULT`] until enough of its tokens have
-/// been measured.
+/// The ratio measured for `model`, or `None` until enough of its tokens have been measured.
 ///
 /// # Errors
 ///
 /// Fails if the database fails.
-pub fn read(store: &Store, model: &str) -> Result<TokenRatio, StoreError> {
+pub fn read(store: &Store, model: &str) -> Result<Option<TokenRatio>, StoreError> {
     let model = key(model);
-    let measured = store.read(|conn| Ok(stored(conn, &model)?))?.and_then(|(bytes, tokens)| {
+    Ok(store.read(|conn| Ok(stored(conn, &model)?))?.and_then(|(bytes, tokens)| {
         (tokens >= MIN_MEASURED_TOKENS).then(|| TokenRatio::clamped(bytes, tokens))
-    });
-    Ok(measured.unwrap_or(TokenRatio::DEFAULT))
+    }))
 }
 
 /// The bytes and tokens stored for `model`, or `None` without a row or with a negative count,
@@ -235,9 +234,8 @@ mod tests {
     fn uses_three_bytes_per_token_for_a_model_never_measured() {
         let store = Store::open_in_memory().unwrap();
 
-        let ratio = read(&store, MODEL).unwrap();
-
-        assert!(!ratio.is_measured());
+        assert_eq!(read(&store, MODEL).unwrap(), None);
+        let ratio = TokenRatio::DEFAULT;
         assert_eq!([0, 1, 3, 4, 3000].map(|bytes| ratio.tokens(bytes)), [0, 1, 1, 2, 1000]);
         assert!((ratio.bytes_per_token() - 3.0).abs() < f64::EPSILON);
     }
@@ -251,8 +249,7 @@ mod tests {
         record(&mut store, MODEL, Measurement::new(5600, 1800).unwrap(), later).unwrap();
 
         assert_eq!(row(&store), Some((11_400, 3700, later.as_millis())));
-        let ratio = read(&store, MODEL).unwrap();
-        assert!(ratio.is_measured());
+        let ratio = read(&store, MODEL).unwrap().unwrap();
         assert_eq!(ratio.tokens(11_400), 3700);
         assert!((ratio.bytes_per_token() - 11_400.0 / 3700.0).abs() < 1e-12);
     }
@@ -262,9 +259,9 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
 
         record(&mut store, MODEL, Measurement::new(12_000, 2000).unwrap(), T0).unwrap();
-        let up = read(&store, MODEL).unwrap();
+        let up = read(&store, MODEL).unwrap().unwrap();
         record(&mut store, MODEL, Measurement::new(3000, 2000).unwrap(), T0).unwrap();
-        let down = read(&store, MODEL).unwrap();
+        let down = read(&store, MODEL).unwrap().unwrap();
 
         assert_eq!(row(&store), Some((12_000, 4000, T0.as_millis())));
         assert!((up.bytes_per_token() - 3.15).abs() < 1e-12, "{}", up.bytes_per_token());
@@ -289,11 +286,10 @@ mod tests {
         record(&mut store, exact, Measurement::new(6200, 2000).unwrap(), T0).unwrap();
 
         for name in ["qwen2.5-coder", "qwen2.5-coder:latest", exact] {
-            let ratio = read(&store, name).unwrap();
-            assert!(ratio.is_measured(), "{name}");
+            let ratio = read(&store, name).unwrap().unwrap();
             assert_eq!(ratio.tokens(6200), 2000, "{name}");
         }
-        assert!(!read(&store, "qwen2.5-coder:14b").unwrap().is_measured());
+        assert_eq!(read(&store, "qwen2.5-coder:14b").unwrap(), None);
     }
 
     #[test]
@@ -318,10 +314,8 @@ mod tests {
         record(&mut store, MODEL, Measurement::new(4, 1).unwrap(), T0).unwrap();
         let at = read(&store, MODEL).unwrap();
 
-        assert!(!under.is_measured());
-        assert_eq!(under.tokens(6204), 2068);
-        assert!(at.is_measured());
-        assert_eq!(at.tokens(6204), 2000);
+        assert_eq!(under, None);
+        assert_eq!(at.unwrap().tokens(6204), 2000);
     }
 
     #[test]
@@ -361,8 +355,8 @@ mod tests {
         let mut high = Store::open_in_memory().unwrap();
         write_row(&mut high, 100_000, 2000);
 
-        assert_eq!(read(&low, MODEL).unwrap().tokens(3000), 2000);
-        assert_eq!(read(&high, MODEL).unwrap().tokens(6000), 1000);
+        assert_eq!(read(&low, MODEL).unwrap().unwrap().tokens(3000), 2000);
+        assert_eq!(read(&high, MODEL).unwrap().unwrap().tokens(6000), 1000);
     }
 
     #[test]
@@ -370,6 +364,6 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         write_row(&mut store, -1, 5000);
 
-        assert!(!read(&store, MODEL).unwrap().is_measured());
+        assert_eq!(read(&store, MODEL).unwrap(), None);
     }
 }

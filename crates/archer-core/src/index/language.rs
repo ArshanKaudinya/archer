@@ -19,7 +19,7 @@ pub(crate) enum Language {
 }
 
 impl Language {
-    const ALL: [Language; 6] = [
+    pub(crate) const ALL: [Language; 6] = [
         Language::Go,
         Language::Python,
         Language::Rust,

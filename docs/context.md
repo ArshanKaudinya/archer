@@ -42,6 +42,7 @@ left out from the bottom of this order up (see
 | `related_notes` | Notes linked from the scoped ones, and notes found by search | [Notes](#notes) |
 | `definitions` | Signatures of the functions and types the changed lines call | The code index |
 | `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range and 8 per file |
+| `lookup` | Only in the [whole-change pass](review.md#whole-change-pass)'s answer: a file, the uses of a name, notes or line history that its plan asked for | The reviewed commit, the code index, the notes and `git log -L`, as the sources above read them |
 
 ## Leaving files out
 
@@ -475,7 +476,10 @@ sources, settings and caches, and sends each call's messages as `--prompt` print
 The two differ only where what they read changes in between, such as a finding stored or
 a verdict given since, a token ratio measured by another review, a worktree that moved on
 for tsc and clippy, or an agent's transcript, which only the review of an agent's work
-reads, because `archer context` does not know the session. `--json` prints the
+reads, because `archer context` does not know the session. The
+[whole-change pass](review.md#whole-change-pass)'s two calls are not shown at all: they
+read the passes' findings and the lookups the model asks for, which only a review has.
+`--json` prints the
 [Context JSON](data-model.md#context-json). A step that takes more than a second, such as
 indexing a large repository for the first time, says what it is doing on stderr.
 

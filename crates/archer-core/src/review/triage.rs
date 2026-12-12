@@ -92,7 +92,7 @@ pub enum Tag {
 /// changed public signature.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
-pub struct Risk(u8);
+pub struct Risk(pub(crate) u8);
 
 /// How one tag is recognised. Lines are matched lowercased, comment-only lines left out.
 struct Rule {

@@ -2,9 +2,11 @@
 
 mod chunking;
 mod grounding;
+pub(crate) mod lookup;
 mod merge;
 pub(crate) mod passes;
 pub(crate) mod triage;
+mod whole_change;
 
 pub(crate) use chunking::TopLevel;
 pub use triage::{NothingToReview, Risk, Tag, Triage};
@@ -12,8 +14,10 @@ pub use triage::{NothingToReview, Risk, Tag, Triage};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::context::budget::{self, Chunk, Packed, Window};
 use crate::context::item::{Item, Source};
@@ -91,6 +95,30 @@ pub enum Stage {
         /// its prompt was cut, keeps its number.
         chunk: u32,
     },
+    /// The whole-change pass asking which lookups to run, about the whole job.
+    WholeChangePlan,
+    /// The whole-change pass answering with its findings, given the lookups' results.
+    WholeChange,
+}
+
+impl Stage {
+    /// Its name, as `model_calls.stage` and the task delimiter of its prompt write it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Stage::Pass { pass, .. } => pass.as_str(),
+            Stage::WholeChangePlan => "whole_change_plan",
+            Stage::WholeChange => Pass::WholeChange.as_str(),
+        }
+    }
+
+    /// The number of the call of the plan it reviews, or `None` for a stage about the whole
+    /// job.
+    pub(crate) fn chunk(self) -> Option<u32> {
+        match self {
+            Stage::Pass { chunk, .. } => Some(chunk),
+            Stage::WholeChangePlan | Stage::WholeChange => None,
+        }
+    }
 }
 
 /// An answer to a model call, and what the review made of it.
@@ -182,7 +210,8 @@ pub struct Skipped {
     pub pass: Pass,
     /// The files of the call's diff, with control characters escaped.
     pub paths: Vec<String>,
-    /// A source it requires that applied to the call but was left out of it.
+    /// A source it requires that applied to the call but was left out of it; the diff for
+    /// a whole-change pass whose window has no room for any of it.
     pub missing: Source,
 }
 
@@ -249,6 +278,17 @@ pub enum Dropped {
         /// What was wrong with each answer.
         detail: String,
     },
+    /// A pass the model server refused to answer, in a way that asking again would repeat,
+    /// such as a request it rejects. Only the whole-change pass, which a review does
+    /// without; the passes of a call fail the review instead.
+    Refused {
+        /// The pass.
+        pass: Pass,
+        /// The files of the diff it was asked about.
+        paths: Vec<String>,
+        /// The model server's error, escaped.
+        detail: String,
+    },
 }
 
 /// What a review did with a call whose prompt the model server may have cut.
@@ -296,18 +336,25 @@ pub struct Unfinished {
 /// [`Context::messages`] gives, keeping only the findings whose evidence is in the diff that
 /// call shows. The passes and their tasks are the context's, chosen by its triage. A call
 /// whose prompt the model server may have cut is reported as [`Dropped::Truncated`] and asked
-/// again smaller, once, with every pass. Then the findings of every call and pass about the
-/// same defect are merged into one, and each finding gathers the context's analyzer warnings
-/// on its lines.
+/// again smaller, once, with every pass. A risky or cross-file change then gets the
+/// whole-change pass, whose lookups `lookups` answers. Then the findings of every call and
+/// pass about the same defect are merged into one, and each finding gathers the context's
+/// analyzer warnings on its lines.
 ///
 /// # Errors
 ///
 /// [`Unfinished`], with the calls made, if a model call fails ([`ReviewError::Model`]), or if
 /// both the answer of the `correctness` pass for a call and its retry are invalid
-/// ([`ReviewError::InvalidOutput`]).
-pub fn review(backend: &dyn Backend, context: &Context) -> Result<Review, Unfinished> {
+/// ([`ReviewError::InvalidOutput`]). A model error that asking again would repeat in the
+/// whole-change pass is recorded instead, as [`Dropped::Refused`].
+pub(crate) fn review(
+    backend: &dyn Backend,
+    context: &Context,
+    lookups: &dyn Fn(&lookup::Lookup) -> Item,
+) -> Result<Review, Unfinished> {
     let mut review = Review { context: ContextSummary::of(context), ..Review::default() };
     let budget = Budget { context_tokens: context.budget.context_tokens };
+    let mut ratio = context.budget.ratio;
     for (call, chunk) in context.calls.iter().zip(1..) {
         let planned = Planned {
             chunk,
@@ -316,7 +363,14 @@ pub fn review(backend: &dyn Backend, context: &Context) -> Result<Review, Unfini
             applying: &applying(context, call),
             top_level: &context.top_level,
         };
-        if let Err(error) = review_call(backend, &planned, &context.tasks, &budget, &mut review) {
+        match review_call(backend, &planned, &context.tasks, &budget, &mut review) {
+            Ok(measured) => ratio = measured.map_or(ratio, |measured| ratio.stricter(measured)),
+            Err(error) => return Err(Unfinished { error, calls: review.calls }),
+        }
+    }
+    if whole_change::runs(&context.triage) {
+        let change = whole_change::Change::of(context, window(&budget, ratio));
+        if let Err(error) = whole_change::review_change(backend, &change, lookups, &mut review) {
             return Err(Unfinished { error, calls: review.calls });
         }
     }
@@ -354,19 +408,20 @@ struct Planned<'a> {
 
 /// Asks every pass about one call, and keeps the findings grounded in its diff. A call
 /// whose prompt the model server may have cut is planned again, at the bytes per token that
-/// prompt showed, and every pass is asked again on the smaller calls, once.
+/// prompt showed, and every pass is asked again on the smaller calls, once. Returns that
+/// ratio, when a prompt was cut.
 fn review_call(
     backend: &dyn Backend,
     planned: &Planned<'_>,
     tasks: &[Task],
     budget: &Budget,
     review: &mut Review,
-) -> Result<(), ReviewError> {
+) -> Result<Option<TokenRatio>, ReviewError> {
     let Planned { chunk, files, kept, applying, top_level } = *planned;
     let asking = Asking { backend, chunk, context_tokens: budget.context_tokens };
     let sources: Vec<Source> = applying.iter().map(Item::source).collect();
     let Some(cut) = review_passes(&asking, files, kept, &sources, tasks, review)? else {
-        return Ok(());
+        return Ok(None);
     };
     review.dropped.push(truncated(files, cut.prompt_tokens, Recovery::RetriedSmaller));
     let ratio = TokenRatio::clamped(cut.bytes, u64::from(cut.prompt_tokens));
@@ -387,7 +442,7 @@ fn review_call(
             review.dropped.push(truncated(&call.files, cut.prompt_tokens, Recovery::NotReviewed));
         }
     }
-    Ok(())
+    Ok(Some(ratio))
 }
 
 /// Asks the model about one call, pass after pass so that the model server reuses the
@@ -405,10 +460,12 @@ fn review_passes(
 ) -> Result<Option<Cut>, ReviewError> {
     let messages = call_messages(files, kept, tasks);
     let mut answers = Vec::with_capacity(messages.tasks.len());
-    for prompt in messages.prompts() {
-        let definition = prompt.definition;
-        match ask(asking, &prompt, review)? {
-            Asked::Claims(claims) => answers.push((definition, Ok(claims))),
+    for (task, prompt) in messages.tasks.iter().zip(messages.prompts()) {
+        let definition = task.definition;
+        let stage = Stage::Pass { pass: definition.pass, chunk: asking.chunk };
+        let parse = |content: &str| parse_answer(content, definition);
+        match ask(asking.backend, stage, &prompt, asking.context_tokens, review, parse)? {
+            Asked::Answer(claims) => answers.push((definition, Ok(claims))),
             Asked::Cut(cut) => return Ok(Some(cut)),
             Asked::Invalid { detail } if definition.essential => {
                 return Err(ReviewError::InvalidOutput { pass: definition.pass, detail });
@@ -416,9 +473,7 @@ fn review_passes(
             Asked::Invalid { detail } => answers.push((definition, Err(detail))),
         }
     }
-    let paths = || -> Vec<String> {
-        files.iter().map(|file| escape::for_display(file.path()).into_owned()).collect()
-    };
+    let paths = || display_paths(files);
     let read: Vec<Source> = kept.iter().map(|item| item.source()).collect();
     for task in tasks.iter().filter(|task| !task.runs_reading(&read)) {
         if let Some(&missing) = task.requires.iter().find(|source| applying.contains(source)) {
@@ -439,8 +494,20 @@ fn review_passes(
 }
 
 fn truncated(files: &[FileDiff], prompt_tokens: u32, recovery: Recovery) -> Dropped {
-    let paths = files.iter().map(|file| escape::for_display(file.path()).into_owned()).collect();
-    Dropped::Truncated { paths, prompt_tokens, recovery }
+    Dropped::Truncated { paths: display_paths(files), prompt_tokens, recovery }
+}
+
+/// The paths of `files`, with control characters escaped, each once, in diff order: a file
+/// cut into parts is one path.
+fn display_paths(files: &[FileDiff]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::with_capacity(files.len());
+    for file in files {
+        let path = escape::for_display(file.path());
+        if !paths.iter().any(|seen| *seen == path) {
+            paths.push(path.into_owned());
+        }
+    }
+    paths
 }
 
 /// Keeps the claims grounded in `files`, and records why each other one was dropped.
@@ -471,7 +538,7 @@ pub(crate) fn request(prompt: &Prompt, seed: u64, context_tokens: u32) -> ChatRe
     ChatRequest {
         system: prompt.system,
         user: &prompt.user,
-        schema: prompt.definition.schema,
+        schema: prompt.schema,
         sampling: Sampling { temperature: 0.0, seed, context_tokens, answer_tokens: ANSWER_TOKENS },
     }
 }
@@ -673,17 +740,18 @@ impl Messages {
             .map(|task| Prompt {
                 system: self.system,
                 user: format!("{}{}", self.user_start, task.text),
-                definition: task.definition,
+                schema: task.definition.schema,
             })
             .collect()
     }
 }
 
-/// The two messages of one pass of a call, as the model receives them.
+/// The two messages of one model call, as the model receives them, and the schema its
+/// answer must match.
 pub(crate) struct Prompt {
     pub(crate) system: &'static str,
     pub(crate) user: String,
-    definition: &'static Definition,
+    schema: &'static LazyLock<Value>,
 }
 
 impl Prompt {
@@ -750,7 +818,12 @@ fn task_text(definition: &Definition, tags: &BTreeSet<Tag>) -> String {
         }
         _ => Cow::Borrowed(instructions),
     };
-    format!("<task pass=\"{}\">\n{body}</task>\n", definition.pass)
+    delimited_task(definition.pass.as_str(), &body)
+}
+
+/// `body` between the delimiter lines of the task of `stage`, a pass or a stage of one.
+fn delimited_task(stage: &str, body: &str) -> String {
+    format!("<task pass=\"{stage}\">\n{body}</task>\n")
 }
 
 /// The bytes `item` takes in a user message, its delimiters included.
@@ -815,9 +888,9 @@ fn attribute(value: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-/// What the model said about one pass of one call.
-enum Asked {
-    Claims(Vec<Claim>),
+/// What the model said in one call, read as `T`.
+enum Asked<T> {
+    Answer(T),
     /// The prompt may have been cut, so the answer is not used.
     Cut(Cut),
     /// Both answers broke the schema.
@@ -844,11 +917,16 @@ struct Asking<'a> {
     context_tokens: u32,
 }
 
-/// Asks the model about one pass of one call, retrying once with another seed if the answer
-/// is invalid, and records each call in `review`.
-fn ask(asking: &Asking<'_>, prompt: &Prompt, review: &mut Review) -> Result<Asked, ReviewError> {
-    let Asking { backend, chunk, context_tokens } = *asking;
-    let stage = Stage::Pass { pass: prompt.definition.pass, chunk };
+/// Asks the model `prompt` for `stage`, and reads its answer with `parse`, retrying once with
+/// another seed if the answer is invalid, and records each call in `review`.
+fn ask<T>(
+    backend: &dyn Backend,
+    stage: Stage,
+    prompt: &Prompt,
+    context_tokens: u32,
+    review: &mut Review,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<Asked<T>, ReviewError> {
     let bytes = u64::try_from(prompt.bytes()).unwrap_or(u64::MAX);
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
@@ -877,16 +955,16 @@ fn ask(asking: &Asking<'_>, prompt: &Prompt, review: &mut Review) -> Result<Aske
             review.whole_prompt_bytes += bytes;
             review.whole_prompt_tokens += u64::from(response.prompt_tokens);
         }
-        let (outcome, claims) = match response.stop {
+        let (outcome, answer) = match response.stop {
             StopReason::TokenLimit => (CallOutcome::Capped, Err(capped())),
-            StopReason::Finished => match parse_answer(&response.content, prompt.definition) {
-                Ok(claims) => (CallOutcome::Answered, Ok(claims)),
+            StopReason::Finished => match parse(&response.content) {
+                Ok(answer) => (CallOutcome::Answered, Ok(answer)),
                 Err(problem) => (CallOutcome::Invalid { detail: problem.clone() }, Err(problem)),
             },
         };
         review.calls.push(answered(outcome));
-        match claims {
-            Ok(claims) => return Ok(Asked::Claims(claims)),
+        match answer {
+            Ok(answer) => return Ok(Asked::Answer(answer)),
             Err(problem) => problems.push(format!("answer with seed {seed}: {problem}")),
         }
     }
@@ -1964,6 +2042,34 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn a_cut_call_reports_the_ratio_its_prompt_showed_for_the_calls_after_it() {
+        let server = Cutting::new(|bytes| u32::try_from(bytes * 10 / 18).unwrap());
+        let files = parse(REFUND_DIFF).unwrap();
+        let history = history();
+        let kept: Vec<&Item> = history.iter().collect();
+        let planned = Planned {
+            chunk: 1,
+            files: &files,
+            kept: &kept,
+            applying: &history,
+            top_level: &TopLevel::new(),
+        };
+        let budget = Budget { context_tokens: CONTEXT_TOKENS };
+        let mut review = Review::default();
+
+        let ratio =
+            review_call(&server, &planned, &untagged(&CORRECTNESS_ONLY), &budget, &mut review)
+                .unwrap()
+                .unwrap();
+
+        let first = &server.users.lock().unwrap()[0];
+        let bytes = u64::try_from(SYSTEM_PROMPT.len() + first.len()).unwrap();
+        assert_eq!(ratio, TokenRatio::clamped(bytes, u64::from(CONTEXT_TOKENS)));
+        assert_eq!(TokenRatio::DEFAULT.stricter(ratio), ratio);
+        assert_eq!(ratio.stricter(TokenRatio::DEFAULT), ratio);
+    }
+
+    #[test]
     fn a_retry_cut_again_is_not_reviewed() {
         let tokens_of = |bytes: usize| u32::try_from(bytes * 10 / 11).unwrap();
         let server = Cutting::new(tokens_of);
@@ -2097,7 +2203,7 @@ index 1111111..2222222 100644
     #[test]
     fn requests_a_deterministic_answer_under_the_pass_schema() {
         let prompt =
-            Prompt { system: SYSTEM_PROMPT, user: "user".to_owned(), definition: &CORRECTNESS };
+            Prompt { system: SYSTEM_PROMPT, user: "user".to_owned(), schema: CORRECTNESS.schema };
 
         let request = request(&prompt, 1, 16_384);
 

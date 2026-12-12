@@ -193,7 +193,7 @@ fn warn(message: &str) {
 
 fn print_summary(out: &mut Output, described: &str, context: &Context) -> io::Result<()> {
     let budget = &context.budget;
-    let ratio = match budget.ratio {
+    let ratio = match budget.ratio_source {
         RatioSource::Default => "the default until measured",
         RatioSource::Measured => "measured",
         RatioSource::Planned => "as the job first planned",

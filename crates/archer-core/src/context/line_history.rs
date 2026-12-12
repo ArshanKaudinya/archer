@@ -191,8 +191,19 @@ fn file_item(path: &str, mut commits: Vec<PastCommit>) -> Option<Item> {
     if commits.is_empty() {
         return None;
     }
+    Some(Item::new(
+        Source::LineHistory,
+        format!("History of the changed lines in {}", escape_path(path)),
+        vec![path.to_owned()],
+        commit_lines(&commits),
+    ))
+}
+
+/// One line per commit, in the order given: its short id, its author date in UTC, `[fix]`
+/// when its subject names a fix, and its subject, escaped for the prompt and cut.
+pub(crate) fn commit_lines(commits: &[PastCommit]) -> String {
     let mut text = String::new();
-    for commit in &commits {
+    for commit in commits {
         if !text.is_empty() {
             text.push('\n');
         }
@@ -202,12 +213,7 @@ fn file_item(path: &str, mut commits: Vec<PastCommit>) -> Option<Item> {
         let subject = cut(escape_for_prompt(&commit.subject).into_owned(), MAX_SUBJECT_BYTES);
         let _ = write!(text, "{short_id} {} {fix}{subject}", utc_date(commit.author_time_ms));
     }
-    Some(Item::new(
-        Source::LineHistory,
-        format!("History of the changed lines in {}", escape_path(path)),
-        vec![path.to_owned()],
-        text,
-    ))
+    text
 }
 
 /// The UTC date of `millis` after the epoch, as `YYYY-MM-DD`, after Howard Hinnant's

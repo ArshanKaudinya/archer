@@ -39,6 +39,12 @@ impl<'a> Cached<'a> {
         self.cache.into_inner().unwrap_or_else(PoisonError::into_inner).errors
     }
 
+    /// Lends the job's connection to `f`, between model calls, so that the review can read
+    /// the code index and the notes without a second connection.
+    pub(crate) fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
+        f(self.lock().store)
+    }
+
     /// Deletes the answers unused for 30 days, and returns how many.
     ///
     /// # Errors

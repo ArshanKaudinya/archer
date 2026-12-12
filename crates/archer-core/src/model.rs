@@ -242,6 +242,29 @@ pub enum ModelError {
     },
 }
 
+impl ModelError {
+    /// Whether asking the same again later may succeed, rather than fail the same way.
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            ModelError::Unreachable { .. }
+            | ModelError::Transport { .. }
+            | ModelError::Timeout { .. }
+            // The user may still pull the model.
+            | ModelError::ModelNotFound { .. } => true,
+            // A server error or rate limit may pass; any other status repeats for the same
+            // request.
+            ModelError::Http { status, .. } => *status == 429 || *status >= 500,
+            ModelError::InvalidResponse { .. }
+            // The replay backend answers the same request the same way.
+            | ModelError::NoRecording { .. }
+            // A backend's URL and fixtures do not change while it runs.
+            | ModelError::InvalidUrl { .. }
+            | ModelError::FixtureIo { .. }
+            | ModelError::InvalidFixture { .. } => false,
+        }
+    }
+}
+
 /// The identity of a request, used to key recorded responses.
 ///
 /// This is a fixture format: replay recordings are stored under this key, so any change to

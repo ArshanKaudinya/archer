@@ -33,7 +33,7 @@ use crate::{escape, number};
 
 pub(crate) use extract::TIME_LIMIT;
 use extract::{Deadline, Extraction, Extractor, MAX_FILE_BYTES};
-use language::Language;
+pub(crate) use language::Language;
 
 const MAX_THREADS: usize = 8;
 

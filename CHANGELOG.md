@@ -50,6 +50,12 @@ Linux best-effort, and Claude Code as the only agent.
   recorded in your notes. It runs when the review has your request to the agent, a linked
   issue or a scoped note, and never reports a part of the request that is not done yet. A
   commit reviewed before it no longer counts as already reviewed.
+- For risky or cross-file changes, a whole-change pass looks up callers, files, notes and
+  history to find what the change breaks elsewhere: a caller not updated, a schema change
+  with no migration, a setting with no default. It makes two model calls, and a review
+  goes on without it when its answers are invalid, the model server rejects its request, or
+  the model's window is too small for it. Its lookups skip the files the review leaves
+  out. A commit reviewed before it no longer counts as already reviewed.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and

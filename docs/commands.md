@@ -307,7 +307,10 @@ code (see [review.md](review.md#merge)), and
 cut their prompt even when asked again smaller (see
 [context.md](context.md#fitting-it-into-the-context-window)); the `passes_not_reviewed`,
 once per pass and call, because the call left out a source the pass requires or the pass
-answered invalidly twice (see [review.md](review.md#passes)); the `context` the review
+answered invalidly twice (see [review.md](review.md#passes)), and once for the
+[whole-change pass](review.md#whole-change-pass) when its plan or answer was invalid twice, the
+model server refused it in a way asking again would repeat, or the window had no room for its
+diff; the `context` the review
 read; and its `triage`:
 
 ```json
@@ -598,7 +601,8 @@ it prints `Nothing to review: no uncommitted changes.`
   comes the task that ends the user message of each pass (`--- user ends, correctness
   pass`, then `--- user ends, security pass` when a changed file is neither a test nor
   prose). See [context.md](context.md#seeing-the-context) for what can change between the
-  two.
+  two. The [whole-change pass](review.md#whole-change-pass)'s two calls are not shown: they
+  read the passes' findings and the lookups the model asks for, which only a review has.
 
 It reviews nothing and needs no running engine. It writes Archer's caches, and for your
 uncommitted changes, git objects: like a review, it reads them through a temporary index

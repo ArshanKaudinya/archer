@@ -34,6 +34,9 @@ pub enum Source {
     Definitions,
     /// Earlier commits on the changed lines.
     LineHistory,
+    /// What the whole-change pass asked to look up: a file, the uses of a name, notes or
+    /// line history. Only that pass's answer reads it, with room kept for it.
+    Lookup,
 }
 
 impl Source {
@@ -53,6 +56,7 @@ impl Source {
             Source::RelatedNotes => "related_notes",
             Source::Definitions => "definitions",
             Source::LineHistory => "line_history",
+            Source::Lookup => "lookup",
         }
     }
 }
@@ -154,7 +158,7 @@ impl Tier {
     /// [`Tier::CallersBeyondFirst`], and only [`Item::dropped_last`] [`Tier::DroppedLast`].
     fn of(source: Source) -> Option<Tier> {
         match source {
-            Source::Diff | Source::Intent | Source::Notes => None,
+            Source::Diff | Source::Intent | Source::Notes | Source::Lookup => None,
             Source::ChangedSymbols => Some(Tier::ChangedSymbols),
             Source::Callers => Some(Tier::FirstCallers),
             Source::Rules => Some(Tier::Rules),
@@ -209,6 +213,7 @@ mod tests {
             Source::RelatedNotes,
             Source::Definitions,
             Source::LineHistory,
+            Source::Lookup,
         ]
         .map(|source| serde_json::to_value(source).unwrap());
 
@@ -227,6 +232,7 @@ mod tests {
                 "related_notes",
                 "definitions",
                 "line_history",
+                "lookup",
             ]
             .map(|name| json!(name))
         );

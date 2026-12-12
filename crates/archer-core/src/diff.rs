@@ -125,6 +125,20 @@ pub enum SkipReason {
     Ignored,
 }
 
+impl SkipReason {
+    /// Its name, as `archer context` and the Context JSON write it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            SkipReason::Lockfile => "lockfile",
+            SkipReason::Vendored => "vendored",
+            SkipReason::Binary => "binary",
+            SkipReason::Generated => "generated",
+            SkipReason::Ignored => "ignored",
+        }
+    }
+}
+
 /// Why a diff could not be parsed.
 #[derive(Debug, thiserror::Error)]
 pub enum DiffError {

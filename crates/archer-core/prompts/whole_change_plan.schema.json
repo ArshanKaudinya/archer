@@ -1,0 +1,79 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["lookups"],
+  "properties": {
+    "lookups": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["read_file"],
+            "properties": {
+              "read_file": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "start", "end"],
+                "properties": {
+                  "path": { "type": "string", "minLength": 1 },
+                  "start": { "type": "integer", "minimum": 1 },
+                  "end": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["find_references"],
+            "properties": {
+              "find_references": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name"],
+                "properties": {
+                  "name": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["search_notes"],
+            "properties": {
+              "search_notes": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                  "query": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["line_history"],
+            "properties": {
+              "line_history": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "start", "end"],
+                "properties": {
+                  "path": { "type": "string", "minLength": 1 },
+                  "start": { "type": "integer", "minimum": 1 },
+                  "end": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

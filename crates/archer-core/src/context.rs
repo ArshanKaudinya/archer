@@ -15,8 +15,8 @@ pub mod past_findings;
 pub(crate) mod test_paths;
 pub mod token_ratio;
 
-pub(crate) use assemble::changed_files;
 pub use assemble::{
     Call, Context, ContextError, DroppedItem, LeftOut, NumberedItem, RatioSource, Request, Sizing,
     SkippedFile, Step, Unavailable, assemble,
 };
+pub(crate) use assemble::{MAX_FOLLOWED_LINKS, changed_files, note_item};
