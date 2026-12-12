@@ -155,6 +155,8 @@ fn not_finished(totals: &Totals) -> String {
 
 #[cfg(test)]
 mod tests {
+    use archer_core::finding::Gate;
+
     use super::{Model, Report};
     use crate::case::{Case, Expect, Kind, Lines, Set};
     use crate::score::{Finding, RunResult};
@@ -188,6 +190,7 @@ mod tests {
             line_end: 9,
             title: "Off-by-one returns an extra line".to_owned(),
             body: String::new(),
+            gate: Gate::Deliver,
         };
         let noise =
             Finding { title: "Style".to_owned(), line_start: 1, line_end: 1, ..hit.clone() };

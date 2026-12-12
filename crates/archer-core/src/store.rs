@@ -1162,7 +1162,13 @@ mod tests {
             evidence: "if amount  <=  order.total:".to_owned(),
         };
 
-        let stored = finding::store(&mut store, &origin, &reported_as_security, Timestamp::now());
+        let stored = finding::store(
+            &mut store,
+            &origin,
+            &reported_as_security,
+            Severity::Low,
+            Timestamp::now(),
+        );
 
         assert_eq!(stored.unwrap(), Stored::Suppressed(FindingId(rejected)));
     }

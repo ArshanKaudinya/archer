@@ -207,9 +207,11 @@ fn seed(
     };
     findings
         .iter()
-        .map(|finding| match finding::store(store, &origin, finding, now).unwrap() {
-            Stored::Inserted(id) => id,
-            other => panic!("expected a new finding, got {other:?}"),
+        .map(|finding| {
+            match finding::store(store, &origin, finding, Severity::Medium, now).unwrap() {
+                Stored::Inserted(id) => id,
+                other => panic!("expected a new finding, got {other:?}"),
+            }
         })
         .collect()
 }
@@ -420,6 +422,30 @@ fn prompts_and_session_starts_get_unseen_findings_as_additional_context() {
         assert_silent_success(&second);
         assert!(sandbox.spooled().is_empty(), "{event} reports no event");
     }
+}
+
+#[test]
+fn a_finding_below_the_minimum_severity_is_never_delivered() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    let low = NewFinding {
+        severity: Severity::Low,
+        title: "Comment is out of date".to_owned(),
+        ..hostile()
+    };
+    let ids = seed(&mut store, &sandbox, OTHER_COMMIT, true, &[refund(), low]);
+    let input = common(&sandbox, "UserPromptSubmit");
+
+    let first = sandbox.hook("user-prompt-submit", &input.to_string());
+    let second = sandbox.hook("user-prompt-submit", &input.to_string());
+
+    let output: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    let context = output["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(context.starts_with("Archer has 1 finding you have not seen yet."), "{context}");
+    assert!(!context.contains("Comment is out of date"), "{context}");
+    assert_eq!(state_of(&store, ids[0]), State::Delivered);
+    assert_eq!(state_of(&store, ids[1]), State::Open);
+    assert_silent_success(&second);
 }
 
 #[test]

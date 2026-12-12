@@ -16,7 +16,7 @@ use crate::context::token_ratio::{self, Measurement};
 use crate::context::{self, Context, ContextError, Request};
 use crate::diff::{self, DiffError, FileDiff, SkipReason};
 use crate::escape;
-use crate::finding::{self, FindingError, Origin, Stored};
+use crate::finding::{self, FindingError, Gate, Origin, Stored};
 use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
 use crate::model::{Backend, Cached, ModelError};
@@ -91,6 +91,9 @@ pub struct ReviewSummary {
     pub updated: usize,
     /// Findings not stored because they were rejected before.
     pub suppressed: usize,
+    /// Findings stored, new or updated, whose severity is below `delivery.min_severity`, so
+    /// this review sends none of them to an agent.
+    pub report_only: usize,
     /// Findings left out because their evidence was not in the diff of their call.
     pub dropped: usize,
     /// Calls, or parts of one, not reviewed because the model server may have cut their
@@ -308,6 +311,7 @@ fn review_and_store(
         Target::Commit(id) | Target::Range { head: id, .. } => Some(id.clone()),
         Target::Snapshot(_) => None,
     };
+    let min_severity = reviewer.config.delivery.min_severity;
     for found in &review.findings {
         let origin = Origin {
             job: job.id,
@@ -315,10 +319,15 @@ fn review_and_store(
             model: backend.model_id().to_owned(),
             prompt_version: found.prompt_version,
         };
-        match finding::store(store, &origin, &found.finding, now)? {
+        let stored = finding::store(store, &origin, &found.finding, min_severity, now)?;
+        match stored {
             Stored::Inserted(_) => summary.inserted += 1,
             Stored::Updated(_) => summary.updated += 1,
             Stored::Suppressed(_) => summary.suppressed += 1,
+        }
+        let report_only = Gate::for_severity(found.finding.severity, min_severity) == Gate::Report;
+        if report_only && !matches!(stored, Stored::Suppressed(_)) {
+            summary.report_only += 1;
         }
     }
     Ok(summary)
@@ -1052,6 +1061,25 @@ mod tests {
         let summary = ran.review.unwrap();
         assert_eq!((summary.calls, summary.inserted, summary.updated), (2, 0, 1));
         assert_eq!(findings(&store).len(), 1);
+    }
+
+    #[test]
+    fn a_finding_below_the_minimum_severity_is_stored_as_report_only_and_counted() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.delivery.min_severity = finding::Severity::Critical;
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let backend = answering(&context, |_| answer_with_finding());
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.report_only), (1, 1));
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.severity, stored.gate), (finding::Severity::High, Gate::Report));
     }
 
     #[test]

@@ -83,7 +83,8 @@ impl Sandbox {
     }
 }
 
-/// Stores `findings` as found by one review of `worktree`, and returns their ids.
+/// Stores `findings` as found by one review of `worktree`, with the default
+/// `delivery.min_severity`, and returns their ids.
 fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<FindingId> {
     let now = Timestamp::now();
     let git_dir = fs::canonicalize(worktree.join(".git")).unwrap();
@@ -111,9 +112,11 @@ fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<Find
     };
     findings
         .iter()
-        .map(|finding| match finding::store(store, &origin, finding, now).unwrap() {
-            Stored::Inserted(id) => id,
-            other => panic!("expected a new finding, got {other:?}"),
+        .map(|finding| {
+            match finding::store(store, &origin, finding, Severity::Medium, now).unwrap() {
+                Stored::Inserted(id) => id,
+                other => panic!("expected a new finding, got {other:?}"),
+            }
         })
         .collect()
 }
@@ -183,7 +186,7 @@ fn json(output: &Output) -> Value {
 }
 
 #[test]
-fn listing_aligns_columns_and_marks_states_other_than_open() {
+fn listing_aligns_columns_and_marks_states_other_than_open_and_report_only_findings() {
     let sandbox = Sandbox::new("aligned");
     let repo = sandbox.git_repo("shop");
     let mut store = sandbox.store();
@@ -223,8 +226,8 @@ fn listing_aligns_columns_and_marks_states_other_than_open() {
         "#3  crit  auth/token.rs:7                           Token is compared in non-constant time\n\
          #1  high  payments/refund.py:88                     Refund can exceed the captured amount\n\
          #2  med   api/routes.py:142-150                     New endpoint has no rate limit (delivered)\n\
-         #4  low   lib.rs:3                                  Comment contradicts the code\n\
-         #5  low   services/billing/i…/refund_handler.rs:12  Handler logs the card number\n"
+         #4  low   lib.rs:3                                  Comment contradicts the code (report only)\n\
+         #5  low   services/billing/i…/refund_handler.rs:12  Handler logs the card number (report only)\n"
     );
 }
 
@@ -319,6 +322,31 @@ fn show_prints_a_finding_in_full_by_number_or_hash_number() {
     );
     assert_eq!(stdout(&hashed), stdout(&plain));
     assert!(under_home.contains("\nRepository ~/src/shop\n"), "{under_home}");
+}
+
+#[test]
+fn a_report_only_finding_is_listed_shown_and_marked_in_json() {
+    let sandbox = Sandbox::new("report-only");
+    let repo = sandbox.git_repo("shop");
+    let mut store = sandbox.store();
+    let low = new_finding("lib.rs", (3, 3), Severity::Low, "Comment contradicts the code");
+    let ids = seed(&mut store, &repo, &[refund(), low]);
+    reject(&mut store, ids[1]);
+
+    let listed = stdout(&sandbox.archer(&repo, &["findings", "--all"]));
+    let shown = stdout(&sandbox.archer(&repo, &["show", &ids[1].to_string()]));
+    let listed_json = json(&sandbox.archer(&repo, &["findings", "--all", "--json"]));
+
+    assert!(listed.contains("Comment contradicts the code (rejected, report only)\n"), "{listed}");
+    assert!(
+        shown.contains(
+            "\nSeverity low, confidence 0.80, category logic, state rejected, report only\n"
+        ),
+        "{shown}"
+    );
+    let gates: Vec<&Value> =
+        listed_json["findings"].as_array().unwrap().iter().map(|found| &found["gate"]).collect();
+    assert_eq!(gates, [&json!("deliver"), &json!("report")]);
 }
 
 #[test]

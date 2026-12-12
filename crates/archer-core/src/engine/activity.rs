@@ -307,15 +307,17 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
         write!(f, "skipped  nothing to review in {target}: {why}")?;
         return first_unavailable(f, &summary.context.unavailable);
     }
-    let counts: Vec<String> = [
-        (summary.inserted, "new"),
-        (summary.updated, "updated"),
-        (summary.suppressed, "suppressed"),
-    ]
-    .into_iter()
-    .filter(|&(count, _)| count > 0)
-    .map(|(count, what)| format!("{count} {what}"))
-    .collect();
+    let mut counts: Vec<String> = [(summary.inserted, "new"), (summary.updated, "updated")]
+        .into_iter()
+        .filter(|&(count, _)| count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+    if let (Some(stored), report_only @ 1..) = (counts.last_mut(), summary.report_only) {
+        let _ = write!(stored, " ({report_only} report only)");
+    }
+    if summary.suppressed > 0 {
+        counts.push(format!("{} suppressed", summary.suppressed));
+    }
     let counts = if counts.is_empty() { "nothing".to_owned() } else { counts.join(", ") };
     let mut calls = match summary.calls {
         0 => "no model call".to_owned(),
@@ -467,6 +469,28 @@ mod tests {
         assert_eq!(
             finished.to_string(),
             "found    2 new, 1 updated, 1 suppressed  in 9fceb02 (1 call)"
+        );
+    }
+
+    #[test]
+    fn a_finished_review_counts_the_findings_it_keeps_as_report_only() {
+        let finished = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Done,
+            summary: Some(ReviewSummary {
+                calls: 1,
+                inserted: 2,
+                updated: 1,
+                suppressed: 1,
+                report_only: 2,
+                ..ReviewSummary::default()
+            }),
+        };
+
+        assert_eq!(
+            finished.to_string(),
+            "found    2 new, 1 updated (2 report only), 1 suppressed  in 9fceb02 (1 call)"
         );
     }
 
@@ -630,7 +654,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&finished).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"truncated":0,"passes_not_reviewed":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}},"triage":{{"skip":null,"tags":[],"risk":0}}}}}}"#
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"report_only":0,"dropped":0,"truncated":0,"passes_not_reviewed":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}},"triage":{{"skip":null,"tags":[],"risk":0}}}}}}"#
             )
         );
         assert_eq!(

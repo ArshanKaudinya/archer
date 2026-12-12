@@ -6,7 +6,7 @@ mod shell;
 use std::path::Path;
 
 use crate::agent::Agent;
-use crate::finding::{self, Filter, Finding, FindingError, State};
+use crate::finding::{self, Filter, Finding, FindingError, Gate, State};
 use crate::queue::{Job, RepoId};
 use crate::store::Store;
 use crate::time::Timestamp;
@@ -14,8 +14,9 @@ use crate::time::Timestamp;
 pub use message::{Batch, Encoding, message, select};
 pub use shell::runs_git_commit;
 
-/// The open findings of `repo` whose review came from `worktree`, most severe first. A
-/// delivered finding is no longer open, so it is never chosen again.
+/// The open findings of `repo` whose review came from `worktree` and whose gate delivers
+/// them, most severe first. A delivered finding is no longer open, so it is never chosen
+/// again.
 ///
 /// # Errors
 ///
@@ -24,7 +25,8 @@ pub fn pending(store: &Store, repo: RepoId, worktree: &Path) -> Result<Vec<Findi
     open_findings(store, repo, |finding| finding.worktree == worktree)
 }
 
-/// The open findings that `job` reported, most severe first.
+/// The open findings that `job`, a commit or a range, reported and whose gate delivers them,
+/// most severe first.
 ///
 /// # Errors
 ///
@@ -63,7 +65,10 @@ fn open_findings(
     keep: impl Fn(&Finding) -> bool,
 ) -> Result<Vec<Finding>, FindingError> {
     let filter = Filter { repo: Some(repo), states: vec![State::Open], limit: None };
-    Ok(finding::list(store, &filter)?.into_iter().filter(|found| keep(found)).collect())
+    Ok(finding::list(store, &filter)?
+        .into_iter()
+        .filter(|found| found.gate == Gate::Deliver && keep(found))
+        .collect())
 }
 
 #[cfg(test)]
@@ -110,6 +115,16 @@ mod tests {
     }
 
     fn add(store: &mut Store, job: &Job, title: &str, severity: Severity) -> finding::FindingId {
+        add_gated(store, job, title, severity, Severity::Low)
+    }
+
+    fn add_gated(
+        store: &mut Store,
+        job: &Job,
+        title: &str,
+        severity: Severity,
+        min_severity: Severity,
+    ) -> finding::FindingId {
         let origin = Origin {
             job: job.id,
             commit: match &job.target {
@@ -131,7 +146,7 @@ mod tests {
             body: format!("Why {title}."),
             evidence: format!("evidence of {title}"),
         };
-        match finding::store(store, &origin, &new, T0).unwrap() {
+        match finding::store(store, &origin, &new, min_severity, T0).unwrap() {
             Stored::Inserted(id) => id,
             other => panic!("expected a new finding, got {other:?}"),
         }
@@ -206,6 +221,17 @@ mod tests {
         let found = pending_from_job(&store, &this).unwrap();
 
         assert_eq!(titles(&found), ["this high", "this low"]);
+    }
+
+    #[test]
+    fn a_finding_below_the_minimum_severity_is_never_pending() {
+        let (mut store, repo) = setup();
+        let job = job(&mut store, repo, SHOP, 'a');
+        add_gated(&mut store, &job, "low", Severity::Low, Severity::Medium);
+        add_gated(&mut store, &job, "medium", Severity::Medium, Severity::Medium);
+
+        assert_eq!(titles(&pending(&store, repo, Path::new(SHOP)).unwrap()), ["medium"]);
+        assert_eq!(titles(&pending_from_job(&store, &job).unwrap()), ["medium"]);
     }
 
     #[test]

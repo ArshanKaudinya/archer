@@ -229,7 +229,9 @@ archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 10:35:09Z found    1 new  in 3c697c4 (1 call) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
 ```
 
-A finished review says what it stored, how many model calls it made, how many of them the
+A finished review says what it stored, how many of the findings it stored are only listed
+because they are below `delivery.min_severity` (`2 new (1 report only)`; see
+[review.md](review.md#gate)), how many model calls it made, how many of them the
 call cache answered (`2 calls, 2 cached`) and how many reads or writes of that cache failed
 (`1 cache error`), how many context items it read, the diff included, and how many it left
 out of every call for lack of room. After
@@ -294,8 +296,9 @@ A `job_finished` line has the job's `outcome`, and for a finished review a `summ
 changed `files` reviewed and `skipped`, the model `calls`, of which the
 [call cache](review.md#the-call-cache) answered `cached`, the reads and writes of that cache
 that failed as `cache_errors` (the review goes on without it), the findings `inserted`,
-`updated`, `suppressed` as rejected before, and `dropped` because their evidence was not in
-the diff of their call; the calls `truncated`, not reviewed because the model server may have
+`updated`, `suppressed` as rejected before, `report_only` of those inserted or updated
+because their severity is below `delivery.min_severity`, so no agent is sent them, and
+`dropped` because their evidence was not in the diff of their call; the calls `truncated`, not reviewed because the model server may have
 cut their prompt even when asked again smaller (see
 [context.md](context.md#fitting-it-into-the-context-window)); the `passes_not_reviewed`,
 once per pass and call, because the call left out a source the pass requires or the pass
@@ -303,7 +306,7 @@ answered invalidly twice (see [review.md](review.md#passes)); the `context` the 
 read; and its `triage`:
 
 ```json
-{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
+{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "dropped": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and
@@ -381,12 +384,15 @@ confident, then oldest:
 #43  high  payments/refund.py:88                     Refund can exceed the captured amount
 #39  med   api/routes.py:142-150                     New endpoint has no rate limit (delivered)
 #51  med   services/billing/i…/refund_handler.rs:12  Handler logs the card number
-#7   low   README.md:3                               Install step names the wrong binary (snooze ended)
+#7   low   README.md:3                               Install step names the wrong binary (snooze ended, report only)
 ```
 
 - Severity is shown as `crit`, `high`, `med` or `low`.
 - A finding's state is added at the end unless it is `open`. A snoozed finding whose snooze
   has ended is marked `(snooze ended)`: the engine has not reopened it yet.
+- A finding kept as report-only, because its severity is below `delivery.min_severity`, is
+  marked `report only`, after its state if both are shown. It is listed like any other, but
+  never pushed into an agent's session (see [review.md](review.md#gate)).
 - A location longer than 40 characters is shortened in the middle with `…`, keeping the file
   name whole when it fits.
 - By default it lists the findings you can act on now: `open` and `delivered` ones, and
@@ -411,10 +417,11 @@ confident, then oldest:
 
 **JSON:** one object whose `findings` hold each finding as described in
 [Finding JSON for other programs](data-model.md#finding-json-for-other-programs), in the
-same order and with the same filters as the text:
+same order and with the same filters as the text. Its `gate` is `report` for a
+report-only finding and `deliver` for any other:
 
 ```json
-{"v": 1, "findings": [{"id": 43, "fingerprint": "62f34de6…", "repo": "/Users/ana/src/shop", …}]}
+{"v": 1, "findings": [{"id": 43, "fingerprint": "62f34de6…", "repo": "/Users/ana/src/shop", …, "gate": "deliver", …}]}
 ```
 
 **Exit status:** 1 when the current directory is not in a git worktree and `--all-repos`
@@ -443,7 +450,7 @@ Evidence:
 ```
 
 The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` once the
-time has passed. Control characters in text from the model are shown escaped, such as
+time has passed. A report-only finding's severity line ends with `, report only`. Control characters in text from the model are shown escaped, such as
 `\u{001B}`. It only reads, and never creates the database.
 
 **JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with

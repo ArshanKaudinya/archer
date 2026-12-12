@@ -697,8 +697,10 @@ A fingerprint has at most one *live* row: one whose state is anything but `fixed
 
 - **No live row:** insert a new row as `open`. If earlier rows exist, they are all `fixed`
   or `stale`. This is a regression, and the new row keeps the old ones as history.
-- **Live row that is open, delivered, accepted or snoozed:** keep it. Update its location
-  and `job_id` to the latest review.
+- **Live row that is open, delivered, accepted or snoozed:** keep it. Update its location,
+  `job_id` and `severity` to the latest review, and decide its `gate` again from the new
+  severity, except that a finding already sent to a session stays `deliver`: the
+  [gate](review.md#gate) decides what is pushed, and never takes back what was.
 - **Live row that is rejected:** drop the new finding. A rejected finding never comes back.
 
 ### Lifecycle
@@ -752,6 +754,7 @@ Rules for transitions:
   "severity": "high",
   "confidence": 0.82,
   "state": "open",
+  "gate": "deliver",
   "title": "Refund can exceed the captured amount",
   "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
   "evidence": "if amount <= order.total:",
@@ -759,6 +762,10 @@ Rules for transitions:
   "created_at": 1765532461000
 }
 ```
+
+`gate` is `deliver` when the finding is pushed into agents' sessions, and `report` when
+it is only listed, because its severity is below `delivery.min_severity`
+(see [review.md](review.md#gate)).
 
 A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
 object lets later versions add fields without breaking readers. `archer show --json` prints

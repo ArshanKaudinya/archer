@@ -245,6 +245,16 @@ A finding that does not pass is stored as `open` with `gate = 'report'`. It show
 `archer findings`, but is never pushed into an agent's session. `deliver` only sends
 findings with `gate = 'deliver'`.
 
+A later review that reports the same finding again decides its gate again from the new
+severity, so a finding raised to `medium` becomes deliverable. One already sent to a
+session stays `deliver` when its severity drops: the gate decides what is pushed, and never
+takes back what was. A repository's `.archer/config.toml` may raise `delivery.min_severity`
+but not lower it (see [configuration.md](configuration.md)).
+
+**Built:** the threshold, each finding's stored `gate`, delivery of `deliver` findings only,
+and the count of report-only findings in each review's summary. The cap of 5 on refutation
+comes with refutation.
+
 **Confidence is not gated yet.** The prompts already tell the model not to report below
 0.7, so a threshold of 0.6 would do nothing. Phase 5 calibrates confidence from your
 verdicts, and only then gates on it.

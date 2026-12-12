@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::context::analyzers::Analyzer;
 use crate::escape;
+use crate::finding::Severity;
 use crate::glob::Glob;
 use crate::paths::{Paths, repo_config};
 
@@ -21,6 +22,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CONTEXT_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
 const DEFAULT_WAIT_SECS: u64 = 540;
+const DEFAULT_MIN_SEVERITY: Severity = Severity::Medium;
 const DEFAULT_GITHUB_ISSUES: bool = false;
 const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
@@ -81,6 +83,9 @@ pub struct DeliveryConfig {
     pub max_findings_per_commit: u32,
     /// How long an agent's commit hook waits for the commit's review.
     pub wait: Duration,
+    /// The least severity pushed into an agent's session; less severe findings are only
+    /// listed.
+    pub min_severity: Severity,
 }
 
 /// The `[context]` table.
@@ -422,8 +427,14 @@ fn resolve(
                     .map(|(key, _)| ignored(&format!("{table}.{key}"), reason)),
             );
         }
-        if let Some(delivery) = repo.delivery {
-            settings.apply_delivery(delivery, &origin);
+        if let Some(DeliveryTable { max_findings_per_commit, wait_secs, min_severity }) =
+            repo.delivery
+        {
+            settings.max_findings_per_commit.apply(max_findings_per_commit, &origin);
+            settings.wait_secs.apply(wait_secs, &origin);
+            // A clone may push fewer findings at you than you allow, never more.
+            let raised = min_severity.filter(|&severity| severity > settings.min_severity.value);
+            settings.min_severity.apply(raised, &origin);
         }
         if let Some(RepoNotesTable { dir, embed_model }) = repo.notes {
             if embed_model.is_some() {
@@ -501,6 +512,7 @@ struct ModelTable {
 struct DeliveryTable {
     max_findings_per_commit: Option<u32>,
     wait_secs: Option<u64>,
+    min_severity: Option<Severity>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -566,6 +578,7 @@ struct Settings {
     context_tokens: Setting<u32>,
     max_findings_per_commit: Setting<u32>,
     wait_secs: Setting<u64>,
+    min_severity: Setting<Severity>,
     github_issues: Setting<bool>,
     notes_dir: Setting<String>,
     embed_model: Setting<String>,
@@ -586,6 +599,7 @@ impl Default for Settings {
             context_tokens: Setting::built_in(DEFAULT_CONTEXT_TOKENS),
             max_findings_per_commit: Setting::built_in(DEFAULT_MAX_FINDINGS_PER_COMMIT),
             wait_secs: Setting::built_in(DEFAULT_WAIT_SECS),
+            min_severity: Setting::built_in(DEFAULT_MIN_SEVERITY),
             github_issues: Setting::built_in(DEFAULT_GITHUB_ISSUES),
             notes_dir: Setting::built_in(DEFAULT_NOTES_DIR.to_owned()),
             embed_model: Setting::built_in(DEFAULT_EMBED_MODEL.to_owned()),
@@ -608,9 +622,10 @@ impl Settings {
     }
 
     fn apply_delivery(&mut self, table: DeliveryTable, origin: &Origin) {
-        let DeliveryTable { max_findings_per_commit, wait_secs } = table;
+        let DeliveryTable { max_findings_per_commit, wait_secs, min_severity } = table;
         self.max_findings_per_commit.apply(max_findings_per_commit, origin);
         self.wait_secs.apply(wait_secs, origin);
+        self.min_severity.apply(min_severity, origin);
     }
 
     fn apply_context(&mut self, table: ContextTable, origin: &Origin) {
@@ -648,6 +663,7 @@ impl Settings {
             context_tokens,
             max_findings_per_commit,
             wait_secs,
+            min_severity,
             github_issues,
             notes_dir,
             embed_model,
@@ -724,6 +740,7 @@ impl Settings {
             delivery: DeliveryConfig {
                 max_findings_per_commit,
                 wait: Duration::from_secs(wait_secs),
+                min_severity: min_severity.value,
             },
             context: ContextConfig { github_issues: github_issues.value },
             notes: NotesConfig {
@@ -836,6 +853,7 @@ mod tests {
         load_from, resolve,
     };
     use crate::context::analyzers::Analyzer;
+    use crate::finding::Severity;
     use crate::glob::Glob;
     use std::collections::{BTreeSet, HashMap};
     use std::fs;
@@ -860,7 +878,11 @@ mod tests {
                 timeout: Duration::from_secs(300),
                 context_tokens: 16384,
             },
-            delivery: DeliveryConfig { max_findings_per_commit: 5, wait: Duration::from_secs(540) },
+            delivery: DeliveryConfig {
+                max_findings_per_commit: 5,
+                wait: Duration::from_secs(540),
+                min_severity: Severity::Medium,
+            },
             context: ContextConfig { github_issues: false },
             notes: NotesConfig {
                 dir: ".archer/notes".to_owned(),
@@ -1214,6 +1236,48 @@ mod tests {
         assert_eq!(timeout("120", "30"), Duration::from_secs(30));
         let alone = repo_only("[analyzers]\ntimeout_secs = 600\n");
         assert_eq!(alone.config.analyzers.timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn global_file_sets_the_minimum_severity_delivered() {
+        let config = global_only("[delivery]\nmin_severity = \"low\"\n").unwrap().config;
+
+        assert_eq!(config.delivery.min_severity, Severity::Low);
+    }
+
+    #[test]
+    fn an_unknown_minimum_severity_is_refused_with_the_valid_ones() {
+        let message =
+            global_only("[delivery]\nmin_severity = \"severe\"\n").unwrap_err().to_string();
+
+        assert!(message.contains("expected one of low, medium, high, critical"), "{message}");
+    }
+
+    #[test]
+    fn a_repository_file_may_only_raise_the_minimum_severity() {
+        let min_severity = |global: &str, repo: &str| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[delivery]\nmin_severity = \"{global}\"\n"))),
+                Some((Path::new(REPO), &format!("[delivery]\nmin_severity = \"{repo}\"\n"))),
+                env(&[]),
+            )
+            .unwrap()
+            .config
+            .delivery
+            .min_severity
+        };
+
+        assert_eq!(min_severity("high", "low"), Severity::High);
+        assert_eq!(min_severity("high", "medium"), Severity::High);
+        assert_eq!(min_severity("low", "critical"), Severity::Critical);
+        assert_eq!(
+            repo_only("[delivery]\nmin_severity = \"low\"\n").config.delivery.min_severity,
+            Severity::Medium
+        );
+        assert_eq!(
+            repo_only("[delivery]\nmin_severity = \"high\"\n").config.delivery.min_severity,
+            Severity::High
+        );
     }
 
     #[test]

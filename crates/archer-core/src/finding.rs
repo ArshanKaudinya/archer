@@ -19,8 +19,8 @@ use crate::time::Timestamp;
 const FINDING_QUERY: &str = "
     SELECT f.id, f.repo_id, f.fingerprint, f.job_id, f.commit_sha, f.path, f.line_start,
            f.line_end, f.pass, f.category, f.severity, f.confidence, f.title, f.body, f.evidence,
-           f.model, f.prompt_version, f.state, f.snoozed_until, f.created_at, f.updated_at,
-           j.worktree
+           f.model, f.prompt_version, f.state, f.gate, f.snoozed_until, f.created_at,
+           f.updated_at, j.worktree
     FROM findings f JOIN jobs j ON j.id = f.job_id";
 
 /// A finding in the database.
@@ -213,6 +213,25 @@ closed_set! {
     }
 }
 
+closed_set! {
+    /// Whether a finding is pushed into an agent's session or only listed.
+    Gate as "gate" {
+        /// Pushed into the sessions of agents working in its worktree.
+        Deliver = "deliver",
+        /// Listed by `archer findings`, never pushed into a session.
+        Report = "report",
+    }
+}
+
+impl Gate {
+    /// The gate of a finding of `severity` when `min_severity` is the least that is
+    /// delivered.
+    #[must_use]
+    pub fn for_severity(severity: Severity, min_severity: Severity) -> Gate {
+        if severity >= min_severity { Gate::Deliver } else { Gate::Report }
+    }
+}
+
 impl State {
     /// States a finding never leaves. A fingerprint has at most one row outside them.
     const FINAL: [State; 2] = [State::Fixed, State::Stale];
@@ -387,7 +406,8 @@ pub struct Origin {
 pub enum Stored {
     /// Added it as a new open finding.
     Inserted(FindingId),
-    /// Moved the existing live finding with the same fingerprint to the new location and job.
+    /// Moved the existing live finding with the same fingerprint to the new location, job and
+    /// severity.
     Updated(FindingId),
     /// Dropped it, because a finding with the same fingerprint was rejected.
     Suppressed(FindingId),
@@ -431,6 +451,8 @@ pub struct Finding {
     pub confidence: f64,
     /// Where it is in its lifecycle.
     pub state: State,
+    /// Whether it is pushed into agents' sessions or only listed.
+    pub gate: Gate,
     /// A one-line summary.
     pub title: String,
     /// The explanation.
@@ -532,7 +554,9 @@ pub enum FindingError {
 
 /// Stores a finding from a review. A new fingerprint becomes an open finding. A
 /// fingerprint that already has a live finding moves that finding to this review's
-/// location, job and commit, unless it was rejected, in which case nothing is written.
+/// location, job, commit and severity, unless it was rejected, in which case nothing is
+/// written. The finding is delivered only when its severity is at least `min_severity`,
+/// but one already delivered to a session stays deliverable.
 ///
 /// # Errors
 ///
@@ -543,10 +567,12 @@ pub fn store(
     store: &mut Store,
     origin: &Origin,
     finding: &NewFinding,
+    min_severity: Severity,
     now: Timestamp,
 ) -> Result<Stored, FindingError> {
     validate(finding).map_err(|detail| invalid(&detail))?;
     let fingerprint = fingerprint(&finding.path, &finding.evidence);
+    let gate = Gate::for_severity(finding.severity, min_severity);
     let commit = origin.commit.as_ref().map(CommitId::as_str);
     store.write(|tx| {
         let repo: Option<i64> = tx
@@ -570,10 +596,10 @@ pub fn store(
             let id = tx.query_row(
                 "INSERT INTO findings (repo_id, fingerprint, job_id, commit_sha, path, line_start,
                                        line_end, pass, category, severity, confidence, title,
-                                       body, evidence, model, prompt_version, state, created_at,
-                                       updated_at)
+                                       body, evidence, model, prompt_version, state, gate,
+                                       created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         'open', ?17, ?17)
+                         'open', ?17, ?18, ?18)
                  RETURNING id",
                 params![
                     repo,
@@ -592,6 +618,7 @@ pub fn store(
                     finding.evidence,
                     origin.model,
                     origin.prompt_version,
+                    gate.as_str(),
                     now.as_millis(),
                 ],
                 |row| row.get(0),
@@ -605,7 +632,9 @@ pub fn store(
                 tx.execute(
                     "UPDATE findings
                      SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5, commit_sha = ?6,
-                         updated_at = ?7
+                         severity = ?7, updated_at = ?8,
+                         gate = CASE WHEN EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
+                                     THEN ?9 ELSE ?10 END
                      WHERE id = ?1",
                     params![
                         id.0,
@@ -614,7 +643,10 @@ pub fn store(
                         finding.line_end,
                         origin.job.0,
                         commit,
+                        finding.severity.as_str(),
                         now.as_millis(),
+                        Gate::Deliver.as_str(),
+                        gate.as_str(),
                     ],
                 )?;
                 Ok(Ok(Stored::Updated(id)))
@@ -1014,6 +1046,7 @@ fn parse_finding(id: FindingId, row: &Row<'_>) -> Result<Finding, String> {
         severity: closed(row, "severity")?,
         confidence: column(row, "confidence")?,
         state: closed(row, "state")?,
+        gate: closed(row, "gate")?,
         title: column(row, "title")?,
         body: column(row, "body")?,
         evidence: column(row, "evidence")?,
@@ -1123,7 +1156,7 @@ mod tests {
     }
 
     fn insert(db: &mut Store, origin: &Origin, finding: &NewFinding, now: Timestamp) -> FindingId {
-        match store(db, origin, finding, now).unwrap() {
+        match store(db, origin, finding, Severity::Low, now).unwrap() {
             Stored::Inserted(id) => id,
             other => panic!("expected an insert, got {other:?}"),
         }
@@ -1305,7 +1338,10 @@ mod tests {
         let id = insert(&mut db, &origin, &refund(), T0);
         let as_security = NewFinding { category: Category::Security, ..refund() };
 
-        assert_eq!(store(&mut db, &origin, &as_security, at(5)).unwrap(), Stored::Updated(id));
+        assert_eq!(
+            store(&mut db, &origin, &as_security, Severity::Low, at(5)).unwrap(),
+            Stored::Updated(id)
+        );
         assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
     }
 
@@ -1350,7 +1386,7 @@ mod tests {
             };
 
             assert_eq!(
-                store(&mut db, &later, &moved, at(5)).unwrap(),
+                store(&mut db, &later, &moved, Severity::Low, at(5)).unwrap(),
                 Stored::Updated(id),
                 "{state}"
             );
@@ -1362,10 +1398,90 @@ mod tests {
             assert_eq!(updated.commit, None);
             assert_eq!(updated.worktree, PathBuf::from("/home/ana/src/shop-wt"));
             assert_eq!((updated.created_at, updated.updated_at), (T0, at(5)));
-            assert_eq!(updated.title, refund().title, "only the location is updated");
-            assert_eq!(updated.severity, Severity::High, "only the location is updated");
+            assert_eq!(updated.title, refund().title, "the wording is the first review's");
+            assert_eq!(updated.severity, Severity::Low);
             assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
         }
+    }
+
+    #[test]
+    fn the_gate_delivers_every_severity_at_least_the_minimum_and_reports_the_rest() {
+        for min_severity in Severity::ALL {
+            for severity in Severity::ALL {
+                let expected = if severity >= min_severity { Gate::Deliver } else { Gate::Report };
+
+                assert_eq!(
+                    Gate::for_severity(severity, min_severity),
+                    expected,
+                    "{severity} against {min_severity}"
+                );
+            }
+        }
+        assert_eq!(Gate::for_severity(Severity::Low, Severity::Medium), Gate::Report);
+        assert_eq!(Gate::for_severity(Severity::Medium, Severity::Medium), Gate::Deliver);
+        assert_eq!(Gate::for_severity(Severity::Critical, Severity::Critical), Gate::Deliver);
+        assert_eq!(Gate::for_severity(Severity::High, Severity::Critical), Gate::Report);
+    }
+
+    #[test]
+    fn a_finding_is_stored_with_the_gate_of_its_severity() {
+        let (mut db, origin) = setup();
+        let low = NewFinding { severity: Severity::Low, ..quoting("low") };
+        let medium = NewFinding { severity: Severity::Medium, ..quoting("medium") };
+
+        let Stored::Inserted(low) = store(&mut db, &origin, &low, Severity::Medium, T0).unwrap()
+        else {
+            panic!("expected an insert");
+        };
+        let Stored::Inserted(medium) =
+            store(&mut db, &origin, &medium, Severity::Medium, T0).unwrap()
+        else {
+            panic!("expected an insert");
+        };
+
+        assert_eq!((finding(&db, low).gate, finding(&db, low).state), (Gate::Report, State::Open));
+        assert_eq!(finding(&db, medium).gate, Gate::Deliver);
+    }
+
+    #[test]
+    fn a_re_review_that_lowers_a_delivered_findings_severity_keeps_it_delivered() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(1)).unwrap();
+        let lowered = NewFinding { severity: Severity::Low, ..refund() };
+
+        store(&mut db, &origin, &lowered, Severity::Medium, at(5)).unwrap();
+
+        let updated = finding(&db, id);
+        assert_eq!(updated.severity, Severity::Low);
+        assert_eq!((updated.gate, updated.state), (Gate::Deliver, State::Delivered));
+    }
+
+    #[test]
+    fn a_re_review_that_lowers_an_undelivered_findings_severity_makes_it_report_only() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        let lowered = NewFinding { severity: Severity::Low, ..refund() };
+
+        store(&mut db, &origin, &lowered, Severity::Medium, at(5)).unwrap();
+
+        assert_eq!(finding(&db, id).gate, Gate::Report);
+    }
+
+    #[test]
+    fn a_re_review_that_raises_a_report_only_findings_severity_makes_it_deliverable() {
+        let (mut db, origin) = setup();
+        let low = NewFinding { severity: Severity::Low, ..refund() };
+        let Stored::Inserted(id) = store(&mut db, &origin, &low, Severity::Medium, T0).unwrap()
+        else {
+            panic!("expected an insert");
+        };
+
+        let raised = store(&mut db, &origin, &refund(), Severity::Medium, at(5)).unwrap();
+
+        assert_eq!(raised, Stored::Updated(id));
+        let updated = finding(&db, id);
+        assert_eq!((updated.severity, updated.gate), (Severity::High, Gate::Deliver));
     }
 
     #[test]
@@ -1378,8 +1494,13 @@ mod tests {
         let job = enqueue_job(&mut db, repo, "/home/ana/src/shop", OTHER_COMMIT);
         let later = Origin { job, ..origin.clone() };
 
-        let stored =
-            store(&mut db, &later, &NewFinding { line_start: 1, line_end: 1, ..refund() }, at(5));
+        let stored = store(
+            &mut db,
+            &later,
+            &NewFinding { line_start: 1, line_end: 1, ..refund() },
+            Severity::Low,
+            at(5),
+        );
 
         assert_eq!(stored.unwrap(), Stored::Suppressed(id));
         assert_eq!(finding(&db, id), before);
@@ -1421,7 +1542,7 @@ mod tests {
         let (mut db, origin) = setup();
         let missing = Origin { job: JobId(99), ..origin };
 
-        let result = store(&mut db, &missing, &refund(), T0);
+        let result = store(&mut db, &missing, &refund(), Severity::Low, T0);
 
         assert!(matches!(result, Err(FindingError::UnknownJob(JobId(99)))), "{result:?}");
         assert_eq!(count(&db, "SELECT count(*) FROM findings"), 0);
@@ -1455,7 +1576,7 @@ mod tests {
         for (case, invalid) in cases {
             let (mut db, origin) = setup();
 
-            let result = store(&mut db, &origin, &invalid, T0);
+            let result = store(&mut db, &origin, &invalid, Severity::Low, T0);
 
             assert!(
                 matches!(result, Err(FindingError::InvalidFinding { .. })),
@@ -1484,7 +1605,7 @@ mod tests {
         let (mut db, origin) = setup();
         let hostile = NewFinding { path: "/\x1b[2Jboom".to_owned(), ..refund() };
 
-        let error = store(&mut db, &origin, &hostile, T0).unwrap_err().to_string();
+        let error = store(&mut db, &origin, &hostile, Severity::Low, T0).unwrap_err().to_string();
 
         assert!(!error.contains('\x1b'), "{error:?}");
         assert!(error.contains("absolute"), "{error}");
@@ -1841,6 +1962,7 @@ mod tests {
   "severity": "high",
   "confidence": 0.82,
   "state": "open",
+  "gate": "deliver",
   "title": "Refund can exceed the captured amount",
   "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
   "evidence": "if amount <= order.total:",

@@ -1,7 +1,7 @@
 //! `archer show`: one finding in full.
 
 use archer_core::escape;
-use archer_core::finding::{self, Finding, FindingId, State};
+use archer_core::finding::{self, Finding, FindingId, Gate, State};
 use archer_core::time::Timestamp;
 use serde::Serialize;
 
@@ -57,8 +57,15 @@ fn describe(finding: &Finding, now: Timestamp) -> Vec<String> {
         location(finding),
         format!("Repository {}", display_worktree(&finding.worktree)),
         format!(
-            "Severity {}, confidence {:.2}, category {}, state {}",
-            finding.severity, finding.confidence, finding.category, finding.state
+            "Severity {}, confidence {:.2}, category {}, state {}{}",
+            finding.severity,
+            finding.confidence,
+            finding.category,
+            finding.state,
+            match finding.gate {
+                Gate::Deliver => "",
+                Gate::Report => ", report only",
+            }
         ),
     ];
     if let (State::Snoozed, Some(until)) = (finding.state, finding.snoozed_until) {

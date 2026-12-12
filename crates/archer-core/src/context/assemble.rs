@@ -1850,7 +1850,7 @@ mod tests {
             body: "Explained.".to_owned(),
             evidence: "amount".to_owned(),
         };
-        finding::store(store, &origin, &found, T0).unwrap();
+        finding::store(store, &origin, &found, Severity::Low, T0).unwrap();
     }
 
     /// A replayed model that extracts one rule from `CLAUDE.md`, as `instructions` asks it.

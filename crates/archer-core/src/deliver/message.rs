@@ -177,7 +177,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::finding::{Category, FindingId, Pass, Severity, State, fingerprint};
+    use crate::finding::{Category, FindingId, Gate, Pass, Severity, State, fingerprint};
     use crate::queue::{JobId, RepoId};
     use crate::time::Timestamp;
 
@@ -197,6 +197,7 @@ mod tests {
             severity: Severity::High,
             confidence: 0.82,
             state: State::Open,
+            gate: Gate::Deliver,
             title: title.to_owned(),
             body: "`amount` is compared with the order total, so a partially captured order \
                    can be refunded in full."

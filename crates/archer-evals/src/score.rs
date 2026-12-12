@@ -1,6 +1,7 @@
 //! Scoring: which expected defects a run found, which delivered findings were false, and the
 //! totals over many runs.
 
+use archer_core::finding::Gate;
 use serde::{Deserialize, Serialize};
 
 use crate::case::{Case, Expect, Kind};
@@ -16,12 +17,12 @@ pub(crate) struct Finding {
     pub(crate) line_end: u32,
     pub(crate) title: String,
     pub(crate) body: String,
+    pub(crate) gate: Gate,
 }
 
-/// Whether `finding` would be sent to an agent. Until the delivery gate exists, every finding
-/// is.
-fn is_delivered(_finding: &Finding) -> bool {
-    true
+/// Whether `finding` would be sent to an agent.
+fn is_delivered(finding: &Finding) -> bool {
+    finding.gate == Gate::Deliver
 }
 
 fn finds(finding: &Finding, expect: &Expect) -> bool {
@@ -228,6 +229,8 @@ fn percentile(sorted: &[u64], percent: usize) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use archer_core::finding::Gate;
+
     use super::{Finding, Outcome, RunResult, Totals, percentile};
     use crate::case::{Case, Expect, Kind, Lines};
 
@@ -258,6 +261,7 @@ mod tests {
             line_end: lines.1,
             title: title.to_owned(),
             body: "Look at the amount.".to_owned(),
+            gate: Gate::Deliver,
         }
     }
 
@@ -299,6 +303,28 @@ mod tests {
 
         assert_eq!(result.found, [false]);
         assert_eq!(result.false_delivered(), 1);
+    }
+
+    #[test]
+    fn a_report_only_finding_neither_finds_the_bug_nor_counts_as_false() {
+        let report_only = |title: &str| Finding {
+            gate: Gate::Report,
+            ..finding("payments/refund.py", (15, 15), title)
+        };
+        let result = RunResult::done(
+            &bug_case(),
+            1,
+            1_000,
+            None,
+            vec![
+                report_only("Refund can exceed the captured amount"),
+                report_only("Unused import"),
+            ],
+        );
+
+        assert_eq!(result.found, [false]);
+        assert_eq!(result.false_delivered(), 0);
+        assert_eq!(Totals::of([&result]).delivered, 0);
     }
 
     #[test]

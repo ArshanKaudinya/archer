@@ -24,6 +24,7 @@ context_tokens = 16384
 [delivery]
 max_findings_per_commit = 5
 wait_secs = 540
+min_severity = "medium"
 
 [context]
 github_issues = false
@@ -68,6 +69,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `model.context_tokens` | `16384` | 2048 to 1048576 | Context window requested from the model (`num_ctx`) | No: the whole `[model]` table is yours alone |
 | `delivery.max_findings_per_commit` | `5` | 1 to 50 | Most findings delivered for one commit | Yes: it only changes how many findings arrive at once |
 | `delivery.wait_secs` | `540` | 10 to 570 | How long an agent's commit hook waits for the commit's review. At most 570, so it ends before Claude Code stops the hook at its installed `timeout` of 600 (see [agents.md](agents.md#claude-code)) | Yes: it only changes how long the hook waits |
+| `delivery.min_severity` | `"medium"` | `"low"`, `"medium"`, `"high"` or `"critical"` | The least severe finding pushed into an agent's session. Less severe findings are kept as report-only: `archer findings` lists them, but no agent is sent them (see [review.md](review.md#gate)) | Only to raise yours: the higher of the two applies, so a repository can push fewer findings at you than you allow, never more |
 | `context.github_issues` | `false` | `true` or `false` | Fetch the issue a commit links to with `gh` | No: it turns on the network |
 | `notes.dir` | `".archer/notes"` | A non-empty path relative to the repository, with no leading `/` and no `..` component | Where notes live in the repository | Yes: the notes belong to the repository |
 | `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed | No: it chooses a model |
@@ -118,8 +120,8 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
   It can only adjust the `[delivery]` settings, `notes.dir` and `instructions.extra`,
   lower the analyzers' time limit, and turn analyzers off. It cannot raise the time limit
-  above yours or the default, turn back on an analyzer your global file turns off, or
-  trust its own repository.
+  above yours or the default, lower `delivery.min_severity` below yours or the default,
+  turn back on an analyzer your global file turns off, or trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   ignores the file instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your

@@ -69,7 +69,9 @@ calls      n/a per job
 - A review that fails or passes its 10-minute limit counts as missed, and is listed. The
   engine finishes a timed-out job before the next, so the next review's time includes it.
 
-Until the delivery gate exists, every finding counts as delivered. `--json` keeps every
+A finding counts as delivered when its `gate` is `deliver`, as the default
+`delivery.min_severity` of `medium` decides; a report-only finding neither finds a defect
+nor counts as false. `--json` keeps every
 finding, whether it was delivered and which expected defects it finds, so two runs can be
 compared exactly.
 

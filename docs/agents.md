@@ -34,6 +34,10 @@ What a session is sent:
 - Only `open` findings whose review came from the session's worktree, most severe first,
   and at most `delivery.max_findings_per_commit` at a time (see
   [configuration.md](configuration.md)).
+- Only findings at least as severe as `delivery.min_severity`, `medium` by default. Less
+  severe ones are kept as report-only: `archer findings` lists them, marked
+  `report only`, but no session is sent them, so the agent may hear of no finding where
+  `archer findings` shows some. A commit's findings and a range's are filtered alike.
 - A finding is sent once. It then becomes `delivered`, so no session is sent it again.
   Each finding is claimed for the session before it is printed, so two hooks running at
   once never both send it. A hook killed between the claim and the print loses that

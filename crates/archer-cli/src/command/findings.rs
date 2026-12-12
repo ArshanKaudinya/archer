@@ -1,7 +1,7 @@
 //! `archer findings`: lists findings in this repository.
 
 use archer_core::escape;
-use archer_core::finding::{self, Filter, Finding, Severity, State};
+use archer_core::finding::{self, Filter, Finding, Gate, Severity, State};
 use archer_core::queue::{self, RepoId};
 use archer_core::time::Timestamp;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
@@ -138,11 +138,18 @@ fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
             let severity = severity_label(finding.severity);
             let title = escape::for_display(&finding.title);
             let state = match finding.state {
-                State::Open => String::new(),
-                State::Snoozed if !is_snooze_running(finding, now) => " (snooze ended)".to_owned(),
-                other => format!(" ({other})"),
+                State::Open => None,
+                State::Snoozed if !is_snooze_running(finding, now) => Some("snooze ended"),
+                other => Some(other.as_str()),
             };
-            format!("{id:<id_width$}  {severity:<4}  {location:<location_width$}  {title}{state}")
+            let gate = match finding.gate {
+                Gate::Deliver => None,
+                Gate::Report => Some("report only"),
+            };
+            let marks: Vec<&str> = [state, gate].into_iter().flatten().collect();
+            let marks =
+                if marks.is_empty() { String::new() } else { format!(" ({})", marks.join(", ")) };
+            format!("{id:<id_width$}  {severity:<4}  {location:<location_width$}  {title}{marks}")
         })
         .collect()
 }

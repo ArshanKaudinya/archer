@@ -189,7 +189,9 @@ built the context engine that every review reads. Against the design above:
   Triage skips a change with nothing to review before its context is assembled, and
   records the tags and risk of the others; each tag adds a focus line to the security
   pass's task. The security pass runs only when a changed file is neither a test nor prose.
-  The intent pass, the whole-change pass, refutation and the gate are not built.
+  The gate stores each finding as `deliver` or `report` by `delivery.min_severity`, and
+  only `deliver` findings reach an agent. The intent pass, the whole-change pass and
+  refutation are not built.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the
