@@ -1,0 +1,46 @@
+name: Bug report
+description: Something in Archer does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `archer ...`
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Archer version
+      description: Output of `archer --version`, or the commit you built from.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15.2 (Apple Silicon), Ubuntu 24.04, ...
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and backend
+      description: The reviewer model and the server running it, if relevant.
+      placeholder: qwen2.5-coder:14b on Ollama 0.5
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or output
+      description: Remove any private code or secrets before pasting.
+      render: text

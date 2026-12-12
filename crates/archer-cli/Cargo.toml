@@ -1,0 +1,25 @@
+[package]
+name = "archer-cli"
+description = "A local code reviewer that runs beside your coding agent"
+keywords = ["code-review", "llm", "ollama", "git", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "archer"
+path = "src/main.rs"
+
+[dependencies]
+archer-core.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+* text=auto eol=lf
+
+*.rs    text diff=rust
+*.md    text diff=markdown
+*.toml  text
+*.yml   text
+*.yaml  text
+
+Cargo.lock linguist-generated=true -diff
+
+*.png binary
+*.jpg binary
+*.gif binary

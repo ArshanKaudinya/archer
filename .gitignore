@@ -1,0 +1,41 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Archer's own local state (shared config and notes under .archer/ are committed)
+.archer/cache/
+.archer/*.db
+.archer/*.db-*
+*.log
+
+# AI agent instructions and local agent settings (kept per developer)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Editors and IDEs
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
+*~
+.zed/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Coverage and profiling output
+*.profraw
+*.profdata
+lcov.info
+/coverage/
+flamegraph.svg
+perf.data*

@@ -1,0 +1,126 @@
+# Architecture
+
+This document describes what Archer is meant to become. Almost none of it is built yet; the
+[roadmap](#roadmap) says what comes in which order.
+
+## What Archer is
+
+Archer reviews every commit with a model running on your own machine and sends its findings
+back to whoever wrote the code: a coding agent such as Claude Code, Cursor, Codex or Gemini
+CLI, or you. You run `archer` in a terminal beside your agent, and it shows what it is
+reviewing, what it found, and what the agent said in reply.
+
+## Principles
+
+1. **Never get in the way.** Git hooks only notify the engine and return in milliseconds.
+   Nothing ever blocks a commit.
+2. **Local by default.** The only network traffic is to the local model server, unless the
+   user opts into something else.
+3. **Signal over volume.** A finding must quote the code it is about and survive an attempt
+   to refute it. A cap limits how many findings are delivered per commit.
+4. **Agent-agnostic.** Git is the universal trigger and MCP is the universal channel. Each
+   agent gets a thin adapter on top.
+5. **Reviewed code is untrusted input.** The reviewer can only produce findings. Agents
+   receive findings as claims to verify, not instructions.
+
+## Components
+
+```text
+git hooks / agent hooks / CLI
+            │  notify
+            ▼
+   ┌─────────────────────────── archer ───────────────────────────┐
+   │  job queue → context engine → review engine → findings store │
+   │                    ▲                ▲                        │
+   │              notes, symbols      Ollama                      │
+   └──────────────────────────────┬───────────────────────────────┘
+                                  │  deliver            ▲ verdicts
+                                  ▼                     │
+                     agents (hooks, MCP) · editors (LSP) · you
+```
+
+### Triggers and the job queue
+
+- A git `post-commit` hook, agent turn-end hooks, and `archer review` all add jobs.
+- The queue is stored in SQLite and survives restarts. A job is identified by repository,
+  commit (or a hash of uncommitted changes) and pipeline version, so running one twice is a
+  no-op.
+- Commits that land close together are reviewed as one range. A job for a commit that was
+  amended or rebased away is cancelled.
+- One model call runs at a time per GPU. Context building runs in parallel on the CPU.
+- When Archer is not running, hooks append events to a spool file that is replayed on the
+  next start.
+
+### Context engine
+
+Builds a small, deliberately chosen context for each review:
+
+| Source | Purpose |
+| --- | --- |
+| Diff | The change, with whole surrounding functions and a line number on every line |
+| Symbols, callers, definitions | What changed and where it is used (tree-sitter index) |
+| Tests | Tests covering the changed files |
+| Line history | Earlier commits on the same lines |
+| Intent | What the author was asked to do (agent session, commit message, linked issue) |
+| Project rules | `CLAUDE.md`, `AGENTS.md`, Cursor rules, `GEMINI.md`, contributor docs |
+| Notes | Archer's own markdown notes: invariants, decisions, conventions, known traps |
+| Static analysis | Output of linters and type checkers on changed files |
+| Past findings | What was already reported or rejected on these files |
+
+A budgeter packs these into the model's context window. Code is retrieved by structure;
+embedding search is used only for prose.
+
+### Review engine
+
+1. **Triage.** Rules skip commits with nothing to review. A small model scores risk and tags
+   what the change touches.
+2. **Specialist passes.** Narrow prompts, each with its own context: correctness, errors and
+   resources, contracts, security, intent, tests.
+3. **Whole-change pass.** For riskier or multi-file changes: what does this break elsewhere?
+4. **Grounding.** The quoted evidence must exist in the code the model was shown.
+5. **Refutation.** A second call argues that each finding is not a defect.
+6. **Gate.** Per-repository thresholds decide what is delivered and what only goes in the
+   report.
+
+### Findings store
+
+Each finding has a fingerprint that does not depend on line numbers, and a lifecycle: open,
+delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never comes back.
+
+### Delivery
+
+- **Agents:** pushed through each agent's hooks; pulled through an MCP server
+  (`list_findings`, `resolve_finding`, `request_review`, notes tools).
+- **Editors:** a small language server shows open findings as warnings. SARIF export.
+- **You:** the live terminal, plain CLI commands, and notifications for critical findings.
+
+### Learning
+
+- Accepted, rejected and missed findings form a per-repository bug memory, seeded from the
+  repository's existing fix commits.
+- Similar past cases are shown to the model as worked examples.
+- Thresholds, prompt variants and example selection are tuned as running experiments.
+  Confirmed fixes and the user's own verdicts are weighted above an agent's verdict.
+- Each miss is diagnosed (pass did not run, finding was filtered, context was missing, or
+  the model missed it) and the diagnosis changes the matching part of the pipeline.
+- General patterns are shared across repositories as descriptions, never as raw code.
+
+## Crates
+
+| Crate | Role |
+| --- | --- |
+| `archer-core` | The engine: queue, context, review passes, findings, learning |
+| `archer-cli` | The `archer` binary: commands, live terminal, MCP and LSP servers |
+
+More crates will be split out of `archer-core` when a boundary becomes clear, not before.
+
+## Roadmap
+
+| Milestone | Scope | Done when |
+| --- | --- | --- |
+| M1 · Core loop | Engine, queue, git hooks, findings store, Claude Code adapter | A commit is reviewed end to end and no commit is ever blocked |
+| M2 · Context engine | Symbols, callers, tests, analyzers, notes, budgeter | The assembled context for a review can be inspected |
+| M3 · Review engine | Triage, specialist passes, refutation, caching | Agents accept at least 40% of delivered findings |
+| M4 · Delivery | MCP, other agent adapters, LSP, live terminal | The loop works in four agents |
+| M5 · Learning | Lifecycle, suppressions, stats, self-tuning, bug memory | Rejected findings never return |
+| M6 · v0.1 | `archer init`, `archer doctor`, packaging, docs | First review within five minutes of install |
