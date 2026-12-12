@@ -273,10 +273,18 @@ impl Ingest<'_> {
     ) -> Result<(), EngineError> {
         match accept_and_wake(self.store, self.wake, &received.event) {
             Ok(accepted) => {
+                let count = |wanted: fn(&Enqueued) -> bool| {
+                    accepted.queued.iter().filter(|(_, enqueued)| wanted(enqueued)).count()
+                };
                 let activity = Activity::EventAccepted {
                     event: EventType::from(received.event.kind()),
                     repo: received.event.repo().to_owned(),
-                    queued: queued(&accepted),
+                    queued: count(|enqueued| matches!(enqueued, Enqueued::New(_))),
+                    requeued: count(|enqueued| matches!(enqueued, Enqueued::Requeued(_))),
+                    merged: count(|enqueued| matches!(enqueued, Enqueued::Merged(_))),
+                    already_reviewed: count(|enqueued| {
+                        matches!(enqueued, Enqueued::AlreadyDone(_))
+                    }),
                     cancelled: accepted.cancelled.len(),
                 };
                 received.ack();
@@ -363,20 +371,16 @@ fn accept_and_wake(
     event: &Event,
 ) -> Result<Accepted, AcceptError> {
     let accepted = accept(store, event, Timestamp::now())?;
-    if queued(&accepted) > 0 {
+    // A merge leaves a queued job as due as it was, and the worker polls for due jobs anyway.
+    if accepted
+        .queued
+        .iter()
+        .any(|(_, enqueued)| matches!(enqueued, Enqueued::New(_) | Enqueued::Requeued(_)))
+    {
         // A full channel already holds a wake-up, and a gone worker is noticed by the loop.
         let _ = wake.try_send(());
     }
     Ok(accepted)
-}
-
-/// Jobs the event added or put back in the queue, not those already reviewed.
-fn queued(accepted: &Accepted) -> usize {
-    accepted
-        .queued
-        .iter()
-        .filter(|(_, enqueued)| !matches!(enqueued, Enqueued::AlreadyDone(_)))
-        .count()
 }
 
 /// Busy means another process held the database for the whole busy timeout, which passes.
@@ -648,6 +652,9 @@ mod tests {
                     event: EventType::Commit,
                     repo: dir.path().to_owned(),
                     queued: 1,
+                    requeued: 0,
+                    merged: 0,
+                    already_reviewed: 0,
                     cancelled: 0,
                 },
                 Activity::JobStarted { job, target: Target::Commit(commit.clone()), worktree },
@@ -657,6 +664,58 @@ mod tests {
         engine.stop();
         let [stored] = open_findings(&paths).try_into().unwrap();
         assert_eq!((stored.job, stored.commit), (job, Some(commit)));
+    }
+
+    fn accepted_commit(dir: &Path, queued: usize, merged: usize, already: usize) -> Activity {
+        Activity::EventAccepted {
+            event: EventType::Commit,
+            repo: dir.to_owned(),
+            queued,
+            requeued: 0,
+            merged,
+            already_reviewed: already,
+            cancelled: 0,
+        }
+    }
+
+    fn is_event_accepted(activity: &Activity) -> bool {
+        matches!(activity, Activity::EventAccepted { .. })
+    }
+
+    #[test]
+    fn a_commit_reported_twice_before_its_review_is_queued_once_and_then_joined() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        engine.until(|activity| matches!(activity, Activity::ModelUnavailable { .. }));
+        let event = commit_event(dir.path(), &commit);
+
+        send(&paths, &event, PATIENCE).unwrap();
+        let first = engine.until(is_event_accepted);
+        send(&paths, &event, PATIENCE).unwrap();
+        let second = engine.until(is_event_accepted);
+
+        assert_eq!(first, [accepted_commit(dir.path(), 1, 0, 0)]);
+        assert_eq!(second, [accepted_commit(dir.path(), 0, 1, 0)]);
+        engine.stop();
+    }
+
+    #[test]
+    fn a_commit_reported_again_after_its_review_is_already_reviewed() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let mut engine =
+            Running::new(started(&paths, connect_to(finds_the_bug(dir.path(), &commit))));
+        let event = commit_event(dir.path(), &commit);
+        send(&paths, &event, PATIENCE).unwrap();
+        engine.until(is_job_finished);
+
+        send(&paths, &event, PATIENCE).unwrap();
+
+        assert_eq!(engine.until(is_event_accepted), [accepted_commit(dir.path(), 0, 0, 1)]);
+        engine.stop();
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub(crate) struct Args {
 /// What `--json` prints.
 #[derive(Serialize)]
 struct Resolved {
+    v: u32,
     id: FindingId,
     state: State,
     changed: bool,
@@ -72,7 +73,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let state = verdict.state();
     let changed = resolution == Resolution::Changed;
     if out.is_json() {
-        return Ok(out.json(&Resolved { id, state, changed })?);
+        return Ok(out.json(&Resolved { v: 1, id, state, changed })?);
     }
     let message = match (changed, verdict) {
         (false, _) => format!("#{id} is already {state}."),

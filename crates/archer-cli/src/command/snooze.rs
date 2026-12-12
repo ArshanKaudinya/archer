@@ -27,6 +27,7 @@ pub(crate) struct Args {
 /// What `--json` prints.
 #[derive(Serialize)]
 struct SnoozeResult {
+    v: u32,
     id: FindingId,
     snoozed_until: i64,
     changed: bool,
@@ -43,7 +44,12 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 
     let changed = resolution == Resolution::Changed;
     if out.is_json() {
-        return Ok(out.json(&SnoozeResult { id, snoozed_until: until.as_millis(), changed })?);
+        return Ok(out.json(&SnoozeResult {
+            v: 1,
+            id,
+            snoozed_until: until.as_millis(),
+            changed,
+        })?);
     }
     if changed {
         Ok(out.line(format!("Snoozed #{id} for {length}."))?)

@@ -12,6 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use archer_core::event::{Event, EventKind, ReviewTarget};
+use archer_core::queue::{self, NewJob, Priority, Request, Target};
+use archer_core::store::Store;
+use archer_core::time::Timestamp;
 
 const SPOOLED: &str =
     "Archer isn't running, so the request was saved. Run `archer` to review it.\n";
@@ -28,7 +31,7 @@ impl Sandbox {
             format!("archer-r{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&root);
-        for dir in ["repo", "home", "s"] {
+        for dir in ["repo", "home", "d", "s"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let sandbox = Self { root: fs::canonicalize(root).unwrap() };
@@ -73,16 +76,38 @@ impl Sandbox {
             .args(args)
             .current_dir(self.repo())
             .env("HOME", self.root.join("home"))
+            .env("XDG_DATA_HOME", self.root.join("d"))
             .env("XDG_STATE_HOME", self.root.join("s"))
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .output()
             .unwrap()
+    }
+
+    /// Records in Archer's database that `target` was reviewed, as the engine would.
+    fn mark_reviewed(&self, target: Target) {
+        let data = self.root.join("d/archer");
+        fs::create_dir_all(&data).unwrap();
+        let mut store = Store::open(&data.join("archer.db")).unwrap();
+        let now = Timestamp::now();
+        let git_dir = fs::canonicalize(self.repo().join(".git")).unwrap();
+        let repo = queue::register_repo(&mut store, &git_dir, now).unwrap();
+        let job = NewJob {
+            repo,
+            worktree: self.repo(),
+            target,
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            requested: Request::Event,
+        };
+        queue::enqueue(&mut store, &job, now).unwrap();
+        let running = queue::claim_next(&mut store, now).unwrap().unwrap();
+        queue::complete(&mut store, running.id, now).unwrap();
     }
 
     fn spooled(&self) -> Vec<Event> {
@@ -161,6 +186,7 @@ fn a_review_of_head_is_spooled_for_that_commit() {
     let (target, force) = spooled_target(&sandbox);
     assert!(matches!(&target, ReviewTarget::Commit(id) if id.as_str() == head), "{target:?}");
     assert!(!force);
+    assert!(!sandbox.root.join("d/archer/archer.db").exists(), "review created the database");
 }
 
 #[test]
@@ -286,19 +312,75 @@ fn json_errors_are_printed_as_json() {
 }
 
 #[test]
-fn a_review_taken_by_a_running_engine_is_reported_as_queued() {
+fn a_review_taken_by_a_running_engine_is_reported_as_sent() {
     let sandbox = Sandbox::new();
     let head = sandbox.commit("First");
     let engine = fake_engine(&sandbox.root.join("s"));
 
     let output = sandbox.review(&["HEAD"]);
 
-    assert_eq!(stdout(&output), format!("Queued {} for review.\n", &head[..7]));
+    assert_eq!(stdout(&output), format!("Sent {} to Archer for review.\n", &head[..7]));
     let event = engine.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(
         matches!(event.kind(), EventKind::Review { target: ReviewTarget::Commit(id), force: false }
             if id.as_str() == head),
         "{event:?}"
+    );
+    assert_eq!(sandbox.spooled(), []);
+}
+
+#[test]
+fn a_commit_already_reviewed_is_not_sent_again_unless_forced() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.commit("First");
+    let second = sandbox.commit("Second");
+    sandbox.mark_reviewed(Target::Commit(first.parse().unwrap()));
+
+    let text = sandbox.review(&["HEAD~1"]);
+    let as_json = sandbox.review(&["--json", &first]);
+
+    assert_eq!(
+        stdout(&text),
+        format!("{} was already reviewed. Add --force to review it again.\n", &first[..7])
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&as_json)).unwrap(),
+        serde_json::json!({ "v": 1, "target": { "commit": first }, "already_reviewed": true })
+    );
+    assert_eq!(sandbox.spooled(), []);
+
+    assert_eq!(stdout(&sandbox.review(&["HEAD"])), SPOOLED);
+    assert_eq!(stdout(&sandbox.review(&["--force", "HEAD~1"])), SPOOLED);
+    let spooled: Vec<String> = sandbox
+        .spooled()
+        .iter()
+        .map(|event| match event.kind() {
+            EventKind::Review { target: ReviewTarget::Commit(id), .. } => id.as_str().to_owned(),
+            other => panic!("not a review of a commit: {other:?}"),
+        })
+        .collect();
+    assert_eq!(spooled, [second, first]);
+}
+
+#[test]
+fn a_range_already_reviewed_is_not_sent_again() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.commit("First");
+    let second = sandbox.commit("Second");
+    sandbox.mark_reviewed(Target::Range {
+        base: first.parse().unwrap(),
+        head: second.parse().unwrap(),
+    });
+
+    let output = sandbox.review(&["HEAD~1..HEAD"]);
+
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "{}..{} was already reviewed. Add --force to review it again.\n",
+            &first[..7],
+            &second[..7]
+        )
     );
     assert_eq!(sandbox.spooled(), []);
 }

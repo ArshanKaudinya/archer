@@ -35,6 +35,9 @@ Linux best-effort, and Claude Code as the only agent.
   every repository's with `--all-repos`), print one in full, record your verdict on it, or
   hide it for a while.
 - `archer review` asks for a review of a commit, a range or your uncommitted changes.
+- The engine says whether each report queued a review, joined an existing one or was
+  already reviewed, and `archer review` tells you when a commit or range was already
+  reviewed instead of sending it again.
 - A correctness review pass. A finding must quote code the model was shown, or it is
   dropped, and a finding you reject is never raised again.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and

@@ -132,7 +132,11 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
     };
 
     let enqueued = queue::enqueue(store, &new_job, now)?;
-    let (Enqueued::New(id) | Enqueued::Merged(id) | Enqueued::AlreadyDone(id)) = enqueued;
+    let (Enqueued::New(id)
+    | Enqueued::Requeued(id)
+    | Enqueued::Merged(id)
+    | Enqueued::Unchanged(id)
+    | Enqueued::AlreadyDone(id)) = enqueued;
     Ok(Accepted { queued: vec![(id, enqueued)], ..nothing })
 }
 
@@ -485,7 +489,7 @@ mod tests {
         let forced = accept_ok(&mut store, &review(true));
 
         assert_eq!(unforced.queued, [(id, Enqueued::AlreadyDone(id))]);
-        assert_eq!(forced.queued, [(id, Enqueued::Merged(id))]);
+        assert_eq!(forced.queued, [(id, Enqueued::Requeued(id))]);
         assert_eq!(queue::get(&store, id).unwrap().unwrap().state, JobState::Queued);
     }
 
@@ -654,8 +658,11 @@ mod tests {
                     session: None,
                     requested: Request::Event,
                 };
-                let (Enqueued::New(id) | Enqueued::Merged(id) | Enqueued::AlreadyDone(id)) =
-                    queue::enqueue(&mut store, &job, T0).unwrap();
+                let (Enqueued::New(id)
+                | Enqueued::Requeued(id)
+                | Enqueued::Merged(id)
+                | Enqueued::Unchanged(id)
+                | Enqueued::AlreadyDone(id)) = queue::enqueue(&mut store, &job, T0).unwrap();
                 id
             })
             .collect();

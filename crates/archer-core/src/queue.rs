@@ -270,9 +270,14 @@ pub struct Job {
 pub enum Enqueued {
     /// Added a new job.
     New(JobId),
-    /// Merged into the existing job for this target, which keeps its state unless the
-    /// request put it back in the queue.
+    /// Put the existing job for this target back in the queue: it had ended, done, failed or
+    /// cancelled, and the request revives that state.
+    Requeued(JobId),
+    /// Merged into the existing job for this target, which is queued or running.
     Merged(JobId),
+    /// Left the existing job for this target as it is: it failed or was cancelled, and the
+    /// request does not revive that state.
+    Unchanged(JobId),
     /// The target was already reviewed, and the request did not force another review.
     AlreadyDone(JobId),
 }
@@ -459,8 +464,11 @@ pub(crate) fn replace_queued_commits(
         for (((old, new), job), worktree) in rewrites.iter().zip(&replacements).zip(worktrees) {
             if replaced.contains(old) && enqueued_news.insert(new) {
                 let enqueued = enqueue_in(tx, job, worktree, now)?;
-                let (Enqueued::New(id) | Enqueued::Merged(id) | Enqueued::AlreadyDone(id)) =
-                    enqueued;
+                let (Enqueued::New(id)
+                | Enqueued::Requeued(id)
+                | Enqueued::Merged(id)
+                | Enqueued::Unchanged(id)
+                | Enqueued::AlreadyDone(id)) = enqueued;
                 queued.push((id, enqueued));
             }
         }
@@ -523,7 +531,11 @@ fn enqueue_in(
     }
     Ok(match before.as_deref() {
         None => Enqueued::New(id),
-        Some("done") if !revives.contains(&JobState::Done) => Enqueued::AlreadyDone(id),
+        Some(state) if revives.iter().any(|revived| revived.as_str() == state) => {
+            Enqueued::Requeued(id)
+        }
+        Some("done") => Enqueued::AlreadyDone(id),
+        Some("failed" | "cancelled") => Enqueued::Unchanged(id),
         Some(_) => Enqueued::Merged(id),
     })
 }
@@ -895,7 +907,11 @@ mod tests {
 
     fn id_of(enqueued: Enqueued) -> JobId {
         match enqueued {
-            Enqueued::New(id) | Enqueued::Merged(id) | Enqueued::AlreadyDone(id) => id,
+            Enqueued::New(id)
+            | Enqueued::Requeued(id)
+            | Enqueued::Merged(id)
+            | Enqueued::Unchanged(id)
+            | Enqueued::AlreadyDone(id) => id,
         }
     }
 
@@ -960,6 +976,8 @@ mod tests {
         };
         assert_eq!(enqueue(&mut store, &job, at(1)).unwrap(), Enqueued::Merged(id));
         claim_next(&mut store, at(2)).unwrap().unwrap();
+        assert_eq!(enqueue(&mut store, &job, at(2)).unwrap(), Enqueued::Merged(id));
+        assert_eq!(job_state(&store, id), JobState::Running);
         complete(&mut store, id, at(3)).unwrap();
         assert_eq!(enqueue(&mut store, &job, at(4)).unwrap(), Enqueued::AlreadyDone(id));
         assert_eq!(job_state(&store, id), JobState::Done);
@@ -1029,7 +1047,7 @@ mod tests {
         let id = run_to_failure(&mut store, &job);
 
         job.requested = Request::Review { force: false };
-        assert_eq!(enqueue(&mut store, &job, at(100)).unwrap(), Enqueued::Merged(id));
+        assert_eq!(enqueue(&mut store, &job, at(100)).unwrap(), Enqueued::Requeued(id));
 
         let requeued = self::job(&store, id);
         assert_eq!((requeued.state, requeued.attempts), (JobState::Queued, 0));
@@ -1049,11 +1067,11 @@ mod tests {
             })
             .unwrap();
 
-        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Unchanged(id));
         assert_eq!(job_state(&store, id), JobState::Cancelled);
 
         job.requested = Request::Review { force: false };
-        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Requeued(id));
         assert_eq!(job_state(&store, id), JobState::Queued);
     }
 
@@ -1066,7 +1084,7 @@ mod tests {
         let t2_id = id_of(enqueue(&mut store, &t2, at(2)).unwrap());
         assert_eq!(job_state(&store, t1_id), JobState::Cancelled);
 
-        assert_eq!(enqueue(&mut store, &t1, at(3)).unwrap(), Enqueued::Merged(t1_id));
+        assert_eq!(enqueue(&mut store, &t1, at(3)).unwrap(), Enqueued::Requeued(t1_id));
 
         let revived = job(&store, t1_id);
         assert_eq!((revived.state, revived.attempts), (JobState::Queued, 0));
@@ -1081,7 +1099,7 @@ mod tests {
         let job = new_job(repo, Target::Commit(commit('a')));
         let id = run_to_failure(&mut store, &job);
 
-        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Merged(id));
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Unchanged(id));
 
         let failed = self::job(&store, id);
         assert_eq!((failed.state, failed.attempts), (JobState::Failed, 1));
@@ -1098,7 +1116,7 @@ mod tests {
         assert_eq!(job_state(&store, id), JobState::Done);
 
         job.requested = Request::Review { force: true };
-        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Merged(id));
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Requeued(id));
         let requeued = self::job(&store, id);
         assert_eq!((requeued.state, requeued.attempts), (JobState::Queued, 0));
     }

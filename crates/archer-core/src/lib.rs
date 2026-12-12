@@ -1,14 +1,12 @@
 //! Core library for Archer, a local code reviewer that runs beside your coding agent.
 //!
-//! This crate will hold everything that is not user interface:
+//! It holds everything that is not user interface: the engine that takes events from git,
+//! agents and the CLI, the job queue, the review of a diff by a local model, the findings
+//! store, delivery to agents, and what `archer init` installs. The `archer` binary in
+//! `archer-cli` is a thin layer over it.
 //!
-//! - the job queue and its triggers,
-//! - the context engine (diffs, symbols, callers, notes, project rules),
-//! - the review engine (triage, specialist passes, refutation),
-//! - the findings store and the learning loop.
-//!
-//! None of that exists yet. See `docs/architecture.md` for the design and the
-//! milestone order.
+//! `docs/architecture.md` describes the design, says which parts of it are built, and lists
+//! these modules.
 
 pub mod agent;
 pub mod config;

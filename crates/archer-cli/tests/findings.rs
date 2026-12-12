@@ -97,8 +97,11 @@ fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<Find
         session: None,
         requested: Request::Event,
     };
-    let (Enqueued::New(job) | Enqueued::Merged(job) | Enqueued::AlreadyDone(job)) =
-        queue::enqueue(store, &job, now).unwrap();
+    let (Enqueued::New(job)
+    | Enqueued::Requeued(job)
+    | Enqueued::Merged(job)
+    | Enqueued::Unchanged(job)
+    | Enqueued::AlreadyDone(job)) = queue::enqueue(store, &job, now).unwrap();
     let origin = Origin {
         job,
         commit: Some(COMMIT.parse().unwrap()),
@@ -326,7 +329,9 @@ fn show_json_prints_the_finding_object() {
 
     let output = sandbox.archer(&repo, &["show", "--json", "1"]);
 
-    let expected = serde_json::to_value(finding::get(&store, ids[0]).unwrap().unwrap()).unwrap();
+    let mut expected =
+        serde_json::to_value(finding::get(&store, ids[0]).unwrap().unwrap()).unwrap();
+    expected["v"] = json!(1);
     assert_eq!(json(&output), expected);
 }
 
@@ -347,6 +352,20 @@ fn show_of_a_missing_finding_fails() {
     let malformed = sandbox.archer(&repo, &["show", "#4x"]);
     assert_eq!(malformed.status.code(), Some(2));
     assert!(stderr(&malformed).contains("is not a finding id"), "{}", stderr(&malformed));
+}
+
+#[test]
+fn a_json_error_carries_the_version() {
+    let sandbox = Sandbox::new("json-error");
+    let repo = sandbox.git_repo("shop");
+
+    let output = sandbox.archer(&repo, &["show", "--json", "43"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        json(&output),
+        json!({ "v": 1, "error": { "message": "there is no finding #43", "causes": [] } })
+    );
 }
 
 #[test]
@@ -376,7 +395,7 @@ fn rejecting_needs_a_reason_and_repeating_says_already() {
 
     let as_json =
         sandbox.archer(&repo, &["resolve", "--json", "1", "rejected", "--reason", "capped"]);
-    assert_eq!(json(&as_json), json!({ "id": 1, "state": "rejected", "changed": false }));
+    assert_eq!(json(&as_json), json!({ "v": 1, "id": 1, "state": "rejected", "changed": false }));
 }
 
 #[test]
@@ -396,7 +415,7 @@ fn resolve_takes_verbs_and_reports_changes_the_lifecycle_refuses() {
     assert_eq!(state_of(&store, ids[0]), State::Fixed);
     assert_eq!(refused.status.code(), Some(1));
     assert_eq!(stderr(&refused), "archer: #1 is fixed, which is final.\n");
-    assert_eq!(json(&accepted), json!({ "id": 2, "state": "accepted", "changed": true }));
+    assert_eq!(json(&accepted), json!({ "v": 1, "id": 2, "state": "accepted", "changed": true }));
     assert_eq!(state_of(&store, ids[1]), State::Accepted);
     assert_eq!(stderr(&missing), "archer: there is no finding #43\n");
     assert_eq!(snooze_accepted.status.code(), Some(1));
@@ -425,6 +444,7 @@ fn snooze_hides_a_finding_for_the_given_time() {
     assert!((before + 7 * DAY_MS..=after + 7 * DAY_MS).contains(&until));
 
     let value = json(&as_json);
+    assert_eq!(value["v"], 1);
     assert_eq!(value["id"], 2);
     assert_eq!(value["changed"], true);
     let until = value["snoozed_until"].as_i64().unwrap();

@@ -10,7 +10,8 @@ Every command:
 - runs without asking questions and is safe to run twice;
 - prints results on stdout and errors on stderr, as `archer: <message>`;
 - prints JSON instead of text with `--json`, errors included, as
-  `{"error": {"message": "…", "causes": ["…"]}}` on stdout.
+  `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout.
+  Every JSON document carries `"v": 1`.
 
 | Command | What it does |
 | --- | --- |
@@ -208,7 +209,17 @@ lock, the next start replaces the socket, and a review that was cut off runs aga
 
 The kinds are `listening`, `model_ready`, `model_unavailable`, `event_accepted`,
 `events_waiting`, `event_rejected`, `spool_drained`, `job_started`, `job_finished` and
-`snoozes_reopened`. A config warning is `{"v": 1, "kind": "warning", "message": "…"}`, and
+`snoozes_reopened`. An `event_accepted` line counts what the event did to the queue:
+`queued` new jobs, finished jobs for the same target `requeued` (as a forced review
+does), jobs `merged` into the existing job for the same target, targets
+`already_reviewed` and not reviewed again, and queued jobs `cancelled`:
+
+```json
+{"v": 1, "kind": "event_accepted", "event": "commit", "repo": "/Users/ana/src/shop", "queued": 0, "requeued": 0, "merged": 1, "already_reviewed": 0, "cancelled": 0, "at": 1765532104000}
+```
+
+In text these read `1 queued`, `queued again`, `joined the existing review`,
+`already reviewed` and `1 cancelled`, joined with commas, or `nothing to queue`. A config warning is `{"v": 1, "kind": "warning", "message": "…"}`, and
 a running engine is `{"v": 1, "kind": "already_running"}`.
 
 **Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
@@ -331,7 +342,8 @@ The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` o
 time has passed. Control characters in text from the model are shown escaped, such as
 `\u{001B}`. It only reads, and never creates the database.
 
-**JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs).
+**JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with
+`"v": 1` added.
 
 **Exit status:** 1 with `there is no finding #43` when there is no such finding.
 
@@ -360,7 +372,7 @@ work as well.
 **JSON:**
 
 ```json
-{"id": 43, "state": "rejected", "changed": true}
+{"v": 1, "id": 43, "state": "rejected", "changed": true}
 ```
 
 **Exit status:** 1 when a rejection has no reason, the finding does not exist, or the
@@ -382,7 +394,7 @@ changed.
 **JSON:** the time the snooze ends, in Unix milliseconds:
 
 ```json
-{"id": 43, "snoozed_until": 1766137261000, "changed": true}
+{"v": 1, "id": 43, "snoozed_until": 1766137261000, "changed": true}
 ```
 
 **Exit status:** 1 when the finding does not exist or is in a state that cannot be
@@ -404,17 +416,20 @@ Asks the engine to review:
 | `<base>..<head>` | The commits after `base`, up to and including `head`. An empty side means `HEAD`, as in git |
 
 Revisions are resolved before anything is sent, so a name git does not know fails at once.
-A finished review is not repeated unless you pass `--force`.
+A finished review is not repeated unless you pass `--force`: when Archer's database records
+a finished review of the commit or range, it prints
+`3c697c4 was already reviewed. Add --force to review it again.` and sends nothing.
 
-If the engine is running, the request is queued at once:
+If the engine is running, it takes the request at once, and the engine decides what to do
+with it, as its own output shows:
 
 ```text
-Queued 3c697c4 for review.
+Sent 3c697c4 to Archer for review.
 ```
 
-A range prints `Queued 4abc2bb..3c697c4 for review.`, and your uncommitted changes
-`Queued your uncommitted changes for review.` When the engine is not running, the request
-is saved for its next start:
+A range prints `Sent 4abc2bb..3c697c4 to Archer for review.`, and your uncommitted changes
+`Sent your uncommitted changes to Archer for review.` When the engine is not running, the
+request is saved for its next start:
 `` Archer isn't running, so the request was saved. Run `archer` to review it. `` With no
 target and nothing uncommitted, it prints `Nothing to review: no uncommitted changes.` and
 sends nothing.
@@ -429,7 +444,8 @@ sends nothing.
   `{"range": {"base": …, "head": …}}` or `{"worktree": null}`, with full commit ids. See
   [data-model.md](data-model.md#events).
 - `delivered` is `engine` when the engine took the request, or `spool` when it was saved.
-- With nothing to review, `"nothing_to_review": true` replaces `delivered`.
+- With nothing to review, `"nothing_to_review": true` replaces `delivered`, and for a
+  commit or range already reviewed, `"already_reviewed": true` does.
 
 **Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
 range is empty, or the request could be neither sent nor saved.

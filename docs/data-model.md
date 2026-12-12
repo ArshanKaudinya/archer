@@ -423,7 +423,8 @@ Rules for transitions:
 ```
 
 A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
-object lets later versions add fields without breaking readers.
+object lets later versions add fields without breaking readers. `archer show --json` prints
+one finding's object with `"v": 1` added.
 
 ## Install manifest
 

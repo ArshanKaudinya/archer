@@ -43,8 +43,14 @@ pub enum Activity {
         event: EventType,
         /// The worktree the event came from.
         repo: PathBuf,
-        /// Jobs added, or merged into a job for the same target.
+        /// New jobs.
         queued: usize,
+        /// Ended jobs for the same target, put back in the queue.
+        requeued: usize,
+        /// Jobs merged into the existing job for the same target.
+        merged: usize,
+        /// Targets already reviewed, which the event did not review again.
+        already_reviewed: usize,
         /// Queued jobs the event made pointless.
         cancelled: usize,
     },
@@ -132,20 +138,49 @@ impl fmt::Display for Activity {
                     for_display_truncated(detail, MAX_DETAIL_CHARS)
                 )
             }
-            Activity::EventAccepted { event, repo, queued, cancelled } => {
+            Activity::EventAccepted {
+                event,
+                repo,
+                queued,
+                requeued,
+                merged,
+                already_reviewed,
+                cancelled,
+            } => {
                 let label = match event {
                     EventType::Commit => "commit",
                     EventType::Rewrite => "rewrite",
                     EventType::TurnEnd => "turn end",
                     EventType::Review => "review",
                 };
-                write!(f, "{label:<8} {}: ", name(repo))?;
-                match (queued, cancelled) {
-                    (0, 0) => f.write_str("nothing to queue"),
-                    (queued, 0) => write!(f, "{queued} queued"),
-                    (0, cancelled) => write!(f, "{cancelled} cancelled"),
-                    (queued, cancelled) => write!(f, "{queued} queued, {cancelled} cancelled"),
-                }
+                let changes: Vec<String> = [
+                    (*queued > 0).then(|| format!("{queued} queued")),
+                    match requeued {
+                        0 => None,
+                        1 => Some("queued again".to_owned()),
+                        requeued => Some(format!("{requeued} queued again")),
+                    },
+                    match merged {
+                        0 => None,
+                        1 => Some("joined the existing review".to_owned()),
+                        merged => Some(format!("{merged} joined existing reviews")),
+                    },
+                    match already_reviewed {
+                        0 => None,
+                        1 => Some("already reviewed".to_owned()),
+                        already => Some(format!("{already} already reviewed")),
+                    },
+                    (*cancelled > 0).then(|| format!("{cancelled} cancelled")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let changes = if changes.is_empty() {
+                    "nothing to queue".to_owned()
+                } else {
+                    changes.join(", ")
+                };
+                write!(f, "{label:<8} {}: {changes}", name(repo))
             }
             Activity::EventsWaiting { detail } => write!(
                 f,
@@ -288,6 +323,61 @@ mod tests {
         assert_eq!(
             retried.to_string(),
             "retry    9fceb02..1b2e1d6  failed for now; it will be tried again"
+        );
+    }
+
+    fn accepted(
+        queued: usize,
+        requeued: usize,
+        merged: usize,
+        already_reviewed: usize,
+        cancelled: usize,
+    ) -> String {
+        Activity::EventAccepted {
+            event: EventType::Commit,
+            repo: PathBuf::from("/src/shop"),
+            queued,
+            requeued,
+            merged,
+            already_reviewed,
+            cancelled,
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn an_accepted_event_says_what_became_of_each_job() {
+        assert_eq!(accepted(0, 0, 0, 0, 0), "commit   shop: nothing to queue");
+        assert_eq!(accepted(1, 0, 0, 0, 0), "commit   shop: 1 queued");
+        assert_eq!(accepted(0, 1, 0, 0, 0), "commit   shop: queued again");
+        assert_eq!(accepted(0, 2, 0, 0, 0), "commit   shop: 2 queued again");
+        assert_eq!(accepted(0, 0, 1, 0, 0), "commit   shop: joined the existing review");
+        assert_eq!(accepted(0, 0, 2, 0, 0), "commit   shop: 2 joined existing reviews");
+        assert_eq!(accepted(0, 0, 0, 1, 0), "commit   shop: already reviewed");
+        assert_eq!(accepted(0, 0, 0, 3, 0), "commit   shop: 3 already reviewed");
+        assert_eq!(accepted(0, 0, 0, 0, 2), "commit   shop: 2 cancelled");
+        assert_eq!(
+            accepted(2, 1, 1, 1, 1),
+            "commit   shop: 2 queued, queued again, joined the existing review, already reviewed, \
+             1 cancelled"
+        );
+    }
+
+    #[test]
+    fn json_of_an_accepted_event_carries_every_count() {
+        let merged = Activity::EventAccepted {
+            event: EventType::TurnEnd,
+            repo: PathBuf::from("/src/shop"),
+            queued: 0,
+            requeued: 0,
+            merged: 1,
+            already_reviewed: 0,
+            cancelled: 0,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&merged).unwrap(),
+            r#"{"kind":"event_accepted","event":"turn_end","repo":"/src/shop","queued":0,"requeued":0,"merged":1,"already_reviewed":0,"cancelled":0}"#
         );
     }
 

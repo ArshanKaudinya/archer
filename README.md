@@ -149,12 +149,13 @@ reviews the commit and prints what it found:
 
 ```text
 10:35:04Z commit   shop: 1 queued
-10:35:04Z commit   shop: 1 queued
+10:35:04Z commit   shop: joined the existing review
 10:35:04Z review   3c697c4  shop
 10:35:04Z found    1 new  in 3c697c4 (1 call)
 ```
 
-The commit is reported twice, by git and by Claude Code, and both reports become one job.
+The commit is reported twice, by git and by Claude Code, and the second report joins the
+review the first one queued.
 Claude then receives the finding, even if it has gone idle:
 
 ```text

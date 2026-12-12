@@ -6,13 +6,15 @@ use archer_core::event::{Event, EventKind, ReviewTarget};
 use archer_core::git::{CommitId, Repo};
 use archer_core::ipc::{self, Sent};
 use archer_core::paths::Paths;
+use archer_core::queue::{self, JobState, Target};
 use archer_core::time::Timestamp;
 use serde_json::{Value, json};
 
+use super::open_existing_store;
 use crate::output::{Failure, Message, Output};
 
 /// How long a person waits for the engine to take the request before it is spooled. A hook
-/// gets far less, but a person can spare this to see the request queued at once.
+/// gets far less, but a person can spare this to see the request taken at once.
 const SEND_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Arguments of `archer review`.
@@ -44,6 +46,18 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         }
     };
 
+    if !args.force && was_reviewed(&repo, &target)? {
+        if out.is_json() {
+            out.json(&json!({ "v": 1, "target": target_json(&target), "already_reviewed": true }))?;
+        } else {
+            out.line(format_args!(
+                "{} was already reviewed. Add --force to review it again.",
+                describe(&target)
+            ))?;
+        }
+        return Ok(());
+    }
+
     let kind = EventKind::Review { target: target.clone(), force: args.force };
     let event = Event::new(repo.worktree().to_owned(), kind, Timestamp::now())?;
     let sent = ipc::send(&paths, &event, SEND_DEADLINE)?;
@@ -56,7 +70,9 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         out.json(&json!({ "v": 1, "target": target_json(&target), "delivered": delivered }))?;
     } else {
         match sent {
-            Sent::Engine => out.line(format_args!("Queued {} for review.", describe(&target)))?,
+            Sent::Engine => {
+                out.line(format_args!("Sent {} to Archer for review.", describe(&target)))?;
+            }
             Sent::Spooled => out.line(
                 "Archer isn't running, so the request was saved. Run `archer` to review it.",
             )?,
@@ -86,6 +102,27 @@ fn resolve(repo: &Repo, target: &str) -> Result<ReviewTarget, Failure> {
         ))));
     }
     Ok(ReviewTarget::Range { base, head })
+}
+
+/// Whether the database records a finished review of the commit or range `target`, which
+/// the engine would not repeat unforced. Without a database nothing was reviewed. Your
+/// uncommitted changes are left to the engine, which snapshots them when it takes the request.
+fn was_reviewed(repo: &Repo, target: &ReviewTarget) -> Result<bool, Failure> {
+    let target = match target {
+        ReviewTarget::Commit(id) => Target::Commit(id.clone()),
+        ReviewTarget::Range { base, head } => {
+            Target::Range { base: base.clone(), head: head.clone() }
+        }
+        ReviewTarget::Worktree => return Ok(false),
+    };
+    let Some(store) = open_existing_store()? else {
+        return Ok(false);
+    };
+    let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
+        return Ok(false);
+    };
+    let job = queue::find_job(&store, repo_id, &target)?;
+    Ok(job.is_some_and(|job| job.state == JobState::Done))
 }
 
 fn describe(target: &ReviewTarget) -> String {

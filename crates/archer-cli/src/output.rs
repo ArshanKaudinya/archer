@@ -62,7 +62,8 @@ pub(crate) fn report(error: &dyn Error, json: bool) {
     let causes = new_causes(error);
 
     if json {
-        let value = serde_json::json!({ "error": { "message": message, "causes": causes } });
+        let value =
+            serde_json::json!({ "v": 1, "error": { "message": message, "causes": causes } });
         let _ = Output::new(true).json(&value);
     } else {
         let mut stderr = io::stderr().lock();

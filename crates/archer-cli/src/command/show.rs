@@ -3,6 +3,7 @@
 use archer_core::escape;
 use archer_core::finding::{self, Finding, FindingId, State};
 use archer_core::time::Timestamp;
+use serde::Serialize;
 
 use super::{
     display_worktree, location, no_such_finding, open_existing_store, parse_id, short_commit,
@@ -11,6 +12,14 @@ use crate::output::{Failure, Output};
 
 const EVIDENCE_INDENT: &str = "    ";
 const TAB_AS_SPACES: &str = "    ";
+
+/// What `--json` prints: the finding's own object, with the version.
+#[derive(Serialize)]
+struct Shown<'a> {
+    v: u32,
+    #[serde(flatten)]
+    finding: &'a Finding,
+}
 
 /// Arguments of `archer show`.
 #[derive(Debug, Clone, Copy, clap::Args)]
@@ -29,7 +38,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let finding = found.ok_or_else(|| no_such_finding(id))?;
 
     if out.is_json() {
-        return Ok(out.json(&finding)?);
+        return Ok(out.json(&Shown { v: 1, finding: &finding })?);
     }
     for line in describe(&finding, Timestamp::now()) {
         out.line(line)?;

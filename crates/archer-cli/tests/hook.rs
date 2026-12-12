@@ -189,8 +189,11 @@ fn seed(
         session: None,
         requested: Request::Event,
     };
-    let (Enqueued::New(job) | Enqueued::Merged(job) | Enqueued::AlreadyDone(job)) =
-        queue::enqueue(store, &job, now).unwrap();
+    let (Enqueued::New(job)
+    | Enqueued::Requeued(job)
+    | Enqueued::Merged(job)
+    | Enqueued::Unchanged(job)
+    | Enqueued::AlreadyDone(job)) = queue::enqueue(store, &job, now).unwrap();
     if done {
         finish(store, job);
     }

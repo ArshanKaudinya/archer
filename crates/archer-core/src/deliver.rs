@@ -100,8 +100,11 @@ mod tests {
             session: None,
             requested: Request::Event,
         };
-        let (Enqueued::New(id) | Enqueued::Merged(id) | Enqueued::AlreadyDone(id)) =
-            queue::enqueue(store, &new, T0).unwrap();
+        let (Enqueued::New(id)
+        | Enqueued::Requeued(id)
+        | Enqueued::Merged(id)
+        | Enqueued::Unchanged(id)
+        | Enqueued::AlreadyDone(id)) = queue::enqueue(store, &new, T0).unwrap();
         queue::get(store, id).unwrap().unwrap()
     }
 
