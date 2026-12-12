@@ -282,7 +282,7 @@ CREATE TABLE imports (
 
 CREATE TABLE token_ratios (
     model      TEXT    PRIMARY KEY,     -- exact model digest, as in findings.model
-    chars      INTEGER NOT NULL,        -- prompt characters over the calls measured
+    bytes      INTEGER NOT NULL,        -- prompt bytes over the calls measured
     tokens     INTEGER NOT NULL,        -- prompt tokens the model server reported for them
     updated_at INTEGER NOT NULL
 );
@@ -317,7 +317,7 @@ CREATE TABLE note_embeddings (
   parse as `unparsable`, so neither is tried again.
 - **Old index rows are pruned.** A job sets `used_at` on the blobs it uses, at most once a
   day each. The engine deletes blobs unused for 30 days, and the cascade removes their rows.
-- **Token ratios are measured.** After each model call, the prompt's characters and the
+- **Token ratios are measured.** After each model call, the prompt's bytes and the
   token count the server reported are added to the model's row. When `tokens` passes one
   million, both columns are halved, so recent calls count most. See
   [context.md](context.md#fitting-it-into-the-context-window).
@@ -604,7 +604,7 @@ and validated like a review pass's output:
   "repo": "/home/ana/src/shop",
   "target": {"commit": "9fceb02d0ae598e95dc970b74767f19372d61af8"},
   "model": "qwen2.5-coder:14b",
-  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "chars_per_token": 3.4, "measured": true},
+  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.8, "measured": true},
   "items": [
     {"id": 1, "source": "diff", "title": "payments/refund.py", "paths": ["payments/refund.py"], "tokens": 812, "text": "…"},
     {"id": 2, "source": "callers", "title": "Callers of refund()", "paths": ["payments/refund.py"], "tokens": 240, "text": "…"}

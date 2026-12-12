@@ -1,0 +1,266 @@
+//! How many bytes of prompt make one token, measured per model from the token counts the
+//! model server reports, and stored in `token_ratios`.
+//!
+//! The rule: the bytes of the whole prompt, system and user messages, divided by the
+//! server's prompt token count. Ollama counts every prompt token, a prefix it reused from its
+//! cache included, and its count also holds the chat template's own tokens, which the bytes
+//! leave out. So the measured ratio is at most the true one, and an estimate made with it
+//! errs towards too many tokens, never towards a prompt Ollama would silently cut.
+//!
+//! Bytes rather than characters, because a token of non-Latin script is about one character
+//! but three bytes: in bytes, every script lands in the same sane range.
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::store::{Store, StoreError};
+use crate::time::Timestamp;
+
+/// Below this many measured tokens, the default ratio is used.
+const MIN_MEASURED_TOKENS: u64 = 2000;
+/// Past this many tokens, a row is halved, so recent reviews count most.
+const HALVING_TOKENS: u64 = 1_000_000;
+/// The sane range of bytes per token: 1.5, as bytes over tokens, to 6.
+const MIN_RATIO: (u64, u64) = (3, 2);
+const MAX_RATIO: u64 = 6;
+const DEFAULT_RATIO: u64 = 3;
+
+/// How many bytes of prompt make one token for a model.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenRatio {
+    bytes: u64,
+    tokens: u64,
+    measured: bool,
+}
+
+impl TokenRatio {
+    /// Three bytes per token, which code averages, for a model not measured yet.
+    pub const DEFAULT: TokenRatio = TokenRatio { bytes: DEFAULT_RATIO, tokens: 1, measured: false };
+
+    /// Whether the ratio was measured for the model, rather than the default.
+    #[must_use]
+    pub fn is_measured(self) -> bool {
+        self.measured
+    }
+
+    /// The tokens `bytes` of prompt are estimated to take, rounded up.
+    #[must_use]
+    pub fn tokens(self, bytes: usize) -> u64 {
+        let scaled = u128::from(u64::try_from(bytes).unwrap_or(u64::MAX)) * u128::from(self.tokens);
+        u64::try_from(scaled.div_ceil(u128::from(self.bytes))).unwrap_or(u64::MAX)
+    }
+
+    /// `bytes` over `tokens`, clamped into the sane range.
+    fn clamped(bytes: u64, tokens: u64) -> TokenRatio {
+        let (bytes, tokens) =
+            if bytes.saturating_mul(MIN_RATIO.1) < tokens.saturating_mul(MIN_RATIO.0) {
+                MIN_RATIO
+            } else if bytes > tokens.saturating_mul(MAX_RATIO) {
+                (MAX_RATIO, 1)
+            } else {
+                (bytes, tokens)
+            };
+        TokenRatio { bytes, tokens, measured: true }
+    }
+}
+
+/// The prompt bytes and tokens of one review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Measurement {
+    bytes: u64,
+    tokens: u64,
+}
+
+impl Measurement {
+    /// The measurement of `bytes` of prompt read as `tokens`, or `None` if their ratio is
+    /// outside the sane range, which only a wrong count can give.
+    pub(crate) fn new(bytes: u64, tokens: u64) -> Option<Measurement> {
+        let sane = tokens > 0
+            && bytes.saturating_mul(MIN_RATIO.1) >= tokens.saturating_mul(MIN_RATIO.0)
+            && bytes <= tokens.saturating_mul(MAX_RATIO);
+        sane.then_some(Measurement { bytes, tokens })
+    }
+}
+
+/// Adds `measurement` to `model`'s row, halving both columns while its tokens are past one
+/// million.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn record(
+    store: &mut Store,
+    model: &str,
+    measurement: Measurement,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    store.write(|tx| {
+        let (mut bytes, mut tokens) = stored(tx, model)?.unwrap_or((0, 0));
+        bytes = bytes.saturating_add(measurement.bytes);
+        tokens = tokens.saturating_add(measurement.tokens);
+        while tokens > HALVING_TOKENS {
+            bytes /= 2;
+            tokens /= 2;
+        }
+        tx.execute(
+            "INSERT INTO token_ratios (model, bytes, tokens, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (model) DO UPDATE
+             SET bytes = excluded.bytes, tokens = excluded.tokens, updated_at = excluded.updated_at",
+            params![
+                model,
+                i64::try_from(bytes).unwrap_or(i64::MAX),
+                i64::try_from(tokens).unwrap_or(i64::MAX),
+                now.as_millis()
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// The ratio measured for `model`, or [`TokenRatio::DEFAULT`] until enough of its tokens have
+/// been measured.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn read(store: &Store, model: &str) -> Result<TokenRatio, StoreError> {
+    let measured = store.read(|conn| Ok(stored(conn, model)?))?.and_then(|(bytes, tokens)| {
+        (tokens >= MIN_MEASURED_TOKENS).then(|| TokenRatio::clamped(bytes, tokens))
+    });
+    Ok(measured.unwrap_or(TokenRatio::DEFAULT))
+}
+
+/// The bytes and tokens stored for `model`, or `None` without a row or with a negative count,
+/// which only a damaged row can hold.
+fn stored(conn: &Connection, model: &str) -> Result<Option<(u64, u64)>, rusqlite::Error> {
+    let row = conn
+        .query_row("SELECT bytes, tokens FROM token_ratios WHERE model = ?1", [model], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .optional()?;
+    Ok(row.and_then(|(bytes, tokens)| {
+        Some((u64::try_from(bytes).ok()?, u64::try_from(tokens).ok()?))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODEL: &str = "qwen2.5-coder:14b@sha256:test";
+    const T0: Timestamp = Timestamp::from_millis(1_765_532_400_000);
+
+    fn row(store: &Store) -> Option<(i64, i64, i64)> {
+        store
+            .read(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT bytes, tokens, updated_at FROM token_ratios WHERE model = ?1",
+                        [MODEL],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?)
+            })
+            .unwrap()
+    }
+
+    fn write_row(store: &mut Store, bytes: i64, tokens: i64) {
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO token_ratios (model, bytes, tokens, updated_at)
+                     VALUES (?1, ?2, ?3, 0)",
+                    params![MODEL, bytes, tokens],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn uses_three_bytes_per_token_for_a_model_never_measured() {
+        let store = Store::open_in_memory().unwrap();
+
+        let ratio = read(&store, MODEL).unwrap();
+
+        assert!(!ratio.is_measured());
+        assert_eq!([0, 1, 3, 4, 3000].map(|bytes| ratio.tokens(bytes)), [0, 1, 1, 2, 1000]);
+    }
+
+    #[test]
+    fn adds_each_measurement_to_the_models_row() {
+        let mut store = Store::open_in_memory().unwrap();
+        let later = Timestamp::from_millis(T0.as_millis() + 1000);
+
+        record(&mut store, MODEL, Measurement::new(7400, 1900).unwrap(), T0).unwrap();
+        record(&mut store, MODEL, Measurement::new(7200, 1800).unwrap(), later).unwrap();
+
+        assert_eq!(row(&store), Some((14_600, 3700, later.as_millis())));
+        let ratio = read(&store, MODEL).unwrap();
+        assert!(ratio.is_measured());
+        assert_eq!(ratio.tokens(14_600), 3700);
+    }
+
+    #[test]
+    fn keeps_the_default_until_two_thousand_tokens_are_measured() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        record(&mut store, MODEL, Measurement::new(7996, 1999).unwrap(), T0).unwrap();
+        let under = read(&store, MODEL).unwrap();
+        record(&mut store, MODEL, Measurement::new(4, 1).unwrap(), T0).unwrap();
+        let at = read(&store, MODEL).unwrap();
+
+        assert!(!under.is_measured());
+        assert_eq!(under.tokens(8000), 2667);
+        assert!(at.is_measured());
+        assert_eq!(at.tokens(8000), 2000);
+    }
+
+    #[test]
+    fn halves_both_columns_when_the_tokens_pass_one_million() {
+        let mut store = Store::open_in_memory().unwrap();
+        write_row(&mut store, 4_000_000, 1_000_000);
+
+        record(&mut store, MODEL, Measurement::new(8, 2).unwrap(), T0).unwrap();
+
+        assert_eq!(row(&store), Some((2_000_004, 500_001, T0.as_millis())));
+    }
+
+    #[test]
+    fn does_not_halve_at_exactly_one_million_tokens() {
+        let mut store = Store::open_in_memory().unwrap();
+        write_row(&mut store, 3_999_992, 999_998);
+
+        record(&mut store, MODEL, Measurement::new(8, 2).unwrap(), T0).unwrap();
+
+        assert_eq!(row(&store), Some((4_000_000, 1_000_000, T0.as_millis())));
+    }
+
+    #[test]
+    fn rejects_a_measurement_outside_one_and_a_half_to_six_bytes_per_token() {
+        assert_eq!(Measurement::new(3, 2), Some(Measurement { bytes: 3, tokens: 2 }));
+        assert_eq!(Measurement::new(6000, 1000), Some(Measurement { bytes: 6000, tokens: 1000 }));
+        assert_eq!(Measurement::new(2999, 2000), None);
+        assert_eq!(Measurement::new(6001, 1000), None);
+        assert_eq!(Measurement::new(100, 0), None);
+        assert_eq!(Measurement::new(0, 0), None);
+    }
+
+    #[test]
+    fn clamps_a_stored_ratio_outside_the_sane_range() {
+        let mut low = Store::open_in_memory().unwrap();
+        write_row(&mut low, 2000, 2000);
+        let mut high = Store::open_in_memory().unwrap();
+        write_row(&mut high, 100_000, 2000);
+
+        assert_eq!(read(&low, MODEL).unwrap().tokens(3000), 2000);
+        assert_eq!(read(&high, MODEL).unwrap().tokens(6000), 1000);
+    }
+
+    #[test]
+    fn uses_the_default_for_a_row_with_negative_counts() {
+        let mut store = Store::open_in_memory().unwrap();
+        write_row(&mut store, -1, 5000);
+
+        assert!(!read(&store, MODEL).unwrap().is_measured());
+    }
+}

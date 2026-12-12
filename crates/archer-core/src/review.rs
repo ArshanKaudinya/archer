@@ -61,6 +61,9 @@ pub struct Review {
     pub calls: u32,
     /// Tokens the model read, over all calls.
     pub prompt_tokens: u64,
+    /// Bytes of the system and user messages, over all calls: the text `prompt_tokens`
+    /// counted, without the chat template around it.
+    pub prompt_bytes: u64,
     /// Tokens the model wrote, over all calls.
     pub output_tokens: u64,
 }
@@ -197,9 +200,12 @@ fn ask(
 ) -> Result<Vec<Claim>, ReviewError> {
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
-        let response = backend.chat(&request(user, seed, budget))?;
+        let request = request(user, seed, budget);
+        let response = backend.chat(&request)?;
         review.calls += 1;
         review.prompt_tokens += u64::from(response.prompt_tokens);
+        review.prompt_bytes +=
+            u64::try_from(request.system.len() + request.user.len()).unwrap_or(u64::MAX);
         review.output_tokens += u64::from(response.output_tokens);
         match parse_answer(&response.content) {
             Ok(claims) => return Ok(claims),
@@ -409,6 +415,17 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn counts_the_bytes_of_both_messages_of_every_call() {
+        let files = parse(REFUND_DIFF).unwrap();
+        let message_bytes = SYSTEM_PROMPT.len() + user_message(&files, None).len();
+
+        let review = review_one_chunk(REFUND_DIFF, &["not json".to_owned(), answer(&[])]).unwrap();
+
+        assert_eq!(review.calls, 2);
+        assert_eq!(review.prompt_bytes, 2 * u64::try_from(message_bytes).unwrap());
+    }
+
+    #[test]
     fn drops_evidence_outside_the_claimed_lines_as_ungrounded() {
         let review = review_one_chunk(
             REFUND_DIFF,
@@ -562,7 +579,13 @@ index 1111111..2222222 100644
 
         assert_eq!(
             review,
-            Review { calls: 1, prompt_tokens: 1000, output_tokens: 50, ..Review::default() }
+            Review {
+                calls: 1,
+                prompt_tokens: 1000,
+                output_tokens: 50,
+                prompt_bytes: review.prompt_bytes,
+                ..Review::default()
+            }
         );
     }
 

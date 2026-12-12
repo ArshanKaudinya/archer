@@ -5,6 +5,7 @@ use std::error::Error;
 
 use rusqlite::ErrorCode;
 
+use crate::context::token_ratio::{self, Measurement};
 use crate::diff::{self, DiffError};
 use crate::escape;
 use crate::finding::{self, FindingError, Origin, Stored};
@@ -201,13 +202,18 @@ fn review_and_store(
         review::review(backend, &Subject { files: &files, intent: intent.as_deref() }, budget)?;
     summary.calls = review.calls;
     summary.dropped = review.dropped.len();
+    let now = now();
+    if let Some(measurement) = Measurement::new(review.prompt_bytes, review.prompt_tokens) {
+        // A lost measurement barely moves an average over a million tokens, while failing the
+        // job for it would review the change again.
+        let _ = token_ratio::record(store, backend.model_id(), measurement, now);
+    }
     let origin = Origin {
         job: job.id,
         commit,
         model: backend.model_id().to_owned(),
         prompt_version: review::PROMPT_VERSION,
     };
-    let now = now();
     for found in &review.findings {
         match finding::store(store, &origin, found, now)? {
             Stored::Inserted(_) => summary.inserted += 1,
@@ -576,6 +582,35 @@ mod tests {
         assert_eq!(stored.job, job.id);
         assert_eq!(stored.prompt_version, review::PROMPT_VERSION);
         assert_eq!(stored.created_at, FINISHED);
+    }
+
+    #[test]
+    fn each_review_adds_its_prompt_bytes_and_tokens_to_the_models_token_ratio() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
+        let intent = "Leave out the last item\n\nThe last item is a header.";
+        let user = review::user_message(&files, Some(intent));
+        let request = review::request(&user, 0, &budget());
+        let bytes = request.system.len() + request.user.len();
+        let tokens = u32::try_from(bytes / 4).unwrap();
+        let measured = ChatResponse {
+            content: answer_with_finding(),
+            prompt_tokens: tokens,
+            output_tokens: 40,
+        };
+        let backend = Replay::new(MODEL, [(request_key(&request), measured)]);
+        assert!(!token_ratio::read(&store, MODEL).unwrap().is_measured());
+        assert!(2 * u64::from(tokens) >= 2000, "two reviews measure enough tokens to use");
+
+        for _ in 0..2 {
+            let job = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
+            run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+        }
+
+        let ratio = token_ratio::read(&store, MODEL).unwrap();
+        assert!(ratio.is_measured());
+        assert_eq!(ratio.tokens(2 * bytes), 2 * u64::from(tokens));
     }
 
     #[test]

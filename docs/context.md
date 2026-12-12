@@ -112,9 +112,12 @@ make Archer run its code. `archer trust --revoke` takes it back.
 ## Fitting it into the context window
 
 The model's context window (`model.context_tokens`) holds the system prompt, the context
-and the answer. Archer measures how many characters make a token for each model, from the
-token counts Ollama reports after every call, and starts from 3 characters per token until
-it has measured. It leaves 5% of the window spare.
+and the answer. Archer measures how many bytes of prompt make a token for each model, and
+starts from 3 bytes per token until it has measured 2,000 tokens. After every review, it
+divides the bytes of the whole prompt, system message included, by the prompt tokens Ollama
+reported. Ollama counts every token, even those of a prefix it reused from its cache, and
+its count includes the chat template's own tokens, so the estimate errs towards too many
+tokens, never towards a prompt that Ollama would cut. It leaves 5% of the window spare.
 
 When a change is larger than the window, its diff is split into chunks, each reviewed by one
 model call, and every chunk gets the context about its own files. When a chunk's context
