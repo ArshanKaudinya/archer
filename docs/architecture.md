@@ -131,6 +131,7 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
 | --- | --- |
 | `archer-core` | The engine: queue, context, review passes, findings, learning |
 | `archer-cli` | The `archer` binary: commands now; the live terminal, MCP and LSP servers later |
+| `archer-evals` | The eval runner, which drives the `archer` binary on `evals/cases/`; never shipped |
 
 More crates will be split out of `archer-core` when a boundary becomes clear, not before.
 

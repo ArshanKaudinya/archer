@@ -46,6 +46,8 @@ tests in `crates/archer-cli/tests/` do the same.
 | `crates/archer-core/src/store/migrations/` | Numbered SQL migrations of the database |
 | `crates/archer-cli/` | The `archer` binary: one module per command in `src/command/` |
 | `crates/archer-cli/tests/` | End-to-end tests that run the compiled binary |
+| `crates/archer-evals/` | The `archer-evals` binary, which measures how well Archer reviews; never shipped |
+| `evals/cases/` | The eval cases, in the `dev` and `heldout` sets; see [evals/README.md](../evals/README.md) |
 | `docs/` | User, design and development documentation, mapped in the [README](../README.md#documentation) |
 
 Shared dependency versions live in `[workspace.dependencies]` in the root `Cargo.toml`.
@@ -131,6 +133,8 @@ findings.
   exceptions are tests of a deadline itself, which compare the times of two runs or assert
   bounds with wide margins.
 - Model calls in tests are replayed from recordings. No test calls a live model.
+- Review quality is measured by the eval suite, run by hand against the local model on
+  every prompt change. [evals/README.md](../evals/README.md) says how to run it and add cases.
 
 ## Documentation and commits
 

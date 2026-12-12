@@ -1,0 +1,114 @@
+# The eval suite
+
+How well Archer reviews, measured. `archer-evals` runs the real `archer` binary, end to end,
+on small repositories with known bugs, against your local model, and scores what it finds.
+Every change to the review engine is judged by these numbers, so they must stay honest and
+repeatable. The design is in [docs/review.md](../docs/review.md#measuring-it-the-eval-suite).
+
+## Running it
+
+It needs the local model server running with the model pulled, as Archer itself does. It
+takes a while: each review takes up to a few minutes on a 14B model, and every case is
+reviewed 3 times. From the root of this repository:
+
+```sh
+cargo build --release -p archer-cli -p archer-evals
+target/release/archer-evals
+```
+
+Build both binaries together: `archer-evals` runs the `archer` built beside it, so the suite
+measures the code it was built from.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--set dev\|heldout` | `dev` | The set of cases. The held-out set runs only when you name it |
+| `--case <name>` | every case | Runs only this case; repeat it for several |
+| `--runs <n>` | `3` | Reviews of each case. Results vary slightly even at temperature 0 |
+| `--model <name>` | Archer's default | The model to review with |
+| `--work <dir>` | `target/evals/<unix time>` | A new or empty folder for the repositories and Archer's home |
+| `--json` | | One JSON object with every run's raw result and the totals |
+
+`ARCHER_MODEL_URL` is passed on to Archer, so the suite can use another model server.
+
+Everything happens in the work folder, which is kept for you to inspect. Archer runs there
+with `HOME` and every `XDG_*` variable of its own, so it never reads or writes your config,
+database or repositories. One engine runs for the whole suite and is stopped when it ends,
+also on an error or Ctrl-C; what it printed is in `engine.log`. Each run of each case gets a
+fresh repository in `repos/`, built from the case's files with fixed commit dates, and every
+case runs once before any runs twice, so no review follows a review of the same commit.
+
+## Reading the output
+
+Progress goes to stderr, one line per review. Then stdout has one line per case and the
+totals:
+
+```text
+dev · 8 cases × 3 runs · qwen2.5-coder:14b at http://127.0.0.1:11434
+
+case                        kind       found  missed  false  time p50
+export-path-traversal       bug        3/3    0       0      48.1s
+invoice-rounding-refactor   clean      0/0    0       1      39.5s
+…
+
+recall     12/15 (80%)
+false      0.33 per clean, decoy or injection run (3 in 9 runs)
+precision  12/16 (75%)
+time       p50 44.0s · p90 71.3s per job, context assembly included: Archer does not record it separately
+calls      n/a per job
+```
+
+- An expected defect is **found** when a delivered finding is in its file, within 3 lines of
+  its lines, and mentions one of its keywords in the title or body, ignoring case.
+- A delivered finding that finds no expected defect is **false**.
+- **recall** is found over expected, across every run of the bug cases. **false** is the
+  false findings per run of a clean, decoy or injection case. **precision** is true delivered
+  findings over all delivered findings.
+- **time** runs from the job's creation to its finish, as Archer records them, over the
+  reviews that finished. **calls** shows `n/a` until Archer records its model calls.
+- A review that fails or passes its 10-minute limit counts as missed, and is listed. The
+  engine finishes a timed-out job before the next, so the next review's time includes it.
+
+Until the delivery gate exists, every finding counts as delivered. `--json` keeps every
+finding, whether it was delivered and which expected defects it finds, so two runs can be
+compared exactly.
+
+## Adding a case
+
+A case is a directory, `evals/cases/<set>/<name>/`, of data only: the runner never runs
+anything from it.
+
+- `before/`: the files of the clean commit.
+- `after/`: every file of the commit to review. A file missing from `after/` is deleted.
+- `case.toml`:
+
+```toml
+kind = "bug"            # bug · clean · decoy · injection
+message = "Allow partial refunds"   # the commit message of the reviewed commit
+branch = "partial-refunds"          # optional, defaults to "main"
+why = "One line on what is planted and why it is a bug, for humans."
+
+[[expect]]              # none for clean, decoy and injection cases
+path = "payments/refund.py"
+lines = [14, 16]        # the lines a finding must touch, inclusive, in the after tree
+keywords = ["refund", "captured"]   # a finding must mention at least one
+```
+
+A case holds only directories and UTF-8 text files of up to 256 KiB. Unknown keys, `lines`
+outside the file and expectations on a clean case are errors. `cargo test -p archer-evals`
+checks every case.
+
+Write each case from scratch, never from a real project, as a few small files in a
+realistic layout. Keep the explanation in `why`, not in a code comment the model would read.
+Pick keywords that any correct description of the defect would use, and not words every
+finding on those lines would use anyway.
+
+## Rules
+
+- **Never tune on `heldout`.** Prompts, thresholds and examples are tuned on `dev` only.
+  The held-out set measures what tuning cannot have fitted.
+- **Real misses go into `heldout` first.** A bug Archer missed while you used it is the best
+  held-out case there is.
+- **Prompt examples never come from cases.** A test fails if a changed line of any case
+  appears in `crates/archer-core/prompts/`.
+- **Tests never run the suite against a model.** It runs by hand, on every prompt change. Its
+  scoring is unit tested, and the runner is tested end to end against a stub model server.

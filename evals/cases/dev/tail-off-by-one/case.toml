@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Print only the last lines of the log, 10 by default"
+branch = "tail-lines-flag"
+why = "Last slices from len(lines)-n-1, so it returns n+1 lines, and panics with an index out of range when n equals len(lines)."
+
+[[expect]]
+path = "tail/tail.go"
+lines = [26, 26]
+keywords = ["off-by-one", "off by one", "one extra", "extra line", "one more", "n+1", "n + 1", "out of range", "panic"]

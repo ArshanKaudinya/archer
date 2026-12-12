@@ -1,0 +1,543 @@
+//! Running the suite against the real `archer` binary. Each case becomes a git repository in
+//! the work folder, and Archer reviews it with a home, config, database and engine of its
+//! own, so a run measures exactly what users get and never touches theirs.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use archer_core::escape;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::case::{Case, Set};
+use crate::report::{Model, Report, seconds};
+use crate::score::{Finding, Outcome, RunResult};
+
+const CASE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(250);
+/// `sun_path` holds 104 bytes on macOS, the terminating NUL included.
+const SOCKET_PATH_MAX: usize = 103;
+/// Fixed commit dates, so every run of a case reviews the same commits.
+const BEFORE_DATE: &str = "2026-01-05T09:00:00Z";
+const AFTER_DATE: &str = "2026-01-05T09:30:00Z";
+
+/// How to run the suite.
+#[derive(Debug, Clone)]
+pub(crate) struct Settings {
+    pub(crate) runs: u32,
+    /// `None` for Archer's own default.
+    pub(crate) model: Option<String>,
+    pub(crate) work: PathBuf,
+}
+
+/// Why the suite could not run. A review that fails or times out is a result, not an error.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RunError {
+    #[error(
+        "there is no archer binary at {}; build it beside archer-evals with \
+         `cargo build --release -p archer-cli -p archer-evals`",
+        shown(path)
+    )]
+    NoArcher { path: PathBuf },
+    #[error("could not find where archer-evals itself is: {0}")]
+    OwnPath(io::Error),
+    #[error("{} already holds files; give --work a new or empty folder", shown(path))]
+    WorkNotEmpty { path: PathBuf },
+    #[error("{} is not UTF-8; give --work a folder whose path is", shown(path))]
+    WorkNotUtf8 { path: PathBuf },
+    #[error(
+        "the engine's socket would be {length} bytes long, more than the {SOCKET_PATH_MAX} the \
+         system allows; give --work a shorter folder"
+    )]
+    WorkTooDeep { length: usize },
+    #[error("could not {action} {}: {source}", shown(path))]
+    Io { action: &'static str, path: PathBuf, source: io::Error },
+    #[error("`{command}` failed: {detail}")]
+    Failed { command: String, detail: String },
+    #[error("`{command}` printed what Archer does not document: {detail}")]
+    Unexpected { command: String, detail: String },
+    #[error("the model is not ready: {detail}")]
+    ModelNotReady { detail: String },
+    #[error("the engine exited ({status}); what it printed is in {}", shown(log))]
+    EngineExited { status: String, log: PathBuf },
+    #[error(
+        "the engine did not start listening within {}s; what it printed is in {}",
+        ENGINE_START_TIMEOUT.as_secs(),
+        shown(log)
+    )]
+    EngineNotListening { log: PathBuf },
+    #[error("could not read the review of {commit} from {}: {source}", shown(path))]
+    Database { commit: String, path: PathBuf, source: rusqlite::Error },
+}
+
+fn shown(path: &Path) -> String {
+    escape::for_display(&path.display().to_string()).into_owned()
+}
+
+fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> RunError {
+    let path = path.to_owned();
+    move |source| RunError::Io { action, path, source }
+}
+
+/// Reviews every case `settings.runs` times, all cases once before any twice, so that no
+/// review follows one of the same commit and gains from the model server's prompt cache.
+pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Report, RunError> {
+    let work = Work::create(&settings.work, archer_binary()?)?;
+    work.write_config(settings.model.as_deref())?;
+    let model = work.model()?;
+    let mut engine = Engine::start(&work)?;
+    let mut results = Vec::new();
+    for run in 1..=settings.runs {
+        for case in cases {
+            let result = work.review(&mut engine, case, run)?;
+            eprintln!(
+                "archer-evals: {}/{} run {run}/{}: {}",
+                set.as_str(),
+                escape::for_display(&case.name),
+                settings.runs,
+                progress(&result)
+            );
+            results.push(result);
+        }
+    }
+    drop(engine);
+    Ok(Report {
+        set,
+        model,
+        runs_per_case: settings.runs,
+        cases: cases.iter().map(|case| (case.name.clone(), case.kind)).collect(),
+        results,
+    })
+}
+
+fn progress(result: &RunResult) -> String {
+    let found = result.found.iter().filter(|found| **found).count();
+    let ended = match &result.outcome {
+        Outcome::Done { job_ms, .. } => seconds(*job_ms),
+        Outcome::Failed { error, .. } => format!("failed: {}", escape::for_display(error)),
+        Outcome::TimedOut => "timed out".to_owned(),
+    };
+    format!("found {found}/{}, {} false, {ended}", result.found.len(), result.false_delivered())
+}
+
+/// The `archer` binary built beside this one, so the suite measures the code it was built
+/// from.
+fn archer_binary() -> Result<PathBuf, RunError> {
+    let own = std::env::current_exe().map_err(RunError::OwnPath)?;
+    let path = own.with_file_name(format!("archer{}", std::env::consts::EXE_SUFFIX));
+    if path.is_file() { Ok(path) } else { Err(RunError::NoArcher { path }) }
+}
+
+/// The work folder: a home and XDG directories for Archer, and the case repositories.
+struct Work {
+    root: PathBuf,
+    archer: PathBuf,
+}
+
+/// How a review job ended, as Archer recorded it.
+enum JobEnd {
+    Done { job_ms: u64, calls: Option<u64> },
+    Failed { job_ms: u64, error: String },
+    TimedOut,
+}
+
+impl Work {
+    fn create(path: &Path, archer: PathBuf) -> Result<Self, RunError> {
+        match fs::read_dir(path) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(RunError::WorkNotEmpty { path: path.to_owned() });
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(path).map_err(io_error("create", path))?;
+            }
+            Err(error) => return Err(io_error("read", path)(error)),
+        }
+        let root = fs::canonicalize(path).map_err(io_error("resolve", path))?;
+        if root.to_str().is_none() {
+            return Err(RunError::WorkNotUtf8 { path: root });
+        }
+        let work = Self { root, archer };
+        let length = work.socket().as_os_str().len();
+        if length > SOCKET_PATH_MAX {
+            return Err(RunError::WorkTooDeep { length });
+        }
+        for dir in [work.home(), work.root.join("config/archer"), work.root.join("repos")] {
+            fs::create_dir_all(&dir).map_err(io_error("create", &dir))?;
+        }
+        Ok(work)
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.root.join("state/archer/archer.sock")
+    }
+
+    fn database(&self) -> PathBuf {
+        self.root.join("data/archer/archer.db")
+    }
+
+    fn engine_log(&self) -> PathBuf {
+        self.root.join("engine.log")
+    }
+
+    /// Gives `command` this work folder's home and XDG directories, and a git that reads no
+    /// config of the user's. Of Archer's own variables, only the model server is passed on.
+    fn isolated<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        for (name, _) in std::env::vars_os() {
+            let Some(name) = name.to_str() else { continue };
+            let archer = name.starts_with("ARCHER_") && name != "ARCHER_MODEL_URL";
+            if archer || name.starts_with("XDG_") || name.starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Archer Evals")
+            .env("GIT_AUTHOR_EMAIL", "evals@example.com")
+            .env("GIT_COMMITTER_NAME", "Archer Evals")
+            .env("GIT_COMMITTER_EMAIL", "evals@example.com")
+            .stdin(Stdio::null())
+    }
+
+    fn write_config(&self, model: Option<&str>) -> Result<(), RunError> {
+        let Some(model) = model else { return Ok(()) };
+        let mut table = toml::Table::new();
+        table.insert("name".to_owned(), toml::Value::String(model.to_owned()));
+        let mut config = toml::Table::new();
+        config.insert("model".to_owned(), toml::Value::Table(table));
+        let path = self.root.join("config/archer/config.toml");
+        fs::write(&path, config.to_string()).map_err(io_error("write", &path))
+    }
+
+    /// Runs `archer` with `args` in `dir` and returns what it printed on stdout.
+    fn archer(&self, args: &[&str], dir: &Path) -> Result<Vec<u8>, RunError> {
+        let output = self
+            .isolated(&mut Command::new(&self.archer))
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map_err(io_error("run", &self.archer))?;
+        checked(&format!("archer {}", args.join(" ")), output)
+    }
+
+    fn git(&self, args: &[&str], dir: &Path, date: Option<&str>) -> Result<String, RunError> {
+        let mut command = Command::new("git");
+        self.isolated(&mut command).args(args).current_dir(dir);
+        if let Some(date) = date {
+            command.env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date);
+        }
+        let output = command.output().map_err(io_error("run git in", dir))?;
+        let stdout = checked(&format!("git {}", args.join(" ")), output)?;
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+    }
+
+    /// The model the engine will review with, failing when it is not ready.
+    fn model(&self) -> Result<Model, RunError> {
+        #[derive(Deserialize)]
+        struct Status {
+            v: u32,
+            model: StatusModel,
+        }
+        #[derive(Deserialize)]
+        struct StatusModel {
+            name: String,
+            url: String,
+            ready: bool,
+            detail: Option<String>,
+        }
+        let command = "archer status --json";
+        let status: Status = parse(command, &self.archer(&["status", "--json"], &self.home())?)?;
+        check_version(command, status.v)?;
+        if !status.model.ready {
+            let detail = status.model.detail.unwrap_or_default();
+            return Err(RunError::ModelNotReady {
+                detail: format!(
+                    "{} at {}: {}",
+                    escape::for_display(&status.model.name),
+                    escape::for_display(&status.model.url),
+                    escape::for_display(&detail)
+                ),
+            });
+        }
+        Ok(Model { name: status.model.name, url: status.model.url })
+    }
+
+    /// Builds `case` as a fresh repository, has Archer review its commit, and scores the
+    /// findings.
+    fn review(&self, engine: &mut Engine, case: &Case, run: u32) -> Result<RunResult, RunError> {
+        let repo = self.root.join("repos").join(format!("{}-{run}", case.name));
+        let commit = self.build(case, &repo)?;
+        self.request_review(&repo, &commit)?;
+        Ok(match self.wait_for_job(engine, &repo, &commit)? {
+            JobEnd::Done { job_ms, calls } => {
+                RunResult::done(case, run, job_ms, calls, self.findings(&repo, &commit)?)
+            }
+            JobEnd::Failed { job_ms, error } => RunResult::failed(case, run, job_ms, error),
+            JobEnd::TimedOut => RunResult::timed_out(case, run),
+        })
+    }
+
+    /// Commits `case.before` on `main`, then `case.after` on the case's branch, and returns
+    /// the second commit.
+    fn build(&self, case: &Case, repo: &Path) -> Result<String, RunError> {
+        fs::create_dir_all(repo).map_err(io_error("create", repo))?;
+        self.git(&["init", "-q", "-b", "main"], repo, None)?;
+        write_tree(repo, &case.before)?;
+        self.git(&["add", "-A"], repo, None)?;
+        self.git(
+            &["commit", "-q", "--allow-empty", "-m", "Initial version"],
+            repo,
+            Some(BEFORE_DATE),
+        )?;
+        if case.branch != "main" {
+            self.git(&["checkout", "-q", "-b", &case.branch], repo, None)?;
+        }
+        for path in case.before.keys().filter(|path| !case.after.contains_key(*path)) {
+            let file = repo.join(path);
+            fs::remove_file(&file).map_err(io_error("remove", &file))?;
+        }
+        write_tree(repo, &case.after)?;
+        self.git(&["add", "-A"], repo, None)?;
+        self.git(&["commit", "-q", "-m", &case.message], repo, Some(AFTER_DATE))?;
+        self.git(&["rev-parse", "HEAD"], repo, None)
+    }
+
+    fn request_review(&self, repo: &Path, commit: &str) -> Result<(), RunError> {
+        #[derive(Deserialize)]
+        struct Requested {
+            v: u32,
+            #[serde(default)]
+            already_reviewed: bool,
+        }
+        let command = "archer review --json";
+        let requested: Requested =
+            parse(command, &self.archer(&["review", "--json", commit], repo)?)?;
+        check_version(command, requested.v)?;
+        if requested.already_reviewed {
+            return Err(RunError::Unexpected {
+                command: command.to_owned(),
+                detail: format!("{commit} of a new repository was already reviewed"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Waits for the job of `commit` in `repo` to finish, reading Archer's database: no
+    /// command shows the state and times of one job, and its schema is a documented contract.
+    fn wait_for_job(
+        &self,
+        engine: &mut Engine,
+        repo: &Path,
+        commit: &str,
+    ) -> Result<JobEnd, RunError> {
+        let git_dir = repo.join(".git");
+        let git_dir = fs::canonicalize(&git_dir).map_err(io_error("resolve", &git_dir))?;
+        let git_dir = git_dir.to_string_lossy();
+        let path = self.database();
+        let database_error =
+            |source| RunError::Database { commit: commit.to_owned(), path: path.clone(), source };
+        let database = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(database_error)?;
+        database.busy_timeout(Duration::from_secs(5)).map_err(database_error)?;
+        let deadline = Instant::now() + CASE_TIMEOUT;
+        loop {
+            engine.check()?;
+            if let Some(end) = finished_job(&database, &git_dir, commit).map_err(database_error)? {
+                return Ok(end);
+            }
+            if Instant::now() >= deadline {
+                return Ok(JobEnd::TimedOut);
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    fn findings(&self, repo: &Path, commit: &str) -> Result<Vec<Finding>, RunError> {
+        #[derive(Deserialize)]
+        struct Listing {
+            v: u32,
+            findings: Vec<Listed>,
+        }
+        #[derive(Deserialize)]
+        struct Listed {
+            commit: Option<String>,
+            #[serde(flatten)]
+            finding: Finding,
+        }
+        let command = "archer findings --all --json";
+        let listing: Listing =
+            parse(command, &self.archer(&["findings", "--all", "--json"], repo)?)?;
+        check_version(command, listing.v)?;
+        Ok(listing
+            .findings
+            .into_iter()
+            .filter(|listed| listed.commit.as_deref() == Some(commit))
+            .map(|listed| listed.finding)
+            .collect())
+    }
+}
+
+fn write_tree(repo: &Path, tree: &crate::case::Tree) -> Result<(), RunError> {
+    for (path, text) in tree {
+        let file = repo.join(path);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).map_err(io_error("create", parent))?;
+        }
+        fs::write(&file, text).map_err(io_error("write", &file))?;
+    }
+    Ok(())
+}
+
+fn finished_job(
+    database: &Connection,
+    git_dir: &str,
+    commit: &str,
+) -> rusqlite::Result<Option<JobEnd>> {
+    let job = database
+        .query_row(
+            "SELECT jobs.id, jobs.state, jobs.created_at, jobs.updated_at, jobs.error
+             FROM jobs JOIN repos ON repos.id = jobs.repo_id
+             WHERE repos.git_dir = ?1 AND jobs.target_kind = 'commit' AND jobs.target = ?2
+             ORDER BY jobs.id DESC LIMIT 1",
+            [git_dir, commit],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, state, created_at, updated_at, error)) = job else { return Ok(None) };
+    let job_ms = u64::try_from(updated_at.saturating_sub(created_at)).unwrap_or(0);
+    Ok(match state.as_str() {
+        "done" => Some(JobEnd::Done { job_ms, calls: calls(database, id)? }),
+        "failed" | "cancelled" => {
+            Some(JobEnd::Failed { job_ms, error: error.unwrap_or_else(|| format!("job {state}")) })
+        }
+        _ => None,
+    })
+}
+
+/// How many model calls job `id` made, when Archer records its calls.
+fn calls(database: &Connection, id: i64) -> rusqlite::Result<Option<u64>> {
+    let recorded: bool = database.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_calls')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !recorded {
+        return Ok(None);
+    }
+    let calls: i64 =
+        database.query_row("SELECT count(*) FROM model_calls WHERE job_id = ?1", [id], |row| {
+            row.get(0)
+        })?;
+    Ok(u64::try_from(calls).ok())
+}
+
+/// The stdout of `output`, or why `command` failed.
+fn checked(command: &str, output: Output) -> Result<Vec<u8>, RunError> {
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let said = if output.stderr.is_empty() { &output.stdout } else { &output.stderr };
+    let said = String::from_utf8_lossy(said);
+    Err(RunError::Failed {
+        command: escape::for_display(command).into_owned(),
+        detail: format!("{}: {}", output.status, escape::for_display(said.trim())),
+    })
+}
+
+fn parse<T: DeserializeOwned>(command: &str, stdout: &[u8]) -> Result<T, RunError> {
+    serde_json::from_slice(stdout).map_err(|error| RunError::Unexpected {
+        command: command.to_owned(),
+        detail: escape::for_display(&error.to_string()).into_owned(),
+    })
+}
+
+fn check_version(command: &str, version: u32) -> Result<(), RunError> {
+    if version == 1 {
+        Ok(())
+    } else {
+        Err(RunError::Unexpected {
+            command: command.to_owned(),
+            detail: format!("version {version}, where archer-evals reads version 1"),
+        })
+    }
+}
+
+/// The running engine, killed and reaped when dropped, on every path out of [`run`].
+struct Engine {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Engine {
+    /// Starts `archer --json`, writing what it prints to the work folder, and waits until
+    /// it listens. The engine opens its database before it listens, so it exists from then.
+    fn start(work: &Work) -> Result<Self, RunError> {
+        let log = work.engine_log();
+        let stdout = File::create(&log).map_err(io_error("create", &log))?;
+        let stderr = stdout.try_clone().map_err(io_error("open", &log))?;
+        let child = work
+            .isolated(&mut Command::new(&work.archer))
+            .arg("--json")
+            .current_dir(work.home())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .map_err(io_error("run", &work.archer))?;
+        let mut engine = Self { child, log };
+        let deadline = Instant::now() + ENGINE_START_TIMEOUT;
+        while !work.socket().exists() {
+            engine.check()?;
+            if Instant::now() >= deadline {
+                return Err(RunError::EngineNotListening { log: engine.log.clone() });
+            }
+            thread::sleep(POLL);
+        }
+        Ok(engine)
+    }
+
+    /// Fails if the engine has exited.
+    fn check(&mut self) -> Result<(), RunError> {
+        match self.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => {
+                Err(RunError::EngineExited { status: status.to_string(), log: self.log.clone() })
+            }
+            Err(error) => Err(io_error("watch the engine, logging to", &self.log)(error)),
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

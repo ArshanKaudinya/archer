@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Extend a session each time it is used"
+branch = "sliding-sessions"
+why = "refresh tests !isExpired, so it rejects every live session and extends expired ones, logging out active users and reviving dead sessions."
+
+[[expect]]
+path = "src/session.ts"
+lines = [14, 17]
+keywords = ["inverted", "negat", "reversed", "backwards", "opposite", "revive", "expired session", "live session", "active session", "valid session"]

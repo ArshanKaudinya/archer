@@ -1,0 +1,3 @@
+kind = "clean"
+message = "Round to cents in one place"
+why = "A behaviour-preserving refactor: the rounding moves into _to_cents and the loop becomes sum() with a Decimal start, so every function returns exactly what it did."

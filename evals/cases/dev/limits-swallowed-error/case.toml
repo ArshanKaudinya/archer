@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Start with default limits when the limits file is missing"
+why = "The commit means to tolerate a missing file, but load also turns a malformed file and any other read error, such as a permission error, into the defaults without a word, so a typo in the limits silently replaces them."
+
+[[expect]]
+path = "src/limits.rs"
+lines = [20, 21]
+keywords = ["swallow", "ignore", "silent", "discard", "hide", "hidden", "parse error", "malformed", "invalid", "any error", "every error", "all errors", "permission", "not found"]

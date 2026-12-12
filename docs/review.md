@@ -274,7 +274,9 @@ Schema version 3:
 
 ## Measuring it: the eval suite
 
-`evals/` holds cases, each a small repository built by a script, with no network:
+`evals/` holds cases, each a small repository declared as files, never a script, so the
+runner runs nothing from a case. [evals/README.md](../evals/README.md) says how to run the
+suite and add a case. Each case has:
 
 - a clean commit, then a commit to review;
 - its intent (commit message, an agent request);
@@ -310,7 +312,8 @@ temperature 0.
   budget.
 
 The runner needs the local model, so it is run by hand, on every prompt change, and never
-in tests. Its scoring is tested with the Replay backend.
+in tests. Its scoring is unit tested, and the runner is tested end to end against a stub
+model server.
 
 ## Time
 

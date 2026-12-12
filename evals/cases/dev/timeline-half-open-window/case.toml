@@ -1,0 +1,3 @@
+kind = "decoy"
+message = "Print the events of one day"
+why = "between returns the half-open range [from_ms, to_ms): the search keeps high = middle and the slice ends before the first event at to_ms, which is right because an event at midnight belongs to the next day. The to_ms <= from_ms guard means start never passes end, and middle is always below len."

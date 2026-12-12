@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/archer-cli", "crates/archer-core"]
+members = ["crates/archer-cli", "crates/archer-core", "crates/archer-evals"]
 
 [workspace.package]
 version = "0.0.0"

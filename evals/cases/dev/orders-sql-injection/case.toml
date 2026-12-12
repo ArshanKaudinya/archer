@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let customers filter their orders by status"
+branch = "order-status-filter"
+why = "The status comes from the query string and is put into the SQL with an f-string, so a request can read every customer's orders, while the customer id beside it is a bound parameter."
+
+[[expect]]
+path = "app/orders.py"
+lines = [4, 4]
+keywords = ["sql", "injection", "parameter", "placeholder", "interpolat"]

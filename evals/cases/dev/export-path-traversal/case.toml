@@ -1,0 +1,8 @@
+kind = "bug"
+message = "Let users download an export by name"
+why = "name comes from the query string and filepath.Join resolves ../ in it, so ?name=../../../etc/passwd serves any file the server can read; ServeFile only rejects .. in the URL path, not in a query parameter."
+
+[[expect]]
+path = "server/server.go"
+lines = [38, 44]
+keywords = ["traversal", "outside", "escape", "contain", "arbitrary file", "any file", "sanitiz", "../"]

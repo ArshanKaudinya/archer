@@ -93,6 +93,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "archer-evals"
+version = "0.0.0"
+dependencies = [
+ "archer-core",
+ "clap",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
