@@ -587,12 +587,23 @@ and validated like a review pass's output:
 }
 ```
 
-- `paths` are globs relative to the repository root. A rule from a nested file covers only
-  that file's folder, so its globs are joined onto that folder.
+- `paths` are globs in `.gitignore` syntax, relative to the folder the file covers: its own
+  folder for a nested `CLAUDE.md`, `AGENTS.md` or `GEMINI.md`, and the root for every other
+  file. They are stored that way, because a row is keyed by content and equal content can
+  sit in several folders, and joined onto the folder when used, as git reads a nested
+  `.gitignore`: `*.rs` in `crates/core/` becomes `crates/core/**/*.rs`, and `/src/*.rs`
+  becomes `crates/core/src/*.rs`. An empty list covers everything the file covers.
 - `checkable` says whether a diff can show the rule being broken. Rules that cannot, such
   as "ask before deleting data", never reach a review.
 - `line_start` and `line_end` point into the instruction file, so a finding can cite the
-  rule exactly.
+  rule exactly. A large file is sent in pieces of about 12 KiB, cut before its top-level
+  headings, and the numbers are always those of the whole file.
+- A rule is kept only if its `text` is 1 to 400 characters once trimmed, its lines are
+  among those the model was shown with `line_end >= line_start`, and each of its `paths` is
+  a valid glob; any other rule is dropped and counted. At most 50 rules are kept per file.
+- The row is keyed by the blake3 of the file's bytes, the exact model and the prompt
+  version, so a hit makes no model call. A row that no longer passes these checks is
+  extracted again and replaced.
 
 ### Context JSON
 

@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rules"],
+  "properties": {
+    "rules": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text", "line_start", "line_end", "paths", "checkable"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+          "line_start": { "type": "integer", "minimum": 1 },
+          "line_end": { "type": "integer", "minimum": 1 },
+          "paths": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "checkable": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}
