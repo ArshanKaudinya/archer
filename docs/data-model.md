@@ -25,6 +25,7 @@ bump, so this document changes before the code does. For how the parts use this 
 | Engine lock       | `$XDG_STATE_HOME/archer/engine.lock` (`~/.local/state/archer/`) | Held exclusively by the one running engine               |
 | Socket            | `$XDG_STATE_HOME/archer/archer.sock`                            | Mode `0600`; created by the lock holder                  |
 | Spool             | `$XDG_STATE_HOME/archer/spool.jsonl`                            | Events the engine has not taken yet                      |
+| Draining spool    | `$XDG_STATE_HOME/archer/spool.draining`                         | Events a drain took from the spool and has not finished  |
 | Logs              | `$XDG_STATE_HOME/archer/archer.log`                             |                                                          |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
 | Install manifest  | `<git dir>/archer/manifest.json`                                | Every file `archer init` changed, for `archer uninstall` |
@@ -71,20 +72,45 @@ every failure.
 1. `archer notify` connects to the socket, writes the line and waits for the engine's
    one-line acknowledgement. The engine sends that only after the job is committed to the
    database.
-2. If any step fails, or has not finished within 40 ms, `notify` appends the line to the
-   spool. Recording an event twice is harmless.
+2. If any step fails, or has not finished within 30 ms, `notify` appends the line to the
+   spool, waiting at most until 40 ms for the spool's lock. Recording an event twice is
+   harmless.
 3. `notify` exits 0 in every case, within 50 ms.
+
+Every wait in `notify` has a time limit, including the connection: on Linux, `connect`
+sleeps without one while the engine's backlog is full, so it runs on a thread that
+`notify` stops waiting for. The engine holds at most 32 received events that it has not
+yet committed. Past that it stops accepting, and new clients time out or are refused, and
+spool.
 
 The spool is shared by many writers and one reader:
 
-- A writer opens `spool.jsonl` with `O_APPEND | O_CREAT`, takes a shared lock, writes one
-  whole line, then closes the file.
-- The engine drains the spool when it starts and every 5 seconds after that. To drain, it
-  takes an exclusive lock, reads every line, enqueues the events, truncates the file to
-  zero, and then releases the lock.
-- The file is never renamed or deleted. A writer that was waiting for the lock therefore
-  appends to the same file after the truncation, and nothing is lost.
-- A line that fails to parse is logged and skipped. It never stops a drain.
+- A writer opens `spool.jsonl` with `O_APPEND | O_CREAT` and mode `0600`, takes a shared
+  lock, writes `\n`, the line and `\n` in one write, unlocks, then closes the file. The
+  leading `\n` ends any partial line left by a write that failed, so that line costs only
+  itself.
+- The engine drains the spool when it starts and every 5 seconds after that. Only the
+  holder of the engine lock drains, so `spool.draining` needs no lock of its own. A drain
+  has three steps:
+  1. If `spool.draining` exists, a crash or a failed enqueue interrupted the last drain.
+     Handle it as in step 3.
+  2. Try to take an exclusive lock on `spool.jsonl` without waiting. If a writer holds the
+     lock, leave the spool for the next drain. Otherwise append its content to
+     `spool.draining` (created with mode `0600`), truncate `spool.jsonl` to zero, and
+     release the lock. The lock is held for a copy, not for the enqueueing, so a waiting
+     writer is delayed by milliseconds however many events were spooled.
+  3. Without a lock, enqueue each line of `spool.draining`, then delete it. If an enqueue
+     fails, stop and keep `spool.draining`; the next drain enqueues all of it again.
+- `spool.jsonl` is never renamed or deleted. A writer that was waiting for the lock
+  therefore appends to the same file after the truncation, and nothing is lost.
+- A crash of the engine or of `notify` loses nothing. At worst, some events are enqueued
+  twice, which is harmless. Nothing is synced to disk, as with the database's
+  `synchronous=NORMAL`, so a power loss can lose the last few seconds of spooled events.
+- One case drops an event by design: if a drain holds the spool's lock past `notify`'s
+  40 ms, which happens only when the engine is stopped part way through step 2, `notify`
+  gives up rather than block the commit.
+- Empty lines are skipped. A line that fails to parse is logged and skipped. Neither ever
+  stops a drain.
 
 ### One engine per user
 

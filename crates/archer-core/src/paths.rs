@@ -60,7 +60,7 @@ impl Paths {
         Self::from_vars(|name| std::env::var_os(name))
     }
 
-    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, PathsError> {
+    pub(crate) fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, PathsError> {
         let absolute = |name: &str| var(name).map(PathBuf::from).filter(|path| path.is_absolute());
         let base_dir = |xdg_var: &str, home_relative: &str| {
             absolute(xdg_var)
@@ -102,6 +102,13 @@ impl Paths {
     #[must_use]
     pub fn spool(&self) -> PathBuf {
         self.state.join("spool.jsonl")
+    }
+
+    /// Events a drain has taken out of the spool and not yet finished handling. One left
+    /// behind by a crash is handled by the next drain.
+    #[must_use]
+    pub fn spool_draining(&self) -> PathBuf {
+        self.state.join("spool.draining")
     }
 
     /// The engine's log file.
@@ -271,6 +278,10 @@ mod tests {
         assert_eq!(paths.engine_lock(), PathBuf::from("/home/ana/.local/state/archer/engine.lock"));
         assert_eq!(paths.socket(), PathBuf::from("/home/ana/.local/state/archer/archer.sock"));
         assert_eq!(paths.spool(), PathBuf::from("/home/ana/.local/state/archer/spool.jsonl"));
+        assert_eq!(
+            paths.spool_draining(),
+            PathBuf::from("/home/ana/.local/state/archer/spool.draining")
+        );
         assert_eq!(paths.log(), PathBuf::from("/home/ana/.local/state/archer/archer.log"));
     }
 
@@ -285,6 +296,7 @@ mod tests {
             paths.engine_lock(),
             paths.socket(),
             paths.spool(),
+            paths.spool_draining(),
             paths.log(),
         );
 
