@@ -411,6 +411,21 @@ mod tests {
     }
 
     #[test]
+    fn the_first_migration_is_the_schema_in_the_data_model_doc() {
+        let doc = include_str!("../../../docs/data-model.md");
+        let schema = doc
+            .split_once("### Schema version 1")
+            .and_then(|(_, rest)| rest.split_once("```sql\n"))
+            .and_then(|(_, rest)| rest.split_once("```"))
+            .map(|(block, _)| block)
+            .expect("docs/data-model.md has a ```sql block under \"Schema version 1\"");
+
+        assert_eq!(
+            schema, MIGRATIONS[0],
+            "update docs/data-model.md and 0001_initial.sql together"
+        );
+    }
+    #[test]
     fn a_fresh_database_reaches_the_current_schema() {
         let (_dir, path) = temp_db();
         let store = Store::open(&path).unwrap();
