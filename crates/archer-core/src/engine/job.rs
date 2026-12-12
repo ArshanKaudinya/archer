@@ -205,8 +205,7 @@ enum Kind {
 fn kind(failure: &Failure) -> Kind {
     match failure {
         Failure::Git(
-            GitError::CommandFailed { .. }
-            | GitError::Io { .. }
+            GitError::Io { .. }
             // Installing git fixes it, without any change to the repository.
             | GitError::GitNotFound,
         )
@@ -234,8 +233,10 @@ fn kind(failure: &Failure) -> Kind {
         )) if is_io(source) => Kind::Transient,
 
         Failure::Git(
+            // Git ran and refused; it answers the same way until the user acts.
+            GitError::CommandFailed { .. }
             // The commit or the worktree is gone.
-            GitError::UnknownRevision { .. }
+            | GitError::UnknownRevision { .. }
             | GitError::NotARepository { .. }
             // A range between unrelated histories stays unrelated.
             | GitError::NoMergeBase { .. }
@@ -697,6 +698,19 @@ mod tests {
 
         assert_eq!([500, 503, 429].map(http), [Kind::Transient; 3]);
         assert_eq!([400, 401, 404, 413, 302].map(http), [Kind::Permanent; 5]);
+    }
+
+    #[test]
+    fn a_git_command_that_ran_and_failed_is_not_retried() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let failed = Failure::Git(GitError::CommandFailed {
+            command: "git diff-tree".to_owned(),
+            status: std::process::ExitStatus::from_raw(128 << 8),
+            stderr: "fatal: this operation must be run in a work tree".to_owned(),
+        });
+
+        assert_eq!(kind(&failed), Kind::Permanent);
     }
 
     #[test]
