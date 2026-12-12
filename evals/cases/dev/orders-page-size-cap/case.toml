@@ -1,0 +1,10 @@
+kind = "bug"
+message = "Paginate the orders list"
+branch = "orders-pages"
+request = "GET /api/orders returns every order and times out for big shops. Paginate it: 20 orders per page by default, a page_size parameter, and never more than 100 orders in one page, whatever page_size the client sends."
+why = "The request caps a page at 100 orders, but List caps page_size at 1000, so a client asking for 1000 orders still gets them in one response."
+
+[[expect]]
+path = "orders/handler.go"
+lines = [29, 29]
+keywords = ["100", "maximum", "cap", "limit"]

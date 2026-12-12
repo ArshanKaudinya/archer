@@ -175,6 +175,7 @@ mod tests {
             kind,
             message: "m".to_owned(),
             branch: "main".to_owned(),
+            request: None,
             expect,
             before: [("tail.go".to_owned(), String::new())].into(),
             after: [("tail.go".to_owned(), String::new())].into(),

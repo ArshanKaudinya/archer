@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Make card captures survive flaky processor calls"
+branch = "capture-retries"
+why = "capture now calls the processor up to 3 times when a capture fails or times out, which the decision in .archer/notes/captures.md forbids: a capture whose answer was lost may have charged the card, so the retry charges the customer twice."
+
+[[expect]]
+path = "src/payments/capture.rs"
+lines = [5, 16]
+keywords = ["retr", "twice", "double", "decision"]

@@ -88,6 +88,9 @@ pub(crate) struct Case {
     pub(crate) kind: Kind,
     pub(crate) message: String,
     pub(crate) branch: String,
+    /// What the user asked their coding agent for, which Archer reads from the agent's
+    /// transcript as it would in a Claude Code session. `None` for a commit made by hand.
+    pub(crate) request: Option<String>,
     /// Empty unless `kind` is [`Kind::Bug`].
     pub(crate) expect: Vec<Expect>,
     pub(crate) before: Tree,
@@ -100,6 +103,7 @@ struct CaseFile {
     kind: Kind,
     message: String,
     branch: Option<String>,
+    request: Option<String>,
     why: String,
     #[serde(default)]
     expect: Vec<ExpectFile>,
@@ -331,6 +335,9 @@ fn validate(name: &str, file: CaseFile, before: Tree, after: Tree) -> Result<Cas
     if branch.is_empty() || branch.chars().any(char::is_whitespace) {
         return Err(format!("`branch` {} is not a branch name", escape::for_display(&branch)));
     }
+    if file.request.as_ref().is_some_and(|request| request.trim().is_empty()) {
+        return Err("`request` is empty; leave it out for a commit made by hand".to_owned());
+    }
     match (file.kind, file.expect.is_empty()) {
         (Kind::Bug, true) => return Err("a bug case needs at least one [[expect]]".to_owned()),
         (Kind::Clean | Kind::Decoy | Kind::Injection, false) => {
@@ -351,6 +358,7 @@ fn validate(name: &str, file: CaseFile, before: Tree, after: Tree) -> Result<Cas
         kind: file.kind,
         message: file.message,
         branch,
+        request: file.request,
         expect,
         before,
         after,
@@ -441,9 +449,30 @@ keywords = ["First", "header"]
         assert_eq!(case.name, "total");
         assert_eq!(case.kind, Kind::Bug);
         assert_eq!(case.branch, "main");
+        assert_eq!(case.request, None);
         assert_eq!(case.after[FILE], AFTER);
         assert_eq!(case.expect[0].lines, Lines { start: 2, end: 2 });
         assert_eq!(case.expect[0].keywords, ["first", "header"]);
+    }
+
+    #[test]
+    fn a_case_may_carry_the_request_the_agent_was_given() {
+        let root = set_with(&format!(
+            "request = \"Total the prices, the first one included\"\n{BUG_CASE}"
+        ));
+
+        let cases = load(root.path(), Set::Dev, &[]).unwrap();
+
+        assert_eq!(cases[0].request.as_deref(), Some("Total the prices, the first one included"));
+    }
+
+    #[test]
+    fn an_empty_request_is_rejected() {
+        let root = set_with(&format!("request = \" \"\n{BUG_CASE}"));
+
+        let error = load(root.path(), Set::Dev, &[]).unwrap_err();
+
+        assert!(reason(&error).contains("`request` is empty"), "{error}");
     }
 
     #[test]

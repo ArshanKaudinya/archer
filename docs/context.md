@@ -91,6 +91,11 @@ The reviewer is told what the change was meant to do, so it can tell a bug from 
 The intent is never left out for room. It takes at most a quarter of the window and at most
 12 KiB; past that, the oldest requests and then the oldest messages are left out first.
 
+A request or a linked issue is what the [intent pass](review.md#passes) checks the code
+against, along with the scoped notes. Commit messages and the branch alone do not run it.
+Because `archer context` reads no transcript, it shows the intent pass only when the
+review would run it without your requests: for a linked issue or a scoped note.
+
 ## The code index
 
 Python, JavaScript, TypeScript (with TSX), Go and Rust are parsed with

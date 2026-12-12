@@ -240,6 +240,7 @@ mod tests {
             kind: Kind::Bug,
             message: "Allow partial refunds".to_owned(),
             branch: "main".to_owned(),
+            request: None,
             expect: vec![Expect {
                 path: "payments/refund.py".to_owned(),
                 lines: Lines { start: 14, end: 16 },

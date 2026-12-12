@@ -26,8 +26,10 @@ pub(crate) struct Definition {
     /// Stored with each of its findings. Raise it whenever its instructions, its schema or
     /// the shared `reviewer.md` change.
     pub(crate) prompt_version: u32,
-    /// The context sources it needs besides the diff, which every call has. A call that reads
-    /// no item of one of them does not run it.
+    /// The context sources it reviews against besides the diff, which every call has: a call
+    /// that reads no item of any of them does not run it. Empty when the diff is enough. The
+    /// intent counts only when it holds a request from the agent's user or a linked issue,
+    /// because commit messages and a branch name rarely say anything code can contradict.
     pub(crate) requires: &'static [Source],
     /// Whether a review is worth nothing without it, so that its answers about a call being
     /// invalid twice fail the review, rather than only leave that call unreviewed by it.
@@ -36,13 +38,6 @@ pub(crate) struct Definition {
     pub(crate) runs_on: Changes,
     /// A line for each tag that focuses it, which its task gains when triage sets the tag.
     pub(crate) focus: &'static [(Tag, &'static str)],
-}
-
-impl Definition {
-    /// The first source it requires that none of `read` is from.
-    pub(crate) fn missing(&self, read: &[Source]) -> Option<Source> {
-        self.requires.iter().copied().find(|source| !read.contains(source))
-    }
 }
 
 /// The changes a pass reviews.
@@ -69,7 +64,7 @@ impl Changes {
 
 /// Every pass that exists, in the order each call runs them. A [`Pass`] without an entry is
 /// never run.
-pub(crate) static PASSES: [&Definition; 2] = [&CORRECTNESS, &SECURITY];
+pub(crate) static PASSES: [&Definition; 3] = [&CORRECTNESS, &SECURITY, &INTENT];
 
 pub(super) static CORRECTNESS: Definition = Definition {
     pass: Pass::Correctness,
@@ -141,15 +136,35 @@ pub(super) const SECURITY_SCHEMA_TEXT: &str = include_str!("../../prompts/securi
 pub(super) static SECURITY_SCHEMA: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(SECURITY_SCHEMA_TEXT).unwrap_or_default());
 
+pub(super) static INTENT: Definition = Definition {
+    pass: Pass::Intent,
+    instructions: include_str!("../../prompts/intent.md"),
+    schema: &INTENT_SCHEMA,
+    categories: &[Category::Intent, Category::Rule],
+    prompt_version: 1,
+    requires: &[Source::Intent, Source::Notes],
+    essential: false,
+    runs_on: Changes::Any,
+    focus: &[],
+};
+
+pub(super) const INTENT_SCHEMA_TEXT: &str = include_str!("../../prompts/intent.schema.json");
+
+/// Falls back to `Null` only if the embedded file is not JSON, which
+/// `schema_requires_exactly_the_specified_fields` rules out for every build.
+pub(super) static INTENT_SCHEMA: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(INTENT_SCHEMA_TEXT).unwrap_or_default());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Each pass, the version of its prompt, and the hash of that prompt: `reviewer.md`, its
     /// instructions, its schema and its focus lines.
-    const PINNED: [(Pass, u32, &str); 2] = [
+    const PINNED: [(Pass, u32, &str); 3] = [
         (Pass::Correctness, 3, "6b9600edb5812f5855c0b74d1734816b0f44c0168182d0289644f4ad7067bf77"),
         (Pass::Security, 1, "f3b38b4d62cc789d613e6c07d4be6dcd1e959e6641e0a1b292aed478e2406818"),
+        (Pass::Intent, 1, "b391bcd9aa663244a1ae93e5d8beb40786bff4b59116f63d3f817a8c987661cf"),
     ];
 
     fn prompt_hash(definition: &Definition) -> String {

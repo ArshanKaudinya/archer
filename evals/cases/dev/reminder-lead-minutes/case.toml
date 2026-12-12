@@ -1,0 +1,10 @@
+kind = "bug"
+message = "Make the reminder lead time a setting"
+branch = "reminder-lead"
+request = "Let users choose how long before an event they get its reminder. Add a reminder_lead setting, in minutes, defaulting to 15 like today, and use it in reminder_times."
+why = "The request says reminder_lead is in minutes, but reminder_times passes it to timedelta as hours, so the default of 15 reminds users 15 hours before each event instead of 15 minutes."
+
+[[expect]]
+path = "reminders/schedule.py"
+lines = [8, 9]
+keywords = ["minute", "hour"]

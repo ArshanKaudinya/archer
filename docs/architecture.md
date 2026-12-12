@@ -177,8 +177,8 @@ built the context engine that every review reads. Against the design above:
   `archer context`. Lockfiles, vendored, binary and generated files, and files matched by
   `.archerignore`, are left out. The budgeter's split and order are in
   [context.md](context.md#fitting-it-into-the-context-window).
-- **Review engine:** a correctness pass and a security pass, defined as data in a list of
-  passes that the intent pass will join. A job loads its repository's config, assembles its target's context exactly
+- **Review engine:** a correctness, a security and an intent pass, defined as data in one
+  list of passes. A job loads its repository's config, assembles its target's context exactly
   as `archer context` does, and makes one model call per pass for each planned call, with
   that call's messages: a system message and a start of the user message every pass shares,
   and the pass's task at the end. The model's output is validated strictly, each
@@ -189,12 +189,13 @@ built the context engine that every review reads. Against the design above:
   Triage skips a change with nothing to review before its context is assembled, and
   records the tags and risk of the others; each tag adds a focus line to the security
   pass's task. The security pass runs only when a changed file is neither a test nor prose.
+  The intent pass runs only when the intent holds a request from the agent's user or a
+  linked issue, or on a call that reads a scoped note.
   The findings of every call and pass about the same lines are merged into one, which
   mentions the analyzers' warnings on its lines; what each pass reported is kept with it but
   not stored yet. The gate stores each finding as `deliver` or `report` by
   `delivery.min_severity`, after merging, so by its merged severity, and only `deliver`
-  findings reach an agent. The intent pass, the whole-change pass and refutation are not
-  built.
+  findings reach an agent. The whole-change pass and refutation are not built.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the

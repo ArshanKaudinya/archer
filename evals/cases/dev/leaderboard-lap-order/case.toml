@@ -1,0 +1,10 @@
+kind = "bug"
+message = "Add the lap leaderboard"
+branch = "leaderboard"
+request = "Add a leaderboard page that ranks the players by their best lap, fastest first, with their rank in the first column."
+why = "The request asks for the fastest lap first, but leaderboard sorts by bestMs descending, so the slowest player is ranked first."
+
+[[expect]]
+path = "src/leaderboard.ts"
+lines = [25, 25]
+keywords = ["fastest", "slowest", "descending", "ascending"]

@@ -296,6 +296,9 @@ pub struct Request<'a> {
 pub struct IntentContext {
     /// The one `intent` item. It is never empty.
     pub item: ContextItem,
+    /// Whether the item holds a request: one the user sent the agent, or the linked issue.
+    /// Commit messages and the branch alone are not one.
+    pub has_request: bool,
     /// What the item lacks, in the order it was found.
     pub left_out: Vec<LeftOut>,
 }
@@ -429,11 +432,15 @@ pub(super) fn item_within(
     };
 
     let mut issue = None;
+    let mut issue_found = false;
     let message = newest.map(full_message);
     let linked = issue::linked_number(message.as_deref(), branch.as_deref());
     if let Some(number) = linked.filter(|_| request.github_issues) {
         issue = Some(match issue::fetch(number, repo, request.search_path, issue_time_limit) {
-            Ok(found) => found.render(),
+            Ok(found) => {
+                issue_found = true;
+                found.render()
+            }
             Err(error) => {
                 let line = escape_for_prompt(&error.to_string()).into_owned();
                 left_out.push(LeftOut::Issue(error));
@@ -442,6 +449,7 @@ pub(super) fn item_within(
         });
     }
 
+    let has_request = !requests.is_empty() || issue_found;
     let mut blocks = Blocks {
         nothing_said: newest.is_none() && requests.is_empty() && unreadable.is_none(),
         requests,
@@ -465,7 +473,7 @@ pub(super) fn item_within(
         left_out.push(LeftOut::End { max_bytes });
     }
     let item = ContextItem::new(Source::Intent, "Intent".to_owned(), Vec::new(), text);
-    Ok(IntentContext { item, left_out })
+    Ok(IntentContext { item, has_request, left_out })
 }
 
 /// The reviewed commits' messages that fit, ready for the prompt.
@@ -969,6 +977,7 @@ mod tests {
         assert_eq!(context.item.source(), Source::Intent);
         assert_eq!(context.item.title(), "Intent");
         assert!(context.item.paths().is_empty());
+        assert!(context.has_request, "a request to the agent is a request");
         assert!(context.left_out.is_empty(), "{:?}", context.left_out);
     }
 
@@ -1124,6 +1133,7 @@ mod tests {
             left_out(&context),
             [format!("the agent's requests could not be read: {}", reason("\\u{001B}"))]
         );
+        assert!(!context.has_request, "a transcript that cannot be read holds no request");
     }
 
     /// Longer than any test needs, so a loaded machine cannot run `gh` out of time.
@@ -1153,6 +1163,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
         );
         let called = fs::read_to_string(bin.path().join("gh.called")).unwrap();
         assert_eq!(called, "issue\nview\n12\n--json\nnumber,title,body,state\n");
+        assert!(context.has_request, "the linked issue is a request");
     }
 
     #[test]
@@ -1200,6 +1211,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
             )
         );
         assert_eq!(left_out(&context), [reason]);
+        assert!(!context.has_request, "an issue that could not be fetched says nothing");
     }
 
     #[test]
@@ -1216,6 +1228,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
             format!("Commit messages, oldest first:\n- {}: Fixes #12\n\nBranch: main", short(&id))
         );
         assert!(!bin.path().join("gh.called").exists());
+        assert!(!context.has_request, "a commit message and a branch are not a request");
     }
 
     #[test]

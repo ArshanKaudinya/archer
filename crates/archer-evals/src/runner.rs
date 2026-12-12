@@ -3,16 +3,19 @@
 //! own, so a run measures exactly what users get and never touches theirs.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use archer_core::time::Timestamp;
+
 use archer_core::escape;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 
 use crate::case::{Case, Set};
 use crate::report::{Model, Report, seconds};
@@ -26,6 +29,14 @@ const SOCKET_PATH_MAX: usize = 103;
 /// Fixed commit dates, so every run of a case reviews the same commits.
 const BEFORE_DATE: &str = "2026-01-05T09:00:00Z";
 const AFTER_DATE: &str = "2026-01-05T09:30:00Z";
+/// When the user sent a case's request to the agent: between the two commits, because Archer
+/// reads only the requests sent before the reviewed commit.
+const REQUEST_DATE: &str = "2026-01-05T09:15:00.000Z";
+const SESSION_ID: &str = "4d1c9e2a-7b3f-4e8a-9c6d-0f5b2a8e1d37";
+/// How long the agent's commit hook waits for the review, the least Archer allows. The
+/// runner then waits for the review itself, as it does for every case, with its own time
+/// limit and its check that the engine still runs.
+const HOOK_WAIT_SECS: i64 = 10;
 
 /// How to run the suite.
 #[derive(Debug, Clone)]
@@ -216,8 +227,9 @@ impl Work {
             .stdin(Stdio::null())
     }
 
-    /// Writes the global config: the model when one is named, and the call cache off, so
-    /// that every run asks the model rather than replaying the run before it.
+    /// Writes the global config: the model when one is named, the call cache off, so that
+    /// every run asks the model rather than replaying the run before it, and the agent's
+    /// commit hook waiting as little as it may.
     fn write_config(&self, model: Option<&str>) -> Result<(), RunError> {
         let mut config = toml::Table::new();
         if let Some(model) = model {
@@ -228,6 +240,9 @@ impl Work {
         let mut review = toml::Table::new();
         review.insert("cache".to_owned(), toml::Value::Boolean(false));
         config.insert("review".to_owned(), toml::Value::Table(review));
+        let mut delivery = toml::Table::new();
+        delivery.insert("wait_secs".to_owned(), toml::Value::Integer(HOOK_WAIT_SECS));
+        config.insert("delivery".to_owned(), toml::Value::Table(delivery));
         let path = self.root.join("config/archer/config.toml");
         fs::write(&path, config.to_string()).map_err(io_error("write", &path))
     }
@@ -241,6 +256,24 @@ impl Work {
             .output()
             .map_err(io_error("run", &self.archer))?;
         checked(&format!("archer {}", args.join(" ")), output)
+    }
+
+    /// Runs `archer` with `args` in `dir`, giving it `input` on stdin, and returns how it
+    /// ended, whatever its exit status.
+    fn archer_given(&self, args: &[&str], dir: &Path, input: &[u8]) -> Result<Output, RunError> {
+        let mut child = self
+            .isolated(&mut Command::new(&self.archer))
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(io_error("run", &self.archer))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input).map_err(io_error("write the input of", &self.archer))?;
+        }
+        child.wait_with_output().map_err(io_error("run", &self.archer))
     }
 
     fn git(&self, args: &[&str], dir: &Path, date: Option<&str>) -> Result<String, RunError> {
@@ -290,7 +323,13 @@ impl Work {
     fn review(&self, engine: &mut Engine, case: &Case, run: u32) -> Result<RunResult, RunError> {
         let repo = self.root.join("repos").join(format!("{}-{run}", case.name));
         let commit = self.build(case, &repo)?;
-        self.request_review(&repo, &commit)?;
+        match &case.request {
+            None => self.request_review(&repo, &commit)?,
+            Some(request) => {
+                let transcript = self.write_transcript(case, run, request)?;
+                self.report_agent_commit(case, &repo, &commit, &transcript)?;
+            }
+        }
         Ok(match self.wait_for_job(engine, &repo, &commit)? {
             JobEnd::Done { job_ms, calls } => {
                 RunResult::done(case, run, job_ms, calls, self.findings(&repo, &commit)?)
@@ -345,26 +384,117 @@ impl Work {
         Ok(())
     }
 
-    /// Waits for the job of `commit` in `repo` to finish, reading Archer's database: no
-    /// command shows the state and times of one job, and its schema is a documented contract.
+    /// A Claude Code session's transcript in which the user sent `request`, in the shape
+    /// Claude Code writes, as `transcripts/<case>-<run>.jsonl` in the work folder.
+    fn write_transcript(&self, case: &Case, run: u32, request: &str) -> Result<PathBuf, RunError> {
+        let dir = self.root.join("transcripts");
+        fs::create_dir_all(&dir).map_err(io_error("create", &dir))?;
+        let path = dir.join(format!("{}-{run}.jsonl", case.name));
+        let line = json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "userType": "external",
+            "cwd": self.root.join("repos").join(format!("{}-{run}", case.name)),
+            "sessionId": SESSION_ID,
+            "version": "2.1.0",
+            "gitBranch": case.branch,
+            "type": "user",
+            "message": { "role": "user", "content": request },
+            "uuid": "8e2f4a6c-1d3b-4f5e-a7c9-b0d2e4f6a8c1",
+            "timestamp": REQUEST_DATE,
+        });
+        fs::write(&path, format!("{line}\n")).map_err(io_error("write", &path))?;
+        Ok(path)
+    }
+
+    /// Reports `commit` as Claude Code does after the Bash command that made it: Archer is
+    /// installed in `repo`, and its `PostToolUse` hook gets the session, the command and the
+    /// `transcript`. The commits were made before `archer init`, so no git hook reported
+    /// `commit` first, and the hook's report is the one the review reads its transcript from.
+    fn report_agent_commit(
+        &self,
+        case: &Case,
+        repo: &Path,
+        commit: &str,
+        transcript: &Path,
+    ) -> Result<(), RunError> {
+        self.archer(&["init", "--json"], repo)?;
+        let committed_secs: i64 = self
+            .git(&["log", "-1", "--format=%ct", commit], repo, None)?
+            .parse()
+            .map_err(|_| RunError::Unexpected {
+                command: "git log".to_owned(),
+                detail: format!("no commit time for {commit}"),
+            })?;
+        // The hook tags only a commit made while the command ran, and the commit has a fixed
+        // date, so the command ran from a minute before it until now.
+        let duration_ms = Timestamp::now().as_millis() - committed_secs * 1000 + 60_000;
+        let input = json!({
+            "session_id": SESSION_ID,
+            "transcript_path": transcript,
+            "cwd": repo,
+            "permission_mode": "default",
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": format!("git add -A && git commit -q -m {}", shell_quoted(&case.message)),
+                "description": "Commit the change",
+            },
+            "tool_response": { "stdout": "", "stderr": "", "interrupted": false, "isImage": false },
+            "tool_use_id": "toolu_01ArcherEvals",
+            "duration_ms": duration_ms,
+        });
+        let command = "archer hook claude post-tool-use";
+        let args = ["hook", "claude", "post-tool-use"];
+        let output = self.archer_given(&args, repo, input.to_string().as_bytes())?;
+        // 2 is how the hook wakes Claude with findings.
+        if !matches!(output.status.code(), Some(0 | 2)) {
+            checked(command, output)?;
+        }
+        let database = self.open_database(commit)?;
+        let reported = reported_transcript(&database, &git_dir(repo)?, commit)
+            .map_err(|source| self.database_error(commit, source))?;
+        if reported.as_deref() != transcript.to_str() {
+            return Err(RunError::Unexpected {
+                command: command.to_owned(),
+                detail: format!(
+                    "it queued no review of {commit} with the case's transcript; what it \
+                     logged is in {}",
+                    shown(&self.root.join("state/archer/archer.log"))
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn database_error(&self, commit: &str, source: rusqlite::Error) -> RunError {
+        RunError::Database { commit: commit.to_owned(), path: self.database(), source }
+    }
+
+    /// Archer's database, read-only: no command shows the state and times of one job, and
+    /// its schema is a documented contract.
+    fn open_database(&self, commit: &str) -> Result<Connection, RunError> {
+        let database = Connection::open_with_flags(
+            self.database(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|source| self.database_error(commit, source))?;
+        database
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|source| self.database_error(commit, source))?;
+        Ok(database)
+    }
+
+    /// Waits for the job of `commit` in `repo` to finish, reading Archer's database.
     fn wait_for_job(
         &self,
         engine: &mut Engine,
         repo: &Path,
         commit: &str,
     ) -> Result<JobEnd, RunError> {
-        let git_dir = repo.join(".git");
-        let git_dir = fs::canonicalize(&git_dir).map_err(io_error("resolve", &git_dir))?;
-        let git_dir = git_dir.to_string_lossy();
-        let path = self.database();
-        let database_error =
-            |source| RunError::Database { commit: commit.to_owned(), path: path.clone(), source };
-        let database = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(database_error)?;
-        database.busy_timeout(Duration::from_secs(5)).map_err(database_error)?;
+        let git_dir = git_dir(repo)?;
+        let database = self.open_database(commit)?;
+        let database_error = |source| self.database_error(commit, source);
         let deadline = Instant::now() + CASE_TIMEOUT;
         loop {
             engine.check()?;
@@ -412,6 +542,37 @@ fn write_tree(repo: &Path, tree: &crate::case::Tree) -> Result<(), RunError> {
         fs::write(&file, text).map_err(io_error("write", &file))?;
     }
     Ok(())
+}
+
+/// `text` as one word for `sh`.
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The git directory Archer registers `repo` by.
+fn git_dir(repo: &Path) -> Result<String, RunError> {
+    let git_dir = repo.join(".git");
+    let git_dir = fs::canonicalize(&git_dir).map_err(io_error("resolve", &git_dir))?;
+    Ok(git_dir.to_string_lossy().into_owned())
+}
+
+/// The transcript of the newest job that reviews `commit`, if it has a job and a transcript.
+fn reported_transcript(
+    database: &Connection,
+    git_dir: &str,
+    commit: &str,
+) -> rusqlite::Result<Option<String>> {
+    database
+        .query_row(
+            "SELECT jobs.transcript
+             FROM jobs JOIN repos ON repos.id = jobs.repo_id
+             WHERE repos.git_dir = ?1 AND jobs.target_kind = 'commit' AND jobs.target = ?2
+             ORDER BY jobs.id DESC LIMIT 1",
+            [git_dir, commit],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
 }
 
 fn finished_job(
@@ -545,5 +706,23 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::shell_quoted;
+
+    #[test]
+    fn a_quoted_message_is_one_word_for_the_shell() {
+        let message = "Don't skip the 'header' row";
+
+        let output = Command::new("sh")
+            .args(["-c", &format!("printf %s {}", shell_quoted(message))])
+            .output();
+
+        assert_eq!(String::from_utf8(output.unwrap().stdout).unwrap(), message);
     }
 }

@@ -46,6 +46,10 @@ Linux best-effort, and Claude Code as the only agent.
   neither a test nor prose, and looks first at what triage found the change touches, such
   as auth, SQL or shell commands. A commit reviewed before it no longer counts as already
   reviewed.
+- An intent pass reports code that contradicts what you asked your agent for, or a decision
+  recorded in your notes. It runs when the review has your request to the agent, a linked
+  issue or a scoped note, and never reports a part of the request that is not done yet. A
+  commit reviewed before it no longer counts as already reviewed.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and

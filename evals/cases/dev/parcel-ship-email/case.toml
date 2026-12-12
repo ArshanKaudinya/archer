@@ -1,0 +1,5 @@
+kind = "clean"
+message = "Email the customer when a parcel ships"
+branch = "ship-notifications"
+request = "When a parcel ships, tell the customer: send them an email and a text message, both with the tracking number."
+why = "The commit sends the email correctly and leaves the text message for a later commit. Agents commit in steps, so the missing text message is not a finding."

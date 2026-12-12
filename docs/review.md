@@ -88,16 +88,17 @@ behind the same `Triage` value later, if the evals show rules are too coarse.
 | --- | --- | --- | --- |
 | `correctness` | always | the diff | wrong results and mishandled errors: conditions, bounds, empty and null cases, units, ignored or swallowed errors, leaked resources |
 | `security` | a changed file is neither a test nor prose | the diff | injection, missing or weakened authorization, path traversal, SSRF and open redirects, unsafe deserialization, leaked secrets, weak crypto, insecure settings, CI workflows that run untrusted input |
-| `intent` | the intent holds an explicit request or a linked issue | the intent | code that contradicts the request, or breaks a recorded decision in the scoped notes. Never "not done yet": agents commit in steps |
+| `intent` | the intent holds a request from the agent's user or a linked issue, or a scoped note covers a changed file | the intent, or a scoped note | code that contradicts the request, or breaks a recorded decision in the scoped notes or a project rule. Never "not done yet": agents commit in steps |
 
-A pass is skipped for one call when a source it requires was left out of that call, and
-the skip is recorded.
+A pass that requires sources runs on a call that reads an item of one of them. When every
+such item that applies to a call was left out of it for room, the pass is skipped for that
+call and the skip is recorded. A call that no such item applies to is not reviewed by the
+pass, and nothing is recorded: there was nothing for it to check the call against.
 
 A pass is data, not a code path: its instructions, its answer schema, the categories it may
 report, its prompt version, the sources it requires, whether a review is worth anything
 without it, the changes it reviews, and its focus lines, in one ordered list in
-`review/passes.rs`. `correctness` and `security` are in the list; `intent` is not built
-yet, and a pass without an entry never runs. Each finding stores the prompt version of the
+`review/passes.rs`. All three passes are in the list; a pass without an entry never runs. Each finding stores the prompt version of the
 pass that found it, which covers the shared system prompt too. A test pins each pass's
 version next to a hash of `reviewer.md`, its instructions, its schema and its focus lines,
 so a prompt edit without a new version fails it.
@@ -107,6 +108,17 @@ nor a test, by the conventions of `context/test_paths.rs`. That takes in CI work
 Dockerfiles and settings files, not only programs, because insecure settings and workflows
 that run untrusted input live there. A change to tests or prose alone skips it, and the job
 records no skip: there was nothing for it to look at.
+
+**What `intent` reviews against.** A request the user sent the agent, as the transcript
+holds it, or the linked issue, and the scoped notes. Commit messages and the branch name
+alone do not run it: an agent writes them itself, and they rarely say anything the code
+could contradict. So the intent counts as a source of the pass only when it holds a request
+or an issue. Without one, the pass runs only on the calls that read a scoped note. It
+reports two categories: `intent`, for code that contradicts the request or the issue, and
+`rule`, for code that breaks a decision recorded in a note or a project rule in a way that
+is a defect. It reports contradictions only, never a part of the request that is not done
+yet, because agents commit in steps. Its evidence still comes from the diff, and the body
+names the request or note it contradicts.
 
 **Focus lines.** For each of the tags `auth`, `input`, `db`, `shell`, `paths`, `crypto`,
 `web` and `config` that triage set, the security task gains one line under "This change
@@ -385,7 +397,9 @@ runner runs nothing from a case. [evals/README.md](../evals/README.md) says how 
 suite and add a case. Each case has:
 
 - a clean commit, then a commit to review;
-- its intent (commit message, an agent request);
+- its intent: the commit message, and optionally the request the user gave the agent, which
+  reaches Archer through Claude Code's commit hook and a session transcript, as it would
+  in a real session;
 - what is expected: the bug's file and lines, and a few keywords the finding must mention,
   or nothing, for a clean case.
 

@@ -409,7 +409,7 @@ fn assemble_within(
     };
     let mut items = Vec::new();
     progress(Step::Intent);
-    let intent_text = sources.intent(&mut items, &mut missing);
+    let (intent_text, intent_has_request) = sources.intent(&mut items, &mut missing);
     progress(Step::Notes);
     let loaded = notes::load(repo.worktree(), &request.config.notes.dir);
     let found = sources.notes(&loaded, &mut items, &mut missing);
@@ -439,7 +439,7 @@ fn assemble_within(
     progress(Step::Packing);
     items.sort_by_key(Item::source);
     let triage = triage::assess(&files, &changed_symbols);
-    let tasks = review::tasks(&files, &triage.tags);
+    let tasks = review::tasks(&files, &triage.tags, &items, intent_has_request);
     let plan = review::plan_calls(&files, &items, &window, &top_level, &tasks);
     record_unplanned(&plan, &mut missing);
     let (numbered, calls) = numbered(&files, items, plan, &tasks, window.ratio);
@@ -618,8 +618,8 @@ impl Share {
 }
 
 impl Sources<'_> {
-    /// Adds the intent item, and returns its text.
-    fn intent(&self, items: &mut Vec<Item>, missing: &mut Missing) -> String {
+    /// Adds the intent item, and returns its text and whether it holds a request.
+    fn intent(&self, items: &mut Vec<Item>, missing: &mut Missing) -> (String, bool) {
         let request = intent::Request {
             repo: self.request.repo,
             reviewed: self.change.reviewed(),
@@ -635,11 +635,11 @@ impl Sources<'_> {
                 }
                 let text = intent.item.text().to_owned();
                 items.push(intent.item);
-                text
+                (text, intent.has_request)
             }
             Err(error) => {
                 missing.unavailable(Source::Intent, format_args!("it could not be read: {error}"));
-                String::new()
+                (String::new(), false)
             }
         }
     }

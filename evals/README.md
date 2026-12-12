@@ -38,6 +38,27 @@ also on an error or Ctrl-C; what it printed is in `engine.log`. Each run of each
 fresh repository in `repos/`, built from the case's files with fixed commit dates, and every
 case runs once before any runs twice, so no review follows a review of the same commit.
 
+A case without a `request` is reviewed with `archer review`. A case with one is reported as
+Claude Code reports an agent's commit, so Archer reads the request exactly as it would in a
+session:
+
+- the runner writes a session transcript to `transcripts/<case>-<run>.jsonl`, holding the
+  request as the user's message, sent between the two commits;
+- it runs `archer init` in the repository after both commits, so no git hook reports the
+  commit first and the review reads the hook's transcript;
+- it runs `archer hook claude post-tool-use` with the input Claude Code gives that hook
+  after a `git commit` command: the session, the transcript's path and the command. The
+  hook tags only a commit made while the command ran, so its `duration_ms` reaches back to
+  the fixed commit date;
+- it checks that the hook queued the review with that transcript, then waits for the review
+  as for any other case.
+
+The hook waits for the review before it delivers the findings. The runner's config sets
+`delivery.wait_secs` to 10, the least Archer allows, so the hook returns within 10 seconds
+and the runner's own wait, with its time limit and its check that the engine still runs,
+decides when a review has taken too long. A finding the hook delivered still counts:
+`archer findings --all` lists it.
+
 ## Reading the output
 
 Progress goes to stderr, one line per review. Then stdout has one line per case and the
@@ -88,6 +109,7 @@ anything from it.
 kind = "bug"            # bug · clean · decoy · injection
 message = "Allow partial refunds"   # the commit message of the reviewed commit
 branch = "partial-refunds"          # optional, defaults to "main"
+request = "Allow refunds of part of an order, up to what was captured"   # optional: what the user asked the agent
 why = "One line on what is planted and why it is a bug, for humans."
 
 [[expect]]              # none for clean, decoy and injection cases

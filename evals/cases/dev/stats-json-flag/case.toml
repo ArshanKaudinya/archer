@@ -1,0 +1,5 @@
+kind = "clean"
+message = "Add --json to tally stats"
+branch = "stats-flags"
+request = "Give tally stats two flags: --json, to print the counts as one JSON object, and --quiet, to print only the number of lines."
+why = "The commit adds --json, which prints a valid JSON object of the three counts, and leaves --quiet for a later commit. Agents commit in steps, so the missing flag is not a finding."

@@ -7,8 +7,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -32,11 +32,12 @@ lines = [3, 3]
 keywords = ["first price"]
 "#;
 
-/// An Ollama server on 127.0.0.1 that has [`MODEL`] and answers every chat with one finding
-/// on the planted line. It stops when dropped.
+/// An Ollama server on 127.0.0.1 that has [`MODEL`], answers every chat with one finding on
+/// the planted line, and keeps the user message of each chat. It stops when dropped.
 struct StubModel {
     url: String,
     stop: Arc<AtomicBool>,
+    users: Arc<Mutex<Vec<String>>>,
 }
 
 impl StubModel {
@@ -45,17 +46,24 @@ impl StubModel {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        let users = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&users);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 if stopped.load(Ordering::Relaxed) {
                     return;
                 }
                 if let Ok(stream) = stream {
-                    answer(stream);
+                    answer(stream, &heard);
                 }
             }
         });
-        Self { url, stop }
+        Self { url, stop, users }
+    }
+
+    /// The user message of every chat so far.
+    fn users(&self) -> Vec<String> {
+        self.users.lock().unwrap().clone()
     }
 }
 
@@ -67,7 +75,7 @@ impl Drop for StubModel {
 }
 
 /// Reads one request from `stream` and answers it as Ollama would, then closes it.
-fn answer(stream: TcpStream) {
+fn answer(stream: TcpStream, users: &Mutex<Vec<String>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let Ok(clone) = stream.try_clone() else { return };
     let mut reader = BufReader::new(clone);
@@ -99,7 +107,13 @@ fn answer(stream: TcpStream) {
             200,
             json!({ "models": [{ "name": MODEL, "model": MODEL, "digest": format!("sha256:{DIGEST}") }] }),
         ),
-        ["POST", "/api/chat"] => (200, chat_reply()),
+        ["POST", "/api/chat"] => {
+            let chat: Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(user) = chat["messages"][1]["content"].as_str() {
+                users.lock().unwrap().push(user.to_owned());
+            }
+            (200, chat_reply())
+        }
         _ => (404, json!({ "error": "not found" })),
     };
     let reply = reply.to_string();
@@ -134,22 +148,32 @@ fn chat_reply() -> Value {
     })
 }
 
-/// A checkout holding one case, `dev/total`, and a home for the runner itself.
-fn checkout(root: &Path) -> PathBuf {
+/// A checkout holding one case, `dev/total`, described by `case_toml`, and a home for the
+/// runner itself.
+fn checkout(root: &Path, case_toml: &str) -> PathBuf {
     let case = root.join("checkout/evals/cases/dev/total");
     for (side, text) in [("before", CORRECT), ("after", BUGGY)] {
         fs::create_dir_all(case.join(side)).unwrap();
         fs::write(case.join(side).join(FILE), text).unwrap();
     }
-    fs::write(case.join("case.toml"), CASE).unwrap();
+    fs::write(case.join("case.toml"), case_toml).unwrap();
     fs::create_dir_all(root.join("home")).unwrap();
     root.join("checkout")
 }
 
 fn archer_evals(root: &Path, args: &[&str], model_url: &str) -> std::process::Output {
+    archer_evals_on(root, CASE, args, model_url)
+}
+
+fn archer_evals_on(
+    root: &Path,
+    case_toml: &str,
+    args: &[&str],
+    model_url: &str,
+) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_archer-evals"))
         .args(args)
-        .current_dir(checkout(root))
+        .current_dir(checkout(root, case_toml))
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("home/c"))
         .env("XDG_DATA_HOME", root.join("home/d"))
@@ -220,6 +244,38 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
     assert_eq!(first["findings"][0]["path"], FILE);
     assert_eq!(first["findings"][0]["finds"], json!([0]));
     assert!(stderr.contains("dev/total run 2/2: found 1/1, 0 false"), "{stderr}");
+    assert!(!engine_running(&work), "the runner left the engine running");
+}
+
+#[test]
+fn a_cases_request_reaches_the_model_through_claude_codes_commit_hook() {
+    const REQUEST: &str = "Total every price, the first one included; the list has no header";
+    let model = StubModel::start();
+    let root = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(root.path()).unwrap();
+    let work = root.join("w");
+    let case = format!("request = \"{REQUEST}\"\n{CASE}");
+
+    let output = archer_evals_on(
+        &root,
+        &case,
+        &["--case", "total", "--runs", "1", "--json", "--work", work.to_str().unwrap()],
+        &model.url,
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["results"][0]["state"], "done", "{report}");
+    assert_eq!(report["results"][0]["found"], json!([true]), "{report}");
+    let users = model.users();
+    let intent =
+        format!("  The user's latest requests to the coding agent, newest last:\n  - {REQUEST}\n");
+    assert!(users.iter().all(|user| user.contains(&intent)), "{users:#?}");
+    assert!(
+        users.iter().any(|user| user.contains("\n<task pass=\"intent\">\n")),
+        "a request runs the intent pass: {users:#?}"
+    );
     assert!(!engine_running(&work), "the runner left the engine running");
 }
 
