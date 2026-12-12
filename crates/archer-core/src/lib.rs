@@ -13,11 +13,15 @@
 pub mod agent;
 pub mod config;
 pub mod diff;
+pub mod engine;
+pub mod event;
 pub mod finding;
 pub mod git;
+pub mod ipc;
 pub mod model;
 pub mod paths;
 pub mod queue;
+pub mod review;
 pub mod store;
 pub mod time;
 
