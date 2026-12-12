@@ -1,1 +1,1805 @@
 //! Findings: fingerprints, storage, lifecycle transitions, verdicts and deliveries.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use rusqlite::types::FromSql;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::agent::Agent;
+use crate::git::CommitId;
+use crate::queue::{JobId, RepoId};
+use crate::store::{Store, StoreError};
+use crate::time::Timestamp;
+
+const FINDING_QUERY: &str = "
+    SELECT f.id, f.repo_id, f.fingerprint, f.job_id, f.commit_sha, f.path, f.line_start,
+           f.line_end, f.pass, f.category, f.severity, f.confidence, f.title, f.body, f.evidence,
+           f.model, f.prompt_version, f.state, f.snoozed_until, f.created_at, f.updated_at,
+           j.worktree
+    FROM findings f JOIN jobs j ON j.id = f.job_id";
+
+/// A finding in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct FindingId(pub(crate) i64);
+
+impl fmt::Display for FindingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A value that is not in one of the closed sets of this module.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{value}` is not a valid {set}; expected one of {expected}")]
+pub struct UnknownValue {
+    set: &'static str,
+    value: String,
+    expected: String,
+}
+
+impl UnknownValue {
+    fn new<'a>(set: &'static str, value: &str, expected: impl Iterator<Item = &'a str>) -> Self {
+        Self {
+            set,
+            value: escape_control(value),
+            expected: expected.collect::<Vec<_>>().join(", "),
+        }
+    }
+}
+
+/// Declares a closed set whose text form, used in the database, in JSON and on the command
+/// line, is written once per value.
+macro_rules! closed_set {
+    (
+        $(#[$meta:meta])*
+        $name:ident as $set:literal {
+            $( $(#[$variant_meta:meta])* $variant:ident = $text:literal, )+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $( $(#[$variant_meta])* $variant, )+
+        }
+
+        impl $name {
+            /// Every value, in declaration order.
+            pub const ALL: [$name; [$($text),+].len()] = [$($name::$variant),+];
+
+            /// The text stored in the database and used in JSON.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( $name::$variant => $text, )+
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = UnknownValue;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                $name::ALL.iter().copied().find(|value| value.as_str() == s).ok_or_else(|| {
+                    UnknownValue::new($set, s, $name::ALL.iter().map(|value| value.as_str()))
+                })
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+closed_set! {
+    /// How much harm the defect a finding describes could do. Ordered from least to most.
+    #[derive(PartialOrd, Ord)]
+    Severity as "severity" {
+        /// Worth fixing when convenient.
+        Low = "low",
+        /// Should be fixed before the change ships.
+        Medium = "medium",
+        /// Breaks behaviour that matters.
+        High = "high",
+        /// Loses data, money or security.
+        Critical = "critical",
+    }
+}
+
+closed_set! {
+    /// What kind of defect a finding describes.
+    Category as "category" {
+        /// The code computes the wrong result.
+        Logic = "logic",
+        /// An error is ignored, lost or mishandled.
+        ErrorHandling = "error_handling",
+        /// A resource is not released.
+        ResourceLeak = "resource_leak",
+        /// A function breaks what its callers rely on.
+        Contract = "contract",
+        /// A vulnerability.
+        Security = "security",
+        /// The change does not do what its author was asked to do.
+        Intent = "intent",
+        /// Changed behaviour that no test covers.
+        TestGap = "test_gap",
+        /// A violation of the project's own rules.
+        Rule = "rule",
+    }
+}
+
+closed_set! {
+    /// The review pass that produced a finding.
+    Pass as "pass" {
+        /// Looks for code that does the wrong thing.
+        Correctness = "correctness",
+    }
+}
+
+closed_set! {
+    /// Where a finding is in its lifecycle.
+    State as "state" {
+        /// Found and not yet sent to anyone.
+        Open = "open",
+        /// Sent to at least one agent session.
+        Delivered = "delivered",
+        /// Marked as a real defect.
+        Accepted = "accepted",
+        /// Resolved as fixed. Final.
+        Fixed = "fixed",
+        /// Marked as not a defect. Final, except that the user may accept it.
+        Rejected = "rejected",
+        /// Hidden until `snoozed_until`, then open again.
+        Snoozed = "snoozed",
+        /// Its file was deleted, or nobody acted on it in time. Final.
+        Stale = "stale",
+    }
+}
+
+closed_set! {
+    /// A judgement on a finding, recorded in its verdict history.
+    Verdict as "verdict" {
+        /// The finding is a real defect.
+        Accepted = "accepted",
+        /// The finding is not a defect.
+        Rejected = "rejected",
+        /// The defect has been fixed.
+        Fixed = "fixed",
+    }
+}
+
+impl State {
+    /// States a finding never leaves. A fingerprint has at most one row outside them.
+    const FINAL: [State; 2] = [State::Fixed, State::Stale];
+}
+
+impl Verdict {
+    fn state(self) -> State {
+        match self {
+            Verdict::Accepted => State::Accepted,
+            Verdict::Rejected => State::Rejected,
+            Verdict::Fixed => State::Fixed,
+        }
+    }
+
+    /// The states `actor` may move a finding out of with this verdict.
+    fn sources(self, actor: Actor) -> &'static [State] {
+        match (self, actor) {
+            (Verdict::Accepted, Actor::User) => {
+                &[State::Open, State::Delivered, State::Snoozed, State::Rejected]
+            }
+            (Verdict::Accepted, _) => &[State::Open, State::Delivered, State::Snoozed],
+            (Verdict::Rejected | Verdict::Fixed, _) => {
+                &[State::Open, State::Delivered, State::Snoozed, State::Accepted]
+            }
+        }
+    }
+}
+
+/// Who gave a verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Actor {
+    /// The person using Archer.
+    User,
+    /// Archer itself, such as when a finding's evidence disappears from its file.
+    Archer,
+    /// A coding agent.
+    Agent(Agent),
+}
+
+impl Actor {
+    /// The text stored in the database and used in JSON: `user`, `archer` or the agent name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Actor::User => "user",
+            Actor::Archer => "archer",
+            Actor::Agent(agent) => agent.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for Actor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Actor {
+    type Err = UnknownValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "user" => Ok(Actor::User),
+            "archer" => Ok(Actor::Archer),
+            other => other.parse().map(Actor::Agent).map_err(|_| {
+                let expected = ["user", "archer"].into_iter().chain(Agent::ALL.map(Agent::as_str));
+                UnknownValue::new("actor", s, expected)
+            }),
+        }
+    }
+}
+
+impl Serialize for Actor {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Actor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// What identifies a finding across reviews within one repository: a hash of its path,
+/// category and evidence, which does not change when lines shift.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Fingerprint(String);
+
+impl Fingerprint {
+    const LEN: usize = 64;
+    const SHORT_LEN: usize = 12;
+
+    /// The first 12 hex characters, for people to read.
+    #[must_use]
+    pub fn short(&self) -> &str {
+        &self.0[..Self::SHORT_LEN]
+    }
+
+    fn parse(hex: &str) -> Option<Fingerprint> {
+        let is_lower_hex = hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        (hex.len() == Self::LEN && is_lower_hex).then(|| Fingerprint(hex.to_owned()))
+    }
+}
+
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The fingerprint of a finding at `path` in `category` that quotes `evidence`. Runs of
+/// whitespace in the evidence count as one space, and leading and trailing whitespace is
+/// ignored.
+#[must_use]
+pub fn fingerprint(path: &str, category: Category, evidence: &str) -> Fingerprint {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"archer-finding-v1\0");
+    hasher.update(path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(category.as_str().as_bytes());
+    hasher.update(b"\0");
+    for (i, word) in evidence.split_whitespace().enumerate() {
+        if i > 0 {
+            hasher.update(b" ");
+        }
+        hasher.update(word.as_bytes());
+    }
+    Fingerprint(hasher.finalize().to_hex().to_string())
+}
+
+/// A finding produced by a review pass, before it is stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewFinding {
+    /// The file, relative to the repository root, using `/`.
+    pub path: String,
+    /// The first line the finding is about, counting from 1.
+    pub line_start: u32,
+    /// The last line the finding is about.
+    pub line_end: u32,
+    /// The pass that produced it.
+    pub pass: Pass,
+    /// What kind of defect it describes.
+    pub category: Category,
+    /// How much harm the defect could do.
+    pub severity: Severity,
+    /// How sure the reviewer is, from 0 to 1.
+    pub confidence: f64,
+    /// A one-line summary.
+    pub title: String,
+    /// The explanation.
+    pub body: String,
+    /// The code the finding quotes, as it appears in the file.
+    pub evidence: String,
+}
+
+/// The review that produced a finding. The repository is the job's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The job that ran the review.
+    pub job: JobId,
+    /// The commit the finding is in, or `None` for uncommitted changes.
+    pub commit: Option<CommitId>,
+    /// The exact model digest that produced it.
+    pub model: String,
+    /// The version of the prompt that produced it.
+    pub prompt_version: u32,
+}
+
+/// What [`store`] did with a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stored {
+    /// Added it as a new open finding.
+    Inserted(FindingId),
+    /// Moved the existing live finding with the same fingerprint to the new location and job.
+    Updated(FindingId),
+    /// Dropped it, because a finding with the same fingerprint was rejected.
+    Suppressed(FindingId),
+}
+
+/// Whether a lifecycle operation changed the finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    /// The finding moved to the requested state.
+    Changed,
+    /// The finding was already in the requested state, and nothing was written.
+    Unchanged,
+}
+
+/// A stored finding. Serializes to the finding JSON that other programs read.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Finding {
+    /// The finding.
+    pub id: FindingId,
+    /// What identifies it across reviews.
+    pub fingerprint: Fingerprint,
+    /// The worktree of the job that last reported it.
+    #[serde(rename = "repo")]
+    pub worktree: PathBuf,
+    /// The commit it is in, or `None` for uncommitted changes.
+    #[serde(serialize_with = "serialize_commit")]
+    pub commit: Option<CommitId>,
+    /// The file, relative to the repository root.
+    pub path: String,
+    /// The first line it is about.
+    pub line_start: u32,
+    /// The last line it is about.
+    pub line_end: u32,
+    /// The pass that produced it.
+    pub pass: Pass,
+    /// What kind of defect it describes.
+    pub category: Category,
+    /// How much harm the defect could do.
+    pub severity: Severity,
+    /// How sure the reviewer is, from 0 to 1.
+    pub confidence: f64,
+    /// Where it is in its lifecycle.
+    pub state: State,
+    /// A one-line summary.
+    pub title: String,
+    /// The explanation.
+    pub body: String,
+    /// The code it quotes.
+    pub evidence: String,
+    /// The exact model digest that produced it.
+    pub model: String,
+    /// When it was first stored.
+    #[serde(serialize_with = "serialize_millis")]
+    pub created_at: Timestamp,
+    /// The repository it belongs to.
+    #[serde(skip)]
+    pub repo: RepoId,
+    /// The job that last reported it.
+    #[serde(skip)]
+    pub job: JobId,
+    /// The version of the prompt that produced it.
+    #[serde(skip)]
+    pub prompt_version: u32,
+    /// When a snoozed finding opens again.
+    #[serde(skip)]
+    pub snoozed_until: Option<Timestamp>,
+    /// When it last changed.
+    #[serde(skip)]
+    pub updated_at: Timestamp,
+}
+
+/// Which findings [`list`] returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// Only this repository's findings, or every repository's when `None`.
+    pub repo: Option<RepoId>,
+    /// Only findings in these states, or in every state but `fixed` and `stale` when empty.
+    pub states: Vec<State>,
+    /// At most this many findings, or all of them when `None`.
+    pub limit: Option<u32>,
+}
+
+/// Why a finding operation failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FindingError {
+    /// The database failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    /// No finding has this id.
+    #[error("there is no finding {0} in the database; check the id")]
+    NotFound(FindingId),
+
+    /// No job has this id, so a finding cannot be stored for it.
+    #[error(
+        "there is no job {0} in the database, so its finding was not stored; check the id with \
+         `archer status`"
+    )]
+    UnknownJob(JobId),
+
+    /// The lifecycle does not allow this change.
+    #[error(
+        "finding {id} is {from} and cannot become {to}; the allowed changes are listed under \
+         Lifecycle in docs/data-model.md"
+    )]
+    IllegalTransition {
+        /// The finding.
+        id: FindingId,
+        /// The state it is in.
+        from: State,
+        /// The state it was to move to.
+        to: State,
+    },
+
+    /// Someone other than the user tried to accept a rejected finding.
+    #[error("finding {id} was rejected, and only the user can accept it again; ask the user")]
+    OnlyUserMayOverride {
+        /// The finding.
+        id: FindingId,
+    },
+
+    /// The input describing a finding or a change to one is not valid.
+    #[error("invalid finding: {detail}")]
+    InvalidFinding {
+        /// What is wrong, with control characters escaped.
+        detail: String,
+    },
+
+    /// A finding row holds a value this version of Archer cannot read.
+    #[error(
+        "finding {id} in the database is malformed ({detail}); it was written by another \
+         version of Archer or edited by hand"
+    )]
+    InvalidRow {
+        /// The finding.
+        id: FindingId,
+        /// What is wrong with it, with control characters escaped.
+        detail: String,
+    },
+}
+
+/// Stores a finding from a review. A new fingerprint becomes an open finding. A
+/// fingerprint that already has a live finding moves that finding to this review's
+/// location, job and commit, unless it was rejected, in which case nothing is written.
+///
+/// # Errors
+///
+/// [`FindingError::InvalidFinding`] if the finding's lines, confidence, text or path are
+/// not valid, [`FindingError::UnknownJob`] if the origin's job does not exist, or another
+/// error if the database fails.
+pub fn store(
+    store: &mut Store,
+    origin: &Origin,
+    finding: &NewFinding,
+    now: Timestamp,
+) -> Result<Stored, FindingError> {
+    validate(finding).map_err(|detail| invalid(&detail))?;
+    let fingerprint = fingerprint(&finding.path, finding.category, &finding.evidence);
+    let commit = origin.commit.as_ref().map(CommitId::as_str);
+    store.write(|tx| {
+        let repo: Option<i64> = tx
+            .query_row("SELECT repo_id FROM jobs WHERE id = ?1", [origin.job.0], |row| row.get(0))
+            .optional()?;
+        let Some(repo) = repo else {
+            return Ok(Err(FindingError::UnknownJob(origin.job)));
+        };
+        let live: Option<(i64, String)> = tx
+            .query_row(
+                &format!(
+                    "SELECT id, state FROM findings
+                     WHERE repo_id = ?1 AND fingerprint = ?2 AND state NOT IN ({})",
+                    sql_list(&State::FINAL)
+                ),
+                params![repo, fingerprint.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, state)) = live else {
+            let id = tx.query_row(
+                "INSERT INTO findings (repo_id, fingerprint, job_id, commit_sha, path, line_start,
+                                       line_end, pass, category, severity, confidence, title,
+                                       body, evidence, model, prompt_version, state, created_at,
+                                       updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                         'open', ?17, ?17)
+                 RETURNING id",
+                params![
+                    repo,
+                    fingerprint.0,
+                    origin.job.0,
+                    commit,
+                    finding.path,
+                    finding.line_start,
+                    finding.line_end,
+                    finding.pass.as_str(),
+                    finding.category.as_str(),
+                    finding.severity.as_str(),
+                    finding.confidence,
+                    finding.title,
+                    finding.body,
+                    finding.evidence,
+                    origin.model,
+                    origin.prompt_version,
+                    now.as_millis(),
+                ],
+                |row| row.get(0),
+            )?;
+            return Ok(Ok(Stored::Inserted(FindingId(id))));
+        };
+        let id = FindingId(id);
+        match state.parse::<State>() {
+            Ok(State::Rejected) => Ok(Ok(Stored::Suppressed(id))),
+            Ok(_) => {
+                tx.execute(
+                    "UPDATE findings
+                     SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5, commit_sha = ?6,
+                         updated_at = ?7
+                     WHERE id = ?1",
+                    params![
+                        id.0,
+                        finding.path,
+                        finding.line_start,
+                        finding.line_end,
+                        origin.job.0,
+                        commit,
+                        now.as_millis(),
+                    ],
+                )?;
+                Ok(Ok(Stored::Updated(id)))
+            }
+            Err(error) => Ok(Err(FindingError::InvalidRow { id, detail: error.to_string() })),
+        }
+    })?
+}
+
+/// Records `actor`'s verdict on a finding and moves it to the matching state, following
+/// the lifecycle. Only the user may accept a rejected finding.
+///
+/// # Errors
+///
+/// [`FindingError::InvalidFinding`] if `reason` is empty, [`FindingError::NotFound`],
+/// [`FindingError::IllegalTransition`] or [`FindingError::OnlyUserMayOverride`] if the
+/// change is not allowed, or another error if the database fails.
+pub fn resolve(
+    store: &mut Store,
+    id: FindingId,
+    verdict: Verdict,
+    reason: &str,
+    actor: Actor,
+    session: Option<&str>,
+    now: Timestamp,
+) -> Result<Resolution, FindingError> {
+    if reason.trim().is_empty() {
+        return Err(invalid(&format!(
+            "the {verdict} verdict on finding {id} has no reason; say why"
+        )));
+    }
+    let to = verdict.state();
+    let refused = store.write(|tx| {
+        let changed = tx.execute(
+            &format!(
+                "UPDATE findings SET state = ?2, snoozed_until = NULL, updated_at = ?3
+                 WHERE id = ?1 AND state IN ({})",
+                sql_list(verdict.sources(actor))
+            ),
+            params![id.0, to.as_str(), now.as_millis()],
+        )?;
+        if changed == 0 {
+            return Ok(Some(current_state(tx, id)?));
+        }
+        tx.execute(
+            "INSERT INTO verdicts (finding_id, verdict, reason, actor, session, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id.0, verdict.as_str(), reason, actor.as_str(), session, now.as_millis()],
+        )?;
+        Ok(None)
+    })?;
+    refused.map_or(Ok(Resolution::Changed), |state| refusal(id, state.as_deref(), to))
+}
+
+/// Hides an open or delivered finding until `until`, or moves the end of a snoozed
+/// finding's snooze to `until`.
+///
+/// # Errors
+///
+/// [`FindingError::InvalidFinding`] if `until` is not after `now`, [`FindingError::NotFound`],
+/// [`FindingError::IllegalTransition`] if the finding is in another state, or another error
+/// if the database fails.
+pub fn snooze(
+    store: &mut Store,
+    id: FindingId,
+    until: Timestamp,
+    now: Timestamp,
+) -> Result<Resolution, FindingError> {
+    if until <= now {
+        return Err(invalid(&format!(
+            "finding {id} would be snoozed until {}, which is not after now ({}); choose a later \
+             time",
+            until.as_millis(),
+            now.as_millis()
+        )));
+    }
+    let refused = store.write(|tx| {
+        let changed = tx.execute(
+            &format!(
+                "UPDATE findings SET state = ?2, snoozed_until = ?3, updated_at = ?4
+                 WHERE id = ?1
+                   AND (state IN ({}) OR (state = ?2 AND snoozed_until IS NOT ?3))",
+                sql_list(&[State::Open, State::Delivered])
+            ),
+            params![id.0, State::Snoozed.as_str(), until.as_millis(), now.as_millis()],
+        )?;
+        if changed == 0 { Ok(Some(current_state(tx, id)?)) } else { Ok(None) }
+    })?;
+    refused.map_or(Ok(Resolution::Changed), |state| refusal(id, state.as_deref(), State::Snoozed))
+}
+
+/// Opens every snoozed finding whose snooze has ended. Returns how many it opened.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn reopen_due_snoozes(store: &mut Store, now: Timestamp) -> Result<usize, FindingError> {
+    Ok(store.write(|tx| {
+        Ok(tx.execute(
+            "UPDATE findings SET state = 'open', snoozed_until = NULL, updated_at = ?1
+             WHERE state = 'snoozed' AND snoozed_until <= ?1",
+            [now.as_millis()],
+        )?)
+    })?)
+}
+
+/// Records that a finding was sent to `agent`'s session, and moves an open finding to
+/// delivered. Returns `false`, and changes nothing, if that session already had it.
+///
+/// # Errors
+///
+/// [`FindingError::NotFound`], or another error if the database fails.
+pub fn mark_delivered(
+    store: &mut Store,
+    id: FindingId,
+    agent: Agent,
+    session: Option<&str>,
+    now: Timestamp,
+) -> Result<bool, FindingError> {
+    let delivered = store.write(|tx| {
+        if current_state(tx, id)?.is_none() {
+            return Ok(None);
+        }
+        let recorded = tx.execute(
+            "INSERT INTO deliveries (finding_id, agent, session, at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (finding_id, agent, session) DO NOTHING",
+            params![id.0, agent.as_str(), session.unwrap_or(""), now.as_millis()],
+        )?;
+        if recorded == 0 {
+            return Ok(Some(false));
+        }
+        tx.execute(
+            "UPDATE findings SET state = 'delivered', updated_at = ?2
+             WHERE id = ?1 AND state = 'open'",
+            params![id.0, now.as_millis()],
+        )?;
+        Ok(Some(true))
+    })?;
+    delivered.ok_or(FindingError::NotFound(id))
+}
+
+/// The finding with this id, if there is one.
+///
+/// # Errors
+///
+/// Fails if the database fails or the finding's row is malformed.
+pub fn get(store: &Store, id: FindingId) -> Result<Option<Finding>, FindingError> {
+    let found = store.read(|conn| {
+        let sql = format!("{FINDING_QUERY} WHERE f.id = ?1");
+        Ok(conn.query_row(&sql, [id.0], read_finding).optional()?)
+    })?;
+    found
+        .map(|(id, finding)| finding.map_err(|detail| FindingError::InvalidRow { id, detail }))
+        .transpose()
+}
+
+/// The findings that match `filter`, most severe first, then most confident, then oldest.
+///
+/// # Errors
+///
+/// Fails if the database fails or a matching finding's row is malformed.
+pub fn list(store: &Store, filter: &Filter) -> Result<Vec<Finding>, FindingError> {
+    let states = if filter.states.is_empty() {
+        format!("f.state NOT IN ({})", sql_list(&State::FINAL))
+    } else {
+        format!("f.state IN ({})", sql_list(&filter.states))
+    };
+    let severity_rank = Severity::ALL
+        .iter()
+        .enumerate()
+        .map(|(rank, severity)| format!("WHEN '{severity}' THEN {rank}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sql = format!(
+        "{FINDING_QUERY}
+         WHERE (?1 IS NULL OR f.repo_id = ?1) AND {states}
+         ORDER BY CASE f.severity {severity_rank} END DESC, f.confidence DESC, f.id
+         LIMIT ?2"
+    );
+    // SQLite treats a negative limit as no limit.
+    let limit = filter.limit.map_or(-1, i64::from);
+    let rows = store.read(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![filter.repo.map(|repo| repo.0), limit], read_finding)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    rows.into_iter()
+        .map(|(id, finding)| finding.map_err(|detail| FindingError::InvalidRow { id, detail }))
+        .collect()
+}
+
+fn validate(finding: &NewFinding) -> Result<(), String> {
+    if finding.line_start == 0 {
+        return Err("line_start is 0; lines are numbered from 1".to_owned());
+    }
+    if finding.line_end < finding.line_start {
+        return Err(format!(
+            "line_end {} is before line_start {}",
+            finding.line_end, finding.line_start
+        ));
+    }
+    if !(0.0..=1.0).contains(&finding.confidence) {
+        return Err(format!("confidence is {}, not a number from 0 to 1", finding.confidence));
+    }
+    for (field, text) in [
+        ("path", &finding.path),
+        ("title", &finding.title),
+        ("body", &finding.body),
+        ("evidence", &finding.evidence),
+    ] {
+        if text.trim().is_empty() {
+            return Err(format!("{field} is empty"));
+        }
+    }
+    if finding.path.starts_with('/') {
+        return Err(format!(
+            "path `{}` is absolute; it must be relative to the repository root",
+            finding.path
+        ));
+    }
+    if finding.path != finding.path.trim() {
+        return Err(format!("path `{}` starts or ends with whitespace; remove it", finding.path));
+    }
+    if finding.path.split('/').any(|segment| matches!(segment, "" | "." | "..")) {
+        return Err(format!(
+            "path `{}` has an empty, `.` or `..` segment; write it in canonical form, such as \
+             `src/main.rs`",
+            finding.path
+        ));
+    }
+    Ok(())
+}
+
+fn invalid(detail: &str) -> FindingError {
+    FindingError::InvalidFinding { detail: escape_control(detail) }
+}
+
+/// Explains why a guarded state change to `to` changed no row, given the state the
+/// finding is actually in.
+fn refusal(id: FindingId, state: Option<&str>, to: State) -> Result<Resolution, FindingError> {
+    let Some(state) = state else {
+        return Err(FindingError::NotFound(id));
+    };
+    let from = state
+        .parse::<State>()
+        .map_err(|error| FindingError::InvalidRow { id, detail: error.to_string() })?;
+    match (from, to) {
+        _ if from == to => Ok(Resolution::Unchanged),
+        (State::Rejected, State::Accepted) => Err(FindingError::OnlyUserMayOverride { id }),
+        _ => Err(FindingError::IllegalTransition { id, from, to }),
+    }
+}
+
+fn current_state(conn: &Connection, id: FindingId) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT state FROM findings WHERE id = ?1", [id.0], |row| row.get(0)).optional()
+}
+
+/// The states as a comma-separated list of SQL string literals. Safe to splice into SQL
+/// because the values come from [`State::as_str`].
+fn sql_list(states: &[State]) -> String {
+    states.iter().map(|state| format!("'{state}'")).collect::<Vec<_>>().join(", ")
+}
+
+/// Reads a row selected by [`FINDING_QUERY`]. The id is always readable; any other value
+/// that is malformed is described in the inner error, with control characters escaped.
+fn read_finding(row: &Row<'_>) -> rusqlite::Result<(FindingId, Result<Finding, String>)> {
+    let id = FindingId(row.get("id")?);
+    Ok((id, parse_finding(id, row).map_err(|detail| escape_control(&detail))))
+}
+
+fn parse_finding(id: FindingId, row: &Row<'_>) -> Result<Finding, String> {
+    let fingerprint: String = column(row, "fingerprint")?;
+    let commit: Option<String> = column(row, "commit_sha")?;
+    let snoozed_until: Option<i64> = column(row, "snoozed_until")?;
+    Ok(Finding {
+        id,
+        fingerprint: Fingerprint::parse(&fingerprint).ok_or_else(|| {
+            format!("fingerprint `{fingerprint}` is not 64 lowercase hex characters")
+        })?,
+        worktree: PathBuf::from(column::<String>(row, "worktree")?),
+        commit: commit.map(|sha| sha.parse::<CommitId>()).transpose().map_err(|e| e.to_string())?,
+        path: column(row, "path")?,
+        line_start: column(row, "line_start")?,
+        line_end: column(row, "line_end")?,
+        pass: closed(row, "pass")?,
+        category: closed(row, "category")?,
+        severity: closed(row, "severity")?,
+        confidence: column(row, "confidence")?,
+        state: closed(row, "state")?,
+        title: column(row, "title")?,
+        body: column(row, "body")?,
+        evidence: column(row, "evidence")?,
+        model: column(row, "model")?,
+        created_at: Timestamp::from_millis(column(row, "created_at")?),
+        repo: RepoId(column(row, "repo_id")?),
+        job: JobId(column(row, "job_id")?),
+        prompt_version: column(row, "prompt_version")?,
+        snoozed_until: snoozed_until.map(Timestamp::from_millis),
+        updated_at: Timestamp::from_millis(column(row, "updated_at")?),
+    })
+}
+
+fn column<T: FromSql>(row: &Row<'_>, name: &str) -> Result<T, String> {
+    row.get(name).map_err(|e| format!("column `{name}`: {e}"))
+}
+
+fn closed<T: FromStr<Err = UnknownValue>>(row: &Row<'_>, name: &str) -> Result<T, String> {
+    column::<String>(row, name)?.parse().map_err(|e: UnknownValue| format!("column `{name}`: {e}"))
+}
+
+#[expect(clippy::ref_option, reason = "serde's serialize_with passes a reference to the field")]
+fn serialize_commit<S: Serializer>(
+    commit: &Option<CommitId>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    commit.as_ref().map(CommitId::as_str).serialize(serializer)
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's serialize_with passes a reference to the field"
+)]
+fn serialize_millis<S: Serializer>(at: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_i64(at.as_millis())
+}
+
+/// Text from a repository, a model or the database reaches error messages and the
+/// terminal, so it must not carry control characters.
+fn escape_control(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::queue::{self, Enqueued, NewJob, Priority, Request, Target};
+
+    const T0: Timestamp = Timestamp::from_millis(1_765_532_461_000);
+    const COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+    const OTHER_COMMIT: &str = "1111111111111111111111111111111111111111";
+    const MODEL: &str = "qwen2.5-coder:14b@sha256:…";
+
+    fn at(offset_ms: i64) -> Timestamp {
+        Timestamp::from_millis(T0.as_millis() + offset_ms)
+    }
+
+    fn enqueue_job(db: &mut Store, repo: RepoId, worktree: &str, commit: &str) -> JobId {
+        let job = NewJob {
+            repo,
+            worktree: PathBuf::from(worktree),
+            target: Target::Commit(commit.parse().unwrap()),
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            requested: Request::Event,
+        };
+        match queue::enqueue(db, &job, T0).unwrap() {
+            Enqueued::New(id) => id,
+            other => panic!("expected a new job, got {other:?}"),
+        }
+    }
+
+    fn setup() -> (Store, Origin) {
+        let mut db = Store::open_in_memory().unwrap();
+        let repo = queue::register_repo(&mut db, Path::new("/home/ana/src/shop/.git"), T0).unwrap();
+        let job = enqueue_job(&mut db, repo, "/home/ana/src/shop", COMMIT);
+        let origin = Origin {
+            job,
+            commit: Some(COMMIT.parse().unwrap()),
+            model: MODEL.to_owned(),
+            prompt_version: 1,
+        };
+        (db, origin)
+    }
+
+    fn repo_of(db: &Store, origin: &Origin) -> RepoId {
+        queue::get(db, origin.job).unwrap().unwrap().repo
+    }
+
+    fn refund() -> NewFinding {
+        NewFinding {
+            path: "payments/refund.py".to_owned(),
+            line_start: 88,
+            line_end: 91,
+            pass: Pass::Correctness,
+            category: Category::Logic,
+            severity: Severity::High,
+            confidence: 0.82,
+            title: "Refund can exceed the captured amount".to_owned(),
+            body: "`amount` is compared with the order total, not with `captured`. A partially \
+                   captured order can be refunded in full."
+                .to_owned(),
+            evidence: "if amount <= order.total:".to_owned(),
+        }
+    }
+
+    fn quoting(evidence: &str) -> NewFinding {
+        NewFinding { evidence: evidence.to_owned(), ..refund() }
+    }
+
+    fn insert(db: &mut Store, origin: &Origin, finding: &NewFinding, now: Timestamp) -> FindingId {
+        match store(db, origin, finding, now).unwrap() {
+            Stored::Inserted(id) => id,
+            other => panic!("expected an insert, got {other:?}"),
+        }
+    }
+
+    fn finding(db: &Store, id: FindingId) -> Finding {
+        get(db, id).unwrap().unwrap()
+    }
+
+    fn force_state(db: &mut Store, id: FindingId, state: State) {
+        db.write(|tx| {
+            tx.execute(
+                "UPDATE findings SET state = ?2 WHERE id = ?1",
+                params![id.0, state.as_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn count(db: &Store, sql: &str) -> i64 {
+        db.read(|conn| Ok(conn.query_row(sql, [], |row| row.get(0))?)).unwrap()
+    }
+
+    type VerdictRow = (String, String, String, Option<String>, i64);
+
+    fn verdicts(db: &Store, id: FindingId) -> Vec<VerdictRow> {
+        db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT verdict, reason, actor, session, at FROM verdicts
+                 WHERE finding_id = ?1 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([id.0], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+    }
+
+    fn deliveries(db: &Store, id: FindingId) -> Vec<(String, String, i64)> {
+        db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT agent, session, at FROM deliveries WHERE finding_id = ?1
+                 ORDER BY agent, session",
+            )?;
+            let rows = stmt.query_map([id.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn closed_sets_use_the_strings_in_the_spec() {
+        let texts = |all: &[&'static str]| all.to_vec();
+
+        assert_eq!(
+            texts(&Severity::ALL.map(Severity::as_str)),
+            ["low", "medium", "high", "critical"]
+        );
+        assert_eq!(
+            texts(&Category::ALL.map(Category::as_str)),
+            [
+                "logic",
+                "error_handling",
+                "resource_leak",
+                "contract",
+                "security",
+                "intent",
+                "test_gap",
+                "rule"
+            ]
+        );
+        assert_eq!(texts(&Pass::ALL.map(Pass::as_str)), ["correctness"]);
+        assert_eq!(
+            texts(&State::ALL.map(State::as_str)),
+            ["open", "delivered", "accepted", "fixed", "rejected", "snoozed", "stale"]
+        );
+        assert_eq!(texts(&Verdict::ALL.map(Verdict::as_str)), ["accepted", "rejected", "fixed"]);
+    }
+
+    fn assert_round_trips<T>(values: &[T])
+    where
+        T: Copy + fmt::Debug + fmt::Display + PartialEq + FromStr + Serialize,
+        T: for<'de> Deserialize<'de>,
+        <T as FromStr>::Err: fmt::Debug,
+    {
+        for &value in values {
+            let text = value.to_string();
+            assert_eq!(text.parse::<T>().unwrap(), value);
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(json, format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<T>(&json).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn closed_sets_round_trip_through_str_and_serde() {
+        assert_round_trips(&Severity::ALL);
+        assert_round_trips(&Category::ALL);
+        assert_round_trips(&Pass::ALL);
+        assert_round_trips(&State::ALL);
+        assert_round_trips(&Verdict::ALL);
+        assert_round_trips(&[Actor::User, Actor::Archer, Actor::Agent(Agent::Claude)]);
+        assert_eq!(Actor::Agent(Agent::Gemini).as_str(), "gemini");
+    }
+
+    #[test]
+    fn unknown_values_are_rejected_with_the_expected_ones() {
+        assert!("Critical".parse::<Severity>().is_err());
+        assert!(serde_json::from_str::<Category>("\"style\"").is_err());
+        let error = "aider".parse::<Actor>().unwrap_err().to_string();
+        assert!(error.contains("`aider`"), "{error}");
+        assert!(error.contains("user, archer, claude, codex, cursor, gemini"), "{error}");
+        let error = "urg\x1bent".parse::<Severity>().unwrap_err().to_string();
+        assert!(!error.contains('\x1b'), "{error:?}");
+        assert!(error.contains("low, medium, high, critical"), "{error}");
+    }
+
+    #[test]
+    fn severity_is_ordered_from_low_to_critical() {
+        assert!(Severity::Low < Severity::Medium);
+        assert!(Severity::Medium < Severity::High);
+        assert!(Severity::High < Severity::Critical);
+    }
+
+    #[test]
+    fn fingerprint_follows_the_recipe() {
+        // blake3("archer-finding-v1\0payments/refund.py\0logic\0if amount <= order.total:")
+        let expected = "6885aecd137c2445089ad632018e96b193694e762a17b54dcb435ee5acd9a207";
+
+        let print = fingerprint("payments/refund.py", Category::Logic, "if amount <= order.total:");
+
+        assert_eq!(print.to_string(), expected);
+        assert_eq!(print.short(), "6885aecd137c");
+    }
+
+    #[test]
+    fn fingerprint_ignores_whitespace_runs_and_surrounding_whitespace() {
+        let plain = fingerprint("a.py", Category::Logic, "if amount <= order.total:");
+        let spaced =
+            fingerprint("a.py", Category::Logic, "\n  if amount\t\t<=  \r\n order.total:  ");
+        assert_eq!(plain, spaced);
+    }
+
+    #[test]
+    fn fingerprint_depends_on_path_category_and_evidence() {
+        let base = fingerprint("a.py", Category::Logic, "x = 1");
+        assert_ne!(base, fingerprint("b.py", Category::Logic, "x = 1"));
+        assert_ne!(base, fingerprint("a.py", Category::Security, "x = 1"));
+        assert_ne!(base, fingerprint("a.py", Category::Logic, "x = 2"));
+        assert_ne!(base, fingerprint("a.py", Category::Logic, "x=1"));
+    }
+
+    #[test]
+    fn a_new_fingerprint_is_inserted_as_open() {
+        let (mut db, origin) = setup();
+
+        let id = insert(&mut db, &origin, &refund(), T0);
+
+        let stored = finding(&db, id);
+        assert_eq!(stored.state, State::Open);
+        assert_eq!(stored.repo, repo_of(&db, &origin));
+        assert_eq!(stored.job, origin.job);
+        assert_eq!(stored.commit, origin.commit);
+        assert_eq!((stored.line_start, stored.line_end), (88, 91));
+        assert_eq!(
+            stored.fingerprint,
+            fingerprint("payments/refund.py", Category::Logic, "if amount <= order.total:")
+        );
+        assert_eq!(stored.model, MODEL);
+        assert_eq!(stored.prompt_version, 1);
+        assert_eq!(stored.snoozed_until, None);
+        assert_eq!((stored.created_at, stored.updated_at), (T0, T0));
+    }
+
+    #[test]
+    fn a_live_finding_moves_to_the_latest_review_in_each_refreshable_state() {
+        for state in [State::Open, State::Delivered, State::Accepted, State::Snoozed] {
+            let (mut db, origin) = setup();
+            let id = insert(&mut db, &origin, &refund(), T0);
+            force_state(&mut db, id, state);
+            let repo = repo_of(&db, &origin);
+            let job = enqueue_job(&mut db, repo, "/home/ana/src/shop-wt", OTHER_COMMIT);
+            let later = Origin { job, commit: None, ..origin.clone() };
+            let moved = NewFinding {
+                line_start: 120,
+                line_end: 122,
+                title: "A different title".to_owned(),
+                severity: Severity::Low,
+                evidence: "if   amount <=\n order.total:".to_owned(),
+                ..refund()
+            };
+
+            assert_eq!(
+                store(&mut db, &later, &moved, at(5)).unwrap(),
+                Stored::Updated(id),
+                "{state}"
+            );
+
+            let updated = finding(&db, id);
+            assert_eq!(updated.state, state);
+            assert_eq!((updated.line_start, updated.line_end), (120, 122));
+            assert_eq!(updated.job, job);
+            assert_eq!(updated.commit, None);
+            assert_eq!(updated.worktree, PathBuf::from("/home/ana/src/shop-wt"));
+            assert_eq!((updated.created_at, updated.updated_at), (T0, at(5)));
+            assert_eq!(updated.title, refund().title, "only the location is updated");
+            assert_eq!(updated.severity, Severity::High, "only the location is updated");
+            assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
+        }
+    }
+
+    #[test]
+    fn a_rejected_finding_suppresses_its_fingerprint_and_nothing_is_written() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        resolve(&mut db, id, Verdict::Rejected, "intended", Actor::User, None, at(1)).unwrap();
+        let before = finding(&db, id);
+        let repo = repo_of(&db, &origin);
+        let job = enqueue_job(&mut db, repo, "/home/ana/src/shop", OTHER_COMMIT);
+        let later = Origin { job, ..origin.clone() };
+
+        let stored =
+            store(&mut db, &later, &NewFinding { line_start: 1, line_end: 1, ..refund() }, at(5));
+
+        assert_eq!(stored.unwrap(), Stored::Suppressed(id));
+        assert_eq!(finding(&db, id), before);
+        assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
+    }
+
+    #[test]
+    fn a_fingerprint_seen_again_after_it_was_fixed_or_stale_is_a_regression() {
+        for gone in [State::Fixed, State::Stale] {
+            let (mut db, origin) = setup();
+            let old = insert(&mut db, &origin, &refund(), T0);
+            force_state(&mut db, old, gone);
+
+            let new = insert(&mut db, &origin, &refund(), at(5));
+
+            assert_ne!(new, old);
+            assert_eq!(finding(&db, old).state, gone, "the old row is kept as history");
+            assert_eq!(finding(&db, new).state, State::Open);
+            assert_eq!(finding(&db, new).fingerprint, finding(&db, old).fingerprint);
+            assert_eq!(count(&db, "SELECT count(*) FROM findings"), 2);
+        }
+    }
+
+    #[test]
+    fn fingerprints_are_compared_within_one_repository() {
+        let (mut db, origin) = setup();
+        let first = insert(&mut db, &origin, &refund(), T0);
+        let repo = queue::register_repo(&mut db, Path::new("/home/ana/src/blog/.git"), T0).unwrap();
+        let job = enqueue_job(&mut db, repo, "/home/ana/src/blog", COMMIT);
+        let other = Origin { job, ..origin.clone() };
+
+        let second = insert(&mut db, &other, &refund(), T0);
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn a_finding_for_a_missing_job_is_refused() {
+        let (mut db, origin) = setup();
+        let missing = Origin { job: JobId(99), ..origin };
+
+        let result = store(&mut db, &missing, &refund(), T0);
+
+        assert!(matches!(result, Err(FindingError::UnknownJob(JobId(99)))), "{result:?}");
+        assert_eq!(count(&db, "SELECT count(*) FROM findings"), 0);
+    }
+
+    #[test]
+    fn invalid_findings_are_refused_and_nothing_is_stored() {
+        let cases = [
+            ("line_start 0", NewFinding { line_start: 0, line_end: 0, ..refund() }),
+            ("line_end before line_start", NewFinding { line_start: 5, line_end: 4, ..refund() }),
+            ("negative confidence", NewFinding { confidence: -0.01, ..refund() }),
+            ("confidence above 1", NewFinding { confidence: 1.01, ..refund() }),
+            ("NaN confidence", NewFinding { confidence: f64::NAN, ..refund() }),
+            ("infinite confidence", NewFinding { confidence: f64::INFINITY, ..refund() }),
+            ("empty path", NewFinding { path: String::new(), ..refund() }),
+            ("empty title", NewFinding { title: String::new(), ..refund() }),
+            ("blank body", NewFinding { body: " \n".to_owned(), ..refund() }),
+            ("empty evidence", quoting("")),
+            ("absolute path", NewFinding { path: "/etc/passwd".to_owned(), ..refund() }),
+            ("leading ..", NewFinding { path: "../outside.py".to_owned(), ..refund() }),
+            ("inner ..", NewFinding { path: "a/../../b.py".to_owned(), ..refund() }),
+            ("trailing ..", NewFinding { path: "a/..".to_owned(), ..refund() }),
+            ("leading .", NewFinding { path: "./x.py".to_owned(), ..refund() }),
+            ("inner .", NewFinding { path: "a/./b.py".to_owned(), ..refund() }),
+            ("lone .", NewFinding { path: ".".to_owned(), ..refund() }),
+            ("double slash", NewFinding { path: "a//b.py".to_owned(), ..refund() }),
+            ("trailing slash", NewFinding { path: "a/".to_owned(), ..refund() }),
+            ("leading space", NewFinding { path: " a.py".to_owned(), ..refund() }),
+            ("trailing newline", NewFinding { path: "a.py\n".to_owned(), ..refund() }),
+        ];
+        for (case, invalid) in cases {
+            let (mut db, origin) = setup();
+
+            let result = store(&mut db, &origin, &invalid, T0);
+
+            assert!(
+                matches!(result, Err(FindingError::InvalidFinding { .. })),
+                "{case}: {result:?}"
+            );
+            assert_eq!(count(&db, "SELECT count(*) FROM findings"), 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn boundary_findings_are_valid() {
+        let cases = [
+            NewFinding { line_start: 1, line_end: 1, ..refund() },
+            NewFinding { confidence: 0.0, ..refund() },
+            NewFinding { confidence: 1.0, ..refund() },
+            NewFinding { path: "a/..b/c.py".to_owned(), ..refund() },
+        ];
+        for valid in cases {
+            let (mut db, origin) = setup();
+            insert(&mut db, &origin, &valid, T0);
+        }
+    }
+
+    #[test]
+    fn invalid_finding_details_escape_control_characters() {
+        let (mut db, origin) = setup();
+        let hostile = NewFinding { path: "/\x1b[2Jboom".to_owned(), ..refund() };
+
+        let error = store(&mut db, &origin, &hostile, T0).unwrap_err().to_string();
+
+        assert!(!error.contains('\x1b'), "{error:?}");
+        assert!(error.contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn resolve_follows_the_lifecycle_table() {
+        let actors = [Actor::User, Actor::Archer, Actor::Agent(Agent::Claude)];
+        for from in State::ALL {
+            for verdict in Verdict::ALL {
+                for actor in actors {
+                    let (mut db, origin) = setup();
+                    let id = insert(&mut db, &origin, &refund(), T0);
+                    force_state(&mut db, id, from);
+                    let to = match verdict {
+                        Verdict::Accepted => State::Accepted,
+                        Verdict::Rejected => State::Rejected,
+                        Verdict::Fixed => State::Fixed,
+                    };
+                    let legal: &[State] = match verdict {
+                        Verdict::Accepted if actor == Actor::User => {
+                            &[State::Open, State::Delivered, State::Snoozed, State::Rejected]
+                        }
+                        Verdict::Accepted => &[State::Open, State::Delivered, State::Snoozed],
+                        Verdict::Rejected | Verdict::Fixed => {
+                            &[State::Open, State::Delivered, State::Snoozed, State::Accepted]
+                        }
+                    };
+                    let case = format!("{from} -> {verdict} by {actor}");
+
+                    let result = resolve(&mut db, id, verdict, "checked", actor, None, at(1));
+
+                    if from == to {
+                        assert!(matches!(result, Ok(Resolution::Unchanged)), "{case}: {result:?}");
+                    } else if legal.contains(&from) {
+                        assert!(matches!(result, Ok(Resolution::Changed)), "{case}: {result:?}");
+                    } else if from == State::Rejected && to == State::Accepted {
+                        assert!(
+                            matches!(result, Err(FindingError::OnlyUserMayOverride { id: e }) if e == id),
+                            "{case}: {result:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(FindingError::IllegalTransition { id: e, from: f, to: t })
+                                    if e == id && f == from && t == to
+                            ),
+                            "{case}: {result:?}"
+                        );
+                    }
+                    let changed = from != to && legal.contains(&from);
+                    assert_eq!(finding(&db, id).state, if changed { to } else { from }, "{case}");
+                    assert_eq!(verdicts(&db, id).len(), usize::from(changed), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_change_appends_a_verdict_row() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        let claude = Actor::Agent(Agent::Claude);
+
+        resolve(&mut db, id, Verdict::Accepted, "real bug", claude, Some("s1"), at(1)).unwrap();
+        resolve(&mut db, id, Verdict::Rejected, "guarded upstream", Actor::User, None, at(2))
+            .unwrap();
+        resolve(&mut db, id, Verdict::Accepted, "it is real", Actor::User, None, at(3)).unwrap();
+        resolve(&mut db, id, Verdict::Fixed, "evidence gone", Actor::Archer, None, at(4)).unwrap();
+
+        assert_eq!(
+            verdicts(&db, id),
+            vec![
+                (
+                    "accepted".into(),
+                    "real bug".into(),
+                    "claude".into(),
+                    Some("s1".into()),
+                    at(1).as_millis()
+                ),
+                (
+                    "rejected".into(),
+                    "guarded upstream".into(),
+                    "user".into(),
+                    None,
+                    at(2).as_millis()
+                ),
+                ("accepted".into(), "it is real".into(), "user".into(), None, at(3).as_millis()),
+                ("fixed".into(), "evidence gone".into(), "archer".into(), None, at(4).as_millis()),
+            ]
+        );
+        let fixed = finding(&db, id);
+        assert_eq!((fixed.state, fixed.updated_at), (State::Fixed, at(4)));
+    }
+
+    #[test]
+    fn repeating_a_verdict_changes_nothing() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        let agent = Actor::Agent(Agent::Codex);
+        resolve(&mut db, id, Verdict::Rejected, "intended", agent, Some("s1"), at(1)).unwrap();
+        let before = finding(&db, id);
+
+        let again =
+            resolve(&mut db, id, Verdict::Rejected, "still intended", agent, Some("s1"), at(2));
+
+        assert_eq!(again.unwrap(), Resolution::Unchanged);
+        assert_eq!(finding(&db, id), before);
+        assert_eq!(verdicts(&db, id).len(), 1);
+    }
+
+    #[test]
+    fn only_the_user_may_accept_a_rejected_finding() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        let agent = Actor::Agent(Agent::Cursor);
+        resolve(&mut db, id, Verdict::Rejected, "false positive", agent, None, at(1)).unwrap();
+
+        for actor in [agent, Actor::Archer] {
+            let result =
+                resolve(&mut db, id, Verdict::Accepted, "real after all", actor, None, at(2));
+            assert!(
+                matches!(result, Err(FindingError::OnlyUserMayOverride { id: e }) if e == id),
+                "{result:?}"
+            );
+        }
+        assert_eq!(finding(&db, id).state, State::Rejected);
+
+        let result =
+            resolve(&mut db, id, Verdict::Accepted, "it is real", Actor::User, None, at(3));
+
+        assert_eq!(result.unwrap(), Resolution::Changed);
+        assert_eq!(finding(&db, id).state, State::Accepted);
+        assert_eq!(verdicts(&db, id).len(), 2);
+    }
+
+    #[test]
+    fn a_verdict_needs_a_reason() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+
+        for reason in ["", "  \n"] {
+            let result = resolve(&mut db, id, Verdict::Accepted, reason, Actor::User, None, at(1));
+            assert!(matches!(result, Err(FindingError::InvalidFinding { .. })), "{result:?}");
+        }
+        assert_eq!(finding(&db, id).state, State::Open);
+        assert!(verdicts(&db, id).is_empty());
+    }
+
+    #[test]
+    fn resolving_a_missing_finding_is_not_found() {
+        let (mut db, _) = setup();
+
+        let result = resolve(&mut db, FindingId(99), Verdict::Fixed, "gone", Actor::User, None, T0);
+
+        assert!(matches!(result, Err(FindingError::NotFound(FindingId(99)))), "{result:?}");
+    }
+
+    #[test]
+    fn snooze_hides_an_open_or_delivered_finding_until_a_time() {
+        for from in [State::Open, State::Delivered] {
+            let (mut db, origin) = setup();
+            let id = insert(&mut db, &origin, &refund(), T0);
+            force_state(&mut db, id, from);
+
+            assert_eq!(snooze(&mut db, id, at(100), at(1)).unwrap(), Resolution::Changed);
+
+            let snoozed = finding(&db, id);
+            assert_eq!(snoozed.state, State::Snoozed);
+            assert_eq!(snoozed.snoozed_until, Some(at(100)));
+            assert_eq!(snoozed.updated_at, at(1));
+            assert!(verdicts(&db, id).is_empty());
+        }
+    }
+
+    #[test]
+    fn snoozing_a_snoozed_finding_until_another_time_replaces_the_time() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        snooze(&mut db, id, at(100), at(1)).unwrap();
+
+        assert_eq!(snooze(&mut db, id, at(500), at(2)).unwrap(), Resolution::Changed);
+
+        let snoozed = finding(&db, id);
+        assert_eq!(snoozed.state, State::Snoozed);
+        assert_eq!((snoozed.snoozed_until, snoozed.updated_at), (Some(at(500)), at(2)));
+    }
+
+    #[test]
+    fn snoozing_a_snoozed_finding_until_the_same_time_changes_nothing() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        snooze(&mut db, id, at(100), at(1)).unwrap();
+        let before = finding(&db, id);
+
+        assert_eq!(snooze(&mut db, id, at(100), at(2)).unwrap(), Resolution::Unchanged);
+
+        assert_eq!(finding(&db, id), before);
+    }
+
+    #[test]
+    fn only_open_and_delivered_findings_can_be_snoozed() {
+        for from in [State::Accepted, State::Rejected, State::Fixed, State::Stale] {
+            let (mut db, origin) = setup();
+            let id = insert(&mut db, &origin, &refund(), T0);
+            force_state(&mut db, id, from);
+
+            let result = snooze(&mut db, id, at(100), at(1));
+
+            assert!(
+                matches!(
+                    result,
+                    Err(FindingError::IllegalTransition { from: f, to: State::Snoozed, .. }) if f == from
+                ),
+                "{from}: {result:?}"
+            );
+            assert_eq!(finding(&db, id).snoozed_until, None);
+        }
+    }
+
+    #[test]
+    fn a_snooze_must_end_after_now() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+
+        for until in [at(0), at(-1)] {
+            let result = snooze(&mut db, id, until, at(0));
+            assert!(matches!(result, Err(FindingError::InvalidFinding { .. })), "{result:?}");
+        }
+        assert_eq!(finding(&db, id).state, State::Open);
+    }
+
+    #[test]
+    fn snoozing_a_missing_finding_is_not_found() {
+        let (mut db, _) = setup();
+
+        let result = snooze(&mut db, FindingId(99), at(100), T0);
+
+        assert!(matches!(result, Err(FindingError::NotFound(FindingId(99)))), "{result:?}");
+    }
+
+    #[test]
+    fn resolving_a_snoozed_finding_clears_its_snooze() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        snooze(&mut db, id, at(100), at(1)).unwrap();
+
+        resolve(&mut db, id, Verdict::Accepted, "real", Actor::User, None, at(2)).unwrap();
+
+        assert_eq!(finding(&db, id).snoozed_until, None);
+    }
+
+    #[test]
+    fn due_snoozes_reopen_and_others_stay_snoozed() {
+        let (mut db, origin) = setup();
+        let due = insert(&mut db, &origin, &quoting("a = 1"), T0);
+        let later = insert(&mut db, &origin, &quoting("b = 2"), T0);
+        let open = insert(&mut db, &origin, &quoting("c = 3"), T0);
+        snooze(&mut db, due, at(10), T0).unwrap();
+        snooze(&mut db, later, at(20), T0).unwrap();
+
+        assert_eq!(reopen_due_snoozes(&mut db, at(10)).unwrap(), 1);
+
+        let reopened = finding(&db, due);
+        assert_eq!(
+            (reopened.state, reopened.snoozed_until, reopened.updated_at),
+            (State::Open, None, at(10))
+        );
+        assert_eq!(finding(&db, later).state, State::Snoozed);
+        assert_eq!(finding(&db, open).updated_at, T0);
+        assert_eq!(reopen_due_snoozes(&mut db, at(10)).unwrap(), 0);
+        assert_eq!(reopen_due_snoozes(&mut db, at(25)).unwrap(), 1);
+        assert_eq!(finding(&db, later).state, State::Open);
+    }
+
+    #[test]
+    fn delivering_a_finding_records_it_and_marks_it_delivered() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+
+        assert!(mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(1)).unwrap());
+
+        let delivered = finding(&db, id);
+        assert_eq!((delivered.state, delivered.updated_at), (State::Delivered, at(1)));
+        assert_eq!(deliveries(&db, id), vec![("claude".into(), "s1".into(), at(1).as_millis())]);
+    }
+
+    #[test]
+    fn a_session_gets_a_finding_at_most_once() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        assert!(mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(1)).unwrap());
+
+        assert!(!mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(2)).unwrap());
+        assert!(mark_delivered(&mut db, id, Agent::Claude, Some("s2"), at(3)).unwrap());
+        assert!(mark_delivered(&mut db, id, Agent::Codex, Some("s1"), at(4)).unwrap());
+        assert!(mark_delivered(&mut db, id, Agent::Claude, None, at(5)).unwrap());
+        assert!(!mark_delivered(&mut db, id, Agent::Claude, None, at(6)).unwrap());
+
+        assert_eq!(
+            deliveries(&db, id),
+            vec![
+                ("claude".into(), String::new(), at(5).as_millis()),
+                ("claude".into(), "s1".into(), at(1).as_millis()),
+                ("claude".into(), "s2".into(), at(3).as_millis()),
+                ("codex".into(), "s1".into(), at(4).as_millis()),
+            ]
+        );
+        assert_eq!(finding(&db, id).updated_at, at(1), "only the first delivery moved it");
+    }
+
+    #[test]
+    fn delivering_a_finding_past_open_keeps_its_state() {
+        for state in [State::Accepted, State::Rejected, State::Snoozed, State::Fixed] {
+            let (mut db, origin) = setup();
+            let id = insert(&mut db, &origin, &refund(), T0);
+            force_state(&mut db, id, state);
+
+            assert!(mark_delivered(&mut db, id, Agent::Gemini, Some("s1"), at(1)).unwrap());
+
+            assert_eq!(finding(&db, id).state, state);
+            assert_eq!(deliveries(&db, id).len(), 1);
+        }
+    }
+
+    #[test]
+    fn delivering_a_missing_finding_is_not_found() {
+        let (mut db, _) = setup();
+
+        let result = mark_delivered(&mut db, FindingId(99), Agent::Claude, None, T0);
+
+        assert!(matches!(result, Err(FindingError::NotFound(FindingId(99)))), "{result:?}");
+        assert_eq!(count(&db, "SELECT count(*) FROM deliveries"), 0);
+    }
+
+    #[test]
+    fn finding_json_matches_the_spec() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+
+        let json = serde_json::to_string_pretty(&finding(&db, id)).unwrap();
+
+        let expected = r#"{
+  "id": 1,
+  "fingerprint": "6885aecd137c2445089ad632018e96b193694e762a17b54dcb435ee5acd9a207",
+  "repo": "/home/ana/src/shop",
+  "commit": "9fceb02d0ae598e95dc970b74767f19372d61af8",
+  "path": "payments/refund.py",
+  "line_start": 88,
+  "line_end": 91,
+  "pass": "correctness",
+  "category": "logic",
+  "severity": "high",
+  "confidence": 0.82,
+  "state": "open",
+  "title": "Refund can exceed the captured amount",
+  "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
+  "evidence": "if amount <= order.total:",
+  "model": "qwen2.5-coder:14b@sha256:…",
+  "created_at": 1765532461000
+}"#;
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn finding_json_has_a_null_commit_for_uncommitted_changes() {
+        let (mut db, origin) = setup();
+        let uncommitted = Origin { commit: None, ..origin };
+        let id = insert(&mut db, &uncommitted, &refund(), T0);
+
+        let json = serde_json::to_value(finding(&db, id)).unwrap();
+
+        assert_eq!(json["commit"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn list_orders_by_severity_then_confidence_then_id() {
+        let (mut db, origin) = setup();
+        let mut add = |evidence: &str, severity, confidence| {
+            insert(&mut db, &origin, &NewFinding { severity, confidence, ..quoting(evidence) }, T0)
+        };
+        let low = add("a", Severity::Low, 0.99);
+        let critical_first = add("b", Severity::Critical, 0.5);
+        let high = add("c", Severity::High, 0.7);
+        let high_sure = add("d", Severity::High, 0.9);
+        let critical_second = add("e", Severity::Critical, 0.5);
+        let medium = add("f", Severity::Medium, 0.6);
+
+        let ids: Vec<_> =
+            list(&db, &Filter::default()).unwrap().into_iter().map(|f| f.id).collect();
+
+        assert_eq!(ids, vec![critical_first, critical_second, high_sure, high, medium, low]);
+    }
+
+    #[test]
+    fn list_shows_every_live_state_by_default() {
+        let (mut db, origin) = setup();
+        let mut ids = Vec::new();
+        for (i, state) in State::ALL.into_iter().enumerate() {
+            let id = insert(&mut db, &origin, &quoting(&format!("x = {i}")), T0);
+            force_state(&mut db, id, state);
+            ids.push((state, id));
+        }
+
+        let listed: Vec<_> =
+            list(&db, &Filter::default()).unwrap().into_iter().map(|f| f.state).collect();
+
+        assert_eq!(
+            listed,
+            vec![State::Open, State::Delivered, State::Accepted, State::Rejected, State::Snoozed]
+        );
+    }
+
+    #[test]
+    fn list_filters_by_state_repo_and_limit() {
+        let (mut db, origin) = setup();
+        let open = insert(&mut db, &origin, &quoting("a"), T0);
+        let fixed = insert(&mut db, &origin, &quoting("b"), T0);
+        force_state(&mut db, fixed, State::Fixed);
+        let accepted = insert(&mut db, &origin, &quoting("c"), T0);
+        force_state(&mut db, accepted, State::Accepted);
+        let repo = queue::register_repo(&mut db, Path::new("/home/ana/src/blog/.git"), T0).unwrap();
+        let job = enqueue_job(&mut db, repo, "/home/ana/src/blog", COMMIT);
+        let elsewhere = insert(&mut db, &Origin { job, ..origin.clone() }, &quoting("d"), T0);
+        let ids = |filter: Filter| -> Vec<FindingId> {
+            list(&db, &filter).unwrap().into_iter().map(|f| f.id).collect()
+        };
+
+        assert_eq!(
+            ids(Filter { states: vec![State::Fixed, State::Accepted], ..Filter::default() }),
+            vec![fixed, accepted]
+        );
+        assert_eq!(
+            ids(Filter { repo: Some(repo_of(&db, &origin)), ..Filter::default() }),
+            vec![open, accepted]
+        );
+        assert_eq!(ids(Filter { repo: Some(repo), ..Filter::default() }), vec![elsewhere]);
+        assert_eq!(ids(Filter { limit: Some(2), ..Filter::default() }), vec![open, accepted]);
+        assert_eq!(ids(Filter { limit: Some(0), ..Filter::default() }), Vec::<FindingId>::new());
+    }
+
+    #[test]
+    fn get_returns_none_for_a_missing_finding() {
+        let (db, _) = setup();
+
+        assert_eq!(get(&db, FindingId(99)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_row_with_an_unknown_value_is_an_invalid_row() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        db.write(|tx| {
+            tx.execute("UPDATE findings SET pass = 'sty\x1ble' WHERE id = ?1", [id.0])?;
+            Ok(())
+        })
+        .unwrap();
+
+        let from_get = get(&db, id);
+        let from_list = list(&db, &Filter::default());
+
+        for result in [from_get.map(|_| ()), from_list.map(|_| ())] {
+            let Err(FindingError::InvalidRow { id: e, detail }) = result else {
+                panic!("expected an invalid row, got {result:?}");
+            };
+            assert_eq!(e, id);
+            assert!(detail.contains("pass"), "{detail}");
+            assert!(!detail.contains('\x1b'), "{detail:?}");
+        }
+    }
+}

@@ -327,7 +327,7 @@ A fingerprint has at most one *live* row: one whose state is anything but `fixed
 | `rejected` | `accepted` | **Only by you.** Overrides an agent's rejection |
 | `open`, `delivered`, `snoozed`, `accepted` | `rejected` | Marked as not a bug, with a reason |
 | `open`, `delivered`, `snoozed`, `accepted` | `fixed` | Someone resolves it as fixed, or a later commit removes its `evidence` from the file |
-| `open`, `delivered` | `snoozed` | `archer snooze`; `snoozed_until` is set |
+| `open`, `delivered`, `snoozed` | `snoozed` | `archer snooze`; `snoozed_until` is set, or replaced on a snoozed finding |
 | `snoozed` | `open` | The engine's periodic tick finds `snoozed_until` has passed |
 | `open`, `delivered`, `snoozed`, `accepted` | `stale` | The file was deleted, or 30 days pass with no action |
 
@@ -353,7 +353,7 @@ Rules for transitions:
 ```json
 {
   "id": 43,
-  "fingerprint": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+  "fingerprint": "6885aecd137c2445089ad632018e96b193694e762a17b54dcb435ee5acd9a207",
   "repo": "/home/ana/src/shop",
   "commit": "9fceb02d0ae598e95dc970b74767f19372d61af8",
   "path": "payments/refund.py",
