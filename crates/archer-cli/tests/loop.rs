@@ -1,0 +1,558 @@
+//! The whole product loop, end to end, with the real `archer` binary: a commit in a
+//! repository with Archer installed reaches the running engine through the git hook, a stub
+//! Ollama server reviews it, the finding is stored, and Claude Code's hooks deliver it.
+//!
+//! The 50 ms budget of `archer notify` is measured by an ignored test, because a debug build
+//! is slower. Run it on a release build:
+//!
+//! ```sh
+//! cargo test --release -p archer-cli --test loop -- --ignored --nocapture
+//! ```
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const WAIT: Duration = Duration::from_secs(10);
+const COMMIT_BUDGET: Duration = Duration::from_secs(1);
+const SESSION: &str = "5f1c2b3a-0d4e-4f6a-8b9c-0123456789ab";
+const MODEL: &str = "qwen2.5-coder:14b";
+const DIGEST: &str = "0a8c266910232fd3291e71e5ba1e058cc5af9d411192cf88b6d30e92b6e73163";
+
+const FILE: &str = "pricing.py";
+const CORRECT: &str = "def total(prices):\n    result = 0\n    for price in prices:\n        result += price\n    return result\n";
+const BUGGY: &str = "def total(prices):\n    result = 0\n    for price in prices[1:]:\n        result += price\n    return result\n";
+const EVIDENCE: &str = "for price in prices[1:]:";
+const BUG_LINE: u32 = 3;
+const TITLE: &str = "The first price is left out of the total";
+
+/// A git repository, a home and XDG directories of its own, removed when dropped. Short
+/// names keep the socket path under macOS's 104-byte limit.
+struct Sandbox {
+    root: PathBuf,
+    model_url: String,
+}
+
+impl Sandbox {
+    fn new(model_url: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name =
+            format!("archer-l{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["repo", "home", "c", "d", "s"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let root = fs::canonicalize(root).unwrap();
+        let socket = root.join("s/archer/archer.sock");
+        assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());
+        Self { root, model_url: model_url.to_owned() }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.root.join("repo")
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.root.join("marker")
+    }
+
+    /// Gives `command` this sandbox's home, XDG directories, model server and git identity,
+    /// and runs it in the repository. Git passes all of it on to the hooks it runs.
+    fn isolated<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        command
+            .current_dir(self.repo())
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("c"))
+            .env("XDG_DATA_HOME", self.root.join("d"))
+            .env("XDG_STATE_HOME", self.root.join("s"))
+            .env("ARCHER_MODEL_URL", &self.model_url)
+            .env_remove("ARCHER_MODEL")
+            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+            .env("GIT_CONFIG_VALUE_0", "false")
+            .env("GIT_CONFIG_KEY_1", "gc.auto")
+            .env("GIT_CONFIG_VALUE_1", "0")
+            .env("GIT_AUTHOR_NAME", "Ada Author")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada Author")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = self.isolated(&mut Command::new("git")).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    /// A repository with a post-commit hook of the user's own that writes a marker, and one
+    /// file in one commit, then `archer init`.
+    fn install(&self) {
+        self.git(&["init", "-q", "-b", "main"]);
+        let hook = self.repo().join(".git/hooks/post-commit");
+        fs::write(&hook, format!("#!/bin/sh\necho ran >> '{}'\n", self.marker().display()))
+            .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(self.repo().join(FILE), CORRECT).unwrap();
+        self.git(&["add", FILE]);
+        self.git(&["commit", "-q", "-m", "Add the price total"]);
+
+        let init = self.archer(&["init"], "");
+        assert_eq!(init.status.code(), Some(0), "archer init: {}", stderr(&init));
+
+        // macOS checks a newly written executable on its first run, taking up to half a
+        // second once. That is not the commit path's cost, so Archer's new hook runs once
+        // here, recording into a state directory nothing else reads.
+        let warm_up = self
+            .isolated(&mut Command::new(&hook))
+            .env("XDG_STATE_HOME", self.root.join("warm"))
+            .output()
+            .unwrap();
+        assert!(warm_up.status.success(), "{}", stderr(&warm_up));
+        fs::remove_file(self.marker()).unwrap();
+    }
+
+    /// Commits the bug and returns the new commit and how long `git commit` took.
+    fn commit_bug(&self) -> (String, Duration) {
+        fs::write(self.repo().join(FILE), BUGGY).unwrap();
+        self.git(&["add", FILE]);
+        let start = Instant::now();
+        self.git(&["commit", "-q", "-m", "Skip the header row"]);
+        let elapsed = start.elapsed();
+        (self.git(&["rev-parse", "HEAD"]), elapsed)
+    }
+
+    /// Runs `archer` with `stdin`, killing it if it does not finish within [`WAIT`].
+    fn archer(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = self
+            .isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer")))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A command that does not read its input may already have exited.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        let deadline = Instant::now() + WAIT;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "`archer {}` did not finish within {WAIT:?}; stderr: {}\nlog: {}",
+                    args.join(" "),
+                    stderr(&output),
+                    self.log()
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    /// Runs Claude Code's hook for `event` with `input`, as Claude Code does.
+    fn claude_hook(&self, event: &str, input: &Value) -> Output {
+        self.archer(&["hook", "claude", event], &input.to_string())
+    }
+
+    /// The findings `archer findings --json` lists for the repository.
+    fn findings(&self) -> Vec<Value> {
+        let output = self.archer(&["findings", "--json"], "");
+        assert_eq!(output.status.code(), Some(0), "archer findings: {}", stderr(&output));
+        let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        listed["findings"].as_array().unwrap().clone()
+    }
+
+    /// Starts the engine with `--json`, with threads passing each line it prints to the
+    /// returned [`Engine`].
+    fn start_engine(&self) -> Engine {
+        let mut child = self
+            .isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer")))
+            .arg("--json")
+            .current_dir(self.root.join("home"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (sender, lines) = mpsc::channel();
+        let stderr_sender = sender.clone();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if stderr_sender.send(format!("stderr: {line}")).is_err() {
+                    return;
+                }
+            }
+        });
+        Engine { child, lines, seen: Vec::new(), read: 0 }
+    }
+
+    fn spool(&self) -> String {
+        fs::read_to_string(self.root.join("s/archer/spool.jsonl")).unwrap_or_default()
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.root.join("s/archer/archer.log")).unwrap_or_default()
+    }
+
+    fn tool_use_input(&self, command: &str) -> Value {
+        json!({
+            "session_id": SESSION,
+            "transcript_path": "/home/ana/.claude/projects/shop/5f1c.jsonl",
+            "cwd": self.repo(),
+            "permission_mode": "default",
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command, "description": "Commit the change" },
+            "tool_response": { "stdout": "", "stderr": "", "interrupted": false, "isImage": false },
+            "tool_use_id": "toolu_01ABC123",
+            "duration_ms": 1_500,
+        })
+    }
+
+    fn stop_input(&self) -> Value {
+        json!({
+            "session_id": SESSION,
+            "transcript_path": "/home/ana/.claude/projects/shop/5f1c.jsonl",
+            "cwd": self.repo(),
+            "permission_mode": "default",
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "last_assistant_message": "Done.",
+        })
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A running engine, killed and reaped when dropped so that no test leaves one behind.
+struct Engine {
+    child: Child,
+    lines: Receiver<String>,
+    seen: Vec<String>,
+    /// How many of `seen` [`Engine::wait_for`] has looked at.
+    read: usize,
+}
+
+impl Engine {
+    /// The first JSON line after those already matched for which `wanted` holds. Fails with
+    /// everything the engine printed if none comes within [`WAIT`].
+    fn wait_for(&mut self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            while self.read < self.seen.len() {
+                let line = &self.seen[self.read];
+                self.read += 1;
+                if let Ok(value) = serde_json::from_str::<Value>(line)
+                    && wanted(&value)
+                {
+                    return value;
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("no {what} within {WAIT:?}; the engine printed:\n{}", self.output());
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("the engine exited before {what}; it printed:\n{}", self.output());
+                }
+            }
+        }
+    }
+
+    /// Everything the engine has printed so far.
+    fn output(&mut self) -> String {
+        self.seen.extend(self.lines.try_iter());
+        self.seen.join("\n")
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// An Ollama server on 127.0.0.1 that has [`MODEL`] and answers every chat with one finding
+/// about [`EVIDENCE`]. It stops when dropped.
+struct StubModel {
+    url: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl StubModel {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(stream) = stream {
+                    answer(stream);
+                }
+            }
+        });
+        Self { url, stop }
+    }
+}
+
+impl Drop for StubModel {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wakes the accept loop so that it sees the flag.
+        let _ = TcpStream::connect(self.url.trim_start_matches("http://"));
+    }
+}
+
+/// Reads one request from `stream` and answers it as Ollama would, then closes it.
+fn answer(stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let Ok(clone) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(clone);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    let mut content_length = 0;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).is_err() || header.is_empty() {
+            return;
+        }
+        if header == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; content_length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let (status, reply) = match request_line.split_whitespace().take(2).collect::<Vec<_>>()[..] {
+        ["GET", "/api/tags"] => (
+            200,
+            json!({ "models": [{ "name": MODEL, "model": MODEL, "digest": format!("sha256:{DIGEST}") }] }),
+        ),
+        ["POST", "/api/chat"] => (200, chat_reply()),
+        _ => (404, json!({ "error": "not found" })),
+    };
+    let reply = reply.to_string();
+    let mut stream = stream;
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} Stub\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+}
+
+/// Ollama's answer to a chat, whose content follows `prompts/correctness.schema.json`.
+fn chat_reply() -> Value {
+    let findings = json!({ "findings": [{
+        "path": FILE,
+        "evidence": EVIDENCE,
+        "line_start": BUG_LINE,
+        "line_end": BUG_LINE,
+        "title": TITLE,
+        "body": "The slice skips the first price, so `total([5])` returns 0 instead of 5. Iterate over all of `prices`.",
+        "category": "logic",
+        "severity": "high",
+        "confidence": 0.95,
+    }]});
+    json!({
+        "model": MODEL,
+        "message": { "role": "assistant", "content": findings.to_string() },
+        "done": true,
+        "done_reason": "stop",
+        "prompt_eval_count": 900,
+        "eval_count": 120,
+    })
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+fn is_finished_with_one_new_finding(line: &Value, head: &str) -> bool {
+    line["kind"] == "job_finished"
+        && line["target"] == head
+        && line["outcome"]["state"] == "done"
+        && line["summary"]["inserted"] == 1
+}
+
+#[test]
+fn an_agent_commit_is_reviewed_and_its_finding_reaches_claude() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let mut engine = sandbox.start_engine();
+    engine.wait_for("listening line", |line| line["kind"] == "listening");
+    engine.wait_for("model ready line", |line| line["kind"] == "model_ready");
+
+    let (head, took) = sandbox.commit_bug();
+
+    assert!(took < COMMIT_BUDGET, "git commit took {took:?}");
+    assert!(sandbox.marker().exists(), "the user's own post-commit hook did not run");
+
+    let hook = sandbox.claude_hook(
+        "post-tool-use",
+        &sandbox.tool_use_input("git commit -m 'Skip the header row'"),
+    );
+    assert_eq!(
+        hook.status.code(),
+        Some(2),
+        "the post-tool-use hook did not wake Claude; stderr: {}\nlog: {}\nengine:\n{}",
+        stderr(&hook),
+        sandbox.log(),
+        engine.output()
+    );
+    assert_eq!(stdout(&hook), "");
+    let findings = sandbox.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let finding = &findings[0];
+    assert_eq!(finding["state"], "delivered");
+    assert_eq!(finding["commit"], head);
+    assert_eq!(finding["path"], FILE);
+    assert_eq!(finding["line_start"], BUG_LINE);
+    assert_eq!(finding["title"], TITLE);
+    let id = finding["id"].as_i64().unwrap();
+    let message = stderr(&hook);
+    assert!(message.contains(TITLE), "{message}");
+    assert!(message.contains(&format!("#{id} ")), "{message}");
+    assert!(message.contains(&format!("archer resolve {id} ")), "{message}");
+
+    engine.wait_for("start of the commit's review", |line| {
+        line["kind"] == "job_started" && line["target"] == head
+    });
+    engine.wait_for("end of the commit's review with 1 new finding", |line| {
+        is_finished_with_one_new_finding(line, &head)
+    });
+
+    let stop = sandbox.claude_hook("stop", &sandbox.stop_input());
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+    assert_eq!(stdout(&stop), "", "the finding was already delivered");
+    assert_eq!(stderr(&stop), "");
+
+    let id = id.to_string();
+    let resolve = sandbox.archer(
+        &["resolve", &id, "rejected", "--agent", "claude", "--reason", "Row 0 is a header"],
+        "",
+    );
+    assert_eq!(resolve.status.code(), Some(0), "{}", stderr(&resolve));
+    assert_eq!(stdout(&resolve), format!("Rejected #{id}.\n"));
+    assert_eq!(sandbox.findings(), Vec::<Value>::new());
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_commit_made_while_the_engine_is_down_is_reviewed_when_it_starts() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+
+    let (head, took) = sandbox.commit_bug();
+    let start = Instant::now();
+    let hook = sandbox.claude_hook(
+        "post-tool-use",
+        &sandbox.tool_use_input("git add -A && git commit -m 'Skip the header row'"),
+    );
+    let hook_took = start.elapsed();
+
+    assert!(took < COMMIT_BUDGET, "git commit took {took:?}");
+    assert!(sandbox.marker().exists(), "the user's own post-commit hook did not run");
+    assert_eq!(hook.status.code(), Some(0), "{}", stderr(&hook));
+    assert_eq!((stdout(&hook), stderr(&hook)), (String::new(), String::new()));
+    assert!(hook_took < Duration::from_secs(2), "the hook waited {hook_took:?} for no engine");
+    assert!(sandbox.spool().contains(&head), "spool: {}", sandbox.spool());
+
+    let mut engine = sandbox.start_engine();
+    engine.wait_for("drain of the spool", |line| line["kind"] == "spool_drained");
+    engine.wait_for("start of the commit's review", |line| {
+        line["kind"] == "job_started" && line["target"] == head
+    });
+    engine.wait_for("end of the commit's review with 1 new finding", |line| {
+        is_finished_with_one_new_finding(line, &head)
+    });
+
+    let findings = sandbox.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["state"], "open");
+    assert_eq!(findings[0]["commit"], head);
+    assert_eq!(findings[0]["title"], TITLE);
+    assert_eq!(sandbox.spool(), "");
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+#[ignore = "times a release build: cargo test --release -p archer-cli --test loop -- --ignored --nocapture"]
+fn notify_commit_takes_under_50_ms_at_the_median() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let notify = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_archer"));
+        sandbox.isolated(&mut command).args(["notify", "commit"]).stdin(Stdio::null());
+        let start = Instant::now();
+        let output = command.output().unwrap();
+        let took = start.elapsed();
+        assert_eq!(output.status.code(), Some(0));
+        took
+    };
+    // A new binary's first run can pay a one-time check by the operating system.
+    notify();
+
+    let mut times: Vec<Duration> = (0..20).map(|_| notify()).collect();
+    times.sort();
+    let median = (times[9] + times[10]) / 2;
+
+    println!("archer notify commit: median {median:?} over 20 runs, slowest {:?}", times[19]);
+    assert!(median < Duration::from_millis(50), "median {median:?}");
+    assert_eq!(sandbox.log(), "");
+}
