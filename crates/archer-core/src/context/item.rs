@@ -8,8 +8,7 @@ use serde::Serialize;
 pub const FIRST_CALLERS: usize = 3;
 
 /// Where a piece of context comes from, most important first, as in `docs/context.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
     /// The change itself.
     Diff,
@@ -35,6 +34,33 @@ pub enum Source {
     Definitions,
     /// Earlier commits on the changed lines.
     LineHistory,
+}
+
+impl Source {
+    /// Its name in `docs/context.md`, which is also how it is serialized.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Diff => "diff",
+            Source::Intent => "intent",
+            Source::Notes => "notes",
+            Source::ChangedSymbols => "changed_symbols",
+            Source::Callers => "callers",
+            Source::Rules => "rules",
+            Source::StaticAnalysis => "static_analysis",
+            Source::PastFindings => "past_findings",
+            Source::Tests => "tests",
+            Source::RelatedNotes => "related_notes",
+            Source::Definitions => "definitions",
+            Source::LineHistory => "line_history",
+        }
+    }
+}
+
+impl Serialize for Source {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 /// One piece of context, already rendered for the prompt.
@@ -92,6 +118,19 @@ impl Item {
     pub(super) fn tier(&self) -> Option<Tier> {
         self.tier
     }
+
+    /// Whether it is never dropped to make room.
+    #[must_use]
+    pub(crate) fn is_essential(&self) -> bool {
+        self.tier.is_none()
+    }
+
+    /// The item, dropped to make room only after every other item can be: for a scoped note
+    /// past the share of the window that notes may take.
+    #[must_use]
+    pub(crate) fn dropped_last(self) -> Item {
+        Item { tier: Some(Tier::DroppedLast), ..self }
+    }
 }
 
 /// The drop order of `docs/context.md`: items of the first tier are dropped first.
@@ -107,11 +146,12 @@ pub(super) enum Tier {
     Rules,
     FirstCallers,
     ChangedSymbols,
+    DroppedLast,
 }
 
 impl Tier {
     /// The tier of an item from `source`. Only [`Item::callers_beyond_first`] makes
-    /// [`Tier::CallersBeyondFirst`].
+    /// [`Tier::CallersBeyondFirst`], and only [`Item::dropped_last`] [`Tier::DroppedLast`].
     fn of(source: Source) -> Option<Tier> {
         match source {
             Source::Diff | Source::Intent | Source::Notes => None,

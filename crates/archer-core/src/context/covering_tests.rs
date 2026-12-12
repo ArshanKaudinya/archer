@@ -13,15 +13,15 @@ use super::item::{Item, Source};
 use super::test_paths::{self, Family, TestRole};
 use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
 use crate::escape;
-use crate::index::{DefinitionKind, IndexError, IndexedTree};
+use crate::index::{Definition, DefinitionKind, IndexError, IndexedTree};
 use crate::store::Store;
 
 /// Changed files looked at; the rest are reported as left out.
 const MAX_FILES: usize = 50;
 /// Changed symbols of one file whose references are looked up.
-const MAX_NAMES_PER_FILE: usize = 20;
+pub(super) const MAX_NAMES_PER_FILE: usize = 20;
 /// Uses of a name read per changed symbol. The index hands over calls first.
-const REFERENCE_POOL: usize = 1000;
+pub(super) const REFERENCE_POOL: usize = 1000;
 /// Inline test modules read per name in [`INLINE_MODULE_NAMES`].
 const MAX_INLINE_MODULES: usize = 10_000;
 /// The names of a Rust module that holds a file's own tests, as `#[cfg(test)] mod tests`.
@@ -189,6 +189,16 @@ struct InlineModule {
     lines: RangeInclusive<u32>,
 }
 
+/// Whether `definition`, in the file at `path`, is an inline test module: a Rust module
+/// named like one, with a body, in a file that is not a test file already.
+pub(super) fn is_inline_test_module(path: &str, definition: &Definition) -> bool {
+    definition.kind == DefinitionKind::Module
+        && INLINE_MODULE_NAMES.contains(&definition.name.as_str())
+        && definition.lines.start() < definition.lines.end()
+        && test_paths::family_of(path) == Some(Family::Rust)
+        && test_paths::test_role(path).is_none()
+}
+
 /// An import made by tests.
 struct TestImport {
     importer: String,
@@ -214,12 +224,7 @@ impl TestFiles {
             let found = head.definitions_named(store, name, MAX_INLINE_MODULES + 1)?;
             cut |= found.len() > MAX_INLINE_MODULES;
             for module in found {
-                let has_body = module.item.lines.start() < module.item.lines.end();
-                if module.item.kind == DefinitionKind::Module
-                    && has_body
-                    && test_paths::family_of(&module.path) == Some(Family::Rust)
-                    && test_paths::test_role(&module.path).is_none()
-                {
+                if is_inline_test_module(&module.path, &module.item) {
                     inline
                         .entry(module.path)
                         .or_default()

@@ -222,6 +222,10 @@ archer findings
 `archer show 1` prints a finding in full. `archer resolve 1 fixed` records your own
 verdict, and `archer snooze 1 7d` hides a finding for a week.
 
+To see what the model reads in a review, such as the notes, callers and rules it gets and
+what was left out for lack of room, run `archer context HEAD`. Add `--prompt` for the exact
+messages. [docs/context.md](docs/context.md#seeing-the-context) shows an example.
+
 **7. Remove Archer from the repository** when you are done with it:
 
 ```sh

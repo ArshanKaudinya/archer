@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::escape;
-use crate::git::{Blob, BlobError, BlobReader, GitError, Repo, TreeFile};
+use crate::git::{Blob, BlobError, BlobReader, GitError, Repo, TreeFile, TreeFiles};
 use crate::glob::Glob;
 use crate::model::{Backend, ModelError};
 use crate::review::Budget;
@@ -23,8 +23,8 @@ use frontmatter::Frontmatter;
 
 pub use extract::PROMPT_VERSION;
 
-const MAX_FILE_BYTES: u64 = 64 * 1024;
-const MAX_FILES: usize = 100;
+pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_FILES: usize = 100;
 
 /// Where instruction files are found in a tree, and what each covers.
 ///
@@ -217,6 +217,16 @@ pub fn discover(
     extra: &[Glob],
     home: Option<&Path>,
 ) -> Result<Discovery, GitError> {
+    discover_listed(repo, &repo.files(tree)?, extra, home)
+}
+
+/// [`discover`], for a tree already listed.
+pub(crate) fn discover_listed(
+    repo: &Repo,
+    listing: &TreeFiles,
+    extra: &[Glob],
+    home: Option<&Path>,
+) -> Result<Discovery, GitError> {
     let mut discovery = Discovery::default();
     if let Some(path) = home {
         let location = Location::Home(path.to_owned());
@@ -229,7 +239,6 @@ pub fn discover(
         }
     }
 
-    let listing = repo.files(tree)?;
     let mut found: Vec<(&TreeFile, Covers)> = listing
         .files
         .iter()

@@ -1,13 +1,33 @@
 //! Splitting a diff into chunks that each fit one model call.
 
-use crate::diff::{FileDiff, Hunk, render};
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+
+use crate::context::token_ratio::TokenRatio;
+use crate::diff::{Change, FileDiff, Hunk, Line, escape_for_prompt, render};
+
+/// For each path, the lines of its top-level definitions after the change, where a hunk too
+/// large for one call is best not cut.
+pub(crate) type TopLevel = HashMap<String, Vec<RangeInclusive<u32>>>;
 
 /// The diff split into chunks, each reviewed by one model call.
 pub(super) struct Plan {
     /// Files and pieces of files, in diff order.
     pub(super) chunks: Vec<Vec<FileDiff>>,
-    /// The path of every hunk that does not fit even on its own, once per hunk.
+    /// The path of every hunk with a line that does not fit even on its own, once per hunk.
     pub(super) too_large: Vec<String>,
+    /// The path of every file whose room is too small for any of it.
+    pub(super) crowded: Vec<String>,
+}
+
+/// How large chunks may be.
+pub(super) struct Sizing<'a> {
+    /// The tokens of diff several files or hunks may take together in one chunk.
+    pub(super) target: u64,
+    /// The tokens of diff one file's chunk may take when it holds nothing else.
+    pub(super) room: &'a dyn Fn(&FileDiff) -> u64,
+    pub(super) ratio: TokenRatio,
+    pub(super) top_level: &'a TopLevel,
 }
 
 /// A rough token count for `bytes` of text: code averages about three bytes per token.
@@ -15,69 +35,220 @@ pub(super) fn estimate_tokens(bytes: usize) -> u64 {
     u64::try_from(bytes).unwrap_or(u64::MAX).div_ceil(3)
 }
 
-/// Packs whole files into chunks of at most `capacity` tokens, in diff order. A file that
-/// does not fit on its own is split at hunk boundaries. Files without hunks have no code to
-/// review and are left out.
-pub(super) fn plan(files: &[FileDiff], capacity: u64) -> Plan {
-    let mut pieces = Vec::new();
-    let mut too_large = Vec::new();
+/// Packs files into chunks of at most `sizing.target` tokens, in diff order. A file larger
+/// than the target is split at hunk boundaries, and a hunk larger than the target gets a
+/// chunk of its own, up to the file's whole room. A hunk larger than that is split into runs
+/// of lines, cut outside the definitions in `sizing.top_level` where it can be. Files
+/// without hunks have no code to review and are left out.
+pub(super) fn plan(files: &[FileDiff], sizing: &Sizing<'_>) -> Plan {
+    let mut plan = Plan { chunks: Vec::new(), too_large: Vec::new(), crowded: Vec::new() };
+    let mut pieces: Vec<Piece> = Vec::new();
     for file in files.iter().filter(|file| !file.hunks.is_empty()) {
-        let tokens = rendered_tokens(file);
-        if tokens <= capacity {
-            pieces.push((file.clone(), tokens));
+        let room = (sizing.room)(file);
+        let tokens = rendered_tokens(file, sizing.ratio);
+        if rendered_tokens(&with_hunks(file, Vec::new()), sizing.ratio) >= room {
+            plan.crowded.push(file.path().to_owned());
+        } else if tokens <= sizing.target {
+            pieces.push(Piece { file: file.clone(), tokens, alone: false });
+        } else if tokens <= room {
+            pieces.push(Piece { file: file.clone(), tokens, alone: true });
         } else {
-            split(file, capacity, &mut pieces, &mut too_large);
+            let definitions = sizing.top_level.get(file.path()).map_or(&[][..], Vec::as_slice);
+            let limits = Limits { target: sizing.target, room, ratio: sizing.ratio, definitions };
+            split(file, &limits, &mut pieces, &mut plan.too_large);
         }
     }
 
-    let mut chunks = Vec::new();
     let mut chunk = Vec::new();
     let mut used = 0;
-    for (piece, tokens) in pieces {
-        if !chunk.is_empty() && used + tokens > capacity {
-            chunks.push(std::mem::take(&mut chunk));
+    for piece in pieces {
+        if !chunk.is_empty() && (piece.alone || used + piece.tokens > sizing.target) {
+            plan.chunks.push(std::mem::take(&mut chunk));
             used = 0;
         }
-        chunk.push(piece);
-        used += tokens;
+        if piece.alone {
+            plan.chunks.push(vec![piece.file]);
+        } else {
+            chunk.push(piece.file);
+            used += piece.tokens;
+        }
     }
     if !chunk.is_empty() {
-        chunks.push(chunk);
+        plan.chunks.push(chunk);
     }
-    Plan { chunks, too_large }
+    plan
 }
 
-/// Cuts `file` into pieces of consecutive hunks that each fit `capacity`.
+/// A file or a piece of one, and whether it takes a chunk of its own.
+struct Piece {
+    file: FileDiff,
+    tokens: u64,
+    alone: bool,
+}
+
+/// What the pieces of one file must fit, and where it is best cut.
+struct Limits<'a> {
+    target: u64,
+    room: u64,
+    ratio: TokenRatio,
+    /// The file's top-level definitions after the change.
+    definitions: &'a [RangeInclusive<u32>],
+}
+
+/// Cuts `file` into pieces of consecutive hunks within the target, a hunk larger than the
+/// target into a piece of its own, and a hunk larger than the room into runs of its lines.
 fn split(
     file: &FileDiff,
-    capacity: u64,
-    pieces: &mut Vec<(FileDiff, u64)>,
+    limits: &Limits<'_>,
+    pieces: &mut Vec<Piece>,
     too_large: &mut Vec<String>,
 ) {
     let mut piece = with_hunks(file, Vec::new());
     let mut piece_tokens = 0;
     for hunk in &file.hunks {
         piece.hunks.push(hunk.clone());
-        let tokens = rendered_tokens(&piece);
-        if tokens <= capacity {
+        let tokens = rendered_tokens(&piece, limits.ratio);
+        if tokens <= limits.target {
             piece_tokens = tokens;
             continue;
         }
         piece.hunks.pop();
         if !piece.hunks.is_empty() {
-            pieces.push((with_hunks(file, std::mem::take(&mut piece.hunks)), piece_tokens));
+            let file = with_hunks(file, std::mem::take(&mut piece.hunks));
+            pieces.push(Piece { file, tokens: piece_tokens, alone: false });
         }
         let alone = with_hunks(file, vec![hunk.clone()]);
-        let alone_tokens = rendered_tokens(&alone);
-        if alone_tokens <= capacity {
+        let alone_tokens = rendered_tokens(&alone, limits.ratio);
+        if alone_tokens <= limits.target {
             (piece, piece_tokens) = (alone, alone_tokens);
+        } else if alone_tokens <= limits.room {
+            pieces.push(Piece { file: alone, tokens: alone_tokens, alone: true });
         } else {
-            too_large.push(file.path().to_owned());
+            split_hunk(file, hunk, limits, pieces, too_large);
         }
     }
     if !piece.hunks.is_empty() {
-        pieces.push((piece, piece_tokens));
+        pieces.push(Piece { file: piece, tokens: piece_tokens, alone: false });
     }
+}
+
+/// Cuts `hunk` into runs of consecutive lines that each fit the room on their own, keeping their real
+/// line numbers. Each cut is made, within the last half of the lines that fit, outside the
+/// top-level definitions and after a blank line where it can be, then outside them, then
+/// after a blank line, then anywhere. A line that does not fit on its own is left out.
+fn split_hunk(
+    file: &FileDiff,
+    hunk: &Hunk,
+    limits: &Limits<'_>,
+    pieces: &mut Vec<Piece>,
+    too_large: &mut Vec<String>,
+) {
+    let header = render(&[with_hunks(file, vec![Hunk { lines: Vec::new(), ..hunk.clone() }])]);
+    let width = number_width(file, hunk);
+    let line_bytes: Vec<usize> = hunk
+        .lines
+        .iter()
+        .map(|line| width + " +\t\n".len() + escape_for_prompt(&line.text).len())
+        .collect();
+    let starts = Starts::of(hunk);
+    let fits = |lines: RangeInclusive<usize>| {
+        let bytes: usize = line_bytes[lines].iter().sum();
+        limits.ratio.tokens(header.len() + bytes) <= limits.room
+    };
+
+    let mut any_too_long = false;
+    let mut start = 0;
+    while start < hunk.lines.len() {
+        let mut end = start;
+        while end < hunk.lines.len() && fits(start..=end) {
+            end += 1;
+        }
+        if end == start {
+            any_too_long = true;
+            start += 1;
+            continue;
+        }
+        let cut = if end == hunk.lines.len() {
+            end
+        } else {
+            let half = start + (end - start).div_ceil(2);
+            (half..=end)
+                .rev()
+                .min_by_key(|&cut| cut_rank(hunk, &starts, limits.definitions, cut))
+                .unwrap_or(end)
+        };
+        let piece = with_hunks(file, vec![sub_hunk(hunk, &starts, start..cut)]);
+        let tokens = rendered_tokens(&piece, limits.ratio);
+        pieces.push(Piece { file: piece, tokens, alone: true });
+        start = cut;
+    }
+    if any_too_long {
+        too_large.push(file.path().to_owned());
+    }
+}
+
+/// How bad a cut before `hunk.lines[cut]` is, from 0, the best: outside every top-level
+/// definition and after a blank line.
+fn cut_rank(hunk: &Hunk, starts: &Starts, definitions: &[RangeInclusive<u32>], cut: usize) -> u8 {
+    let (before, after) = (starts.position(hunk, cut - 1), starts.position(hunk, cut));
+    let inside = definitions.iter().any(|lines| lines.contains(&before) && lines.contains(&after));
+    let after_blank = hunk.lines[cut - 1].text.trim().is_empty();
+    u8::from(inside) * 2 + u8::from(!after_blank)
+}
+
+/// The numbers the next old and new lines take at each line of a hunk.
+struct Starts {
+    old: Vec<u32>,
+    new: Vec<u32>,
+}
+
+impl Starts {
+    fn of(hunk: &Hunk) -> Starts {
+        let (mut next_old, mut next_new) = (hunk.old_start, hunk.new_start);
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for line in &hunk.lines {
+            old.push(next_old);
+            new.push(next_new);
+            if let Some(number) = line.old_no {
+                next_old = number + 1;
+            }
+            if let Some(number) = line.new_no {
+                next_new = number + 1;
+            }
+        }
+        Starts { old, new }
+    }
+
+    /// The line's number after the change, or for a removed line that of the line it
+    /// precedes.
+    fn position(&self, hunk: &Hunk, index: usize) -> u32 {
+        hunk.lines[index].new_no.unwrap_or(self.new[index])
+    }
+}
+
+/// The lines `range` of `hunk` as a hunk of their own.
+fn sub_hunk(hunk: &Hunk, starts: &Starts, range: std::ops::Range<usize>) -> Hunk {
+    let lines: Vec<Line> = hunk.lines[range.clone()].to_vec();
+    let count = |side: fn(&Line) -> Option<u32>| {
+        u32::try_from(lines.iter().filter(|line| side(line).is_some()).count()).unwrap_or(u32::MAX)
+    };
+    Hunk {
+        old_start: starts.old[range.start],
+        old_len: count(|line| line.old_no),
+        new_start: starts.new[range.start],
+        new_len: count(|line| line.new_no),
+        section: hunk.section.clone(),
+        lines,
+    }
+}
+
+/// The width of the number column when `hunk` is rendered alone, as [`render`] sets it.
+fn number_width(file: &FileDiff, hunk: &Hunk) -> usize {
+    hunk.lines
+        .iter()
+        .filter_map(|line| if file.change == Change::Deleted { line.old_no } else { line.new_no })
+        .max()
+        .map_or(1, |widest| widest.to_string().len())
 }
 
 fn with_hunks(file: &FileDiff, hunks: Vec<Hunk>) -> FileDiff {
@@ -90,12 +261,14 @@ fn with_hunks(file: &FileDiff, hunks: Vec<Hunk>) -> FileDiff {
     }
 }
 
-fn rendered_tokens(file: &FileDiff) -> u64 {
-    estimate_tokens(render(std::slice::from_ref(file)).len())
+fn rendered_tokens(file: &FileDiff, ratio: TokenRatio) -> u64 {
+    ratio.tokens(render(std::slice::from_ref(file)).len())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
     use crate::diff::parse;
 
@@ -111,7 +284,19 @@ mod tests {
         @@ -90,1 +90,1 @@\n-let b = 1;\n+let b = 2;\n";
 
     fn tokens(files: &[FileDiff]) -> u64 {
-        files.iter().map(rendered_tokens).sum()
+        files.iter().map(|file| rendered_tokens(file, TokenRatio::DEFAULT)).sum()
+    }
+
+    /// The plan with `capacity` both the target and every file's room.
+    fn plan_in(files: &[FileDiff], capacity: u64) -> Plan {
+        let room = |_: &FileDiff| capacity;
+        let sizing = Sizing {
+            target: capacity,
+            room: &room,
+            ratio: TokenRatio::DEFAULT,
+            top_level: &TopLevel::new(),
+        };
+        plan(files, &sizing)
     }
 
     fn piece(file: &FileDiff, hunk: usize) -> FileDiff {
@@ -127,7 +312,7 @@ mod tests {
     fn packs_whole_files_in_diff_order() {
         let files = parse(&[added("a", "1"), added("b", "2"), added("c", "3")].concat()).unwrap();
 
-        let plan = plan(&files, tokens(&files[..2]));
+        let plan = plan_in(&files, tokens(&files[..2]));
 
         assert_eq!(plan.chunks, [files[..2].to_vec(), files[2..].to_vec()]);
         assert!(plan.too_large.is_empty());
@@ -138,7 +323,7 @@ mod tests {
         let mode_only = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
         let files = parse(&[mode_only, &added("a", "1")].concat()).unwrap();
 
-        let plan = plan(&files, u64::MAX);
+        let plan = plan_in(&files, u64::MAX);
 
         assert_eq!(plan.chunks, [files[1..].to_vec()]);
     }
@@ -147,34 +332,135 @@ mod tests {
     fn splits_a_file_that_does_not_fit_at_hunk_boundaries() {
         let files = parse(TWO_HUNKS).unwrap();
         let (first, second) = (piece(&files[0], 0), piece(&files[0], 1));
-        let capacity = rendered_tokens(&first).max(rendered_tokens(&second));
+        let capacity = rendered_tokens(&first, TokenRatio::DEFAULT)
+            .max(rendered_tokens(&second, TokenRatio::DEFAULT));
         assert!(capacity < tokens(&files));
 
-        let plan = plan(&files, capacity);
+        let plan = plan_in(&files, capacity);
 
         assert_eq!(plan.chunks, [vec![first], vec![second]]);
         assert!(plan.too_large.is_empty());
     }
 
     #[test]
-    fn reports_each_hunk_too_large_to_fit_alone() {
+    fn leaves_out_only_the_line_too_long_to_fit_alone() {
         let huge = TWO_HUNKS.replace("+let a = 2;", &format!("+let a = \"{}\";", "x".repeat(300)));
         let files = parse(&huge).unwrap();
         let second = piece(&files[0], 1);
+        let capacity = rendered_tokens(&second, TokenRatio::DEFAULT);
 
-        let plan = plan(&files, rendered_tokens(&second));
+        let plan = plan_in(&files, capacity);
 
-        assert_eq!(plan.chunks, [vec![second]]);
+        let removed = Hunk {
+            new_len: 0,
+            lines: files[0].hunks[0].lines[..1].to_vec(),
+            ..files[0].hunks[0].clone()
+        };
+        assert_eq!(plan.chunks, [vec![with_hunks(&files[0], vec![removed])], vec![second]]);
         assert_eq!(plan.too_large, ["lib.rs"]);
     }
 
     #[test]
-    fn reports_everything_too_large_when_there_is_no_room() {
+    fn a_file_without_room_for_its_header_is_crowded_out_not_too_large() {
         let files = parse(TWO_HUNKS).unwrap();
 
-        let plan = plan(&files, 0);
+        let plan = plan_in(&files, 0);
 
-        assert!(plan.chunks.is_empty());
-        assert_eq!(plan.too_large, ["lib.rs", "lib.rs"]);
+        assert!(plan.chunks.is_empty() && plan.too_large.is_empty());
+        assert_eq!(plan.crowded, ["lib.rs"]);
+    }
+
+    #[test]
+    fn a_file_over_the_target_gets_a_chunk_of_its_own_within_its_room() {
+        let files =
+            parse(&[added("a", "1"), added("big", &"x".repeat(600)), added("b", "2")].concat())
+                .unwrap();
+        let small = tokens(&files[..1]);
+        let room = |_: &FileDiff| 1000;
+        let sizing = Sizing {
+            target: 2 * small + 1,
+            room: &room,
+            ratio: TokenRatio::DEFAULT,
+            top_level: &TopLevel::new(),
+        };
+
+        let plan = plan(&files, &sizing);
+
+        assert_eq!(plan.chunks, [files[..1].to_vec(), files[1..2].to_vec(), files[2..].to_vec()]);
+        assert!(plan.too_large.is_empty() && plan.crowded.is_empty());
+    }
+
+    /// A new file of `count` functions of four lines, a blank line inside each, and a blank
+    /// line after each, so that only the definitions tell the cuts between them apart.
+    fn functions(count: u32) -> (Vec<FileDiff>, TopLevel) {
+        let body = (1..=count).fold(String::new(), |mut body, n| {
+            let _ = write!(body, "+fn f{n}() {{\n+\n+    {n}\n+}}\n+\n");
+            body
+        });
+        let lines = count * 5;
+        let diff = format!(
+            "diff --git a/f.rs b/f.rs\nnew file mode 100644\n--- /dev/null\n+++ b/f.rs\n\
+             @@ -0,0 +1,{lines} @@\n{body}"
+        );
+        let top_level = (0..count).map(|n| 5 * n + 1..=5 * n + 4).collect();
+        (parse(&diff).unwrap(), TopLevel::from([("f.rs".to_owned(), top_level)]))
+    }
+
+    #[test]
+    fn cuts_a_hunk_larger_than_its_room_between_definitions_keeping_every_line() {
+        let (files, top_level) = functions(50);
+        let room = |_: &FileDiff| 120;
+        let sizing =
+            Sizing { target: 60, room: &room, ratio: TokenRatio::DEFAULT, top_level: &top_level };
+
+        let plan = plan(&files, &sizing);
+
+        assert!(plan.chunks.len() > 2, "{} chunks", plan.chunks.len());
+        let mut numbers = Vec::new();
+        for chunk in &plan.chunks {
+            assert_eq!(chunk.len(), 1);
+            assert!(rendered_tokens(&chunk[0], TokenRatio::DEFAULT) <= 120);
+            let lines = &chunk[0].hunks[0].lines;
+            assert!(lines[0].text.starts_with("fn f"), "{:?}", lines[0].text);
+            numbers.extend(lines.iter().map(|line| line.new_no.unwrap()));
+        }
+        assert_eq!(numbers, (1..=250).collect::<Vec<_>>());
+        assert!(plan.too_large.is_empty());
+    }
+
+    #[test]
+    fn falls_back_to_blank_lines_without_definitions() {
+        let (files, _) = functions(50);
+        let room = |_: &FileDiff| 120;
+        let sizing = Sizing {
+            target: 60,
+            room: &room,
+            ratio: TokenRatio::DEFAULT,
+            top_level: &TopLevel::new(),
+        };
+
+        let plan = plan(&files, &sizing);
+
+        assert!(plan.chunks.len() > 2);
+        for chunk in &plan.chunks[..plan.chunks.len() - 1] {
+            let lines = &chunk[0].hunks[0].lines;
+            assert_eq!(lines.last().unwrap().text, "");
+        }
+    }
+
+    #[test]
+    fn a_piece_keeps_its_real_line_numbers_and_hunk_position() {
+        let (files, top_level) = functions(50);
+        let room = |_: &FileDiff| 120;
+        let sizing =
+            Sizing { target: 60, room: &room, ratio: TokenRatio::DEFAULT, top_level: &top_level };
+
+        let plan = plan(&files, &sizing);
+
+        let second = &plan.chunks[1][0].hunks[0];
+        let first_line = second.lines[0].new_no.unwrap();
+        assert_eq!(second.new_start, first_line);
+        assert_eq!(second.new_len, u32::try_from(second.lines.len()).unwrap());
+        assert!(render(&plan.chunks[1]).contains(&format!("\n{first_line} +\tfn f")));
     }
 }

@@ -1,5 +1,6 @@
 //! One module per command. Each has an `Args` struct and a `run` function.
 
+pub(crate) mod context;
 pub(crate) mod engine;
 pub(crate) mod findings;
 pub(crate) mod hook;

@@ -23,7 +23,8 @@ pub struct Window {
 
 impl Window {
     /// The tokens the prompt may take: the window less 5% spare, rounded up, and the answer.
-    fn prompt_capacity(&self) -> u64 {
+    #[must_use]
+    pub fn prompt_capacity(&self) -> u64 {
         let window = u64::from(self.context_tokens);
         (window - window.div_ceil(SPARE_PARTS)).saturating_sub(u64::from(self.answer_tokens))
     }
@@ -32,12 +33,14 @@ impl Window {
 /// One chunk's prompt, before its context is fitted.
 #[derive(Debug, Clone, Copy)]
 pub struct Chunk<'a> {
-    /// The bytes of the system prompt and the delimiters.
+    /// The bytes of the system prompt and the diff's delimiters.
     pub fixed_bytes: usize,
     /// The bytes of the chunk's rendered diff.
     pub diff_bytes: usize,
     /// The items that apply to the chunk, each source's most relevant first.
     pub items: &'a [Item],
+    /// The bytes an item takes in the prompt, its delimiters included.
+    pub item_bytes: fn(&Item) -> usize,
 }
 
 /// The items of a chunk that fit, as indexes into [`Chunk::items`].
@@ -87,7 +90,8 @@ pub struct Overflow {
 pub fn pack(window: &Window, chunk: &Chunk<'_>) -> Result<Packed, Overflow> {
     let ratio = window.ratio;
     let capacity_tokens = window.prompt_capacity();
-    let tokens: Vec<u64> = chunk.items.iter().map(|item| ratio.tokens(item.text().len())).collect();
+    let tokens: Vec<u64> =
+        chunk.items.iter().map(|item| ratio.tokens((chunk.item_bytes)(item))).collect();
 
     let mut droppable: Vec<(Tier, usize)> = Vec::new();
     let mut essential_tokens = ratio.tokens(chunk.fixed_bytes) + ratio.tokens(chunk.diff_bytes);
@@ -155,7 +159,12 @@ mod tests {
     }
 
     fn chunk(items: &[Item]) -> Chunk<'_> {
-        Chunk { fixed_bytes: HUNDRED_TOKENS, diff_bytes: HUNDRED_TOKENS, items }
+        Chunk {
+            fixed_bytes: HUNDRED_TOKENS,
+            diff_bytes: HUNDRED_TOKENS,
+            items,
+            item_bytes: |item| item.text().len(),
+        }
     }
 
     fn titles(items: &[Item], indexes: impl IntoIterator<Item = usize>) -> Vec<&str> {

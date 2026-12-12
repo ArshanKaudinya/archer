@@ -621,16 +621,18 @@ and validated like a review pass's output:
   "repo": "/home/ana/src/shop",
   "target": {"commit": "9fceb02d0ae598e95dc970b74767f19372d61af8"},
   "model": "qwen2.5-coder:14b",
-  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.8, "measured": true},
+  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "measured": false},
   "items": [
     {"id": 1, "source": "diff", "title": "payments/refund.py", "paths": ["payments/refund.py"], "tokens": 812, "text": "…"},
-    {"id": 2, "source": "callers", "title": "Callers of refund()", "paths": ["payments/refund.py"], "tokens": 240, "text": "…"}
+    {"id": 2, "source": "callers", "title": "Callers of refund (payments/refund.py)", "paths": ["payments/refund.py"], "tokens": 240, "text": "…"},
+    {"id": 3, "source": "line_history", "title": "History of the changed lines in payments/refund.py", "paths": ["payments/refund.py"], "tokens": 45, "text": "…"}
   ],
   "chunks": [
-    {"items": [1, 2], "tokens": 1052, "dropped": [{"item": 9, "reason": "over_budget"}]}
+    {"items": [1, 2], "tokens": 3349, "dropped": [{"item": 3, "reason": "over_budget"}]}
   ],
   "skipped_files": [{"path": "package-lock.json", "reason": "lockfile"}],
-  "unavailable": [{"source": "static_analysis", "detail": "eslint did not run, because this repository is not trusted"}]
+  "unavailable": [{"source": "static_analysis", "detail": "eslint was left out, because it runs code from this repository, which is not trusted; run `archer trust` to allow it"}],
+  "left_out": [{"source": "changed_symbols", "detail": "71 symbols in 5 files past the first 20 per file, with their callers"}]
 }
 ```
 
@@ -639,9 +641,21 @@ and validated like a review pass's output:
   importance. Items of one source are listed most relevant first.
 - `paths` names the changed files an item is about. An item about the whole change, such
   as the intent, has an empty list and goes to every chunk.
+- An item's `tokens` are those of its text with its delimiters. A diff item's are those of
+  its rendered diff.
 - `chunks` are the model calls the review makes: the items each one reads, and the items
-  left out of it and why (`over_budget`).
-- `unavailable` says which sources could not be built, so a missing tool is never silent.
+  left out of it and why (`over_budget`). A chunk's `tokens` are those of exactly the
+  messages `archer context --prompt` prints for it, the system prompt included, so they
+  are more than its items add up to: here about 2,297 tokens of system prompt and
+  delimiters, plus 812 and 240.
+- `skipped_files` are changed files that are never reviewed, and why: `lockfile`,
+  `vendored`, `binary`, `generated` or `ignored` (by `.archerignore` or `review.ignore`).
+- `unavailable` says which sources, or parts of them, could not be built: a tool missing
+  or not trusted, a time limit, the model server down, or git or the database failing. A
+  missing tool is never silent.
+- `left_out` says what the sources built but capped to stay within their limits, one entry
+  per source, summed over the change. A line too long for any call is here, under `diff`,
+  and so are scoped notes past their quarter of the window, under `notes`.
 
 ## Install manifest
 

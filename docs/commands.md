@@ -23,6 +23,7 @@ Every command:
 | [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
 | [`archer snooze`](#archer-snooze) | Hides a finding for a while |
 | [`archer review`](#archer-review) | Asks for a review of a commit, a range or your uncommitted changes |
+| [`archer context`](#archer-context) | Shows what a review would read, without reviewing |
 | [`archer trust`](#archer-trust) | Lets Archer run this repository's own tools, which run its code |
 | [`archer uninstall`](#archer-uninstall) | Removes everything `archer init` added |
 | [`archer notify`, `archer hook`](#plumbing) | Run by the hooks, not by you |
@@ -470,6 +471,44 @@ With no target and nothing uncommitted, it prints
 
 **Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
 range is empty, or the request could not be saved.
+
+## `archer context`
+
+```text
+archer context [<target>] [--full | --prompt] [--json]
+```
+
+Shows what a review of `<target>` would read: each model call, the context items it gets,
+their size in tokens against the model's window, the items left out for lack of room, the
+files never reviewed, the sources that could not be built, and what the sources left out
+to stay within their limits.
+[context.md](context.md#seeing-the-context) shows the output. `<target>` is read as for
+[`archer review`](#archer-review): left out, it is your uncommitted changes, and with none
+it prints `Nothing to review: no uncommitted changes.`
+
+- `--full` also prints every item in full.
+- `--prompt` prints exactly the system and user messages of each call, in place of the
+  summary.
+
+It reviews nothing and needs no running engine. It writes Archer's caches, and for your
+uncommitted changes, git objects: like a review, it reads them through a temporary index
+with `git add -A` and `git write-tree`, which leaves unreachable objects in the
+repository's object store until git collects them as garbage. Your index, worktree and
+branches are not touched. When the model server is not running, the instruction files'
+rules are reported unavailable and the rest is shown.
+
+**JSON:** the [Context JSON](data-model.md#context-json). With `--prompt`, the messages of
+each call instead:
+
+```json
+{"v": 1, "calls": [{"system": "You are the correctness reviewer in Archer…", "user": "<diff>\n…"}]}
+```
+
+With nothing to review, `{"v": 1, "target": {"worktree": null}, "nothing_to_review": true}`.
+
+**Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
+range is empty, or Archer's database cannot be opened. 2 when `--full` and `--prompt` are
+both given.
 
 ## `archer trust`
 

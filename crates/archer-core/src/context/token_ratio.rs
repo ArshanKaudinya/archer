@@ -7,11 +7,16 @@
 //! leave out. So the measured ratio is at most the true one, and an estimate made with it
 //! errs towards too many tokens, never towards a prompt Ollama would silently cut.
 //!
+//! A ratio is stored under the model's name with its tag, `qwen2.5-coder:14b`, never its
+//! digest, so that a review, which knows the exact model, and `archer context`, which may
+//! know only the configured name because the server is down, read the same row.
+//!
 //! Bytes rather than characters, because a token of non-Latin script is about one character
 //! but three bytes: in bytes, every script lands in the same sane range.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::model::with_default_tag;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -40,6 +45,23 @@ impl TokenRatio {
     #[must_use]
     pub fn is_measured(self) -> bool {
         self.measured
+    }
+
+    /// How many bytes make one token.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a stored row is halved before passing a few million, far below 2^53"
+    )]
+    pub fn bytes_per_token(self) -> f64 {
+        self.bytes as f64 / self.tokens as f64
+    }
+
+    /// The most bytes of prompt estimated to take at most `tokens`.
+    #[must_use]
+    pub fn bytes_within(self, tokens: u64) -> usize {
+        let scaled = u128::from(tokens) * u128::from(self.bytes) / u128::from(self.tokens);
+        usize::try_from(scaled).unwrap_or(usize::MAX)
     }
 
     /// The tokens `bytes` of prompt are estimated to take, rounded up.
@@ -81,6 +103,12 @@ impl Measurement {
     }
 }
 
+/// The key `model`'s ratio is stored under: a configured name such as `qwen2.5-coder`, or
+/// an exact model such as `qwen2.5-coder:latest@sha256:…`, both give `qwen2.5-coder:latest`.
+fn key(model: &str) -> String {
+    with_default_tag(model.split_once('@').map_or(model, |(name, _)| name))
+}
+
 /// Adds `measurement` to `model`'s row, halving both columns while its tokens are past one
 /// million.
 ///
@@ -94,7 +122,8 @@ pub(crate) fn record(
     now: Timestamp,
 ) -> Result<(), StoreError> {
     store.write(|tx| {
-        let (mut bytes, mut tokens) = stored(tx, model)?.unwrap_or((0, 0));
+        let model = key(model);
+        let (mut bytes, mut tokens) = stored(tx, &model)?.unwrap_or((0, 0));
         bytes = bytes.saturating_add(measurement.bytes);
         tokens = tokens.saturating_add(measurement.tokens);
         while tokens > HALVING_TOKENS {
@@ -123,7 +152,8 @@ pub(crate) fn record(
 ///
 /// Fails if the database fails.
 pub fn read(store: &Store, model: &str) -> Result<TokenRatio, StoreError> {
-    let measured = store.read(|conn| Ok(stored(conn, model)?))?.and_then(|(bytes, tokens)| {
+    let model = key(model);
+    let measured = store.read(|conn| Ok(stored(conn, &model)?))?.and_then(|(bytes, tokens)| {
         (tokens >= MIN_MEASURED_TOKENS).then(|| TokenRatio::clamped(bytes, tokens))
     });
     Ok(measured.unwrap_or(TokenRatio::DEFAULT))
@@ -155,7 +185,7 @@ mod tests {
                 Ok(conn
                     .query_row(
                         "SELECT bytes, tokens, updated_at FROM token_ratios WHERE model = ?1",
-                        [MODEL],
+                        [key(MODEL)],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()?)
@@ -169,7 +199,7 @@ mod tests {
                 tx.execute(
                     "INSERT INTO token_ratios (model, bytes, tokens, updated_at)
                      VALUES (?1, ?2, ?3, 0)",
-                    params![MODEL, bytes, tokens],
+                    params![key(MODEL), bytes, tokens],
                 )?;
                 Ok(())
             })
@@ -184,6 +214,7 @@ mod tests {
 
         assert!(!ratio.is_measured());
         assert_eq!([0, 1, 3, 4, 3000].map(|bytes| ratio.tokens(bytes)), [0, 1, 1, 2, 1000]);
+        assert!((ratio.bytes_per_token() - 3.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -198,6 +229,35 @@ mod tests {
         let ratio = read(&store, MODEL).unwrap();
         assert!(ratio.is_measured());
         assert_eq!(ratio.tokens(14_600), 3700);
+        assert!((ratio.bytes_per_token() - 14_600.0 / 3700.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_review_and_the_configured_name_share_one_row() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        let exact = "qwen2.5-coder:latest@sha256:0123abcd";
+        record(&mut store, exact, Measurement::new(8000, 2000).unwrap(), T0).unwrap();
+
+        for name in ["qwen2.5-coder", "qwen2.5-coder:latest", exact] {
+            let ratio = read(&store, name).unwrap();
+            assert!(ratio.is_measured(), "{name}");
+            assert_eq!(ratio.tokens(8000), 2000, "{name}");
+        }
+        assert!(!read(&store, "qwen2.5-coder:14b").unwrap().is_measured());
+    }
+
+    #[test]
+    fn the_bytes_within_some_tokens_take_at_most_those_tokens() {
+        let measured = TokenRatio::clamped(14_600, 3700);
+
+        for ratio in [TokenRatio::DEFAULT, measured] {
+            for tokens in [0, 1, 7, 1000, 4096] {
+                let bytes = ratio.bytes_within(tokens);
+                assert!(ratio.tokens(bytes) <= tokens);
+                assert!(ratio.tokens(bytes + 1) >= tokens);
+            }
+        }
     }
 
     #[test]

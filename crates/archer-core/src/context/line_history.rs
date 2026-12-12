@@ -20,7 +20,7 @@ const COMMITS_PER_FILE: usize = 8;
 /// second on a long history.
 const MAX_CALLS: usize = 20;
 /// The time all the ranges of a change share.
-const TIME_BUDGET: Duration = Duration::from_secs(5);
+pub(super) const TIME_BUDGET: Duration = Duration::from_secs(5);
 const MAX_SUBJECT_BYTES: usize = 200;
 const SHORT_ID_LEN: usize = 12;
 const FIX_MARK: &str = "[fix] ";
@@ -109,7 +109,8 @@ pub fn items(request: &Request<'_>) -> LineHistoryContext {
     items_within(TIME_BUDGET, request)
 }
 
-fn items_within(budget: Duration, request: &Request<'_>) -> LineHistoryContext {
+/// [`items`], with every range sharing `budget`.
+pub(super) fn items_within(budget: Duration, request: &Request<'_>) -> LineHistoryContext {
     let deadline = Instant::now().checked_add(budget);
     let mut items = Vec::new();
     let mut left_out = Vec::new();

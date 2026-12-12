@@ -1,6 +1,7 @@
 //! Gathering what the reviewer reads besides the diff.
 
 pub mod analyzers;
+mod assemble;
 pub mod budget;
 pub mod code;
 pub mod covering_tests;
@@ -13,3 +14,8 @@ pub mod notes;
 pub mod past_findings;
 mod test_paths;
 pub mod token_ratio;
+
+pub use assemble::{
+    Call, Context, ContextError, DroppedItem, LeftOut, NumberedItem, Request, Sizing, SkippedFile,
+    Step, Unavailable, assemble,
+};

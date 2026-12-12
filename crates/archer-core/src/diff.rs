@@ -580,9 +580,15 @@ fn parse_number(digits: &str) -> Option<u32> {
 /// Unquoted paths may contain spaces, so they can only be split when both are equal.
 /// Renames are left unread here and taken from `rename from` and `rename to` instead.
 fn header_line_paths(names: &str) -> Option<(String, String)> {
+    let quoted = names.starts_with('"') || names.ends_with('"');
     let (old, new) = if names.starts_with('"') {
         let (old, rest) = take_quoted(names)?;
         (old, path_text(rest.strip_prefix(' ')?)?)
+    } else if names.ends_with('"') {
+        names.match_indices(" \"").find_map(|(at, _)| {
+            let (new, rest) = take_quoted(names.get(at + 1..)?)?;
+            rest.is_empty().then(|| (names[..at].to_owned(), new))
+        })?
     } else {
         let middle = names.len() / 2;
         let (old, new) = (names.get(..middle)?, names.get(middle + 1..)?);
@@ -593,19 +599,17 @@ fn header_line_paths(names: &str) -> Option<(String, String)> {
     };
     let old = old.strip_prefix("a/")?;
     let new = new.strip_prefix("b/")?;
-    if !names.starts_with('"') && old != new {
+    if !quoted && old != new {
         return None;
     }
     Some((old.to_owned(), new.to_owned()))
 }
 
-/// Reads the path of a `---` or `+++` line, which git ends with a tab if it has a space.
+/// Reads the path of a `---` or `+++` line, which git ends with a tab if it has a space,
+/// quoted or not.
 fn side_path(text: &str, prefix: &str) -> Option<String> {
-    let path = if text.starts_with('"') {
-        path_text(text)?
-    } else {
-        text.strip_suffix('\t').unwrap_or(text).to_owned()
-    };
+    let text = text.strip_suffix('\t').unwrap_or(text);
+    let path = path_text(text)?;
     path.strip_prefix(prefix).map(str::to_owned)
 }
 
@@ -1402,5 +1406,61 @@ mod tests {
             matches!(&error, DiffError::UnexpectedLine { found, .. } if found == r"junk\r=== x"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn reads_a_quoted_path_with_a_space_which_git_ends_with_a_tab() {
+        let text = diff(&[
+            r#"diff --git "a/say \"hi\".rs" "b/say \"hi\".rs""#,
+            "new file mode 100644",
+            "index 0000000..587be6b",
+            "--- /dev/null",
+            "+++ \"b/say \\\"hi\\\".rs\"\t",
+            "@@ -0,0 +1 @@",
+            "+x",
+        ]);
+
+        let files = parse(&text).unwrap();
+
+        assert_eq!(files[0].new_path.as_deref(), Some(r#"say "hi".rs"#));
+        assert_eq!(files[0].hunks[0].lines[0].text, "x");
+    }
+
+    #[test]
+    fn reads_a_rename_from_a_plain_path_to_a_quoted_one() {
+        let text = diff(&[
+            r#"diff --git a/café.rs "b/say \"bye\".rs""#,
+            "similarity index 100%",
+            "rename from café.rs",
+            r#"rename to "say \"bye\".rs""#,
+        ]);
+
+        let files = parse(&text).unwrap();
+
+        assert_eq!(files[0].old_path.as_deref(), Some("café.rs"));
+        assert_eq!(files[0].new_path.as_deref(), Some(r#"say "bye".rs"#));
+    }
+
+    #[test]
+    fn reads_a_path_with_non_ascii_text_as_is() {
+        let text = diff(&[
+            "diff --git a/café.rs b/café.rs",
+            "new file mode 100644",
+            "--- /dev/null",
+            "+++ b/café.rs",
+            "@@ -0,0 +1 @@",
+            "+y",
+        ]);
+
+        assert_eq!(parse(&text).unwrap()[0].path(), "café.rs");
+    }
+
+    #[test]
+    fn decodes_every_c_style_escape_git_writes() {
+        let quoted = r#""a\"b\\c\td\ne\303\251f" rest"#;
+
+        assert_eq!(take_quoted(quoted), Some(("a\"b\\c\td\neéf".to_owned(), " rest")));
+        assert_eq!(take_quoted(r#""unclosed"#), None);
+        assert_eq!(take_quoted(r#""bad \q escape""#), None);
     }
 }

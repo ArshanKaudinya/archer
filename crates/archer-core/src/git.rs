@@ -677,7 +677,11 @@ impl Repo {
         Ok(generated)
     }
 
-    fn merge_base(&self, base: &CommitId, head: &CommitId) -> Result<CommitId, GitError> {
+    pub(crate) fn merge_base(
+        &self,
+        base: &CommitId,
+        head: &CommitId,
+    ) -> Result<CommitId, GitError> {
         let mut command = self.git(&["merge-base", base.as_str(), head.as_str()]);
         let output = output(&mut command)?;
         match output.status.code() {

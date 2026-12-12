@@ -26,7 +26,7 @@ use rusqlite::vtab::array::Array;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::escape;
-use crate::git::{Blob, BlobError, BlobId, BlobReader, GitError, Repo};
+use crate::git::{Blob, BlobError, BlobId, BlobReader, GitError, Repo, TreeFiles};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -332,15 +332,25 @@ pub(crate) fn update_within(
     now: Timestamp,
     time_limit: Duration,
 ) -> Result<IndexedTree, IndexError> {
+    update_listed(store, repo, &repo.files(tree)?, now, time_limit)
+}
+
+/// [`update_within`], for a tree already listed.
+pub(crate) fn update_listed(
+    store: &mut Store,
+    repo: &Repo,
+    listing: &TreeFiles,
+    now: Timestamp,
+    time_limit: Duration,
+) -> Result<IndexedTree, IndexError> {
     let started = Instant::now();
-    let listing = repo.files(tree)?;
     let files_in_tree = listing.files.len();
     let files: Vec<(String, BlobKey)> = listing
         .files
-        .into_iter()
+        .iter()
         .filter_map(|file| {
             let language = Language::of_path(&file.path)?;
-            Some((file.path, BlobKey { oid: file.oid, language }))
+            Some((file.path.clone(), BlobKey { oid: file.oid.clone(), language }))
         })
         .collect();
     let mut seen = HashSet::new();

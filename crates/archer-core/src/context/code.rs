@@ -12,8 +12,10 @@ mod symbols;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
+use super::covering_tests;
 use super::item::{FIRST_CALLERS, Item, Source};
 use super::test_paths::is_test_path;
 use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
@@ -30,7 +32,7 @@ use symbols::{ChangedSymbol, SymbolChange};
 /// Changed files looked at; the rest are reported as left out.
 const MAX_FILES: usize = 50;
 /// Changed symbols listed per file, each with its callers.
-const MAX_SYMBOLS_PER_FILE: usize = 20;
+pub(super) const MAX_SYMBOLS_PER_FILE: usize = 20;
 /// Uses of a name read per symbol, to rank. The index hands over calls first, then uses as
 /// a type, so these are the best by kind; the ranking then puts files outside tests and
 /// near the symbol first. A thousand rows take milliseconds and tens of kilobytes, and
@@ -38,12 +40,12 @@ const MAX_SYMBOLS_PER_FILE: usize = 20;
 /// keeps as many lines per name.
 const CANDIDATE_POOL: usize = 1000;
 /// A name defined in more places than this is too ambiguous for its definitions to help.
-const MAX_DEFINITIONS_PER_NAME: usize = 5;
+pub(super) const MAX_DEFINITIONS_PER_NAME: usize = 5;
 /// Signatures shown per changed file.
-const MAX_SIGNATURES_PER_FILE: usize = 10;
+pub(super) const MAX_SIGNATURES_PER_FILE: usize = 10;
 /// Names whose definitions are looked up per changed file: enough to fill the signatures
 /// even when many names are defined outside the repository or are too ambiguous.
-const MAX_NAMES_PER_FILE: usize = 30;
+pub(super) const MAX_NAMES_PER_FILE: usize = 30;
 /// How long `git grep` may search for the callers of functions in files the index does not
 /// read, all of them at once.
 const GREP_TIME_LIMIT: Duration = Duration::from_secs(5);
@@ -51,14 +53,15 @@ const EVERY_LINE: std::ops::RangeInclusive<u32> = 1..=u32::MAX;
 
 /// How long the slow steps of [`gather`] may take.
 #[derive(Debug, Clone, Copy)]
-struct TimeLimits {
-    /// Parsing and querying one file for the code index.
-    index_file: Duration,
+pub(super) struct TimeLimits {
+    /// Parsing and querying one file for the code index of the tree before the change.
+    pub(super) index_file: Duration,
     /// `git grep`, for every name at once.
-    grep: Duration,
+    pub(super) grep: Duration,
 }
 
-const TIME_LIMITS: TimeLimits = TimeLimits { index_file: index::TIME_LIMIT, grep: GREP_TIME_LIMIT };
+pub(super) const TIME_LIMITS: TimeLimits =
+    TimeLimits { index_file: index::TIME_LIMIT, grep: GREP_TIME_LIMIT };
 
 /// The change to read about.
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +73,8 @@ pub struct Request<'a> {
     pub base: Option<&'a str>,
     /// A revision naming the tree after the change.
     pub head: &'a str,
+    /// The tree after the change, indexed.
+    pub head_index: &'a IndexedTree,
     /// The change, as `Repo::diff` makes it: hunks that show whole functions.
     pub files: &'a [FileDiff],
     /// When the index is used, to record its use.
@@ -84,6 +89,17 @@ pub struct CodeContext {
     pub items: Vec<Item>,
     /// What was left out, in the order it was found.
     pub left_out: Vec<LeftOut>,
+    names_outside_tests: HashMap<String, Vec<String>>,
+}
+
+impl CodeContext {
+    /// The names of the symbols the change adds, modifies or removes in the changed file at
+    /// `path`, all of them but those in test code, in the order of the file; empty for a
+    /// file the index does not read.
+    #[must_use]
+    pub fn names_outside_tests(&self, path: &str) -> &[String] {
+        self.names_outside_tests.get(path).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Something about the change that no item covers.
@@ -292,7 +308,7 @@ pub enum CodeError {
 }
 
 /// Builds the `changed_symbols`, `callers` and `definitions` items of a change, indexing
-/// its two trees first. Only files with hunks count as changed, and only the first 50.
+/// the tree before it first. Only files with hunks count as changed, and only the first 50.
 ///
 /// - **Changed symbols:** one item per changed file with symbols, at most 20 each: the
 ///   definitions its added and removed lines belong to, each added, modified (with its new
@@ -312,19 +328,16 @@ pub enum CodeError {
 ///
 /// Failures that leave out part of the context, such as one file that cannot be read, are
 /// reported in [`CodeContext::left_out`].
-///
-/// # Errors
-///
-/// [`CodeError`] when the tree after the change cannot be indexed, so nothing can be built.
-pub fn gather(store: &mut Store, request: &Request<'_>) -> Result<CodeContext, CodeError> {
+pub fn gather(store: &mut Store, request: &Request<'_>) -> CodeContext {
     gather_within(store, request, TIME_LIMITS)
 }
 
-fn gather_within(
+/// [`gather`], with the slow steps limited to `limits`.
+pub(super) fn gather_within(
     store: &mut Store,
     request: &Request<'_>,
     limits: TimeLimits,
-) -> Result<CodeContext, CodeError> {
+) -> CodeContext {
     let mut left_out = Vec::new();
     let mut changed: Vec<&FileDiff> =
         request.files.iter().filter(|file| !file.hunks.is_empty()).collect();
@@ -344,13 +357,12 @@ fn gather_within(
             }
         }
     };
-    let head =
-        index::update_within(store, request.repo, request.head, request.now, limits.index_file)?;
+    let head = request.head_index;
     let store: &Store = store;
 
     let mut files = Vec::with_capacity(changed.len());
     for diff in changed {
-        match ChangedFile::read(store, &base, &head, diff, &mut left_out) {
+        match ChangedFile::read(store, &base, head, diff, &mut left_out) {
             Ok(file) => files.push(file),
             Err(error) => left_out.push(LeftOut::Failed {
                 path: diff.path().to_owned(),
@@ -367,9 +379,9 @@ fn gather_within(
     for file in &files {
         match &file.found {
             Found::Symbols(symbols) => {
-                for symbol in symbols {
+                for symbol in symbols.iter().filter(|symbol| !file.is_test_code(symbol)) {
                     let Some(subject) = Subject::of_symbol(file.path(), symbol) else { continue };
-                    match indexed_candidates(store, &head, file, symbol) {
+                    match indexed_candidates(store, head, file, symbol) {
                         Ok(candidates) => {
                             push_caller_items(&mut items, &mut reader, &subject, candidates);
                         }
@@ -386,6 +398,9 @@ fn gather_within(
             }
             Found::Functions(functions) => {
                 let Some(grepped) = &grepped else { continue };
+                if file.in_test_file {
+                    continue;
+                }
                 for function in functions {
                     let subject = Subject {
                         name: function.name,
@@ -408,7 +423,7 @@ fn gather_within(
         })
         .collect();
     for file in &files {
-        match definitions_item(store, &head, file, &changed_names, &mut left_out) {
+        match definitions_item(store, head, file, &changed_names, &mut left_out) {
             Ok(item) => items.extend(item),
             Err(error) => left_out.push(LeftOut::Failed {
                 path: file.path().to_owned(),
@@ -417,7 +432,9 @@ fn gather_within(
             }),
         }
     }
-    Ok(CodeContext { items, left_out })
+    let names_outside_tests =
+        files.into_iter().map(|file| (file.path().to_owned(), file.names_outside_tests)).collect();
+    CodeContext { items, left_out, names_outside_tests }
 }
 
 /// The tree before the change, as far as it is known.
@@ -435,6 +452,19 @@ struct ChangedFile<'a> {
     found: Found<'a>,
     /// Changed symbols past those in `found`.
     symbols_not_listed: usize,
+    /// The names of every changed symbol outside test code, those past `found` included.
+    names_outside_tests: Vec<String>,
+    /// Whether its path says it holds tests, so that all of it is test code.
+    in_test_file: bool,
+    /// Its inline test modules, after the change and before it.
+    test_modules: TestModules,
+}
+
+/// The lines of a file's inline test modules, on each side of the change.
+#[derive(Default)]
+struct TestModules {
+    head: Vec<RangeInclusive<u32>>,
+    base: Vec<RangeInclusive<u32>>,
 }
 
 enum Found<'a> {
@@ -471,6 +501,9 @@ impl<'a> ChangedFile<'a> {
                 diff,
                 found: Found::Functions(functions),
                 symbols_not_listed: 0,
+                names_outside_tests: Vec::new(),
+                in_test_file: is_test_path(diff.path()),
+                test_modules: TestModules::default(),
             });
         }
         let head_definitions = match &diff.new_path {
@@ -491,12 +524,42 @@ impl<'a> ChangedFile<'a> {
         };
         let mut symbols =
             symbols::changed_symbols(base_definitions.as_deref(), &head_definitions, &diff.hunks);
-        let symbols_not_listed = symbols.len().saturating_sub(MAX_SYMBOLS_PER_FILE);
-        if symbols_not_listed > 0 {
-            left_out.push(LeftOut::Symbols { path, count: symbols_not_listed });
+        let test_modules = TestModules {
+            head: test_modules(diff.new_path.as_deref(), &head_definitions),
+            base: test_modules(
+                diff.old_path.as_deref(),
+                base_definitions.as_deref().unwrap_or(&[]),
+            ),
+        };
+        let mut file = ChangedFile {
+            diff,
+            found: Found::Symbols(Vec::new()),
+            symbols_not_listed: symbols.len().saturating_sub(MAX_SYMBOLS_PER_FILE),
+            names_outside_tests: Vec::new(),
+            in_test_file: is_test_path(&path),
+            test_modules,
+        };
+        file.names_outside_tests = symbols
+            .iter()
+            .filter(|symbol| !file.is_test_code(symbol))
+            .map(|symbol| symbol.name.clone())
+            .collect();
+        if file.symbols_not_listed > 0 {
+            left_out.push(LeftOut::Symbols { path, count: file.symbols_not_listed });
             symbols.truncate(MAX_SYMBOLS_PER_FILE);
         }
-        Ok(ChangedFile { diff, found: Found::Symbols(symbols), symbols_not_listed })
+        file.found = Found::Symbols(symbols);
+        Ok(file)
+    }
+
+    /// Whether `symbol` is test code: in a test file, or in an inline test module on the
+    /// side of the change it is on.
+    fn is_test_code(&self, symbol: &ChangedSymbol) -> bool {
+        let modules = match symbol.change {
+            SymbolChange::Removed { .. } => &self.test_modules.base,
+            _ => &self.test_modules.head,
+        };
+        self.in_test_file || modules.iter().any(|module| module.contains(symbol.lines.start()))
     }
 
     fn path(&self) -> &'a str {
@@ -519,6 +582,16 @@ impl<'a> ChangedFile<'a> {
             lines.join("\n"),
         ))
     }
+}
+
+/// The lines of the inline test modules among `definitions` of the file at `path`.
+fn test_modules(path: Option<&str>, definitions: &[Definition]) -> Vec<RangeInclusive<u32>> {
+    let Some(path) = path else { return Vec::new() };
+    definitions
+        .iter()
+        .filter(|definition| covering_tests::is_inline_test_module(path, definition))
+        .map(|definition| definition.lines.clone())
+        .collect()
 }
 
 /// The functions the hunks of a file in a programming language seem to change, each once.
@@ -657,7 +730,7 @@ fn grep_guessed_functions<'f>(
     left_out: &mut Vec<LeftOut>,
 ) -> Option<HashMap<&'f str, WordMatches<'f>>> {
     let mut names: Vec<&'f str> = Vec::new();
-    for file in files {
+    for file in files.iter().filter(|file| !file.in_test_file) {
         if let Found::Functions(functions) = &file.found {
             names.extend(functions.iter().map(|function| function.name));
         }
@@ -943,9 +1016,17 @@ mod tests {
         let files =
             diff::parse(&repo.diff(&DiffSpec::Commit(head_id)).expect("diff")).expect("parse");
         let mut store = Store::open_in_memory().expect("store");
-        let request =
-            Request { repo: &repo, base: Some(&base), head: &head, files: &files, now: T0 };
-        gather_within(&mut store, &request, LONG_ENOUGH).expect("gather")
+        let head_index = index::update_within(&mut store, &repo, &head, T0, LONG_ENOUGH.index_file)
+            .expect("index");
+        let request = Request {
+            repo: &repo,
+            base: Some(&base),
+            head: &head,
+            head_index: &head_index,
+            files: &files,
+            now: T0,
+        };
+        gather_within(&mut store, &request, LONG_ENOUGH)
     }
 
     fn shown(context: &CodeContext, source: Source) -> Vec<(&str, &str)> {
@@ -1008,6 +1089,52 @@ mod inner {
 
 pub fn fresh() {}
 ";
+
+    const PAY_WITH_TESTS: &str = "\
+pub fn pay(amount: u32) -> u32 {
+    amount
+}
+
+#[cfg(test)]
+mod tests {
+    fn sample() -> u32 {
+        1
+    }
+
+    #[test]
+    fn pays() {
+        assert_eq!(super::pay(sample()), 1);
+    }
+}
+";
+
+    const HELPERS: &str = "pub fn fixture() -> u32 {\n    1\n}\n";
+
+    #[test]
+    fn test_code_is_listed_as_changed_but_has_no_callers() {
+        let context = gathered(
+            &[
+                ("src/pay.rs", PAY_WITH_TESTS),
+                ("tests/helpers.rs", HELPERS),
+                ("tests/other.rs", "fn uses() -> u32 {\n    helpers::fixture()\n}\n"),
+            ],
+            &[
+                ("src/pay.rs", Some(&PAY_WITH_TESTS.replace("        1\n", "        2\n"))),
+                ("tests/helpers.rs", Some(&HELPERS.replace("    1", "    2"))),
+            ],
+        );
+
+        let changed: Vec<&str> =
+            shown(&context, Source::ChangedSymbols).into_iter().map(|(title, _)| title).collect();
+        assert_eq!(
+            changed,
+            ["Symbols changed in src/pay.rs", "Symbols changed in tests/helpers.rs"]
+        );
+        assert!(shown(&context, Source::ChangedSymbols)[0].1.contains("function sample"));
+        assert_eq!(shown(&context, Source::Callers), []);
+        assert_eq!(context.names_outside_tests("src/pay.rs"), [] as [String; 0]);
+        assert_eq!(context.names_outside_tests("tests/helpers.rs"), [] as [String; 0]);
+    }
 
     #[test]
     fn changed_symbols_are_the_innermost_definitions_added_modified_or_removed() {
@@ -1820,11 +1947,19 @@ end
         let files =
             diff::parse(&repo.diff(&DiffSpec::Commit(head_id)).expect("diff")).expect("parse");
         let mut store = Store::open_in_memory().expect("store");
+        let head_index = index::update_within(&mut store, &repo, &head, T0, LONG_ENOUGH.index_file)
+            .expect("index");
         let missing = "0123456789012345678901234567890123456789";
-        let request =
-            Request { repo: &repo, base: Some(missing), head: &head, files: &files, now: T0 };
+        let request = Request {
+            repo: &repo,
+            base: Some(missing),
+            head: &head,
+            head_index: &head_index,
+            files: &files,
+            now: T0,
+        };
 
-        let context = gather_within(&mut store, &request, LONG_ENOUGH).expect("gather");
+        let context = gather_within(&mut store, &request, LONG_ENOUGH);
 
         assert_eq!(
             shown(&context, Source::ChangedSymbols),

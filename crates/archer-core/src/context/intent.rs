@@ -307,16 +307,22 @@ pub enum LeftOut {
     Requests(IntentError),
     /// The linked issue could not be fetched.
     Issue(IssueError),
-    /// The agent's older requests, dropped to keep the item within 12 KiB.
+    /// The agent's older requests, dropped to keep the item within its size.
     OlderRequests {
         /// How many.
         count: usize,
     },
     /// The messages of the oldest commits, dropped to keep the messages within 8 KiB or the
-    /// item within 12 KiB.
+    /// item within its size.
     OlderMessages {
         /// How many commits.
         count: usize,
+    },
+    /// The end of the item, cut to keep it within its size once only the newest request and
+    /// message were left.
+    End {
+        /// The size it was cut to, in bytes.
+        max_bytes: usize,
     },
 }
 
@@ -331,14 +337,16 @@ impl fmt::Display for LeftOut {
             LeftOut::Issue(error) => write!(f, "{error}"),
             LeftOut::OlderRequests { count } => write!(
                 f,
-                "the {count} oldest of the agent's latest requests, to keep the intent within \
-                 {} KiB",
-                MAX_ITEM_BYTES / 1024
+                "the {count} oldest of the agent's latest requests, to keep the intent within its \
+                 size"
             ),
             LeftOut::OlderMessages { count } => write!(
                 f,
                 "the messages of the {count} oldest commits, to keep the intent within its size"
             ),
+            LeftOut::End { max_bytes } => {
+                write!(f, "the end of the intent, to keep it within {max_bytes} bytes")
+            }
         }
     }
 }
@@ -354,7 +362,7 @@ const MAX_BRANCH_BYTES: usize = 256;
 /// is about 4,000 tokens at the 3 bytes per token assumed before measuring, a quarter of the
 /// default 16,384-token window. The newest request, the newest message, the branch and the
 /// issue always fit in it, so only older requests and messages are ever cut.
-const MAX_ITEM_BYTES: usize = 12 * 1024;
+pub(super) const MAX_ITEM_BYTES: usize = 12 * 1024;
 const SHORT_ID_LEN: usize = 12;
 
 const REQUESTS_LABEL: &str = "The user's latest requests to the coding agent, newest last:";
@@ -377,18 +385,20 @@ const NOTHING_SAID: &str =
 ///
 /// With no commit and no request found, one line says so, so the item is never empty. Past
 /// 12 KiB, the oldest requests and then the oldest messages are dropped, keeping the newest
-/// of each.
+/// of each, and then the end is cut.
 ///
 /// # Errors
 ///
 /// A [`GitError`] when a reviewed commit, or the branch holding it, cannot be read.
 pub fn item(request: &Request<'_>) -> Result<IntentContext, GitError> {
-    item_within(request, issue::TIME_LIMIT)
+    item_within(request, MAX_ITEM_BYTES, issue::TIME_LIMIT)
 }
 
-/// [`item`], with `gh` stopped once it has run for `issue_time_limit`.
-fn item_within(
+/// [`item`], at most `max_bytes` and at most [`MAX_ITEM_BYTES`], with `gh` stopped once it
+/// has run for `issue_time_limit`.
+pub(super) fn item_within(
     request: &Request<'_>,
+    max_bytes: usize,
     issue_time_limit: Duration,
 ) -> Result<IntentContext, GitError> {
     let repo = request.repo;
@@ -440,7 +450,8 @@ fn item_within(
         branch: branch.map(|branch| for_prompt(&branch, MAX_BRANCH_BYTES)),
         issue,
     };
-    let (older_requests, older_messages) = blocks.fit(MAX_ITEM_BYTES);
+    let max_bytes = max_bytes.min(MAX_ITEM_BYTES);
+    let (older_requests, older_messages) = blocks.fit(max_bytes);
     if older_requests > 0 {
         left_out.push(LeftOut::OlderRequests { count: older_requests });
     }
@@ -448,7 +459,12 @@ fn item_within(
     if older_messages > 0 {
         left_out.push(LeftOut::OlderMessages { count: older_messages });
     }
-    let item = ContextItem::new(Source::Intent, "Intent".to_owned(), Vec::new(), blocks.render());
+    let mut text = blocks.render();
+    if text.len() > max_bytes {
+        text = cut(text, max_bytes.saturating_sub(CUT_MARKER.len()));
+        left_out.push(LeftOut::End { max_bytes });
+    }
+    let item = ContextItem::new(Source::Intent, "Intent".to_owned(), Vec::new(), text);
     Ok(IntentContext { item, left_out })
 }
 
@@ -1124,7 +1140,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
         let request =
             Request { github_issues: true, ..request(&repo, Reviewed::Commits(&ids), None, &bin) };
 
-        let context = item_within(&request, LONG_ENOUGH).unwrap();
+        let context = item_within(&request, MAX_ITEM_BYTES, LONG_ENOUGH).unwrap();
 
         assert_eq!(
             context.item.text(),
@@ -1149,7 +1165,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
             ..request(&repo, Reviewed::Uncommitted { base: Some(&base) }, None, &bin)
         };
 
-        let context = item_within(&request, LONG_ENOUGH).unwrap();
+        let context = item_within(&request, MAX_ITEM_BYTES, LONG_ENOUGH).unwrap();
 
         assert_eq!(
             context.item.text(),
@@ -1172,7 +1188,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
         let request =
             Request { github_issues: true, ..request(&repo, Reviewed::Commits(&ids), None, &bin) };
 
-        let context = item_within(&request, LONG_ENOUGH).unwrap();
+        let context = item_within(&request, MAX_ITEM_BYTES, LONG_ENOUGH).unwrap();
 
         let reason = "issue #12 could not be fetched: gh failed (exit status: 1): GraphQL: Could \
                       not resolve to an issue or pull request with the number of 12.";
@@ -1226,7 +1242,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
             ..request(&repo, Reviewed::Commits(&ids), Some(&transcript), &bin)
         };
 
-        let context = item_within(&request, LONG_ENOUGH).unwrap();
+        let context = item_within(&request, MAX_ITEM_BYTES, LONG_ENOUGH).unwrap();
 
         let text = context.item.text();
         assert!(text.len() <= MAX_ITEM_BYTES, "{}", text.len());
@@ -1239,8 +1255,30 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
         assert_eq!(
             left_out(&context),
             [
-                "the 2 oldest of the agent's latest requests, to keep the intent within 12 KiB",
+                "the 2 oldest of the agent's latest requests, to keep the intent within its size",
                 "the messages of the 3 oldest commits, to keep the intent within its size",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_smaller_limit_cuts_the_end_once_only_the_newest_parts_are_left() {
+        let (dir, repo, bin) = new_repo("main");
+        let ids: Vec<CommitId> = (1..=2)
+            .map(|n| commit(dir.path(), &format!("Change {n}{}", "m".repeat(1500))))
+            .collect();
+        let request = request(&repo, Reviewed::Commits(&ids), None, &bin);
+
+        let context = item_within(&request, 1000, LONG_ENOUGH).unwrap();
+
+        let text = context.item.text();
+        assert!(text.len() <= 1000, "{}", text.len());
+        assert!(text.ends_with(" (cut)"), "{text}");
+        assert_eq!(
+            left_out(&context),
+            [
+                "the messages of the 1 oldest commits, to keep the intent within its size",
+                "the end of the intent, to keep it within 1000 bytes",
             ]
         );
     }

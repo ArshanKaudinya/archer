@@ -31,6 +31,8 @@ struct Cli {
 enum Command {
     /// Review a commit, a range, or your uncommitted changes.
     Review(command::review::Args),
+    /// Show what a review would read, without reviewing.
+    Context(command::context::Args),
     /// Show whether Archer is running, what is queued and whether the model answers.
     Status(command::status::Args),
     /// List findings in this repository.
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         None => command::engine::run(cli.engine, &mut out),
         Some(Command::Review(args)) => command::review::run(args, &mut out),
+        Some(Command::Context(args)) => command::context::run(args, &mut out),
         Some(Command::Status(args)) => command::status::run(args, &mut out),
         Some(Command::Findings(args)) => command::findings::run(args, &mut out),
         Some(Command::Show(args)) => command::show::run(args, &mut out),

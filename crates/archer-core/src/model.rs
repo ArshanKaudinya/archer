@@ -7,6 +7,7 @@ mod replay;
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub(crate) use ollama::with_default_tag;
 pub use ollama::{Ollama, OllamaEmbedder};
 pub use replay::{Replay, ReplayEmbedder};
 

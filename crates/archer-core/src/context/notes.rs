@@ -68,7 +68,8 @@ impl NoteKind {
     const ALL: [NoteKind; 4] =
         [NoteKind::Invariant, NoteKind::Decision, NoteKind::Convention, NoteKind::Gotcha];
 
-    const fn as_str(self) -> &'static str {
+    /// Its name, as a note's `type` spells it.
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             NoteKind::Invariant => "invariant",
             NoteKind::Decision => "decision",

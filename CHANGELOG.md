@@ -52,6 +52,15 @@ Linux best-effort, and Claude Code as the only agent.
   repository is trusted, and `archer init` names the tools it would run. The
   `analyzers.disabled` and `analyzers.timeout_secs` settings turn analyzers off and limit
   how long each runs.
+- `archer context` shows what a review of a commit, a range or your uncommitted changes
+  would read: each model call, its context items and their size in tokens, what was left
+  out for lack of room, any source that could not be built, and what the sources left out
+  to stay within their limits. `--full` prints every item, `--prompt` the exact messages,
+  and `--json` the Context JSON.
+- A hunk too large for one model call, such as a large new file, is reviewed in runs of
+  lines cut between definitions, each in a call of its own. Only a single line too long
+  for a whole call is not reviewed.
+- Files whose names git quotes, such as `say "hi".rs`, are reviewed like any other.
 - A `.archerignore` file at the root of a repository, in `.gitignore` syntax, lists files
   Archer never reviews.
 - `--json` output for every command.

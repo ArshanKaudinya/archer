@@ -151,6 +151,25 @@ impl Glob {
         Ok(Glob { matcher, folders_only })
     }
 
+    /// How many characters of the pattern match only themselves: none for `**`, more the
+    /// more narrowly it names files.
+    #[must_use]
+    pub fn literal_bytes(&self) -> usize {
+        let literal = |tokens: &[Token]| {
+            tokens.iter().filter(|token| matches!(token, Token::Byte(_))).count()
+        };
+        match &self.matcher {
+            Matcher::Name(tokens) => literal(tokens),
+            Matcher::Path(segments) => segments
+                .iter()
+                .map(|segment| match segment {
+                    Segment::Name(tokens) => literal(tokens),
+                    Segment::AnyFolders => 0,
+                })
+                .sum(),
+        }
+    }
+
     /// Whether the file at `path`, or a folder it is in, matches.
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {

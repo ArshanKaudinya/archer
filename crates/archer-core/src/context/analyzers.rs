@@ -32,7 +32,7 @@ use crate::git::{Blob, BlobError, BlobId, GitError, Repo, TreeId};
 use crate::process::{self, Failure, Limits};
 
 /// The most hints kept from one analyzer.
-const MAX_HINTS: usize = 50;
+pub(super) const MAX_HINTS: usize = 50;
 /// The most bytes kept of a hint's rule or message.
 const MAX_TEXT_BYTES: usize = 300;
 /// Changed files larger than this are not analyzed.

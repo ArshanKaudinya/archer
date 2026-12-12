@@ -1,0 +1,390 @@
+//! End-to-end checks of `archer context`.
+
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+
+const PAY_BEFORE: &str = "pub fn refund(amount: u32) -> u32 {\n    amount\n}\n";
+const PAY_AFTER: &str = "pub fn refund(amount: u32) -> u32 {\n    amount.min(100)\n}\n";
+const ORDERS: &str = "use crate::pay::refund;\n\npub fn cancel(total: u32) -> u32 {\n    \
+                      refund(total)\n}\n";
+
+/// A git repository, Archer directories of its own, a `PATH` that holds only git, and a
+/// model server that refuses connections, all removed when dropped.
+struct Sandbox {
+    root: PathBuf,
+    model_url: String,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name =
+            format!("archer-x{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["repo", "home", "c", "d", "s", "k", "bin", "elsewhere"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let root = fs::canonicalize(root).unwrap();
+        std::os::unix::fs::symlink(git_program(), root.join("bin/git")).unwrap();
+        // Nothing listens on a port that was just freed, so every model call is refused.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let sandbox = Self { root, model_url: format!("http://127.0.0.1:{port}") };
+        sandbox.git(&["init", "-q", "-b", "main"]);
+        sandbox
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.root.join("repo")
+    }
+
+    fn write(&self, path: &str, contents: &str) {
+        let path = self.repo().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn commit(&self, message: &str) -> String {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// Commits the refunds, then caps them.
+    fn with_two_commits(&self) -> (String, String) {
+        self.write("src/pay.rs", PAY_BEFORE);
+        self.write("src/orders.rs", ORDERS);
+        self.write("CLAUDE.md", "# Rules\n\n- No unwrap outside tests.\n");
+        let first = self.commit("Add refunds");
+        self.write("src/pay.rs", PAY_AFTER);
+        self.write("Cargo.lock", "# lock\n");
+        let second = self.commit("Cap refunds");
+        (first, second)
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(self.repo())
+            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada Author")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada Author")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn context_in(&self, dir: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_archer"))
+            .arg("context")
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("c"))
+            .env("XDG_DATA_HOME", self.root.join("d"))
+            .env("XDG_STATE_HOME", self.root.join("s"))
+            .env("XDG_CACHE_HOME", self.root.join("k"))
+            .env("PATH", self.root.join("bin"))
+            .env("ARCHER_MODEL_URL", &self.model_url)
+            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("ARCHER_MODEL")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap()
+    }
+
+    fn context(&self, args: &[&str]) -> Output {
+        self.context_in(&self.repo(), args)
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let mut args = args.to_vec();
+        args.push("--json");
+        serde_json::from_str(&stdout(&self.context(&args))).unwrap()
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The git the tests themselves run, found on their own `PATH`.
+fn git_program() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap();
+    std::env::split_paths(&path)
+        .map(|folder| folder.join("git"))
+        .find(|candidate| candidate.is_file())
+        .unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+/// What the rules source says when the model server refuses connections.
+fn rules_unavailable(sandbox: &Sandbox) -> String {
+    format!(
+        "rules: the rules of 1 instruction file could not be read, because the model could not \
+         be asked: cannot connect to the model server at {}: is Ollama running? Start it with \
+         `ollama serve`",
+        sandbox.model_url
+    )
+}
+
+#[test]
+fn the_text_lists_each_call_with_its_items_and_what_is_missing() {
+    let sandbox = Sandbox::new();
+    let (_, head) = sandbox.with_two_commits();
+
+    let text = stdout(&sandbox.context(&["HEAD"]));
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!(
+            "Context of {} for qwen2.5-coder:14b: a 16,384-token window, 2,048 of them kept for \
+             the answer, at 3.0 bytes per token (the default until measured).",
+            &head[..7]
+        )
+    );
+    assert!(lines[2].starts_with("Call 1 of 1: "), "{text}");
+    assert!(lines[2].ends_with(" of 16,384 tokens"), "{text}");
+    assert!(lines[3].starts_with("  #1   diff             src/pay.rs  ("), "{text}");
+    assert!(lines[4].starts_with("  #2   intent           Intent  ("), "{text}");
+    assert!(text.contains("\nNever reviewed:\n  Cargo.lock (lockfile)\n"), "{text}");
+    assert!(
+        text.contains(&format!("\nUnavailable:\n  {}\n", rules_unavailable(&sandbox))),
+        "{text}"
+    );
+}
+
+#[test]
+fn full_prints_every_item_in_full() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+
+    let text = stdout(&sandbox.context(&["HEAD", "--full"]));
+
+    assert!(text.contains("\n#1   diff             src/pay.rs  ("), "{text}");
+    assert!(text.contains("\n    === modified: src/pay.rs\n"), "{text}");
+    assert!(text.contains("\n    2 +\\t    amount.min(100)\n"), "{text}");
+    assert!(text.contains(": Cap refunds\n"), "{text}");
+}
+
+#[test]
+fn prompt_prints_the_messages_of_each_call() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+
+    let text = stdout(&sandbox.context(&["HEAD", "--prompt"]));
+
+    assert!(
+        text.starts_with("Call 1 of 1\n--- system\nYou are the correctness reviewer in Archer"),
+        "{text}"
+    );
+    assert!(text.contains("\n--- user\n<diff>\n=== modified: src/pay.rs\n"), "{text}");
+    assert!(text.contains("\n<context source=\"intent\" title=\"Intent\">\n"), "{text}");
+
+    let json = sandbox.json(&["HEAD", "--prompt"]);
+    let calls = json["calls"].as_array().unwrap();
+    assert_eq!(json["v"], 1);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0]["system"].as_str().unwrap().starts_with("You are the correctness reviewer"));
+    assert!(calls[0]["user"].as_str().unwrap().contains("\t    amount.min(100)\n"));
+}
+
+#[test]
+fn json_has_every_field_of_the_documented_shape() {
+    let sandbox = Sandbox::new();
+    let (_, head) = sandbox.with_two_commits();
+
+    let json = sandbox.json(&["HEAD"]);
+
+    let keys = |value: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        keys(&json),
+        [
+            "budget",
+            "chunks",
+            "items",
+            "left_out",
+            "model",
+            "repo",
+            "skipped_files",
+            "target",
+            "unavailable",
+            "v"
+        ]
+    );
+    assert_eq!(json["v"], 1);
+    assert_eq!(json["repo"], json!(sandbox.repo()));
+    assert_eq!(json["target"], json!({ "commit": head }));
+    assert_eq!(json["model"], "qwen2.5-coder:14b");
+    assert_eq!(
+        json["budget"],
+        json!({"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "measured": false})
+    );
+    let items = json["items"].as_array().unwrap();
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(keys(item), ["id", "paths", "source", "text", "title", "tokens"]);
+        assert_eq!(item["id"], index + 1);
+        assert!(item["tokens"].as_u64().unwrap() > 0);
+    }
+    assert_eq!(items[0]["source"], "diff");
+    assert_eq!(items[0]["title"], "src/pay.rs");
+    assert_eq!(items[0]["paths"], json!(["src/pay.rs"]));
+    assert_eq!(items[1]["source"], "intent");
+    assert_eq!(items[1]["paths"], json!([]));
+    let chunks = json["chunks"].as_array().unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(keys(&chunks[0]), ["dropped", "items", "tokens"]);
+    assert_eq!(chunks[0]["items"], json!((1..=items.len()).collect::<Vec<_>>()));
+    assert_eq!(chunks[0]["dropped"], json!([]));
+    assert_eq!(json["skipped_files"], json!([{"path": "Cargo.lock", "reason": "lockfile"}]));
+    let unavailable = json["unavailable"].as_array().unwrap();
+    assert!(unavailable.iter().all(|missing| keys(missing) == ["detail", "source"]));
+    assert_eq!(json["left_out"], json!([]));
+    assert!(
+        unavailable.iter().any(|missing| missing["source"] == "rules"
+            && format!("rules: {}", missing["detail"].as_str().unwrap())
+                == rules_unavailable(&sandbox)),
+        "{unavailable:?}"
+    );
+}
+
+#[test]
+fn a_second_run_gives_the_same_context() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+
+    let first = sandbox.json(&["HEAD"]);
+    let second = sandbox.json(&["HEAD"]);
+
+    assert_eq!(first, second);
+}
+
+#[test]
+fn a_range_reads_every_commit_in_it() {
+    let sandbox = Sandbox::new();
+    let (first, head) = sandbox.with_two_commits();
+    sandbox.write("src/orders.rs", &ORDERS.replace("total", "amount"));
+    let third = sandbox.commit("Rename the total");
+
+    let json = sandbox.json(&[&format!("{first}..")]);
+
+    assert_eq!(json["target"], json!({ "range": { "base": first, "head": third } }));
+    let titles: Vec<&str> = json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["source"] == "diff")
+        .map(|item| item["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["src/orders.rs", "src/pay.rs"]);
+    let intent = json["items"].as_array().unwrap().iter().find(|item| item["source"] == "intent");
+    let intent = intent.unwrap()["text"].as_str().unwrap();
+    assert!(intent.contains("Cap refunds") && intent.contains("Rename the total"), "{intent}");
+    assert_ne!(head, third);
+}
+
+#[test]
+fn uncommitted_changes_are_read_from_the_worktree() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+
+    let clean = stdout(&sandbox.context(&[]));
+    sandbox.write("src/pay.rs", PAY_BEFORE);
+    let json = sandbox.json(&[]);
+
+    assert_eq!(clean, "Nothing to review: no uncommitted changes.\n");
+    assert_eq!(json["target"], json!({ "worktree": null }));
+    assert_eq!(json["items"][0]["title"], "src/pay.rs");
+    assert!(json["items"][0]["text"].as_str().unwrap().contains("-\t    amount.min(100)\n"));
+}
+
+#[test]
+fn outside_a_repository_it_fails() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.context_in(&sandbox.root.join("elsewhere"), &[]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.starts_with("archer: "), "{stderr}");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn full_and_prompt_cannot_be_combined() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.context(&["--full", "--prompt"]);
+
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_line_too_long_for_any_call_is_left_out_and_said_so() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+    sandbox.write("src/data.rs", &format!("pub const DATA: &str = \"{}\";\n", "x".repeat(100_000)));
+    sandbox.commit("Add data");
+
+    let json = sandbox.json(&["HEAD"]);
+    let text = stdout(&sandbox.context(&["HEAD"]));
+
+    let detail = "lines in 1 file too long for one model call, so not reviewed; raise \
+                  model.context_tokens to review them";
+    assert_eq!(json["left_out"], json!([{"source": "diff", "detail": detail}]));
+    assert_eq!(json["chunks"], json!([]));
+    let unavailable = text.find("\nUnavailable:\n").unwrap();
+    let left_out =
+        text.find(&format!("\nLeft out to stay within limits:\n  diff: {detail}\n")).unwrap();
+    assert!(unavailable < left_out, "{text}");
+}
+
+#[test]
+fn paths_git_quotes_are_read() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+    sandbox.write("src/say \"hi\".rs", "pub fn hi() {}\n");
+    sandbox.write("src/café.rs", "pub fn cafe() {}\n");
+    sandbox.commit("Add oddly named files");
+
+    let json = sandbox.json(&["HEAD"]);
+
+    let titles: Vec<&str> = json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["source"] == "diff")
+        .map(|item| item["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["src/café.rs", "src/say \"hi\".rs"]);
+}

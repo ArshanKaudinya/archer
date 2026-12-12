@@ -267,7 +267,7 @@ fn says_model_not_found(body: &str) -> bool {
 }
 
 /// Ollama names an untagged model `<name>:latest`.
-fn with_default_tag(model: &str) -> String {
+pub(crate) fn with_default_tag(model: &str) -> String {
     let last_segment = model.rsplit('/').next().unwrap_or(model);
     if last_segment.contains(':') { model.to_owned() } else { format!("{model}:latest") }
 }

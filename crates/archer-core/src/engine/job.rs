@@ -236,7 +236,10 @@ fn review_and_store(
 /// The patterns in the `.archerignore` at the root of `tree`, none when there is no such
 /// file, or why it cannot be used. It is read from `tree` rather than the worktree, so a
 /// commit is reviewed by its own rules.
-fn read_archerignore(repo: &Repo, tree: &str) -> Result<Result<GlobList, String>, GitError> {
+pub(crate) fn read_archerignore(
+    repo: &Repo,
+    tree: &str,
+) -> Result<Result<GlobList, String>, GitError> {
     let Some(oid) = repo.blob_at(tree, ARCHERIGNORE)? else {
         return Ok(Ok(GlobList::default()));
     };
@@ -258,7 +261,7 @@ fn read_archerignore(repo: &Repo, tree: &str) -> Result<Result<GlobList, String>
 
 /// Why `file` is left out of review, or `None` if it is reviewed. A rename is ignored only
 /// when its new path matches `ignored`, and a deletion when its old path does.
-fn skip_reason(
+pub(crate) fn skip_reason(
     file: &FileDiff,
     is_generated: impl Fn(&str) -> bool,
     ignored: &GlobList,

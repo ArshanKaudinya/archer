@@ -241,16 +241,34 @@ nothing to check, such as ruff when no Python file changed, is not listed.
 ## Fitting it into the context window
 
 The model's context window (`model.context_tokens`) holds the system prompt, the context
-and the answer. Archer measures how many bytes of prompt make a token for each model, and
+and the answer. Archer measures how many bytes of prompt make a token for each model, by
+its name and tag, so `archer context` reads the same ratio whether Ollama is running or not,
 starts from 3 bytes per token until it has measured 2,000 tokens. After every review, it
 divides the bytes of the whole prompt, system message included, by the prompt tokens Ollama
 reported. Ollama counts every token, even those of a prefix it reused from its cache, and
 its count includes the chat template's own tokens, so the estimate errs towards too many
 tokens, never towards a prompt that Ollama would cut. It leaves 5% of the window spare.
 
-When a change is larger than the window, its diff is split into chunks, each reviewed by one
-model call, and every chunk gets the context about its own files. When a chunk's context
-does not fit, items are left out in this order until it does:
+A review is split into model calls, each with its own piece of the diff and the context
+about that piece's files. Several files or hunks share a call while their diff takes at
+most half of the room the system prompt leaves, because a diff's context is usually about
+as long as the diff. A hunk larger than that gets a call of its own, as large as the room
+the items that are never dropped leave it. A hunk larger still, such as a large new file,
+is cut into runs of consecutive lines, each in a call of its own with its real line
+numbers and titled `part 2 of 5`. Cuts fall between top-level definitions, after a blank
+line where one is near, as the code index finds them; in a file the index does not read,
+at blank lines; and only failing those, at any line. Only a single line too long for a
+whole call is not reviewed, and `left_out` says so.
+
+The diff, the intent and the scoped notes are never left out, within limits: the intent
+takes at most a quarter of the window, as well as at most 12 KiB, and the scoped notes
+together take at most a quarter. Past that quarter, the notes with the least specific
+scopes go first, `**` before `src/**` before `src/refund.rs`, and then the largest. They
+can then be left out for room, last of all, and `left_out` names them. A file for which
+the system prompt, the intent and its scoped notes leave no room at all is not reviewed,
+and `left_out` says which took how many tokens.
+
+When a call's context does not fit, items are left out in this order until it does:
 
 1. `line_history`
 2. `definitions`
@@ -262,8 +280,11 @@ does not fit, items are left out in this order until it does:
 8. `rules`
 9. the first 3 `callers` of each symbol
 10. `changed_symbols`
+11. scoped notes past their quarter of the window
 
-The diff, the intent and scoped notes are never left out.
+Each item's size counts its delimiters, the `<context source="…" title="…">` and
+`</context>` lines and the two spaces before each of its lines, so leaving an item out
+frees all of it.
 
 ## Seeing the context
 
@@ -273,10 +294,58 @@ archer context [<target>] [--full | --prompt] [--json]
 
 `<target>` is a commit, a range or nothing (your uncommitted changes), as for
 [`archer review`](commands.md#archer-review). It prints each model call the review would
-make, with the items it reads and their size in tokens, what was left out, and any source
-that could not be built. `--full` prints every item in full, and `--prompt` prints exactly
-the messages the model would receive. `archer context` runs no review and changes nothing
-but Archer's caches.
+make, with the items it reads and their size in tokens, what was left out of each for lack
+of room, the files never reviewed, the sources that could not be built, and what the
+sources left out to stay within their limits. Here, Ollama was not running, so the
+instruction file's rules could not be extracted:
+
+```text
+Context of 31857f4 for qwen2.5-coder:14b: a 16,384-token window, 2,048 of them kept for the answer, at 3.0 bytes per token (the default until measured).
+
+Call 1 of 1: 2,719 of 16,384 tokens
+  #1   diff             src/refund.rs  (87 tokens)
+  #2   intent           Intent  (53 tokens)
+  #3   notes            Note .archer/notes/refunds.md  (56 tokens)
+  #4   changed_symbols  Symbols changed in src/refund.rs  (67 tokens)
+  #5   callers          Callers of refund (src/refund.rs)  (114 tokens)
+  #6   line_history     History of the changed lines in src/refund.rs  (45 tokens)
+
+Never reviewed:
+  Cargo.lock (lockfile)
+
+Unavailable:
+  rules: the rules of 1 instruction file could not be read, because the model could not be asked: cannot connect to the model server at http://127.0.0.1:11434: is Ollama running? Start it with `ollama serve`
+  static_analysis: semgrep was left out, because it is not installed, or not on PATH
+  static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust` to allow it
+```
+
+A call's tokens are those of exactly the messages `--prompt` prints for it, the system
+prompt included, which is why they are more than its items add up to. An item's tokens
+include its delimiters.
+
+"Unavailable" lists what could not be built: a tool missing or not trusted, a time limit,
+the model server down, or git failing. "Left out to stay within limits" lists, one line per
+source and summed over the change, what was built but capped, such as
+`changed_symbols: 71 symbols in 5 files past the first 20 per file, with their callers`. A
+commit that adds a minified file prints:
+
+```text
+Left out to stay within limits:
+  diff: lines in 1 file too long for one model call, so not reviewed; raise model.context_tokens to review them
+```
+
+`--full` also prints every item in full, and `--prompt` prints exactly the messages the
+model would receive in each call. `--json` prints the
+[Context JSON](data-model.md#context-json). A step that takes more than a second, such as
+indexing a large repository for the first time, says what it is doing on stderr.
+
+`archer context` runs no review. It asks the model only to extract the rules of instruction
+files it has not read before. It writes Archer's caches: the code index, the extracted
+rules and the note embeddings. For your uncommitted changes, it also writes git objects:
+like a review, it reads them through a temporary index with `git add -A` and
+`git write-tree`, which leaves unreachable objects in the repository's object store until
+git collects them as garbage. Your index, worktree and branches are not touched. Running it
+twice gives the same answer.
 
 ## Privacy and safety
 

@@ -85,7 +85,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 
 /// Resolves `target` in `repo`, so that a name git does not know fails here and now. As in
 /// git, an empty side of a range means `HEAD`.
-fn resolve(repo: &Repo, target: &str) -> Result<ReviewTarget, Failure> {
+pub(super) fn resolve(repo: &Repo, target: &str) -> Result<ReviewTarget, Failure> {
     let Some((base, head)) = target.split_once("..") else {
         return Ok(ReviewTarget::Commit(repo.resolve_commit(target)?));
     };
@@ -127,7 +127,7 @@ fn was_reviewed(repo: &Repo, target: &ReviewTarget) -> Result<bool, Failure> {
     Ok(job.is_some_and(|job| job.state == JobState::Done))
 }
 
-fn describe(target: &ReviewTarget) -> String {
+pub(super) fn describe(target: &ReviewTarget) -> String {
     match target {
         ReviewTarget::Commit(id) => short(id).to_owned(),
         ReviewTarget::Range { base, head } => format!("{}..{}", short(base), short(head)),
@@ -136,7 +136,7 @@ fn describe(target: &ReviewTarget) -> String {
 }
 
 /// The target as an event spells it.
-fn target_json(target: &ReviewTarget) -> Value {
+pub(super) fn target_json(target: &ReviewTarget) -> Value {
     match target {
         ReviewTarget::Commit(id) => json!({ "commit": id.as_str() }),
         ReviewTarget::Range { base, head } => {
