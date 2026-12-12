@@ -185,9 +185,9 @@ impl Extractor {
         if u64::try_from(source.len()).map_or(true, |len| len > MAX_FILE_BYTES) {
             return Ok(Extraction::TooLarge);
         }
-        let deadline = Deadline::after(time_limit);
         let rules = Rules::of(language)?;
         self.use_language(language, rules)?;
+        let deadline = Deadline::after(time_limit);
         let Some(tree) = self.parse(source, deadline) else { return Ok(Extraction::TimedOut) };
         match self.query(rules, &tree, source, deadline) {
             Ok(symbols) => Ok(Extraction::Indexed(symbols)),
@@ -504,6 +504,34 @@ fn line_number(row: usize) -> u32 {
     u32::try_from(row).map_or(u32::MAX, |row| row.saturating_add(1))
 }
 
+/// The least time extracting `large` once took, and extracting `small` `repeats` times in a
+/// row, in three tries of each taken in turn, with no time limit to stop them. Taken in turn
+/// and each about as long, the two meet the same load, so a busy machine slows both alike.
+#[cfg(test)]
+pub(super) fn least_times(
+    language: Language,
+    large: &str,
+    small: &str,
+    repeats: u32,
+) -> (Duration, Duration) {
+    let mut extractor = Extractor::new();
+    let mut time = |source: &str, runs: u32| {
+        let started = Instant::now();
+        for _ in 0..runs {
+            extractor
+                .extract(language, source.as_bytes(), Duration::from_secs(600))
+                .expect("extract");
+        }
+        started.elapsed()
+    };
+    let (mut large_time, mut small_time) = (Duration::MAX, Duration::MAX);
+    for _ in 0..3 {
+        large_time = large_time.min(time(large, 1));
+        small_time = small_time.min(time(small, repeats));
+    }
+    (large_time, small_time)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
@@ -511,6 +539,8 @@ mod tests {
     use super::*;
 
     const RUST: Language = Language::Rust;
+    /// Longer than any test needs, so a loaded machine cannot time a file out.
+    const LONG_ENOUGH: Duration = Duration::from_secs(600);
 
     fn definitions(extraction: Extraction) -> Vec<Definition> {
         match extraction {
@@ -525,8 +555,8 @@ mod tests {
         let over_limit = format!("{at_limit}x");
         let mut extractor = Extractor::new();
 
-        let large = extractor.extract(RUST, over_limit.as_bytes(), TIME_LIMIT).expect("extract");
-        let fits = extractor.extract(RUST, at_limit.as_bytes(), TIME_LIMIT).expect("extract");
+        let large = extractor.extract(RUST, over_limit.as_bytes(), LONG_ENOUGH).expect("extract");
+        let fits = extractor.extract(RUST, at_limit.as_bytes(), LONG_ENOUGH).expect("extract");
 
         assert_eq!(large, Extraction::TooLarge);
         assert_eq!(fits, Extraction::Indexed(Symbols::default()));
@@ -538,7 +568,7 @@ mod tests {
         let mut extractor = Extractor::new();
 
         let cancelled = extractor.extract(RUST, slow.as_bytes(), Duration::ZERO).expect("extract");
-        let next = extractor.extract(RUST, b"fn next() {}\n", TIME_LIMIT).expect("extract");
+        let next = extractor.extract(RUST, b"fn next() {}\n", LONG_ENOUGH).expect("extract");
 
         assert_eq!(cancelled, Extraction::TimedOut);
         assert_eq!(
@@ -558,7 +588,7 @@ mod tests {
         let source = format!("fn {name}() {{}}\n");
 
         let found = definitions(
-            Extractor::new().extract(RUST, source.as_bytes(), TIME_LIMIT).expect("extract"),
+            Extractor::new().extract(RUST, source.as_bytes(), LONG_ENOUGH).expect("extract"),
         );
 
         let expected = format!("a{}", "é".repeat(127));
@@ -573,7 +603,7 @@ mod tests {
         let source = format!("fn long({}) {{}}\n", parameters.join(", "));
 
         let found = definitions(
-            Extractor::new().extract(RUST, source.as_bytes(), TIME_LIMIT).expect("extract"),
+            Extractor::new().extract(RUST, source.as_bytes(), LONG_ENOUGH).expect("extract"),
         );
 
         assert_eq!(found.len(), 1);
@@ -587,7 +617,7 @@ mod tests {
             "fn f() -> u32 // one\n/* two */ { 1 }\nmacro_rules! m { () => {} } // after\n";
 
         let found = definitions(
-            Extractor::new().extract(RUST, source.as_bytes(), TIME_LIMIT).expect("extract"),
+            Extractor::new().extract(RUST, source.as_bytes(), LONG_ENOUGH).expect("extract"),
         );
 
         assert_eq!(
@@ -614,7 +644,7 @@ mod tests {
         let source = b"// caf\xe9\nfn ok() {}\n";
 
         let found =
-            definitions(Extractor::new().extract(RUST, source, TIME_LIMIT).expect("extract"));
+            definitions(Extractor::new().extract(RUST, source, LONG_ENOUGH).expect("extract"));
 
         assert_eq!(
             found,
@@ -673,31 +703,32 @@ mod tests {
     #[test]
     fn nested_definitions_on_one_line_cost_time_in_proportion_to_the_file() {
         let source = nested_constants(20_000);
-        let started = Instant::now();
 
-        // Generous, so the test measures the work rather than the deadline.
-        let extraction =
-            Extractor::new().extract(RUST, source.as_bytes(), Duration::from_secs(120));
+        let extraction = Extractor::new().extract(RUST, source.as_bytes(), LONG_ENOUGH);
+        let (large, small) = least_times(RUST, &source, &nested_constants(2_500), 8);
 
-        let elapsed = started.elapsed();
         let definitions = definitions(extraction.expect("extract"));
         assert_eq!(definitions.len(), 20_000);
         let outermost = &definitions[0].signature;
         assert!(outermost.starts_with("const A0: () = { const A1: () = {"), "{outermost}");
         assert!((500..=512).contains(&outermost.len()), "{}", outermost.len());
-        assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
+        assert!(
+            large < small * 3,
+            "one file 8 times as deep took {large:?}, 8 shallow ones {small:?}"
+        );
     }
 
     #[test]
     fn a_file_of_deeply_nested_definitions_stops_soon_after_the_time_limit() {
         let source = nested_constants(40_000);
         assert!(source.len() < 1024 * 1024);
+        let limit = Duration::from_secs(1);
         let started = Instant::now();
 
-        let extraction = Extractor::new().extract(RUST, source.as_bytes(), TIME_LIMIT);
+        let extraction = Extractor::new().extract(RUST, source.as_bytes(), limit);
 
         let elapsed = started.elapsed();
-        assert!(elapsed < TIME_LIMIT + Duration::from_secs(5), "took {elapsed:?}");
-        assert!(matches!(extraction, Ok(Extraction::Indexed(_) | Extraction::TimedOut)));
+        assert_eq!(extraction.expect("extract"), Extraction::TimedOut);
+        assert!(elapsed < limit + Duration::from_secs(10), "took {elapsed:?}");
     }
 }

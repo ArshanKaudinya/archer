@@ -126,6 +126,10 @@ findings.
   `cargo test --release -p archer-cli --test loop -- --ignored --nocapture`.
 - A bug fix starts with a failing test.
 - Tests check behaviour, not implementation details.
+- Tests assert behaviour, never speed. Code with a time limit is reached through its internal
+  `*_within` function, with an explicit limit far longer than the test needs. The only
+  exceptions are tests of a deadline itself, which compare the times of two runs or assert
+  bounds with wide margins.
 - Model calls in tests are replayed from recordings. No test calls a live model.
 
 ## Documentation and commits

@@ -232,13 +232,16 @@ fn imports(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::super::extract::{Extraction, Extractor, Rules, Symbols, TIME_LIMIT};
+    use super::super::extract::{Extraction, Extractor, Rules, Symbols, least_times};
     use super::super::language::Language;
     use super::super::{Definition, Reference};
     use super::*;
 
+    /// Longer than any test needs, so a loaded machine cannot time a file out.
+    const LONG_ENOUGH: Duration = Duration::from_secs(600);
+
     fn symbols(language: Language, source: &str) -> Symbols {
-        match Extractor::new().extract(language, source.as_bytes(), TIME_LIMIT).expect("extract") {
+        match Extractor::new().extract(language, source.as_bytes(), LONG_ENOUGH).expect("extract") {
             Extraction::Indexed(symbols) => symbols,
             other => panic!("expected the file to be indexed, got {other:?}"),
         }
@@ -828,27 +831,28 @@ export function Button({ label }: Props): JSX.Element {
         assert_eq!(found.imports, [import(1, "react")]);
     }
 
+    /// `function f() { function f() { … } }`, `depth` functions deep.
+    fn nested_functions(depth: usize) -> String {
+        format!("{}{}\n", "function f() { ".repeat(depth), "}".repeat(depth))
+    }
+
     #[test]
     fn functions_nested_very_deep_cost_time_in_proportion_to_their_depth() {
-        let depth = 20_000;
-        let source = format!("{}{}\n", "function f() { ".repeat(depth), "}".repeat(depth));
-        let started = Instant::now();
+        let source = nested_functions(20_000);
 
-        // Generous, so the test measures the work rather than the deadline.
-        let extraction = Extractor::new().extract(
-            Language::JavaScript,
-            source.as_bytes(),
-            Duration::from_secs(120),
-        );
+        let found = symbols(Language::JavaScript, &source);
+        let (large, small) =
+            least_times(Language::JavaScript, &source, &nested_functions(2_500), 8);
 
-        let elapsed = started.elapsed();
-        let Ok(Extraction::Indexed(found)) = extraction else { panic!("{extraction:?}") };
-        assert_eq!(found.definitions.len(), depth);
+        assert_eq!(found.definitions.len(), 20_000);
         assert_eq!(
             found.definitions[0],
             definition("f", DefinitionKind::Function, (1, 1), "function f()")
         );
-        assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
+        assert!(
+            large < small * 3,
+            "one file 8 times as deep took {large:?}, 8 shallow ones {small:?}"
+        );
     }
 
     /// The published pattern for a function assigned in a `const` keeps a query state open for
@@ -859,13 +863,13 @@ export function Button({ label }: Props): JSX.Element {
         let depth = 40_000;
         let source = format!("{}{}\n", "const f = () => { ".repeat(depth), "};".repeat(depth));
         assert!(source.len() < 1024 * 1024);
+        let limit = Duration::from_secs(1);
         let started = Instant::now();
 
-        let extraction =
-            Extractor::new().extract(Language::TypeScript, source.as_bytes(), TIME_LIMIT);
+        let extraction = Extractor::new().extract(Language::TypeScript, source.as_bytes(), limit);
 
         let elapsed = started.elapsed();
-        assert!(elapsed < TIME_LIMIT + Duration::from_secs(5), "took {elapsed:?}");
-        assert!(matches!(extraction, Ok(Extraction::Indexed(_) | Extraction::TimedOut)));
+        assert_eq!(extraction.expect("extract"), Extraction::TimedOut);
+        assert!(elapsed < limit + Duration::from_secs(10), "took {elapsed:?}");
     }
 }

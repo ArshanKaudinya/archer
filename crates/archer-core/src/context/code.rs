@@ -49,6 +49,17 @@ const MAX_NAMES_PER_FILE: usize = 30;
 const GREP_TIME_LIMIT: Duration = Duration::from_secs(5);
 const EVERY_LINE: std::ops::RangeInclusive<u32> = 1..=u32::MAX;
 
+/// How long the slow steps of [`gather`] may take.
+#[derive(Debug, Clone, Copy)]
+struct TimeLimits {
+    /// Parsing and querying one file for the code index.
+    index_file: Duration,
+    /// `git grep`, for every name at once.
+    grep: Duration,
+}
+
+const TIME_LIMITS: TimeLimits = TimeLimits { index_file: index::TIME_LIMIT, grep: GREP_TIME_LIMIT };
+
 /// The change to read about.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
@@ -306,6 +317,14 @@ pub enum CodeError {
 ///
 /// [`CodeError`] when the tree after the change cannot be indexed, so nothing can be built.
 pub fn gather(store: &mut Store, request: &Request<'_>) -> Result<CodeContext, CodeError> {
+    gather_within(store, request, TIME_LIMITS)
+}
+
+fn gather_within(
+    store: &mut Store,
+    request: &Request<'_>,
+    limits: TimeLimits,
+) -> Result<CodeContext, CodeError> {
     let mut left_out = Vec::new();
     let mut changed: Vec<&FileDiff> =
         request.files.iter().filter(|file| !file.hunks.is_empty()).collect();
@@ -315,15 +334,18 @@ pub fn gather(store: &mut Store, request: &Request<'_>) -> Result<CodeContext, C
     }
     let base = match request.base {
         None => Base::Empty,
-        Some(base) => match index::update(store, request.repo, base, request.now) {
-            Ok(indexed) => Base::Indexed(indexed),
-            Err(error) => {
-                left_out.push(LeftOut::Base(error));
-                Base::Unknown
+        Some(base) => {
+            match index::update_within(store, request.repo, base, request.now, limits.index_file) {
+                Ok(indexed) => Base::Indexed(indexed),
+                Err(error) => {
+                    left_out.push(LeftOut::Base(error));
+                    Base::Unknown
+                }
             }
-        },
+        }
     };
-    let head = index::update(store, request.repo, request.head, request.now)?;
+    let head =
+        index::update_within(store, request.repo, request.head, request.now, limits.index_file)?;
     let store: &Store = store;
 
     let mut files = Vec::with_capacity(changed.len());
@@ -341,7 +363,7 @@ pub fn gather(store: &mut Store, request: &Request<'_>) -> Result<CodeContext, C
     let mut items: Vec<Item> = files.iter().filter_map(ChangedFile::symbols_item).collect();
 
     let mut reader = SiteReader::new(request.repo, request.head);
-    let grepped = grep_guessed_functions(request, &files, &mut left_out);
+    let grepped = grep_guessed_functions(request, &files, limits.grep, &mut left_out);
     for file in &files {
         match &file.found {
             Found::Symbols(symbols) => {
@@ -631,6 +653,7 @@ fn indexed_candidates(
 fn grep_guessed_functions<'f>(
     request: &Request<'_>,
     files: &[ChangedFile<'f>],
+    time_limit: Duration,
     left_out: &mut Vec<LeftOut>,
 ) -> Option<HashMap<&'f str, WordMatches<'f>>> {
     let mut names: Vec<&'f str> = Vec::new();
@@ -644,7 +667,7 @@ fn grep_guessed_functions<'f>(
     if names.is_empty() {
         return None;
     }
-    match request.repo.grep_words(request.head, &names, CANDIDATE_POOL, GREP_TIME_LIMIT) {
+    match request.repo.grep_words(request.head, &names, CANDIDATE_POOL, time_limit) {
         Ok(search) => {
             if search.stopped {
                 left_out.push(LeftOut::GrepStopped);
@@ -869,6 +892,10 @@ mod tests {
     use crate::git::{CommitId, DiffSpec};
 
     const T0: Timestamp = Timestamp::from_millis(1_700_000_000_000);
+    /// Longer than any test needs, so a loaded machine cannot leave a file out of the index
+    /// or stop `git grep`.
+    const LONG_ENOUGH: TimeLimits =
+        TimeLimits { index_file: Duration::from_secs(600), grep: Duration::from_secs(600) };
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -918,7 +945,7 @@ mod tests {
         let mut store = Store::open_in_memory().expect("store");
         let request =
             Request { repo: &repo, base: Some(&base), head: &head, files: &files, now: T0 };
-        gather(&mut store, &request).expect("gather")
+        gather_within(&mut store, &request, LONG_ENOUGH).expect("gather")
     }
 
     fn shown(context: &CodeContext, source: Source) -> Vec<(&str, &str)> {
@@ -1797,7 +1824,7 @@ end
         let request =
             Request { repo: &repo, base: Some(missing), head: &head, files: &files, now: T0 };
 
-        let context = gather(&mut store, &request).expect("gather");
+        let context = gather_within(&mut store, &request, LONG_ENOUGH).expect("gather");
 
         assert_eq!(
             shown(&context, Source::ChangedSymbols),

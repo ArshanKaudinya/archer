@@ -781,7 +781,7 @@ mod tests {
 
         assert_eq!(sent, ipc::Wake::Woken);
         assert_eq!(seen.last(), Some(&accepted_commit(dir.path(), 0, 1, 0)));
-        assert!(took < Duration::from_secs(1), "accepted {took:?} after it was sent");
+        assert!(took < TICK / 2, "accepted {took:?} after it was sent");
         engine.stop();
     }
 

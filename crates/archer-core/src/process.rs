@@ -365,7 +365,7 @@ mod tests {
         let limits = Limits { time: Duration::from_millis(200), ..LONG_ENOUGH };
         let started = Instant::now();
 
-        let failure = run(&mut sh("sleep 5 & exit 0"), None, limits).unwrap_err();
+        let failure = run(&mut sh("sleep 30 & exit 0"), None, limits).unwrap_err();
 
         assert!(matches!(failure, Failure::TimedOut), "{failure:?}");
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());

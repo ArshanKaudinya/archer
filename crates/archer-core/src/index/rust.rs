@@ -160,16 +160,19 @@ fn joined(prefix: &Rc<str>, path: Node<'_>, source: &[u8]) -> Rc<str> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use super::super::extract::{Extraction, Extractor, Symbols, TIME_LIMIT};
+    use super::super::extract::{Extraction, Extractor, Symbols, least_times};
     use super::super::language::Language;
     use super::super::{Definition, Reference};
     use super::*;
 
+    /// Longer than any test needs, so a loaded machine cannot time a file out.
+    const LONG_ENOUGH: Duration = Duration::from_secs(600);
+
     fn symbols(source: &str) -> Symbols {
         match Extractor::new()
-            .extract(Language::Rust, source.as_bytes(), TIME_LIMIT)
+            .extract(Language::Rust, source.as_bytes(), LONG_ENOUGH)
             .expect("extract")
         {
             Extraction::Indexed(symbols) => symbols,
@@ -555,37 +558,36 @@ mod inline {}
         );
     }
 
-    #[test]
-    fn a_use_tree_nested_very_deep_costs_time_in_proportion_to_its_depth() {
-        let depth = 50_000;
-        let source = format!("use a::{}b{};\n", "{x::".repeat(depth), "}".repeat(depth));
-        let started = Instant::now();
-
-        // Generous, so the test measures the work rather than the deadline.
-        let extraction =
-            Extractor::new().extract(Language::Rust, source.as_bytes(), Duration::from_secs(120));
-
-        let elapsed = started.elapsed();
-        let Ok(Extraction::Indexed(found)) = extraction else { panic!("{extraction:?}") };
-        let expected = format!("a{}", "::x".repeat(85));
-        assert_eq!(expected.len(), 256);
-        assert_eq!(found.imports, [import(1, &expected)]);
-        assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
+    /// `use a::{x::{x::…{b}…}}`, with `depth` lists inside the outermost.
+    fn nested_use(depth: usize) -> String {
+        format!("use a::{}b{};\n", "{x::".repeat(depth), "}".repeat(depth))
     }
 
     #[test]
-    fn a_very_wide_and_deep_use_tree_stops_soon_after_the_time_limit() {
+    fn a_use_tree_nested_very_deep_costs_time_in_proportion_to_its_depth() {
+        let source = nested_use(50_000);
+
+        let found = symbols(&source);
+        let (large, small) = least_times(Language::Rust, &source, &nested_use(6_250), 8);
+
+        let expected = format!("a{}", "::x".repeat(85));
+        assert_eq!(expected.len(), 256);
+        assert_eq!(found.imports, [import(1, &expected)]);
+        assert!(
+            large < small * 3,
+            "one file 8 times as deep took {large:?}, 8 shallow ones {small:?}"
+        );
+    }
+
+    #[test]
+    fn many_leaves_deeper_than_a_name_import_the_prefix_cut_to_a_name_once() {
         let depth = 20_000;
         let leaves = "b, ".repeat(30);
         let source = format!("use a::{}{leaves}{};\n", "{x::".repeat(depth), "}".repeat(depth));
-        assert!(source.len() < 1024 * 1024);
-        let started = Instant::now();
 
-        let extraction = Extractor::new().extract(Language::Rust, source.as_bytes(), TIME_LIMIT);
+        let found = symbols(&source);
 
-        let elapsed = started.elapsed();
-        assert!(elapsed < TIME_LIMIT + Duration::from_secs(5), "took {elapsed:?}");
-        assert!(matches!(extraction, Ok(Extraction::Indexed(_) | Extraction::TimedOut)));
+        assert_eq!(found.imports, [import(1, &format!("a{}", "::x".repeat(85)))]);
     }
 
     #[test]

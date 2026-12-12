@@ -168,14 +168,17 @@ fn joined(module: Option<&str>, name: &str) -> String {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::super::extract::{Extraction, Extractor, Symbols, TIME_LIMIT};
+    use super::super::extract::{Extraction, Extractor, Symbols, least_times};
     use super::super::language::Language;
     use super::super::{Definition, Reference};
     use super::*;
 
+    /// Longer than any test needs, so a loaded machine cannot time a file out.
+    const LONG_ENOUGH: Duration = Duration::from_secs(600);
+
     fn symbols(source: &str) -> Symbols {
         match Extractor::new()
-            .extract(Language::Python, source.as_bytes(), TIME_LIMIT)
+            .extract(Language::Python, source.as_bytes(), LONG_ENOUGH)
             .expect("extract")
         {
             Extraction::Indexed(symbols) => symbols,
@@ -574,14 +577,10 @@ class After:
     #[test]
     fn calls_nested_very_deep_cost_time_in_proportion_to_their_depth() {
         let source = nested_calls(30_000);
-        let started = Instant::now();
 
-        // Generous, so the test measures the work rather than the deadline.
-        let extraction =
-            Extractor::new().extract(Language::Python, source.as_bytes(), Duration::from_secs(120));
+        let found = symbols(&source);
+        let (large, small) = least_times(Language::Python, &source, &nested_calls(3_750), 8);
 
-        let elapsed = started.elapsed();
-        let Ok(Extraction::Indexed(found)) = extraction else { panic!("{extraction:?}") };
         let signature = format!("LIMIT = {}", "f(".repeat(252));
         assert_eq!(signature.len(), 512);
         assert_eq!(
@@ -589,19 +588,23 @@ class After:
             [definition("LIMIT", DefinitionKind::Constant, (1, 1), &signature)]
         );
         assert_eq!(found.references, [reference(1, "f", ReferenceKind::Call)]);
-        assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
+        assert!(
+            large < small * 3,
+            "one file 8 times as deep took {large:?}, 8 shallow ones {small:?}"
+        );
     }
 
     #[test]
     fn calls_nested_deeper_than_tree_sitter_queries_handle_stop_soon_after_the_time_limit() {
         let source = nested_calls(300_000);
         assert!(source.len() < 1024 * 1024);
+        let limit = Duration::from_secs(1);
         let started = Instant::now();
 
-        let extraction = Extractor::new().extract(Language::Python, source.as_bytes(), TIME_LIMIT);
+        let extraction = Extractor::new().extract(Language::Python, source.as_bytes(), limit);
 
         let elapsed = started.elapsed();
-        assert!(elapsed < TIME_LIMIT + Duration::from_secs(5), "took {elapsed:?}");
-        assert!(matches!(extraction, Ok(Extraction::Indexed(_) | Extraction::TimedOut)));
+        assert_eq!(extraction.expect("extract"), Extraction::TimedOut);
+        assert!(elapsed < limit + Duration::from_secs(10), "took {elapsed:?}");
     }
 }

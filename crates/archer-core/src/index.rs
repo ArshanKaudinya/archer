@@ -30,7 +30,8 @@ use crate::git::{Blob, BlobError, BlobId, BlobReader, GitError, Repo};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
-use extract::{Extraction, Extractor, MAX_FILE_BYTES, Symbols, TIME_LIMIT};
+pub(crate) use extract::TIME_LIMIT;
+use extract::{Extraction, Extractor, MAX_FILE_BYTES, Symbols};
 use language::Language;
 
 const MAX_THREADS: usize = 8;
@@ -323,7 +324,8 @@ pub fn update(
     update_within(store, repo, tree, now, TIME_LIMIT)
 }
 
-fn update_within(
+/// [`update`], giving up on a file once parsing and querying it has taken `time_limit`.
+pub(crate) fn update_within(
     store: &mut Store,
     repo: &Repo,
     tree: &str,
@@ -704,6 +706,8 @@ mod tests {
     const T0: Timestamp = Timestamp::from_millis(1_700_000_000_000);
     const HOUR_MS: i64 = 60 * 60 * 1000;
     const LIMIT: usize = 100;
+    /// Longer than any file here needs, so a loaded machine cannot time a file out.
+    const LONG_ENOUGH: Duration = Duration::from_secs(600);
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -814,7 +818,7 @@ fn main() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
 
-        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
 
         let summary = indexed.summary();
         assert_eq!(
@@ -837,10 +841,11 @@ fn main() {
     fn an_unchanged_tree_parses_nothing_the_second_time() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update(&mut store, &repo, &commit, T0).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
         let definitions = count(&store, "definitions");
 
-        let indexed = update(&mut store, &repo, &commit, T0).expect("second update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
         assert_eq!(count(&store, "definitions"), definitions);
@@ -850,11 +855,12 @@ fn main() {
     fn a_commit_changing_one_file_parses_only_that_file() {
         let (dir, repo, first) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update(&mut store, &repo, &first, T0).expect("first update");
+        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH).expect("first update");
         write(dir.path(), "src/main.rs", "fn main() {}\n");
         let second = commit_all(dir.path());
 
-        let indexed = update(&mut store, &repo, &second, T0).expect("second update");
+        let indexed =
+            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH).expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (1, 2));
         assert_eq!(indexed.references_to(&store, "pay", LIMIT).expect("query"), []);
@@ -864,11 +870,12 @@ fn main() {
     fn a_renamed_but_unchanged_file_parses_nothing() {
         let (dir, repo, first) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update(&mut store, &repo, &first, T0).expect("first update");
+        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH).expect("first update");
         run_git(dir.path(), &["mv", "src/main.rs", "src/bin.rs"]);
         let second = commit_all(dir.path());
 
-        let indexed = update(&mut store, &repo, &second, T0).expect("second update");
+        let indexed =
+            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH).expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
         assert_eq!(
@@ -881,7 +888,7 @@ fn main() {
     fn blobs_indexed_by_older_rules_are_replaced_with_new_rows_and_then_reused() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update(&mut store, &repo, &commit, T0).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
         let (definitions, references, imports) = (
             count(&store, "definitions"),
             count(&store, "symbol_references"),
@@ -896,8 +903,10 @@ fn main() {
             })
             .expect("age the rows");
 
-        let upgraded = update(&mut store, &repo, &commit, T0).expect("update after the upgrade");
-        let after = update(&mut store, &repo, &commit, T0).expect("update after that");
+        let upgraded = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH)
+            .expect("update after the upgrade");
+        let after =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update after that");
 
         assert_eq!((upgraded.summary().parsed, upgraded.summary().reused), (3, 0));
         assert_eq!((after.summary().parsed, after.summary().reused), (0, 3));
@@ -914,12 +923,13 @@ fn main() {
     fn blobs_indexed_by_newer_rules_are_kept() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update(&mut store, &repo, &commit, T0).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
         store
             .write(|tx| Ok(tx.execute("UPDATE indexed_blobs SET indexer_version = 1000", [])?))
             .expect("raise the rows");
 
-        let indexed = update(&mut store, &repo, &commit, T0).expect("second update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
     }
@@ -931,10 +941,12 @@ fn main() {
         let an_hour_later = Timestamp::from_millis(T0.as_millis() + HOUR_MS);
         let a_day_later = Timestamp::from_millis(T0.as_millis() + 25 * HOUR_MS);
 
-        update(&mut store, &repo, &commit, T0).expect("first update");
-        update(&mut store, &repo, &commit, an_hour_later).expect("update an hour later");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &commit, an_hour_later, LONG_ENOUGH)
+            .expect("update an hour later");
         let after_an_hour = used_at(&store);
-        update(&mut store, &repo, &commit, a_day_later).expect("update a day later");
+        update_within(&mut store, &repo, &commit, a_day_later, LONG_ENOUGH)
+            .expect("update a day later");
         let after_a_day = used_at(&store);
 
         assert_eq!(after_an_hour, [T0.as_millis(); 3]);
@@ -945,12 +957,13 @@ fn main() {
     fn prune_deletes_blobs_unused_for_30_days_with_their_rows() {
         let (dir, repo, first) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update(&mut store, &repo, &first, T0).expect("first update");
+        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH).expect("first update");
         write(dir.path(), "src/main.rs", "fn main() { other(); }\n");
         let second = commit_all(dir.path());
         let day_29 = Timestamp::from_millis(T0.as_millis() + 29 * DAY_MS);
         let day_31 = Timestamp::from_millis(T0.as_millis() + 31 * DAY_MS);
-        let indexed = update(&mut store, &repo, &second, day_29).expect("second update");
+        let indexed =
+            update_within(&mut store, &repo, &second, day_29, LONG_ENOUGH).expect("second update");
 
         let on_day_29 = prune(&mut store, day_29).expect("prune");
         let on_day_31 = prune(&mut store, day_31).expect("prune");
@@ -968,7 +981,7 @@ fn main() {
     fn a_blob_pruned_after_it_was_looked_up_is_indexed_again_even_if_its_id_was_reused() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update(&mut store, &repo, &commit, T0).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
         let newest: String = store
             .read(|conn| {
                 let query = "SELECT oid FROM indexed_blobs ORDER BY id DESC LIMIT 1";
@@ -1001,11 +1014,12 @@ fn main() {
     fn a_tree_last_used_long_ago_is_indexed_again_when_its_blobs_were_pruned() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update(&mut store, &repo, &commit, T0).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
         let day_31 = Timestamp::from_millis(T0.as_millis() + 31 * DAY_MS);
         prune(&mut store, day_31).expect("prune");
 
-        let indexed = update(&mut store, &repo, &commit, day_31).expect("second update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, day_31, LONG_ENOUGH).expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (3, 0));
         assert_eq!(
@@ -1022,7 +1036,8 @@ fn main() {
         let rushed =
             update_within(&mut store, &repo, &commit, T0, Duration::ZERO).expect("first update");
         let recorded = count(&store, "indexed_blobs");
-        let unhurried = update(&mut store, &repo, &commit, T0).expect("second update");
+        let unhurried =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
 
         assert_eq!((rushed.summary().parsed, rushed.summary().timed_out), (0, 3));
         assert_eq!(recorded, 0);
@@ -1034,10 +1049,11 @@ fn main() {
     fn queries_answer_for_the_tree_they_were_built_for() {
         let (dir, repo, first) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let old = update(&mut store, &repo, &first, T0).expect("first update");
+        let old = update_within(&mut store, &repo, &first, T0, LONG_ENOUGH).expect("first update");
         write(dir.path(), "src/refund.rs", "pub fn refund_all() {}\n");
         let second = commit_all(dir.path());
-        let new = update(&mut store, &repo, &second, T0).expect("second update");
+        let new =
+            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH).expect("second update");
 
         let in_old = old.definitions_named(&store, "refund", LIMIT).expect("query");
         let in_new = new.definitions_named(&store, "refund", LIMIT).expect("query");
@@ -1064,7 +1080,7 @@ fn main() {
     fn definitions_in_a_line_range_are_those_that_overlap_it() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
 
         let overlapping = indexed.definitions_in(&store, "src/lib.rs", 5..=9).expect("query");
         let none = indexed.definitions_in(&store, "src/lib.rs", 2..=3).expect("query");
@@ -1081,7 +1097,7 @@ fn main() {
     fn references_to_a_name_are_listed_by_path_then_line() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
 
         let found = indexed.references_to(&store, "refund", LIMIT).expect("query");
 
@@ -1099,7 +1115,7 @@ fn main() {
         write(dir.path(), "c.rs", "fn c(fee: Fee) {}\n");
         let commit = commit_all(dir.path());
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
 
         let first = indexed.references_to(&store, "Fee", 1).expect("query");
         let all = indexed.references_to(&store, "Fee", 9).expect("query");
@@ -1113,7 +1129,7 @@ fn main() {
     fn a_limit_on_definitions_keeps_that_many_sorted_by_path() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
 
         let definitions = indexed.definitions_named(&store, "refund", 2).expect("query");
 
@@ -1126,7 +1142,7 @@ fn main() {
     fn imports_of_a_file_are_listed_by_line() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
 
         let found = indexed.imports_of(&store, "src/lib.rs").expect("query");
 
@@ -1147,8 +1163,10 @@ fn main() {
         let commit = commit_all(dir.path());
         let mut store = Store::open_in_memory().expect("store");
 
-        let first = update(&mut store, &repo, &commit, T0).expect("first update");
-        let second = update(&mut store, &repo, &commit, T0).expect("second update");
+        let first =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
+        let second =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
 
         assert_eq!((first.summary().parsed, first.summary().too_large), (2, 1));
         assert_eq!((second.summary().parsed, second.summary().too_large), (0, 1));
@@ -1167,7 +1185,7 @@ fn main() {
         let tree = mktree_missing(dir.path(), &listing);
         let mut store = Store::open_in_memory().expect("store");
 
-        let indexed = update(&mut store, &repo, &tree, T0).expect("update");
+        let indexed = update_within(&mut store, &repo, &tree, T0, LONG_ENOUGH).expect("update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().missing), (1, 1));
         assert_eq!(indexed.definitions_in(&store, "absent.rs", 1..=1).expect("query"), []);
@@ -1206,7 +1224,10 @@ fn main() {
                 .map(|_| {
                     scope.spawn(|| {
                         let mut store = Store::open(&database).expect("store");
-                        update(&mut store, &repo, &commit, T0).expect("update").summary().clone()
+                        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH)
+                            .expect("update")
+                            .summary()
+                            .clone()
                     })
                 })
                 .collect();

@@ -12,6 +12,7 @@ use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -382,6 +383,14 @@ const NOTHING_SAID: &str =
 ///
 /// A [`GitError`] when a reviewed commit, or the branch holding it, cannot be read.
 pub fn item(request: &Request<'_>) -> Result<IntentContext, GitError> {
+    item_within(request, issue::TIME_LIMIT)
+}
+
+/// [`item`], with `gh` stopped once it has run for `issue_time_limit`.
+fn item_within(
+    request: &Request<'_>,
+    issue_time_limit: Duration,
+) -> Result<IntentContext, GitError> {
     let repo = request.repo;
     let mut left_out = Vec::new();
     let (messages, branch_of) = match request.reviewed {
@@ -413,7 +422,7 @@ pub fn item(request: &Request<'_>) -> Result<IntentContext, GitError> {
     let message = newest.map(full_message);
     let linked = issue::linked_number(message.as_deref(), branch.as_deref());
     if let Some(number) = linked.filter(|_| request.github_issues) {
-        issue = Some(match issue::fetch(number, repo, request.search_path, issue::TIME_LIMIT) {
+        issue = Some(match issue::fetch(number, repo, request.search_path, issue_time_limit) {
             Ok(found) => found.render(),
             Err(error) => {
                 let line = escape_for_prompt(&error.to_string()).into_owned();
@@ -1101,6 +1110,8 @@ mod tests {
         );
     }
 
+    /// Longer than any test needs, so a loaded machine cannot run `gh` out of time.
+    const LONG_ENOUGH: Duration = Duration::from_secs(600);
     const GH_ANSWER: &str = r#"printf '%s\n' "$@" > "$0.called"
 printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","state":"OPEN"}'"#;
 
@@ -1113,7 +1124,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
         let request =
             Request { github_issues: true, ..request(&repo, Reviewed::Commits(&ids), None, &bin) };
 
-        let context = item(&request).unwrap();
+        let context = item_within(&request, LONG_ENOUGH).unwrap();
 
         assert_eq!(
             context.item.text(),
@@ -1138,7 +1149,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
             ..request(&repo, Reviewed::Uncommitted { base: Some(&base) }, None, &bin)
         };
 
-        let context = item(&request).unwrap();
+        let context = item_within(&request, LONG_ENOUGH).unwrap();
 
         assert_eq!(
             context.item.text(),
@@ -1161,7 +1172,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
         let request =
             Request { github_issues: true, ..request(&repo, Reviewed::Commits(&ids), None, &bin) };
 
-        let context = item(&request).unwrap();
+        let context = item_within(&request, LONG_ENOUGH).unwrap();
 
         let reason = "issue #12 could not be fetched: gh failed (exit status: 1): GraphQL: Could \
                       not resolve to an issue or pull request with the number of 12.";
@@ -1215,7 +1226,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
             ..request(&repo, Reviewed::Commits(&ids), Some(&transcript), &bin)
         };
 
-        let context = item(&request).unwrap();
+        let context = item_within(&request, LONG_ENOUGH).unwrap();
 
         let text = context.item.text();
         assert!(text.len() <= MAX_ITEM_BYTES, "{}", text.len());
