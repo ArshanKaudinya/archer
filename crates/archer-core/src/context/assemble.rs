@@ -1571,7 +1571,8 @@ mod tests {
     use super::*;
     use crate::finding::{self, Category, NewFinding, Origin, Pass, Severity};
     use crate::model::{
-        ChatRequest, ChatResponse, Embedder, Embeddings, Replay, Sampling, request_key,
+        ChatRequest, ChatResponse, Embedder, Embeddings, Replay, Sampling, StopReason, Timings,
+        request_key,
     };
     use crate::paths::Paths;
     use crate::queue::{Enqueued, NewJob, Priority};
@@ -1764,7 +1765,12 @@ mod tests {
             system: include_str!("../../prompts/rules.md"),
             user,
             schema: &schema,
-            sampling: Sampling { temperature: 0.0, seed: 0, context_tokens: WINDOW },
+            sampling: Sampling {
+                temperature: 0.0,
+                seed: 0,
+                context_tokens: WINDOW,
+                answer_tokens: WINDOW,
+            },
         };
         let answer = json!({"rules": [{
             "text": "No unwrap outside tests.",
@@ -1773,8 +1779,13 @@ mod tests {
             "paths": ["src/**"],
             "checkable": true,
         }]});
-        let response =
-            ChatResponse { content: answer.to_string(), prompt_tokens: 100, output_tokens: 20 };
+        let response = ChatResponse {
+            content: answer.to_string(),
+            prompt_tokens: 100,
+            output_tokens: 20,
+            stop: StopReason::Finished,
+            timings: Timings::default(),
+        };
         Replay::new(MODEL, [(request_key(&request), response)])
     }
 

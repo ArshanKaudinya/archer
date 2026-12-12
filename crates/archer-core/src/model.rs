@@ -33,11 +33,14 @@ pub struct Sampling {
     pub seed: u64,
     /// Size of the context window in tokens.
     pub context_tokens: u32,
+    /// The most tokens the answer may take. The model is stopped there, so an answer stuck
+    /// in a loop ends quickly.
+    pub answer_tokens: u32,
 }
 
 impl Default for Sampling {
     fn default() -> Self {
-        Self { temperature: 0.0, seed: 0, context_tokens: 8192 }
+        Self { temperature: 0.0, seed: 0, context_tokens: 8192, answer_tokens: 2048 }
     }
 }
 
@@ -50,6 +53,32 @@ pub struct ChatResponse {
     pub prompt_tokens: u32,
     /// Tokens the model wrote.
     pub output_tokens: u32,
+    /// Why the model stopped writing.
+    pub stop: StopReason,
+    /// How long the server took, as far as it said.
+    pub timings: Timings,
+}
+
+/// Why a model stopped writing its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model ended the answer itself.
+    Finished,
+    /// The answer reached [`Sampling::answer_tokens`] or filled the context window, so it is
+    /// cut off.
+    TokenLimit,
+}
+
+/// How long the model server spent on one answer. A time it did not report is `None`, never
+/// zero, so the default reports nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Timings {
+    /// Loading the model into memory.
+    pub load: Option<Duration>,
+    /// Reading the prompt.
+    pub prompt: Option<Duration>,
+    /// Writing the answer.
+    pub output: Option<Duration>,
 }
 
 /// Something that answers a prompt with structured JSON.
@@ -169,14 +198,6 @@ pub enum ModelError {
         /// The start of the response body.
         body: String,
     },
-    /// The model stopped because it ran out of tokens, so its answer is incomplete.
-    #[error(
-        "the model's answer was cut off at its token limit (context size {context_tokens}): raise the context size"
-    )]
-    Truncated {
-        /// The context size the request used.
-        context_tokens: u32,
-    },
     /// The server's answer could not be read.
     #[error("the model server sent a response Archer cannot read: {detail}")]
     InvalidResponse {
@@ -217,7 +238,7 @@ pub enum ModelError {
 pub fn request_key(request: &ChatRequest<'_>) -> String {
     let schema = canonical_json(request.schema).to_string();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"archer.request_key.v1\0");
+    hasher.update(b"archer.request_key.v2\0");
     for field in [request.system.as_bytes(), request.user.as_bytes(), schema.as_bytes()] {
         hasher.update(&(field.len() as u64).to_le_bytes());
         hasher.update(field);
@@ -225,6 +246,7 @@ pub fn request_key(request: &ChatRequest<'_>) -> String {
     hasher.update(&request.sampling.temperature.to_bits().to_le_bytes());
     hasher.update(&request.sampling.seed.to_le_bytes());
     hasher.update(&request.sampling.context_tokens.to_le_bytes());
+    hasher.update(&request.sampling.answer_tokens.to_le_bytes());
     hasher.finalize().to_hex().to_string()
 }
 
@@ -282,6 +304,7 @@ mod tests {
                 &schema,
                 Sampling { context_tokens: 4096, ..Sampling::default() },
             ),
+            key_of("sys", "user", &schema, Sampling { answer_tokens: 1024, ..Sampling::default() }),
         ];
         for variant in variants {
             assert_ne!(base, variant);
@@ -293,7 +316,7 @@ mod tests {
         let schema = json!({"type": "object", "required": ["findings"]});
         let key = key_of("You review code.", "Review this diff.", &schema, Sampling::default());
         // If this fails, every recorded fixture is invalidated: re-record them and bump the tag.
-        assert_eq!(key, "40934f51a57da64e4c218a1787c8eeaac96dfce7c4a39ece89d79782787441cc");
+        assert_eq!(key, "68f89317d7bc6f2020eb78fb0a67fe6bebd6e028ba05fdbb6f865dd683a0c261");
     }
 
     #[test]
@@ -348,7 +371,7 @@ mod tests {
     fn sampling_defaults_are_deterministic() {
         assert_eq!(
             Sampling::default(),
-            Sampling { temperature: 0.0, seed: 0, context_tokens: 8192 }
+            Sampling { temperature: 0.0, seed: 0, context_tokens: 8192, answer_tokens: 2048 }
         );
     }
 }

@@ -622,7 +622,12 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
                 ],
                 "stream": false,
                 "format": schema,
-                "options": { "temperature": 0.0, "seed": 0, "num_ctx": CONTEXT_TOKENS },
+                "options": {
+                    "temperature": 0.0,
+                    "seed": 0,
+                    "num_ctx": CONTEXT_TOKENS,
+                    "num_predict": 2048,
+                },
                 "keep_alive": "15m",
             })
         })

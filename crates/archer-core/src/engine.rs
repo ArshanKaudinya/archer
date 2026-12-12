@@ -422,7 +422,7 @@ mod tests {
     use crate::git::{CommitId, Repo};
     use crate::index;
     use crate::ipc::{self, SEND_DEADLINE, send, spool_append};
-    use crate::model::{ChatRequest, ChatResponse, Replay, request_key};
+    use crate::model::{ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key};
     use crate::queue::{JobId, Target};
     use crate::review;
 
@@ -493,8 +493,13 @@ mod tests {
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
         let messages = context.messages(call);
         let key = request_key(&review::request(&messages, 0, config.model.context_tokens));
-        let response =
-            ChatResponse { content: answer.to_string(), prompt_tokens: 500, output_tokens: 40 };
+        let response = ChatResponse {
+            content: answer.to_string(),
+            prompt_tokens: 500,
+            output_tokens: 40,
+            stop: StopReason::Finished,
+            timings: Timings::default(),
+        };
         Replay::new(MODEL, [(key, response)])
     }
 

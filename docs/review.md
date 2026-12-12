@@ -229,8 +229,8 @@ findings while losing at most 5% of true ones. Otherwise it is turned off by def
 ## The call cache
 
 The cache is a `Backend` wrapper. Each answer is stored under the request's identity:
-`model::request_key` (system, user, schema, temperature, seed, window), plus `num_predict`
-and the model's exact digest. It stores the raw answer, invalid ones included, and
+`model::request_key` (system, user, schema, temperature, seed, window and answer cap), plus
+the model's exact digest. It stores the raw answer, invalid ones included, and
 validates it again on read.
 
 As a result:

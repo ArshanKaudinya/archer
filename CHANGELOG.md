@@ -88,3 +88,4 @@ Linux best-effort, and Claude Code as the only agent.
   seconds per review, and stops retrying a file that runs out of time twice.
   `archer context` says what each limit left out.
 - A model call whose prompt Ollama may have cut, losing the instructions, no longer gives findings: it is asked again in smaller calls, and one review moves the measured bytes per token by at most 5%.
+- A model answer stuck repeating itself now stops at 2048 tokens instead of running into the 5-minute timeout, and a review says when an answer was cut off there.

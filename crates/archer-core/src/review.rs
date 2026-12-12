@@ -19,7 +19,7 @@ use crate::context::{Context, LeftOut, Unavailable};
 use crate::diff::{FileDiff, render};
 use crate::escape;
 use crate::finding::{Category, NewFinding, Pass, Severity};
-use crate::model::{Backend, ChatRequest, ModelError, Sampling};
+use crate::model::{Backend, ChatRequest, ModelError, Sampling, StopReason};
 use grounding::{Grounded, Location};
 
 /// The version of the correctness prompt and its schema, stored with every finding. Raise it
@@ -277,7 +277,7 @@ pub(crate) fn request(messages: &Messages, seed: u64, context_tokens: u32) -> Ch
         system: messages.system,
         user: &messages.user,
         schema: &SCHEMA,
-        sampling: Sampling { temperature: 0.0, seed, context_tokens },
+        sampling: Sampling { temperature: 0.0, seed, context_tokens, answer_tokens: ANSWER_TOKENS },
     }
 }
 
@@ -516,10 +516,14 @@ fn ask(
         }
         review.whole_prompt_bytes += bytes;
         review.whole_prompt_tokens += u64::from(response.prompt_tokens);
-        match parse_answer(&response.content) {
-            Ok(claims) => return Ok(Asked::Claims(claims)),
-            Err(problem) => problems.push(format!("answer with seed {seed}: {problem}")),
-        }
+        let problem = match response.stop {
+            StopReason::TokenLimit => format!("cut off at the {ANSWER_TOKENS}-token answer cap"),
+            StopReason::Finished => match parse_answer(&response.content) {
+                Ok(claims) => return Ok(Asked::Claims(claims)),
+                Err(problem) => problem,
+            },
+        };
+        problems.push(format!("answer with seed {seed}: {problem}"));
     }
     Err(ReviewError::InvalidOutput {
         detail: escape::for_display(&problems.join("; ")).into_owned(),
@@ -644,7 +648,7 @@ mod tests {
     use super::*;
     use crate::context::item::Source;
     use crate::diff::parse;
-    use crate::model::{ChatResponse, Replay, request_key};
+    use crate::model::{ChatResponse, Replay, Timings, request_key};
 
     const REFUND_DIFF: &str = r#"diff --git a/payments/refund.py b/payments/refund.py
 index 1111111..2222222 100644
@@ -666,7 +670,21 @@ index 1111111..2222222 100644
     const CONTEXT_TOKENS: u32 = 8192;
 
     fn response(content: &str) -> ChatResponse {
-        ChatResponse { content: content.to_owned(), prompt_tokens: 1000, output_tokens: 50 }
+        ChatResponse {
+            content: content.to_owned(),
+            prompt_tokens: 1000,
+            output_tokens: 50,
+            stop: StopReason::Finished,
+            timings: Timings::default(),
+        }
+    }
+
+    fn cut_off(content: &str) -> ChatResponse {
+        ChatResponse {
+            output_tokens: ANSWER_TOKENS,
+            stop: StopReason::TokenLimit,
+            ..response(content)
+        }
     }
 
     fn claim(path: &str, line_start: u32, line_end: u32, evidence: &str) -> Value {
@@ -694,10 +712,21 @@ index 1111111..2222222 100644
         context: &[&Item],
         answers: &[String],
     ) -> Result<Review, ReviewError> {
+        let responses: Vec<ChatResponse> =
+            answers.iter().map(|content| response(content)).collect();
+        review_answered(diff, context, &responses)
+    }
+
+    /// Like [`review_with`], with whole responses rather than their text.
+    fn review_answered(
+        diff: &str,
+        context: &[&Item],
+        responses: &[ChatResponse],
+    ) -> Result<Review, ReviewError> {
         let files = parse(diff).unwrap();
         let messages = call_messages(&files, context);
-        let recordings = SEEDS.into_iter().zip(answers).map(|(seed, content)| {
-            (request_key(&request(&messages, seed, CONTEXT_TOKENS)), response(content))
+        let recordings = SEEDS.into_iter().zip(responses).map(|(seed, response)| {
+            (request_key(&request(&messages, seed, CONTEXT_TOKENS)), response.clone())
         });
         let backend = Replay::new("model@sha256:test", recordings);
         let applying: Vec<Item> = context.iter().map(|item| (*item).clone()).collect();
@@ -917,6 +946,31 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn retries_an_answer_cut_off_at_the_cap_with_seed_1() {
+        let valid = answer(&[claim("payments/refund.py", 43, 43, "if amount <= order.total:")]);
+
+        let review =
+            review_answered(REFUND_DIFF, &[], &[cut_off(&valid), response(&valid)]).unwrap();
+
+        assert_eq!(review.findings.len(), 1);
+        assert_eq!(review.calls, 2);
+    }
+
+    #[test]
+    fn says_when_both_answers_were_cut_off_at_the_cap() {
+        let cut = r#"{"findings": [                    "#;
+
+        let error = review_answered(REFUND_DIFF, &[], &[cut_off(cut), cut_off(cut)]).unwrap_err();
+
+        let ReviewError::InvalidOutput { detail } = &error else { panic!("{error:?}") };
+        assert_eq!(
+            detail,
+            "answer with seed 0: cut off at the 2048-token answer cap; \
+             answer with seed 1: cut off at the 2048-token answer cap"
+        );
+    }
+
+    #[test]
     fn rejects_answers_that_break_the_schema() {
         let valid = claim("payments/refund.py", 43, 43, "if amount <= order.total:");
         let with = |field: &str, value: Value| {
@@ -999,6 +1053,8 @@ index 1111111..2222222 100644
                 content: self.answer.clone(),
                 prompt_tokens: tokens.min(request.sampling.context_tokens),
                 output_tokens: 50,
+                stop: StopReason::Finished,
+                timings: Timings::default(),
             })
         }
 
@@ -1156,7 +1212,7 @@ index 1111111..2222222 100644
         assert_eq!(*request.schema, *SCHEMA);
         assert_eq!(
             request.sampling,
-            Sampling { temperature: 0.0, seed: 1, context_tokens: 16_384 }
+            Sampling { temperature: 0.0, seed: 1, context_tokens: 16_384, answer_tokens: 2048 }
         );
     }
 

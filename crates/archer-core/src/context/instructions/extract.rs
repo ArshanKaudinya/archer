@@ -12,7 +12,7 @@ use super::{Extraction, Location, RulesError};
 use crate::diff::escape_for_prompt;
 use crate::escape;
 use crate::glob::Glob;
-use crate::model::{Backend, ChatRequest, ModelError, Sampling};
+use crate::model::{Backend, ChatRequest, ModelError, Sampling, StopReason};
 use crate::review::Budget;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -206,10 +206,14 @@ fn ask(
     for seed in SEEDS {
         let response = backend.chat(&request(user, seed, budget))?;
         *calls += 1;
-        match parse_answer(&response.content) {
-            Ok(rules) => return Ok(Ok(rules)),
-            Err(problem) => problems.push(format!("answer with seed {seed}: {problem}")),
-        }
+        let problem = match response.stop {
+            StopReason::TokenLimit => "cut off at its token limit".to_owned(),
+            StopReason::Finished => match parse_answer(&response.content) {
+                Ok(rules) => return Ok(Ok(rules)),
+                Err(problem) => problem,
+            },
+        };
+        problems.push(format!("answer with seed {seed}: {problem}"));
     }
     Ok(Err(escape::for_display(&problems.join("; ")).into_owned()))
 }
@@ -227,7 +231,13 @@ fn request<'a>(user: &'a str, seed: u64, budget: &Budget) -> ChatRequest<'a> {
         system: SYSTEM_PROMPT,
         user,
         schema: &SCHEMA,
-        sampling: Sampling { temperature: 0.0, seed, context_tokens: budget.context_tokens },
+        sampling: Sampling {
+            temperature: 0.0,
+            seed,
+            context_tokens: budget.context_tokens,
+            // A piece's rules have no fixed size, so only the window bounds them.
+            answer_tokens: budget.context_tokens,
+        },
     }
 }
 
@@ -359,7 +369,7 @@ mod tests {
 
     use super::*;
     use crate::context::instructions::{InstructionFile, Scope, applicable};
-    use crate::model::{ChatResponse, Replay, request_key};
+    use crate::model::{ChatResponse, Replay, Timings, request_key};
 
     const MODEL: &str = "model@sha256:test";
     const FILE: &str = "# Rules\n\nNo unwrap outside tests.\nAsk before deleting data.\n";
@@ -379,7 +389,13 @@ mod tests {
     }
 
     fn response(content: &str) -> ChatResponse {
-        ChatResponse { content: content.to_owned(), prompt_tokens: 100, output_tokens: 20 }
+        ChatResponse {
+            content: content.to_owned(),
+            prompt_tokens: 100,
+            output_tokens: 20,
+            stop: StopReason::Finished,
+            timings: Timings::default(),
+        }
     }
 
     fn rule(text: &str, line_start: u32, line_end: u32, paths: &[&str], checkable: bool) -> Value {
@@ -452,6 +468,32 @@ mod tests {
 
         assert_eq!(as_json(&extracted.rules), [unwrap_rule()]);
         assert_eq!(extracted.extraction, Extraction::Model { calls: 2, dropped: 0 });
+    }
+
+    #[test]
+    fn says_when_both_answers_were_cut_off_at_their_token_limit() {
+        let mut store = Store::open_in_memory().unwrap();
+        let lines = numbered(FILE).len();
+        let cut_off = ChatResponse {
+            stop: StopReason::TokenLimit,
+            ..response(&answer(&[unwrap_rule(), ask_rule()]))
+        };
+        let backend = Replay::new(
+            MODEL,
+            [
+                (key_for(FILE, 1..=lines, 0), cut_off.clone()),
+                (key_for(FILE, 1..=lines, 1), cut_off),
+            ],
+        );
+
+        let error = extract(&mut store, &backend).err().unwrap();
+
+        let RulesError::InvalidOutput { detail, .. } = &error else { panic!("{error:?}") };
+        assert_eq!(
+            detail,
+            "answer with seed 0: cut off at its token limit; \
+             answer with seed 1: cut off at its token limit"
+        );
     }
 
     #[test]
@@ -789,7 +831,7 @@ mod tests {
         assert_eq!(*request.schema, *SCHEMA);
         assert_eq!(
             request.sampling,
-            Sampling { temperature: 0.0, seed: 1, context_tokens: 16_384 }
+            Sampling { temperature: 0.0, seed: 1, context_tokens: 16_384, answer_tokens: 16_384 }
         );
     }
 

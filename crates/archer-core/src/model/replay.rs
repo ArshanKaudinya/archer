@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::{Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, request_key};
+use super::{
+    Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, StopReason, Timings,
+    request_key,
+};
 
 const FIXTURE_VERSION: u32 = 1;
 
@@ -28,7 +31,9 @@ impl Replay {
     /// Loads every `*.json` recording in `dir`.
     ///
     /// Each file holds `{"v": 1, "model": …, "key": …, "response": {"content": …,
-    /// "prompt_tokens": …, "output_tokens": …}}`. All files must name the same model.
+    /// "prompt_tokens": …, "output_tokens": …}}`, and `"stop": "token_limit"` in the response
+    /// when the answer was cut off. All files must name the same model. A recording keeps what
+    /// the model said, not how long it took, so replayed answers report no timings.
     ///
     /// # Errors
     ///
@@ -163,6 +168,16 @@ struct RecordedResponse {
     content: String,
     prompt_tokens: u32,
     output_tokens: u32,
+    #[serde(default)]
+    stop: RecordedStop,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum RecordedStop {
+    #[default]
+    Finished,
+    TokenLimit,
 }
 
 impl From<RecordedResponse> for ChatResponse {
@@ -171,6 +186,11 @@ impl From<RecordedResponse> for ChatResponse {
             content: recorded.content,
             prompt_tokens: recorded.prompt_tokens,
             output_tokens: recorded.output_tokens,
+            stop: match recorded.stop {
+                RecordedStop::Finished => StopReason::Finished,
+                RecordedStop::TokenLimit => StopReason::TokenLimit,
+            },
+            timings: Timings::default(),
         }
     }
 }
@@ -187,7 +207,13 @@ mod tests {
     }
 
     fn response(content: &str) -> ChatResponse {
-        ChatResponse { content: content.to_owned(), prompt_tokens: 10, output_tokens: 2 }
+        ChatResponse {
+            content: content.to_owned(),
+            prompt_tokens: 10,
+            output_tokens: 2,
+            stop: StopReason::Finished,
+            timings: Timings::default(),
+        }
     }
 
     fn write_fixture(dir: &Path, name: &str, model: &str, key: &str, content: &str) {
@@ -238,6 +264,26 @@ mod tests {
     }
 
     #[test]
+    fn loads_an_answer_recorded_as_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = json!({"type": "object"});
+        let key = request_key(&request(&schema));
+        let fixture = json!({
+            "v": 1,
+            "model": "model",
+            "key": key,
+            "response": {"content": "{\"a\":", "prompt_tokens": 10, "output_tokens": 2048, "stop": "token_limit"}
+        });
+        fs::write(dir.path().join("cut.json"), fixture.to_string()).unwrap();
+
+        let replay = Replay::from_dir(dir.path()).unwrap();
+
+        let response = replay.chat(&request(&schema)).unwrap();
+        assert_eq!(response.stop, StopReason::TokenLimit);
+        assert_eq!(response.timings, Timings::default());
+    }
+
+    #[test]
     fn rejects_fixtures_that_disagree_on_the_model() {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path(), "a.json", "one", &"1".repeat(64), "{}");
@@ -260,10 +306,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_unsupported_version_or_unknown_field() {
+    fn rejects_an_unsupported_version_an_unknown_field_or_an_unknown_stop() {
         for fixture in [
             json!({"v": 2, "model": "m", "key": "d".repeat(64), "response": {"content": "", "prompt_tokens": 0, "output_tokens": 0}}),
             json!({"v": 1, "model": "m", "key": "d".repeat(64), "extra": true, "response": {"content": "", "prompt_tokens": 0, "output_tokens": 0}}),
+            json!({"v": 1, "model": "m", "key": "d".repeat(64), "response": {"content": "", "prompt_tokens": 0, "output_tokens": 0, "stop": "length"}}),
         ] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("f.json"), fixture.to_string()).unwrap();

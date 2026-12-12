@@ -399,8 +399,7 @@ fn kind(failure: &Failure) -> Kind {
             // Both seeds gave invalid output, and a retry would repeat them.
             ReviewError::InvalidOutput { .. }
             | ReviewError::Model(
-                ModelError::Truncated { .. }
-                | ModelError::InvalidResponse { .. }
+                ModelError::InvalidResponse { .. }
                 | ModelError::Http { .. }
                 // The replay backend answers the same request the same way.
                 | ModelError::NoRecording { .. }
@@ -498,7 +497,7 @@ mod tests {
     use super::*;
     use crate::finding::{Actor, Filter, Finding, Verdict};
     use crate::git::CommitId;
-    use crate::model::{ChatRequest, ChatResponse, Replay, request_key};
+    use crate::model::{ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key};
     use crate::paths::Paths;
     use crate::queue::{JobState, NewJob, Priority, RepoId, Request as JobRequest};
     use crate::review::Messages;
@@ -668,7 +667,13 @@ mod tests {
     }
 
     fn response(content: &str) -> ChatResponse {
-        ChatResponse { content: content.to_owned(), prompt_tokens: 500, output_tokens: 40 }
+        ChatResponse {
+            content: content.to_owned(),
+            prompt_tokens: 500,
+            output_tokens: 40,
+            stop: StopReason::Finished,
+            timings: Timings::default(),
+        }
     }
 
     fn key(messages: &Messages, seed: u64) -> String {
@@ -854,8 +859,7 @@ mod tests {
         let bytes = messages.system.len() + messages.user.len();
         // Within one step of the default three bytes per token, so neither review is bounded.
         let tokens = u32::try_from(bytes * 100 / 309).unwrap();
-        let measured =
-            ChatResponse { content: nothing(), prompt_tokens: tokens, output_tokens: 40 };
+        let measured = ChatResponse { prompt_tokens: tokens, ..response(&nothing()) };
         let backend = Replay::new(MODEL, [(key(&messages, 0), measured)]);
         assert!(!token_ratio::read(&store, MODEL).unwrap().is_measured());
         assert!(2 * u64::from(tokens) >= 2000, "two reviews measure enough tokens to use");

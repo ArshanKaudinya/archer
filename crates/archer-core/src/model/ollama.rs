@@ -4,7 +4,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ureq::http::Response;
 
-use super::{Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError};
+use super::{
+    Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, StopReason, Timings,
+};
 
 const KEEP_ALIVE: &str = "15m";
 const ERROR_BODY_LIMIT: u64 = 2048;
@@ -51,17 +53,26 @@ impl Backend for Ollama {
                 temperature: request.sampling.temperature,
                 seed: request.sampling.seed,
                 num_ctx: request.sampling.context_tokens,
+                num_predict: request.sampling.answer_tokens,
             },
             keep_alive: KEEP_ALIVE,
         };
         let reply: ChatReply = self.server.post("/api/chat", &body, &self.model)?;
-        if reply.done_reason.as_deref() == Some(DONE_REASON_LENGTH) {
-            return Err(ModelError::Truncated { context_tokens: request.sampling.context_tokens });
-        }
+        let stop = if reply.done_reason.as_deref() == Some(DONE_REASON_LENGTH) {
+            StopReason::TokenLimit
+        } else {
+            StopReason::Finished
+        };
         Ok(ChatResponse {
             content: reply.message.content,
             prompt_tokens: reply.prompt_eval_count,
             output_tokens: reply.eval_count,
+            stop,
+            timings: Timings {
+                load: reply.load_duration.map(Duration::from_nanos),
+                prompt: reply.prompt_eval_duration.map(Duration::from_nanos),
+                output: reply.eval_duration.map(Duration::from_nanos),
+            },
         })
     }
 
@@ -295,6 +306,7 @@ struct Options {
     temperature: f32,
     seed: u64,
     num_ctx: u32,
+    num_predict: u32,
 }
 
 #[derive(Serialize)]
@@ -317,6 +329,10 @@ struct ChatReply {
     #[serde(default)]
     eval_count: u32,
     done_reason: Option<String>,
+    // Nanoseconds. Absent from older servers, so absent means unknown, not zero.
+    load_duration: Option<u64>,
+    prompt_eval_duration: Option<u64>,
+    eval_duration: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -434,7 +450,12 @@ mod tests {
             system: "You review code.",
             user: "Review this diff.",
             schema,
-            sampling: Sampling { temperature: 0.5, seed: 7, context_tokens: 4096 },
+            sampling: Sampling {
+                temperature: 0.5,
+                seed: 7,
+                context_tokens: 4096,
+                answer_tokens: 512,
+            },
         })
     }
 
@@ -494,7 +515,10 @@ mod tests {
             "done": true,
             "done_reason": "stop",
             "prompt_eval_count": 34,
-            "eval_count": 12
+            "eval_count": 12,
+            "load_duration": 1_500_000_000_u64,
+            "prompt_eval_duration": 250_000_000,
+            "eval_duration": 3_000_000_001_u64
         });
         let (url, requests) = serve(vec![tags_reply(), reply(200, &answer.to_string())]);
         let ollama = connect(&url, "qwen2.5-coder:14b").unwrap();
@@ -508,6 +532,12 @@ mod tests {
                 content: "{\"findings\":[]}".to_owned(),
                 prompt_tokens: 34,
                 output_tokens: 12,
+                stop: StopReason::Finished,
+                timings: Timings {
+                    load: Some(Duration::from_millis(1500)),
+                    prompt: Some(Duration::from_millis(250)),
+                    output: Some(Duration::from_nanos(3_000_000_001)),
+                },
             }
         );
         let _tags = requests.recv().unwrap();
@@ -524,7 +554,7 @@ mod tests {
                 ],
                 "stream": false,
                 "format": schema,
-                "options": {"temperature": 0.5, "seed": 7, "num_ctx": 4096},
+                "options": {"temperature": 0.5, "seed": 7, "num_ctx": 4096, "num_predict": 512},
                 "keep_alive": "15m"
             })
         );
@@ -558,18 +588,38 @@ mod tests {
     }
 
     #[test]
-    fn chat_reports_a_truncated_answer() {
+    fn chat_reports_an_answer_cut_off_at_its_token_limit() {
         let answer = json!({
             "message": {"role": "assistant", "content": "{\"findings\": ["},
             "done": true,
             "done_reason": "length",
-            "prompt_eval_count": 4000,
-            "eval_count": 96
+            "prompt_eval_count": 3000,
+            "eval_count": 512
         });
         let (url, _requests) = serve(vec![tags_reply(), reply(200, &answer.to_string())]);
         let ollama = connect(&url, "qwen2.5-coder:14b").unwrap();
-        let error = chat(&ollama, &json!({})).unwrap_err();
-        assert!(matches!(error, ModelError::Truncated { context_tokens: 4096 }), "{error}");
+
+        let response = chat(&ollama, &json!({})).unwrap();
+
+        assert_eq!(response.stop, StopReason::TokenLimit);
+        assert_eq!(response.content, "{\"findings\": [");
+    }
+
+    #[test]
+    fn chat_reads_a_reply_without_timings_or_done_reason() {
+        let answer = json!({
+            "message": {"role": "assistant", "content": "{}"},
+            "done": true,
+            "prompt_eval_count": 10,
+            "eval_count": 2
+        });
+        let (url, _requests) = serve(vec![tags_reply(), reply(200, &answer.to_string())]);
+        let ollama = connect(&url, "qwen2.5-coder:14b").unwrap();
+
+        let response = chat(&ollama, &json!({})).unwrap();
+
+        assert_eq!(response.stop, StopReason::Finished);
+        assert_eq!(response.timings, Timings { load: None, prompt: None, output: None });
     }
 
     #[test]
