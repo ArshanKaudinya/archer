@@ -10,6 +10,7 @@
 //! None of that exists yet. See `docs/architecture.md` for the design and the
 //! milestone order.
 
+pub mod agent;
 pub mod config;
 pub mod diff;
 pub mod finding;
