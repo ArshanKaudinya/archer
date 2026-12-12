@@ -73,7 +73,8 @@ pub(crate) struct Grammar {
     /// as `@span` when its pattern has one, such as a function with its decorators. Its
     /// signature stops at the last token before the node captured as `@body`, when its
     /// pattern has one, for a body that is not in [`Grammar::body_field`], such as the fields
-    /// of a Go struct or the body of a function assigned to a name.
+    /// of a Go struct or the body of a function assigned to a name. `(#adjacent? @a @b)`
+    /// keeps a match only when nothing but whitespace separates the two captured nodes.
     pub(crate) queries: &'static [&'static str],
     /// The `@definition.*` capture names this language uses. `@name` captures the name.
     pub(crate) definitions: &'static [(&'static str, DefinitionKind)],

@@ -10,10 +10,10 @@ use super::{DefinitionKind, Import, ReferenceKind};
 
 pub(crate) static GRAMMAR: Grammar = Grammar {
     name: "rust",
-    indexer_version: 2,
+    indexer_version: 3,
     extensions: &["rs"],
     tree_sitter: || tree_sitter_rust::LANGUAGE.into(),
-    queries: &[CORRECTIONS, tree_sitter_rust::TAGS_QUERY, ADDITIONS, IMPORTS],
+    queries: &[CORRECTIONS, tree_sitter_rust::TAGS_QUERY, ADDITIONS, MACRO_CALLS, IMPORTS],
     definitions: &[
         ("definition.function", DefinitionKind::Function),
         ("definition.method", DefinitionKind::Method),
@@ -89,6 +89,55 @@ const ADDITIONS: &str = r#"
 ((type_identifier) @name @reference.type
     (#not-eq? @name "_"))
 "#;
+
+/// A macro's arguments are a token tree, which the patterns above do not look into. In a
+/// macro call's tokens, a name directly followed by `(` or `!` is a call, unless it is the
+/// name of a function being defined, a `$` fragment, or inside an attribute. Each pattern
+/// starts at a macro call, so the templates in a `macro_rules!` body are never read, and
+/// there is one pattern per depth, down to four nested token trees, which holds nearly
+/// every assertion. Patterns cannot recurse, and a false call is worse than a missed one.
+const MACRO_CALLS: &str = r##"
+(macro_invocation
+    (token_tree
+        _ @before . (identifier) @name @reference.call . _ @next)
+    (#adjacent? @name @next)
+    (#not-any-of? @before "fn" "$")
+    (#not-eq? @name "macro_rules")
+    (#match? @next "^(\\(|!$)"))
+
+(macro_invocation
+    (token_tree
+        _ @opener . (token_tree
+            _ @before . (identifier) @name @reference.call . _ @next))
+    (#not-eq? @opener "#")
+    (#adjacent? @name @next)
+    (#not-any-of? @before "fn" "$")
+    (#not-eq? @name "macro_rules")
+    (#match? @next "^(\\(|!$)"))
+
+(macro_invocation
+    (token_tree
+        (token_tree
+            _ @opener . (token_tree
+                _ @before . (identifier) @name @reference.call . _ @next)))
+    (#not-eq? @opener "#")
+    (#adjacent? @name @next)
+    (#not-any-of? @before "fn" "$")
+    (#not-eq? @name "macro_rules")
+    (#match? @next "^(\\(|!$)"))
+
+(macro_invocation
+    (token_tree
+        (token_tree
+            (token_tree
+                _ @opener . (token_tree
+                    _ @before . (identifier) @name @reference.call . _ @next))))
+    (#not-eq? @opener "#")
+    (#adjacent? @name @next)
+    (#not-any-of? @before "fn" "$")
+    (#not-eq? @name "macro_rules")
+    (#match? @next "^(\\(|!$)"))
+"##;
 
 const IMPORTS: &str = r"
 (use_declaration
@@ -466,7 +515,8 @@ fn main() {
             found.references,
             [
                 reference(8, "square", ReferenceKind::Call),
-                reference(9, "println", ReferenceKind::Call)
+                reference(9, "println", ReferenceKind::Call),
+                reference(9, "square", ReferenceKind::Call),
             ]
         );
     }
@@ -500,6 +550,223 @@ fn run(store: &mut Store) -> Result<(), Error> {
                 reference(6, "collect", ReferenceKind::Call),
                 reference(6, "iter", ReferenceKind::Call),
                 reference(7, "Ok", ReferenceKind::Call),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_inside_an_assertion_macro_is_a_call() {
+        let source = "\
+#[test]
+fn refunds_in_full() {
+    assert_eq!(refund(3), 3);
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(
+            found.references,
+            [
+                reference(3, "assert_eq", ReferenceKind::Call),
+                reference(3, "refund", ReferenceKind::Call)
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_inside_println_vec_and_format_are_calls() {
+        let source = "\
+fn report(x: u32) {
+    println!(\"{}\", total(x));
+    let prices = vec![discounted(x), cart.price()];
+    let text = format!(\"{x} {}\", render(&prices));
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(
+            found.references,
+            [
+                reference(2, "println", ReferenceKind::Call),
+                reference(2, "total", ReferenceKind::Call),
+                reference(3, "discounted", ReferenceKind::Call),
+                reference(3, "price", ReferenceKind::Call),
+                reference(3, "vec", ReferenceKind::Call),
+                reference(4, "format", ReferenceKind::Call),
+                reference(4, "render", ReferenceKind::Call),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_call_inside_a_macro_is_a_call_to_its_last_name() {
+        let source = "\
+fn prices() {
+    let all = vec![Price::new(1), crate::price::parse(text)];
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(
+            found.references,
+            [
+                reference(2, "new", ReferenceKind::Call),
+                reference(2, "parse", ReferenceKind::Call),
+                reference(2, "vec", ReferenceKind::Call),
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_inside_macros_nested_four_deep_are_calls() {
+        let source = "\
+fn round_trip() {
+    assert!(matches!(
+        decode(vec![encode(1)]),
+        Ok(_)
+    ));
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(
+            found.references,
+            [
+                reference(2, "assert", ReferenceKind::Call),
+                reference(2, "matches", ReferenceKind::Call),
+                reference(3, "decode", ReferenceKind::Call),
+                reference(3, "encode", ReferenceKind::Call),
+                reference(3, "vec", ReferenceKind::Call),
+                reference(4, "Ok", ReferenceKind::Call),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_nested_five_token_trees_deep_in_a_macro_is_not_read() {
+        let source = "\
+fn deep() {
+    m!(a(b(c(d(e(1))))));
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(
+            found.references,
+            [
+                reference(2, "a", ReferenceKind::Call),
+                reference(2, "b", ReferenceKind::Call),
+                reference(2, "c", ReferenceKind::Call),
+                reference(2, "d", ReferenceKind::Call),
+                reference(2, "m", ReferenceKind::Call),
+            ]
+        );
+    }
+
+    /// `m!(a(b), a(b), …)`, with `calls` calls in one macro call's tokens.
+    fn wide_macro(calls: usize) -> String {
+        format!("fn t() {{\n    m!({});\n}}\n", "a(b), ".repeat(calls))
+    }
+
+    #[test]
+    fn a_macro_call_with_many_tokens_costs_time_in_proportion_to_its_size() {
+        let source = wide_macro(80_000);
+
+        let found = symbols(&source);
+        let (large, small) = least_times(Language::Rust, &source, &wide_macro(10_000), 8);
+
+        assert_eq!(
+            found.references,
+            [reference(2, "a", ReferenceKind::Call), reference(2, "m", ReferenceKind::Call)]
+        );
+        assert!(
+            large < small * 3,
+            "one call 8 times as wide took {large:?}, 8 narrow ones {small:?}"
+        );
+    }
+
+    #[test]
+    fn a_macro_rules_body_has_no_references() {
+        let source = "\
+macro_rules! twice {
+    ($x:expr) => {{
+        helper($x);
+        $x(1);
+        println!(\"{}\", render($x))
+    }};
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(found.references, []);
+    }
+
+    #[test]
+    fn a_call_written_inside_a_string_in_a_macro_is_not_a_call() {
+        let source = "\
+fn log() {
+    println!(\"foo(1) {}\", r\"bar(\", b\"baz(\");
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(found.references, [reference(2, "println", ReferenceKind::Call)]);
+    }
+
+    #[test]
+    fn a_name_followed_by_a_parenthesis_after_other_tokens_in_a_macro_is_not_a_call() {
+        let source = "\
+fn compare() {
+    assert_eq!(pair, (1, 2));
+    assert!(left != (right));
+    assert!(ready && !(done));
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(
+            found.references,
+            [
+                reference(2, "assert_eq", ReferenceKind::Call),
+                reference(3, "assert", ReferenceKind::Call),
+                reference(4, "assert", ReferenceKind::Call),
+            ]
+        );
+    }
+
+    #[test]
+    fn functions_attributes_and_macro_definitions_inside_a_macro_are_not_calls() {
+        let source = "\
+proptest! {
+    #[test]
+    #[cfg(unix)]
+    fn round_trips(x in any::<u8>()) {
+        prop_assert_eq!(decode(encode(x)), x);
+    }
+}
+wrap! {
+    macro_rules! inner { ($f:ident) => { $f(1) } }
+}
+";
+
+        let found = symbols(source);
+
+        assert_eq!(
+            found.references,
+            [
+                reference(1, "proptest", ReferenceKind::Call),
+                reference(5, "decode", ReferenceKind::Call),
+                reference(5, "encode", ReferenceKind::Call),
+                reference(5, "prop_assert_eq", ReferenceKind::Call),
+                reference(8, "wrap", ReferenceKind::Call),
             ]
         );
     }

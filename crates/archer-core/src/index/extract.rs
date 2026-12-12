@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tree_sitter::{
-    Node, ParseOptions, ParseState, Parser, Query, QueryCursor, QueryCursorOptions,
-    QueryCursorState, StreamingIterator, Tree,
+    Node, ParseOptions, ParseState, Parser, Query, QueryCapture, QueryCursor, QueryCursorOptions,
+    QueryCursorState, QueryPredicateArg, StreamingIterator, Tree,
 };
 
 use super::language::{Grammar, Language};
@@ -96,6 +96,8 @@ pub(crate) struct Rules {
     query: Query,
     /// Indexed by capture index.
     roles: Vec<Role>,
+    /// Indexed by pattern index.
+    adjacencies: Vec<Vec<Adjacent>>,
 }
 
 impl Rules {
@@ -125,7 +127,60 @@ impl Rules {
         let query =
             Query::new(&tree_sitter, &grammar.queries.join("\n")).map_err(|e| e.to_string())?;
         let roles = query.capture_names().iter().map(|name| role(grammar, name)).collect();
-        Ok(Rules { grammar, language: tree_sitter, query, roles })
+        let adjacencies = (0..query.pattern_count())
+            .map(|pattern| Adjacent::parse_all(&query, pattern))
+            .collect::<Result<_, _>>()?;
+        Ok(Rules { grammar, language: tree_sitter, query, roles, adjacencies })
+    }
+
+    fn adjacencies_hold(
+        &self,
+        pattern: usize,
+        captures: &[QueryCapture<'_>],
+        source: &[u8],
+    ) -> bool {
+        self.adjacencies
+            .get(pattern)
+            .is_none_or(|adjacencies| adjacencies.iter().all(|a| a.holds(captures, source)))
+    }
+}
+
+/// `(#adjacent? @first @second)`: only whitespace separates the two captured nodes. A `.`
+/// anchor after a named node skips anonymous ones, such as the `,` in a macro's tokens, so
+/// it cannot say on its own that a token directly follows a name.
+#[derive(Debug, Clone, Copy)]
+struct Adjacent {
+    first: u32,
+    second: u32,
+}
+
+impl Adjacent {
+    const OPERATOR: &str = "adjacent?";
+
+    fn parse_all(query: &Query, pattern: usize) -> Result<Vec<Adjacent>, String> {
+        query
+            .general_predicates(pattern)
+            .iter()
+            .filter(|predicate| &*predicate.operator == Adjacent::OPERATOR)
+            .map(|predicate| match *predicate.args {
+                [QueryPredicateArg::Capture(first), QueryPredicateArg::Capture(second)] => {
+                    Ok(Adjacent { first, second })
+                }
+                _ => {
+                    Err(format!("#{} takes two captures, in pattern {pattern}", Adjacent::OPERATOR))
+                }
+            })
+            .collect()
+    }
+
+    fn holds(self, captures: &[QueryCapture<'_>], source: &[u8]) -> bool {
+        let node = |index| captures.iter().find(|capture| capture.index == index);
+        let (Some(first), Some(second)) = (node(self.first), node(self.second)) else {
+            return false;
+        };
+        source
+            .get(first.node.end_byte()..second.node.start_byte())
+            .is_some_and(|between| between.iter().all(u8::is_ascii_whitespace))
     }
 }
 
@@ -236,6 +291,9 @@ impl Extractor {
         let mut references = Vec::new();
         let mut imports = Vec::new();
         while let Some(found) = matches.next() {
+            if !rules.adjacencies_hold(found.pattern_index, found.captures, source) {
+                continue;
+            }
             let mut name = None;
             let mut tagged = None;
             let mut span = None;
