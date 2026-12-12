@@ -58,6 +58,8 @@ version = "0.0.0"
 dependencies = [
  "archer-core",
  "clap",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

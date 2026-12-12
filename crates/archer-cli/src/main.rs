@@ -1,31 +1,96 @@
 //! The `archer` command.
-//!
-//! Only the command-line shell exists so far. Subcommands are added as each
-//! milestone in `docs/architecture.md` lands.
 
-use clap::Parser;
+mod command;
+mod output;
+
+use std::io;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use crate::output::Output;
 
 /// A local code reviewer that runs beside your coding agent.
+///
+/// Run `archer` with no command to start reviewing.
 #[derive(Debug, Parser)]
 #[command(name = "archer", version, about, long_about = None)]
-struct Cli {}
+struct Cli {
+    /// Print JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
 
-fn main() {
-    let _cli = Cli::parse();
+    #[command(flatten)]
+    engine: command::engine::Args,
 
-    println!(
-        "archer {}: nothing to run yet. This build only contains the project scaffolding.",
-        archer_core::VERSION
-    );
-    println!(
-        "Design and roadmap: https://github.com/ArshanKaudinya/archer/blob/main/docs/architecture.md"
-    );
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Review a commit, a range, or your uncommitted changes.
+    Review(command::review::Args),
+    /// Show whether Archer is running, what is queued and whether the model answers.
+    Status(command::status::Args),
+    /// List findings in this repository.
+    Findings(command::findings::Args),
+    /// Show one finding in full.
+    Show(command::show::Args),
+    /// Mark a finding as accepted, rejected or fixed.
+    Resolve(command::resolve::Args),
+    /// Hide a finding for a while.
+    Snooze(command::snooze::Args),
+    /// Set Archer up in this repository.
+    Init(command::init::Args),
+    /// Remove everything `archer init` added.
+    Uninstall(command::uninstall::Args),
+    /// Record a git event. Run by the git hooks `archer init` installs.
+    #[command(hide = true)]
+    Notify(command::notify::Args),
+    /// Handle an agent hook. Run by the agent hooks `archer init` installs.
+    #[command(hide = true)]
+    Hook(command::hook::Args),
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let mut out = Output::new(cli.json);
+    let result = match cli.command {
+        None => command::engine::run(cli.engine, &mut out),
+        Some(Command::Review(args)) => command::review::run(args, &mut out),
+        Some(Command::Status(args)) => command::status::run(args, &mut out),
+        Some(Command::Findings(args)) => command::findings::run(args, &mut out),
+        Some(Command::Show(args)) => command::show::run(args, &mut out),
+        Some(Command::Resolve(args)) => command::resolve::run(args, &mut out),
+        Some(Command::Snooze(args)) => command::snooze::run(args, &mut out),
+        Some(Command::Init(args)) => command::init::run(args, &mut out),
+        Some(Command::Uninstall(args)) => command::uninstall::run(args, &mut out),
+        Some(Command::Notify(args)) => command::notify::run(args, &mut out),
+        Some(Command::Hook(args)) => command::hook::run(args, &mut out),
+    };
+    drop(out);
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if is_closed_pipe(error.as_ref()) => ExitCode::SUCCESS,
+        Err(error) => {
+            output::report(error.as_ref(), cli.json);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whether the reader of our output went away, as with `archer findings | head`.
+fn is_closed_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
     use clap::CommandFactory;
+
+    use super::Cli;
 
     #[test]
     fn cli_definition_is_valid() {
