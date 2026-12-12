@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Deadline, EngineLock, IpcError, PRIVATE_FILE_MODE, decode, spool_append};
+use crate::escape;
 use crate::event::{Event, MAX_LINE_BYTES};
 use crate::paths::Paths;
 
@@ -200,7 +201,7 @@ fn receive(mut stream: UnixStream) -> Option<Incoming> {
     match decode(&line) {
         Ok(event) => Some(Incoming { event, stream }),
         Err(error) => {
-            let reply = format!("error {}\n", escape_controls(&error.to_string()));
+            let reply = format!("error {}\n", escape::for_display(&error.to_string()));
             let _ = stream.write_all(reply.as_bytes());
             None
         }
@@ -242,19 +243,6 @@ fn read_line(stream: &mut UnixStream, limit: usize, deadline: &Deadline) -> io::
     }
     buffer.truncate(filled);
     Ok(buffer)
-}
-
-/// The reply is one line, so the error text, which quotes the client, must not break it.
-fn escape_controls(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        if character.is_control() {
-            escaped.extend(character.escape_default());
-        } else {
-            escaped.push(character);
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]

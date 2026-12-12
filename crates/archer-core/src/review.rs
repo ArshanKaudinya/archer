@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 
 use crate::diff::{FileDiff, escape_for_prompt, render};
+use crate::escape;
 use crate::finding::{Category, NewFinding, Pass, Severity};
 use crate::model::{Backend, ChatRequest, ModelError, Sampling};
 use grounding::{Grounded, Location};
@@ -122,9 +123,11 @@ pub fn review(
     let plan = chunking::plan(subject.files, diff_tokens);
 
     let mut review = Review::default();
-    review
-        .dropped
-        .extend(plan.too_large.iter().map(|path| Dropped::TooLarge { path: escape_control(path) }));
+    review.dropped.extend(
+        plan.too_large
+            .iter()
+            .map(|path| Dropped::TooLarge { path: escape::for_display(path).into_owned() }),
+    );
     for chunk in &plan.chunks {
         let user = user_message(chunk, subject.intent);
         for claim in ask(backend, &user, budget, &mut review)? {
@@ -132,11 +135,13 @@ pub fn review(
             match grounding::locate(chunk, &claim.path, claimed, &claim.evidence) {
                 Location::Found(grounded) => review.findings.push(claim.into_finding(grounded)),
                 Location::UnknownPath => {
-                    review.dropped.push(Dropped::UnknownPath { path: escape_control(&claim.path) });
+                    review.dropped.push(Dropped::UnknownPath {
+                        path: escape::for_display(&claim.path).into_owned(),
+                    });
                 }
                 Location::NotFound => review.dropped.push(Dropped::Ungrounded {
-                    path: escape_control(&claim.path),
-                    title: escape_control(&claim.title),
+                    path: escape::for_display(&claim.path).into_owned(),
+                    title: escape::for_display(&claim.title).into_owned(),
                 }),
             }
         }
@@ -201,7 +206,9 @@ fn ask(
             Err(problem) => problems.push(format!("answer with seed {seed}: {problem}")),
         }
     }
-    Err(ReviewError::InvalidOutput { detail: escape_control(&problems.join("; ")) })
+    Err(ReviewError::InvalidOutput {
+        detail: escape::for_display(&problems.join("; ")).into_owned(),
+    })
 }
 
 fn parse_answer(content: &str) -> Result<Vec<Claim>, String> {
@@ -300,20 +307,6 @@ impl Claim {
             evidence: grounded.evidence,
         }
     }
-}
-
-/// Model and repository text reaches error messages and the terminal, so it must not carry
-/// control characters.
-fn escape_control(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]
@@ -526,7 +519,7 @@ index 1111111..2222222 100644
 
         let ReviewError::InvalidOutput { detail } = &error else { panic!("{error:?}") };
         assert!(detail.contains("seed 0") && detail.contains("seed 1"), "{detail}");
-        assert!(detail.contains("\\u{1b}[2J"), "{detail}");
+        assert!(detail.contains("\\u{001B}[2J"), "{detail}");
         assert!(!error.to_string().contains('\u{1b}'));
     }
 

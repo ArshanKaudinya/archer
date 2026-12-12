@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::agent::Agent;
+use crate::escape;
 use crate::git::CommitId;
 use crate::time::Timestamp;
 
@@ -460,24 +461,7 @@ fn quote(untrusted: &str) -> String {
 /// Event text comes from other programs and ends up in logs and on the terminal, so it must
 /// not carry escape sequences or flood the output.
 fn sanitize(untrusted: &str) -> String {
-    let mut escaped = escape_controls(untrusted);
-    if let Some((cut, _)) = escaped.char_indices().nth(MAX_QUOTED_CHARS) {
-        escaped.truncate(cut);
-        escaped.push('…');
-    }
-    escaped
-}
-
-fn escape_controls(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        if character.is_control() {
-            escaped.extend(character.escape_default());
-        } else {
-            escaped.push(character);
-        }
-    }
-    escaped
+    escape::for_display_truncated(untrusted, MAX_QUOTED_CHARS).into_owned()
 }
 
 #[cfg(test)]

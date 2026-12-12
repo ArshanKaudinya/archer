@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::escape;
 use crate::paths::{Paths, repo_config};
 
 const DEFAULT_MODEL_NAME: &str = "qwen2.5-coder:14b";
@@ -268,7 +269,7 @@ fn resolve(
         warnings.extend(repo.model.into_iter().flatten().map(|(key, _)| {
             ConfigWarning::UserOnlyKeyInRepo {
                 file: file.to_path_buf(),
-                key: escape_controls(&format!("model.{key}")),
+                key: escape::for_display(&format!("model.{key}")).into_owned(),
             }
         }));
         if let Some(delivery) = repo.delivery {
@@ -285,22 +286,14 @@ fn resolve(
 fn parse<T: for<'de> Deserialize<'de>>(file: &Path, text: &str) -> Result<T, ConfigError> {
     toml::from_str(text).map_err(|error| ConfigError::Parse {
         file: file.to_path_buf(),
-        detail: escape_controls(&error.to_string()),
+        detail: escape_report(&error.to_string()),
     })
 }
 
-/// File content reaches the terminal through errors and warnings, so it must not carry escape
-/// sequences. Newlines stay, because the parser's report spans several lines.
-fn escape_controls(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        if character != '\n' && character.is_control() {
-            escaped.extend(character.escape_default());
-        } else {
-            escaped.push(character);
-        }
-    }
-    escaped
+/// Escapes each line of the parser's report on its own, because the report spans several
+/// lines and points at a column.
+fn escape_report(report: &str) -> String {
+    report.split('\n').map(escape::for_display).collect::<Vec<_>>().join("\n")
 }
 
 #[derive(Deserialize)]
@@ -823,7 +816,7 @@ mod tests {
         let message = error.to_string();
         assert!(matches!(error, ConfigError::Parse { .. }), "{error:?}");
         assert_no_raw_controls(&message);
-        assert!(message.contains(r"\u{1b}[2J\u{7}"), "{message}");
+        assert!(message.contains(r"\u{001B}[2J\u{0007}"), "{message}");
     }
 
     #[test]
@@ -847,7 +840,7 @@ mod tests {
         let [ConfigWarning::UserOnlyKeyInRepo { key, .. }] = loaded.warnings.as_slice() else {
             panic!("expected one warning, got {:?}", loaded.warnings);
         };
-        assert_eq!(key, r"model.\u{1b}]0;pwned\u{7}");
+        assert_eq!(key, r"model.\u{001B}]0;pwned\u{0007}");
         assert_no_raw_controls(&loaded.warnings[0].to_string());
     }
 

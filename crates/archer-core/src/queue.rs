@@ -9,6 +9,7 @@ use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::agent::Agent;
+use crate::escape;
 use crate::git::{CommitId, Snapshot};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -321,7 +322,7 @@ pub enum QueueError {
     /// A path the database must store as text is not valid UTF-8.
     #[error(
         "{} is not a valid UTF-8 path; Archer needs UTF-8 paths, so rename or move the repository",
-        escape_control(&path.to_string_lossy())
+        escape::for_display(&path.to_string_lossy())
     )]
     NonUtf8Path {
         /// The path, with invalid bytes replaced.
@@ -744,7 +745,7 @@ fn not_running(id: JobId, state: Option<&str>) -> QueueError {
             Some(state) => QueueError::NotRunning { id, state },
             None => QueueError::InvalidRow {
                 id,
-                detail: escape_control(&format!("unknown state `{state}`")),
+                detail: escape::for_display(&format!("unknown state `{state}`")).into_owned(),
             },
         },
     }
@@ -758,7 +759,7 @@ fn utf8(path: &Path) -> Result<&str, QueueError> {
 /// that is malformed is described in the inner error, with control characters escaped.
 fn read_job(row: &Row<'_>) -> rusqlite::Result<(JobId, Result<Job, String>)> {
     let id = JobId(row.get("id")?);
-    Ok((id, parse_job(id, row).map_err(|detail| escape_control(&detail))))
+    Ok((id, parse_job(id, row).map_err(|detail| escape::for_display(&detail).into_owned())))
 }
 
 fn parse_job(id: JobId, row: &Row<'_>) -> Result<Job, String> {
@@ -784,20 +785,6 @@ fn parse_job(id: JobId, row: &Row<'_>) -> Result<Job, String> {
 
 fn column<T: FromSql>(row: &Row<'_>, name: &str) -> Result<T, String> {
     row.get(name).map_err(|e| format!("column `{name}`: {e}"))
-}
-
-/// Row values reach error messages and the terminal, so they must not carry control
-/// characters.
-fn escape_control(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]
@@ -1423,7 +1410,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state, "failed");
-        assert!(stored_error.contains("bad\\n\\u{1b}[2J"), "{stored_error}");
+        assert!(stored_error.contains("bad\\n\\u{001B}[2J"), "{stored_error}");
         assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, good);
         assert_eq!(requeue_interrupted(&mut store, T0).unwrap(), 1);
         assert_eq!(claim_next(&mut store, at(5_000)).unwrap().unwrap().id, good);

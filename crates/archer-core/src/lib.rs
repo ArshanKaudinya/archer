@@ -14,7 +14,6 @@ pub mod agent;
 pub mod config;
 pub mod diff;
 pub mod engine;
-#[cfg_attr(not(test), expect(dead_code, reason = "its callers move to it in the next commit"))]
 mod escape;
 pub mod event;
 pub mod finding;

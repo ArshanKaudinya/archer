@@ -14,6 +14,7 @@ use std::error::Error;
 use rusqlite::ErrorCode;
 
 use crate::diff::{self, DiffError};
+use crate::escape;
 use crate::finding::{self, FindingError, Origin, Stored};
 use crate::git::{DiffSpec, GitError, Repo};
 use crate::model::{Backend, ModelError};
@@ -313,15 +314,7 @@ pub(super) fn one_line(error: &dyn Error) -> String {
         }
         cause = source.source();
     }
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
+    escape::for_display(&text).into_owned()
 }
 
 #[cfg(test)]
@@ -851,6 +844,6 @@ mod tests {
             source: std::io::Error::other("disk\nfull"),
         });
 
-        assert_eq!(one_line(&failure), "could not read /repo/\\u{1b}[2Jindex: disk\\nfull");
+        assert_eq!(one_line(&failure), "could not read /repo/\\u{001B}[2Jindex: disk\\nfull");
     }
 }

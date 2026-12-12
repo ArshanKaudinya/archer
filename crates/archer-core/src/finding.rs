@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::agent::Agent;
+use crate::escape;
 use crate::git::CommitId;
 use crate::queue::{JobId, RepoId};
 use crate::store::{Store, StoreError};
@@ -45,7 +46,7 @@ impl UnknownValue {
     fn new<'a>(set: &'static str, value: &str, expected: impl Iterator<Item = &'a str>) -> Self {
         Self {
             set,
-            value: escape_control(value),
+            value: escape::for_display(value).into_owned(),
             expected: expected.collect::<Vec<_>>().join(", "),
         }
     }
@@ -823,7 +824,7 @@ fn validate(finding: &NewFinding) -> Result<(), String> {
 }
 
 fn invalid(detail: &str) -> FindingError {
-    FindingError::InvalidFinding { detail: escape_control(detail) }
+    FindingError::InvalidFinding { detail: escape::for_display(detail).into_owned() }
 }
 
 /// Explains why a guarded state change to `to` changed no row, given the state the
@@ -856,7 +857,7 @@ fn sql_list(states: &[State]) -> String {
 /// that is malformed is described in the inner error, with control characters escaped.
 fn read_finding(row: &Row<'_>) -> rusqlite::Result<(FindingId, Result<Finding, String>)> {
     let id = FindingId(row.get("id")?);
-    Ok((id, parse_finding(id, row).map_err(|detail| escape_control(&detail))))
+    Ok((id, parse_finding(id, row).map_err(|detail| escape::for_display(&detail).into_owned())))
 }
 
 fn parse_finding(id: FindingId, row: &Row<'_>) -> Result<Finding, String> {
@@ -913,20 +914,6 @@ fn serialize_commit<S: Serializer>(
 )]
 fn serialize_millis<S: Serializer>(at: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_i64(at.as_millis())
-}
-
-/// Text from a repository, a model or the database reaches error messages and the
-/// terminal, so it must not carry control characters.
-fn escape_control(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]
