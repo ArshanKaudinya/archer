@@ -95,12 +95,36 @@ If your machine has less memory, choose a smaller model such as `qwen2.5-coder:7
 it as `model.name` in `~/.config/archer/config.toml` (see
 [docs/configuration.md](docs/configuration.md)). Reviews will be weaker.
 
-**2. Install Archer from source.**
+**2. Install Archer from source.** Skip the parts you already have.
+
+Install Rust with [rustup](https://rustup.rs), if `cargo --version` doesn't print a version.
+Accept the default installation when it asks:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Then build and install Archer:
 
 ```sh
 git clone https://github.com/ArshanKaudinya/archer.git
 cd archer
 cargo install --locked --path crates/archer-cli
+```
+
+`cargo install` puts `archer` in `~/.cargo/bin`. That directory must be on your `PATH`,
+because the hooks Archer installs, and Claude Code, run `archer` by name. Check:
+
+```sh
+which archer
+```
+
+If that prints a path such as `/Users/ana/.cargo/bin/archer`, you're done. If it prints
+nothing, add the directory to your `PATH` (zsh is the default shell on macOS):
+
+```sh
+echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
+source ~/.zshrc
 archer --version
 ```
 
@@ -108,8 +132,8 @@ archer --version
 archer 0.0.0
 ```
 
-`cargo install` puts `archer` in `~/.cargo/bin`. That directory must be on your `PATH`,
-because the hooks Archer installs run `archer` by name.
+Terminals that were already open, and anything started from them, keep the old `PATH`.
+Open new terminals for the steps below, including the one you start Claude Code in.
 
 **3. Set up your repository.**
 
