@@ -282,7 +282,7 @@ CREATE TABLE imports (
 ) WITHOUT ROWID;
 
 CREATE TABLE token_ratios (
-    model      TEXT    PRIMARY KEY,     -- exact model digest, as in findings.model
+    model      TEXT    PRIMARY KEY,     -- name and tag, such as "qwen2.5-coder:14b", never the digest
     bytes      INTEGER NOT NULL,        -- prompt bytes over the calls measured
     tokens     INTEGER NOT NULL,        -- prompt tokens the model server reported for them
     updated_at INTEGER NOT NULL
@@ -317,19 +317,17 @@ CREATE TABLE note_embeddings (
   parsed and stored. A file over 1 MiB is recorded as `too_large`, so it is not tried
   again. A file that takes more than about a second to parse is not recorded, because that
   depends on how busy the machine is, so a later job tries it again.
-- **Old index rows are to be pruned.** A job sets `used_at` on the blobs it uses, at most
-  once a day each. Blobs unused for 30 days are to be deleted, and the cascade removes their
-  rows. The 30 days are fixed, and much longer than a day, so a blob a running job uses is
-  never deleted under it. A job that finds a blob pruned since it looked it up indexes it
-  again. Not built yet: the engine does not prune, so the index only grows.
-  [context.md](context.md#what-it-costs) says how large it gets and how to clear it.
+- **Old index rows are pruned.** A job sets `used_at` on the blobs it uses, at most once a
+  day each. Between reviews, when it starts and then once a day, the engine deletes the
+  blobs unused for 30 days, and the cascade removes their rows. The 30 days are fixed, and
+  much longer than a day, so a blob a running job uses is never deleted under it. A job
+  that finds a blob pruned since it looked it up indexes it again.
+  [context.md](context.md#what-it-costs) says how large the index gets.
 - **Token ratios are measured.** After each model call, the prompt's bytes and the
   token count the server reported are added to the row of the model's name and tag, such as
   `qwen2.5-coder:14b`, never its digest, so a ratio can be read without asking the server
-  for the digest. (The comment on `token_ratios.model` above, kept as the migration wrote
-  it, is out of date.) When `tokens` passes one
-  million, both columns are halved, so recent calls count most. See
-  [context.md](context.md#fitting-it-into-the-context-window).
+  for the digest. When `tokens` passes one million, both columns are halved, so recent
+  calls count most. See [context.md](context.md#fitting-it-into-the-context-window).
 - `language` and `kind` have no `CHECK`, because both sets grow with each language.
 
 ## Repositories

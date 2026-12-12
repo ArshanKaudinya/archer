@@ -9,6 +9,7 @@ use super::job::{Outcome, ReviewSummary};
 use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventKind;
 use crate::git::CommitId;
+use crate::number::grouped;
 use crate::queue::{JobId, Target};
 
 const SHORT_ID_CHARS: usize = 7;
@@ -104,6 +105,17 @@ pub enum Activity {
         /// How many.
         count: usize,
     },
+    /// The index of files no review has read for 30 days was deleted. Reported only when
+    /// there was some.
+    IndexPruned {
+        /// How many file versions.
+        files: usize,
+    },
+    /// Pruning the code index failed. The engine goes on, and tries again a day later.
+    IndexPruneFailed {
+        /// Why.
+        detail: String,
+    },
 }
 
 /// What kind of event arrived.
@@ -118,6 +130,17 @@ pub enum EventType {
     TurnEnd,
     /// You asked for a review.
     Review,
+}
+
+impl EventType {
+    fn label(self) -> &'static str {
+        match self {
+            EventType::Commit => "commit",
+            EventType::Rewrite => "rewrite",
+            EventType::TurnEnd => "turn end",
+            EventType::Review => "review",
+        }
+    }
 }
 
 impl From<&EventKind> for EventType {
@@ -162,12 +185,6 @@ impl fmt::Display for Activity {
                 already_reviewed,
                 cancelled,
             } => {
-                let label = match event {
-                    EventType::Commit => "commit",
-                    EventType::Rewrite => "rewrite",
-                    EventType::TurnEnd => "turn end",
-                    EventType::Review => "review",
-                };
                 let changes: Vec<String> = [
                     (*queued > 0).then(|| format!("{queued} queued")),
                     match requeued {
@@ -195,7 +212,7 @@ impl fmt::Display for Activity {
                 } else {
                     changes.join(", ")
                 };
-                write!(f, "{label:<8} {}: {changes}", name(repo))
+                write!(f, "{:<8} {}: {changes}", event.label(), name(repo))
             }
             Activity::EventsWaiting { detail } => write!(
                 f,
@@ -226,6 +243,17 @@ impl fmt::Display for Activity {
                 f,
                 "snooze   {count} snoozed {} reopened",
                 plural(*count, "finding", "findings")
+            ),
+            Activity::IndexPruned { files } => write!(
+                f,
+                "pruned   the code index: {} {} unused for 30 days",
+                grouped(u64::try_from(*files).unwrap_or(u64::MAX)),
+                plural(*files, "file", "files")
+            ),
+            Activity::IndexPruneFailed { detail } => write!(
+                f,
+                "warning  could not prune the code index: {}; it is tried again in a day",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
         }
     }
@@ -490,6 +518,33 @@ mod tests {
             format!(
                 r#"{{"kind":"job_finished","job":8,"target":"{SHA_B}","outcome":{{"state":"retry","retry_at":1765532405000}},"summary":null}}"#
             )
+        );
+    }
+
+    #[test]
+    fn a_pruned_index_says_how_many_files_on_one_line() {
+        assert_eq!(
+            Activity::IndexPruned { files: 1204 }.to_string(),
+            "pruned   the code index: 1,204 files unused for 30 days"
+        );
+        assert_eq!(
+            Activity::IndexPruned { files: 1 }.to_string(),
+            "pruned   the code index: 1 file unused for 30 days"
+        );
+        assert_eq!(
+            serde_json::to_string(&Activity::IndexPruned { files: 1204 }).unwrap(),
+            r#"{"kind":"index_pruned","files":1204}"#
+        );
+    }
+
+    #[test]
+    fn a_failed_prune_is_a_warning_that_escapes_its_detail() {
+        let failed = Activity::IndexPruneFailed { detail: "disk I/O error\u{1b}[2J".to_owned() };
+
+        assert_eq!(
+            failed.to_string(),
+            "warning  could not prune the code index: disk I/O error\\u{001B}[2J; it is tried \
+             again in a day"
         );
     }
 

@@ -23,6 +23,7 @@ pub mod index;
 pub mod install;
 pub mod ipc;
 pub mod model;
+pub mod number;
 pub mod paths;
 mod process;
 pub mod queue;

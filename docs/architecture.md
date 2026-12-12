@@ -203,6 +203,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `install` | What `archer init` adds and `archer uninstall` removes, and the install manifest |
 | `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
 | `model` | The Ollama client, and the replay backend that tests use |
+| `number` | Printing numbers, such as `16,384` |
 | `paths` | Where Archer keeps its files |
 | `process` | Running another program with a time limit and capped output, and stopping everything it started (private) |
 | `queue` | The job queue: idempotent enqueueing, priorities, retries and cancellation |

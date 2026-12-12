@@ -1,4 +1,5 @@
-//! The worker thread: connects to the model and runs one claimed job at a time.
+//! The worker thread: connects to the model, runs one claimed job at a time, and prunes
+//! the code index between jobs.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -8,6 +9,7 @@ use super::activity::Activity;
 use super::job::{self, JobError, Ran, Reviewer};
 use super::{EngineError, Setup, Stop, is_busy};
 use crate::config::{Config, ConfigError};
+use crate::index;
 use crate::model::Backend;
 use crate::paths::Paths;
 use crate::queue::{self, QueueError};
@@ -17,6 +19,10 @@ use crate::time::Timestamp;
 /// How long an idle worker waits for a wake-up before looking at the queue again, because
 /// a job retried later becomes due without any event.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long after one prune of the code index the next is due. Wall-clock time, because a
+/// monotonic clock stops while the machine sleeps.
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long the worker waits before it tries again to record an outcome in a busy database.
 /// Each attempt also waits the database's own busy timeout.
@@ -57,11 +63,18 @@ impl Worker {
     ///
     /// While the model server cannot be reached, or the config of the next job is invalid,
     /// jobs wait: the worker says why once and checks again after a growing delay.
+    ///
+    /// It prunes the code index when it starts and then once a day, always between jobs.
     pub fn run(mut self) -> Result<(), EngineError> {
         let mut backend = None;
         let mut delay = self.reconnect.first;
         let mut outage_reported = false;
+        let mut next_prune = Timestamp::now();
         while !self.stop.is_requested() {
+            if Timestamp::now() >= next_prune {
+                self.prune_index();
+                next_prune = Timestamp::now().saturating_add(PRUNE_EVERY);
+            }
             let Some(model) = &backend else {
                 match (self.setup.connect)() {
                     Ok(connected) => {
@@ -196,6 +209,15 @@ impl Worker {
                 Ok(ran) => return Ok(Some(ran)),
                 Err(again) => error = again,
             }
+        }
+    }
+
+    /// A failure is only reported: the index is a cache, and a larger one harms nothing.
+    fn prune_index(&mut self) {
+        match index::prune(&mut self.store, Timestamp::now()) {
+            Ok(0) => {}
+            Ok(files) => self.report(Activity::IndexPruned { files }),
+            Err(error) => self.report(Activity::IndexPruneFailed { detail: error.to_string() }),
         }
     }
 

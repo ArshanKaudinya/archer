@@ -343,10 +343,7 @@ fn assemble_within(
     }
     let (files, skipped_files) = reviewed_files(repo, &change, &mut missing)?;
     let context_tokens = request.config.model.context_tokens;
-    let ratio = match request.reviewer {
-        Ok(backend) => token_ratio::read(store, backend.model_id())?,
-        Err(_) => TokenRatio::DEFAULT,
-    };
+    let ratio = token_ratio::read(store, &request.config.model.name)?;
     let window = review::window(&Budget { context_tokens }, ratio);
     let mut context = Context {
         repo: repo.worktree().to_owned(),
@@ -1925,6 +1922,19 @@ mod tests {
             "{analysis:?}"
         );
         assert!(!context.budget.measured);
+    }
+
+    #[test]
+    fn the_ratio_measured_for_the_configured_model_is_used_while_the_server_is_down() {
+        let mut fixture = Fixture::new();
+        let measurement = token_ratio::Measurement::new(12_000, 3_000).unwrap();
+        token_ratio::record(&mut fixture.store, "qwen2.5-coder:14b", measurement, T0).unwrap();
+        let down = ModelError::Unreachable { url: "http://127.0.0.1:1".to_owned() };
+
+        let context = fixture.assemble(Err(&down));
+
+        assert!(context.budget.measured);
+        assert!((context.budget.bytes_per_token - 4.0).abs() < f64::EPSILON);
     }
 
     /// 200 documented functions of 10 lines each, with a blank line inside each body too,

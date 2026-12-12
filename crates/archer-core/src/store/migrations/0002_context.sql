@@ -39,7 +39,7 @@ CREATE TABLE imports (
 ) WITHOUT ROWID;
 
 CREATE TABLE token_ratios (
-    model      TEXT    PRIMARY KEY,     -- exact model digest, as in findings.model
+    model      TEXT    PRIMARY KEY,     -- name and tag, such as "qwen2.5-coder:14b", never the digest
     bytes      INTEGER NOT NULL,        -- prompt bytes over the calls measured
     tokens     INTEGER NOT NULL,        -- prompt tokens the model server reported for them
     updated_at INTEGER NOT NULL

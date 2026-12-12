@@ -15,6 +15,7 @@ use archer_core::escape;
 use archer_core::event::ReviewTarget;
 use archer_core::git::Repo;
 use archer_core::model::{Backend, Ollama};
+use archer_core::number::grouped;
 use archer_core::paths::Paths;
 use archer_core::queue::Target;
 use archer_core::store::Store;
@@ -309,30 +310,4 @@ fn print_message(out: &mut Output, role: &str, text: &str) -> io::Result<()> {
         out.line(escape::for_display(line))?;
     }
     Ok(())
-}
-
-/// `16384` as `16,384`.
-fn grouped(number: u64) -> String {
-    let digits = number.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::grouped;
-
-    #[test]
-    fn numbers_are_grouped_by_thousands() {
-        assert_eq!(
-            [0, 999, 1000, 16_384, 1_048_576].map(grouped),
-            ["0", "999", "1,000", "16,384", "1,048,576"]
-        );
-    }
 }

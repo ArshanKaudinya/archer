@@ -420,6 +420,7 @@ mod tests {
     use crate::event::EventKind;
     use crate::finding::{Filter, State};
     use crate::git::{CommitId, Repo};
+    use crate::index;
     use crate::ipc::{self, SEND_DEADLINE, send, spool_append};
     use crate::model::{ChatRequest, ChatResponse, Replay, request_key};
     use crate::queue::{JobId, Target};
@@ -946,6 +947,61 @@ mod tests {
         assert!(found_the_bug(seen.last().unwrap(), job, &commit), "{seen:?}");
         engine.stop();
         assert_eq!(attempts_of(&paths, job), 1);
+    }
+
+    /// Indexes the head of `dir` as a review 31 days ago would have.
+    fn index_long_ago(paths: &Paths, dir: &Path, commit: &CommitId) {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        paths.create_data_dir().unwrap();
+        let mut store = Store::open(&paths.database()).unwrap();
+        let repo = Repo::discover(dir).unwrap();
+        let long_ago = Timestamp::from_millis(Timestamp::now().as_millis() - 31 * DAY_MS);
+        index::update(&mut store, &repo, commit.as_str(), long_ago).unwrap();
+    }
+
+    fn indexed_blobs(paths: &Paths) -> i64 {
+        let store = Store::open(&paths.database()).unwrap();
+        store
+            .read(|conn| {
+                Ok(conn.query_row("SELECT count(*) FROM indexed_blobs", [], |row| row.get(0))?)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn the_code_index_is_pruned_at_the_start_and_not_again_on_the_next_idle_tick() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        index_long_ago(&paths, dir.path(), &commit);
+        let connects = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connects);
+        let connect: Connect = Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(unreachable())
+        });
+        let mut engine = started(&paths, connect);
+        engine.reconnect =
+            Backoff { first: Duration::from_millis(1), max: Duration::from_millis(1) };
+        let mut engine = Running::new(engine);
+
+        let pruned = engine.until(|activity| matches!(activity, Activity::IndexPruned { .. }));
+        let pruned_at_the_start = indexed_blobs(&paths);
+        index_long_ago(&paths, dir.path(), &commit);
+        let ticks_before = connects.load(Ordering::SeqCst);
+        let deadline = Instant::now() + PATIENCE;
+        while connects.load(Ordering::SeqCst) < ticks_before + 2 {
+            assert!(Instant::now() < deadline, "the worker stopped ticking");
+            thread::sleep(Duration::from_millis(5));
+        }
+        engine.stop();
+
+        assert_eq!(
+            pruned,
+            [Activity::Listening { socket: paths.socket() }, Activity::IndexPruned { files: 1 }]
+        );
+        assert_eq!(pruned_at_the_start, 0);
+        assert_eq!(indexed_blobs(&paths), 1);
     }
 
     #[test]

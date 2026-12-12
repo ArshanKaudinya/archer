@@ -74,3 +74,5 @@ Linux best-effort, and Claude Code as the only agent.
 
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.
 - Files whose names git quotes, such as `say "hi".rs`, are reviewed instead of failing the review.
+- The code index no longer grows forever: the engine deletes the index of files no review has read for 30 days, when it starts and once a day.
+- `archer context` sizes calls with the model's measured bytes per token even while the model server is down.

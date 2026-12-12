@@ -253,11 +253,13 @@ lock, the next start replaces the socket, and a review that was cut off runs aga
 
 The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
 `config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `job_started`,
-`job_finished` and `snoozes_reopened`. `config_invalid` and `config_warning` carry the
-message as `detail`. An `event_accepted` line counts what the event did to the queue:
-`queued` new jobs, finished jobs for the same target `requeued` (as a forced review
-does), jobs `merged` into the existing job for the same target, targets
-`already_reviewed` and not reviewed again, and queued jobs `cancelled`:
+`job_finished`, `snoozes_reopened`, `index_pruned` and `index_prune_failed`.
+`config_invalid`, `config_warning` and `index_prune_failed` carry the message as `detail`,
+and `index_pruned` counts the file versions it deleted as `files`. An `event_accepted`
+line counts what the event did to the queue: `queued` new jobs, finished jobs for the same
+target `requeued` (as a forced review does), jobs `merged` into the existing job for the
+same target, targets `already_reviewed` and not reviewed again, and queued jobs
+`cancelled`:
 
 ```json
 {"v": 1, "kind": "event_accepted", "event": "commit", "repo": "/Users/ana/src/shop", "queued": 0, "requeued": 0, "merged": 1, "already_reviewed": 0, "cancelled": 0, "at": 1765532104000}

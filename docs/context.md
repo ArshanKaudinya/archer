@@ -423,7 +423,7 @@ twice gives the same answer.
 
 | What | Where it lives | Disk | Time |
 | --- | --- | --- | --- |
-| Code index | Archer's database, `~/.local/share/archer/archer.db` (`$XDG_DATA_HOME/archer/`) | About 5 to 26 MiB per thousand files, depending on the language. Every version of a file a review reads is kept, so it grows as the code changes | The first index of a repository takes about 0.4 to 2 seconds per thousand files. Later reviews parse only the files that changed |
+| Code index | Archer's database, `~/.local/share/archer/archer.db` (`$XDG_DATA_HOME/archer/`) | About 5 to 26 MiB per thousand files, depending on the language. Every version of a file a review reads is kept until no review has read it for 30 days | The first index of a repository takes about 0.4 to 2 seconds per thousand files. Later reviews parse only the files that changed |
 | Rules from instruction files, note vectors, token ratios | The same database | Small: a few KiB per file or note | One model call per instruction file, and one embedding per note, the first time each is read or after it changes |
 | clippy's and tsc's builds | `~/.cache/archer/<hash>/` (`$XDG_CACHE_HOME/archer/`), one folder per repository | clippy's: an estimate of about as much as a debug build of the workspace, often a few gigabytes. tsc's: its build information only | clippy's first run is about as long as a debug build. Each analyzer stops at `analyzers.timeout_secs`, 120 seconds by default |
 | Line history, callers outside the index, the linked issue | Nothing kept | None | At most 5 seconds for the line history, 5 for `git grep`, and 10 for `gh` |
@@ -434,14 +434,11 @@ To reclaim the space:
   the whole folder, while no review is running. Archer makes them again when it next runs
   clippy or tsc. A repository you move or delete leaves its folder behind, because the
   folder is named by a hash of the repository's git directory.
-- **The code index** is not yet pruned on its own, so it only grows. It is a cache, kept in
-  the same database as your findings, so do not delete the database. There is no command
-  to clear it yet; with the engine stopped, this deletes only the index and gives its space
-  back, and Archer indexes again when a review next needs it:
-
-  ```sh
-  sqlite3 ~/.local/share/archer/archer.db 'PRAGMA foreign_keys = ON; DELETE FROM indexed_blobs; VACUUM;'
-  ```
+- **The code index** is pruned on its own. When the engine starts, and once a day while it
+  runs, it deletes the index of every file version no review has read for 30 days, and the
+  database reuses that space. The index shares the database with your findings, so do not
+  edit it by hand. Deleting `~/.local/share/archer/archer.db` resets everything, your
+  findings and verdicts included, which is rarely what you want.
 
 Privacy: all of this stays on your machine, in folders only you can read. Nothing is sent
 anywhere except to your model server, and to GitHub through `gh` only if you turn on
