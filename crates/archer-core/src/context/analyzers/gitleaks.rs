@@ -1,0 +1,117 @@
+//! gitleaks, the secret scanner, run on each changed file's content through stdin.
+//!
+//! A hint about a secret must never carry the secret. gitleaks is asked to redact it, and
+//! the `Secret` and `Match` fields that would hold it are never read.
+
+use serde::Deserialize;
+
+use super::{Job, Reason, Severity, Target, Warning, unparsable};
+
+/// Runs `gitleaks stdin` once per file, in the worktree so that gitleaks finds the
+/// repository's `.gitleaks.toml` and `.gitleaksignore`. Flags as in gitleaks 8.30.
+pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning>, Reason> {
+    let mut warnings = Vec::new();
+    for target in targets {
+        let mut command = job.command();
+        command.args([
+            "stdin",
+            "--no-banner",
+            "--no-color",
+            "--redact=100",
+            "--exit-code",
+            "0",
+            "--log-level",
+            "error",
+            "--report-format",
+            "json",
+            "--report-path",
+            "-",
+        ]);
+        let stdout = job.stdout(&mut command, Some(target.content))?;
+        warnings.extend(parse(&stdout, target.path)?);
+    }
+    Ok(warnings)
+}
+
+/// The fields of a gitleaks finding that Archer reads. Leaving out the rest means the secret
+/// is never held, even if gitleaks failed to redact it.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Leak {
+    #[serde(rename = "RuleID")]
+    rule_id: String,
+    description: String,
+    start_line: u32,
+    end_line: u32,
+}
+
+/// Reads gitleaks' JSON report on stdin, whose `File` is empty, so `path` names it.
+fn parse(stdout: &[u8], path: &str) -> Result<Vec<Warning>, Reason> {
+    let leaks: Vec<Leak> = serde_json::from_slice(stdout).map_err(|error| unparsable(&error))?;
+    Ok(leaks
+        .into_iter()
+        .map(|leak| Warning {
+            path: path.to_owned(),
+            start: leak.start_line,
+            end: leak.end_line,
+            rule: leak.rule_id,
+            message: leak.description,
+            severity: Severity::Unrated,
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As gitleaks 8.30 prints a finding on stdin, but with the secret left in, as if
+    /// redaction had failed.
+    const OUTPUT: &str = r#"[
+ {
+  "RuleID": "generic-api-key",
+  "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
+  "StartLine": 2,
+  "EndLine": 3,
+  "StartColumn": 2,
+  "EndColumn": 34,
+  "Match": "aws_key = \"hunter2hunter2hunter2\"",
+  "Secret": "hunter2hunter2hunter2",
+  "File": "",
+  "SymlinkFile": "",
+  "Commit": "",
+  "Entropy": 4.0706563,
+  "Author": "",
+  "Email": "",
+  "Date": "",
+  "Message": "",
+  "Tags": [],
+  "Fingerprint": ":generic-api-key:2"
+ }
+]"#;
+
+    #[test]
+    fn parses_the_rule_and_description_and_drops_the_secret() {
+        let warnings = parse(OUTPUT.as_bytes(), "config/settings.py").unwrap();
+
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
+        assert_eq!(warning.path, "config/settings.py");
+        assert_eq!((warning.start, warning.end), (2, 3));
+        assert_eq!(warning.rule, "generic-api-key");
+        assert!(warning.message.starts_with("Detected a Generic API Key"));
+        assert!(!format!("{warnings:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn no_leaks_is_no_warnings() {
+        assert_eq!(parse(b"[]", "a.py").unwrap(), []);
+    }
+
+    #[test]
+    fn output_that_is_not_its_json_is_unreadable() {
+        let reason = parse(b"WRN leaks found: 1", "a.py").unwrap_err();
+
+        assert!(matches!(reason, Reason::OutputUnreadable { .. }), "{reason:?}");
+    }
+}

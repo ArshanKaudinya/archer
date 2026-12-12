@@ -23,6 +23,7 @@ pub mod install;
 pub mod ipc;
 pub mod model;
 pub mod paths;
+mod process;
 pub mod queue;
 pub mod review;
 pub mod store;

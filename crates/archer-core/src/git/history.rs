@@ -1,25 +1,24 @@
 //! The history around a commit: earlier commits on given lines, and the branch that holds it.
 
-use std::io::{self, Read};
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
+// The tests, unchanged since this module timed git itself, still measure with it.
+#[cfg(test)]
+use std::time::Instant;
 
 use super::{
     CommitId, GitError, Repo, command_failed, describe, failed_naming, output, parse_id,
     spawn_failed, unexpected, utf8,
 };
+use crate::process::{self, Failure, Limits};
 
 /// Words that mark a commit subject as a fix, matched case-insensitively as whole words.
 const FIX_WORDS: [&str; 8] =
     ["fix", "fixes", "fixed", "bug", "bugfix", "hotfix", "revert", "regression"];
 
 const BRANCH_REF_PREFIX: &str = "refs/heads/";
-
-/// The longest pause between checks on whether git has finished.
-const LONGEST_POLL: Duration = Duration::from_millis(5);
 
 /// Why the history of some lines could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -226,76 +225,26 @@ fn names_a_fix(subject: &str) -> bool {
 }
 
 /// Like [`output`](super::output), but kills git and returns
-/// [`LineHistoryError::TimedOut`] once it has run for `limit`. Threads drain both pipes, so
-/// git never stalls on a full one.
+/// [`LineHistoryError::TimedOut`] once it has run for `limit`.
 fn output_within(command: &mut Command, limit: Duration) -> Result<Output, LineHistoryError> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|source| spawn_failed(command, source))?;
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let deadline = Instant::now().checked_add(limit);
-    let (status, stdout, stderr) = thread::scope(|scope| {
-        let stdout = scope.spawn(move || read_all(stdout));
-        let stderr = scope.spawn(move || read_all(stderr));
-        let status = wait_until(&mut child, deadline);
-        let joined = |reader: thread::ScopedJoinHandle<'_, io::Result<Vec<u8>>>| {
-            reader.join().unwrap_or_else(|_| {
-                Err(io::Error::other("the thread reading git's output panicked"))
-            })
-        };
-        (status, joined(stdout), joined(stderr))
-    });
-    let read_failed = |source| {
-        LineHistoryError::Git(GitError::Io {
+    // `--max-count` bounds what git prints, so none of it needs to be cut.
+    let limits = Limits { time: limit, stdout_bytes: usize::MAX, stderr_bytes: usize::MAX };
+    match process::run(command, None, limits) {
+        Ok(finished) => Ok(Output {
+            status: finished.status,
+            stdout: finished.stdout.bytes,
+            stderr: finished.stderr.bytes,
+        }),
+        Err(Failure::Spawn(source)) => Err(spawn_failed(command, source).into()),
+        Err(Failure::TimedOut) => {
+            Err(LineHistoryError::TimedOut { command: describe(command), limit })
+        }
+        Err(Failure::Io(source)) => Err(LineHistoryError::Git(GitError::Io {
             action: "read the output of git in",
             path: command.get_current_dir().unwrap_or(Path::new(".")).to_owned(),
             source,
-        })
-    };
-    let Some(status) = status.map_err(read_failed)? else {
-        return Err(LineHistoryError::TimedOut { command: describe(command), limit });
-    };
-    Ok(Output {
-        status,
-        stdout: stdout.map_err(read_failed)?,
-        stderr: stderr.map_err(read_failed)?,
-    })
-}
-
-/// Waits for `child` to exit, or kills it at `deadline` and returns `None`. No deadline
-/// means waiting as long as it takes.
-fn wait_until(child: &mut Child, deadline: Option<Instant>) -> io::Result<Option<ExitStatus>> {
-    let Some(deadline) = deadline else {
-        return child.wait().map(Some);
-    };
-    let mut pause = Duration::from_millis(1);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(Some(status)),
-            Ok(None) => {}
-            Err(error) => {
-                // The threads reading its pipes would otherwise wait for it forever.
-                let _ = child.kill();
-                return Err(error);
-            }
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            // Killing fails only when git has just exited, which the wait below then reaps.
-            let _ = child.kill();
-            child.wait()?;
-            return Ok(None);
-        }
-        thread::sleep(pause.min(left));
-        pause = (pause * 2).min(LONGEST_POLL);
+        })),
     }
-}
-
-fn read_all(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut bytes)?;
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Gathering what the reviewer reads besides the diff.
 
+pub mod analyzers;
 pub mod budget;
 pub mod instructions;
 pub mod intent;

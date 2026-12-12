@@ -126,11 +126,45 @@ To let Archer run the second group in a repository, run `archer trust` there. Yo
 stored in Archer's database, never in the repository, so cloning a repository can never
 make Archer run its code. `archer trust --revoke` takes it back.
 
-- semgrep runs only with the repository's own rules and with `--metrics=off`, and clippy
-  with `--offline`, so neither uses the network.
+Each analyzer checks the changed files as they are in the commit under review, read from
+git, and finds its own configuration in your worktree:
+
+- **ruff** checks each changed `.py` and `.pyi` file, given on stdin under its path, so the
+  repository's ruff settings apply as they would to the file itself.
+- **gitleaks** checks each changed file on stdin, with the repository's `.gitleaks.toml` and
+  `.gitleaksignore`. It is asked to redact what it finds, and Archer never reads the secret
+  from its report: the reviewer gets the rule and its description, never the secret.
+- **semgrep** runs only with the repository's own rules, in `.semgrep.yml`, `.semgrep.yaml`
+  or a `.semgrep/` folder, on copies of the changed files in a private temporary folder.
+  It never uses `--config auto` or registry rules, and runs with `--metrics=off`. A rules
+  path that is a symbolic link, or a `.semgrep/` folder holding anything but regular files
+  and folders, is not used.
+- clippy runs with `--offline`, so it does not use the network either.
 - When the files in your worktree no longer match the commit under review, analyzers that
   need the whole project (tsc and clippy) are left out of that review.
-- A missing analyzer is never an error. `archer context` lists what did not run, and why.
+
+What Archer keeps of their output:
+
+- Only warnings on lines the change added or modified. A warning that spans several lines
+  is kept on the first changed line it covers.
+- At most 50 warnings per analyzer, the most severe first where the tool rates them, then
+  by path and line. `archer context` says how many were left out.
+- Rule ids and messages cut to 300 bytes. They come from tools that read repository files,
+  so they are escaped wherever they are printed.
+- Changed files larger than 1 MiB are not analyzed.
+
+Analyzers are found on your `PATH` and run directly, never through a shell. Folders in
+`PATH` given as relative paths, such as `.`, and folders inside the repository under review
+or its git directory, such as an activated `.venv/bin` or `node_modules/.bin`, are skipped,
+so a repository can never put a program of its own in their place. Each analyzer has a time limit for all the files it
+checks, and Archer reads at most 4 MiB of its output.
+
+A missing analyzer is never an error. `archer context` lists each analyzer that had changed
+files to check but gave no warnings on them, and why: it is not installed, it is turned off,
+the repository is not trusted, the worktree has moved on, the repository has no semgrep
+rules, it ran out of time, it failed (with the start of its error output), or its output
+could not be read, for instance because it printed more than 4 MiB. An analyzer with
+nothing to check, such as ruff when no Python file changed, is not listed.
 
 ## Fitting it into the context window
 
