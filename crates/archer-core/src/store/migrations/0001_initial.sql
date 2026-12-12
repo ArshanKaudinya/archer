@@ -9,7 +9,7 @@ CREATE TABLE jobs (
     repo_id          INTEGER NOT NULL REFERENCES repos (id),
     worktree         TEXT    NOT NULL,   -- absolute path of the worktree it came from
     target_kind      TEXT    NOT NULL CHECK (target_kind IN ('commit', 'range', 'tree')),
-    target           TEXT    NOT NULL,   -- commit sha · "base..head" · tree sha
+    target           TEXT    NOT NULL,   -- commit sha · "base..head" · "base..tree" (see Targets)
     pipeline_version INTEGER NOT NULL,
     priority         INTEGER NOT NULL,   -- lower runs first
     state            TEXT    NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
@@ -22,7 +22,7 @@ CREATE TABLE jobs (
     updated_at       INTEGER NOT NULL,
     UNIQUE (repo_id, target_kind, target, pipeline_version)
 );
-CREATE INDEX jobs_ready ON jobs (state, priority, next_attempt_at);
+CREATE INDEX jobs_ready ON jobs (state, priority, created_at, id);
 
 CREATE TABLE findings (
     id             INTEGER PRIMARY KEY,

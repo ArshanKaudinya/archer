@@ -1,1 +1,1207 @@
 //! The job queue: idempotent enqueueing, priorities, retries and cancellation.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::types::FromSql;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::agent::Agent;
+use crate::git::{CommitId, Snapshot};
+use crate::store::{Store, StoreError};
+use crate::time::Timestamp;
+
+/// Raised when a change to the review pipeline should make already-reviewed targets be
+/// reviewed again: jobs are unique per pipeline version.
+pub const PIPELINE_VERSION: u32 = 1;
+
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+
+const JOB_COLUMNS: &str =
+    "id, repo_id, worktree, target_kind, target, priority, state, attempts, agent, session, error";
+
+/// A repository registered in the database, identified by its git common directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RepoId(pub(crate) i64);
+
+impl fmt::Display for RepoId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A job in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JobId(pub(crate) i64);
+
+impl fmt::Display for JobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// What a job reviews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// One commit.
+    Commit(CommitId),
+    /// The commits after `base`, up to and including `head`.
+    Range {
+        /// The last commit not reviewed.
+        base: CommitId,
+        /// The last commit reviewed.
+        head: CommitId,
+    },
+    /// Uncommitted changes, recorded as a tree against the commit they were made on.
+    Snapshot(Snapshot),
+}
+
+impl Target {
+    fn kind(&self) -> &'static str {
+        match self {
+            Target::Commit(_) => "commit",
+            Target::Range { .. } => "range",
+            Target::Snapshot(_) => "tree",
+        }
+    }
+
+    fn encode(&self) -> String {
+        match self {
+            Target::Commit(id) => id.to_string(),
+            Target::Range { base, head } => format!("{base}..{head}"),
+            Target::Snapshot(Snapshot { base, tree }) => {
+                format!("{}..{tree}", base.as_ref().map_or("", CommitId::as_str))
+            }
+        }
+    }
+
+    fn decode(kind: &str, target: &str) -> Result<Target, String> {
+        let invalid = |reason: &dyn fmt::Display| format!("{kind} target `{target}`: {reason}");
+        let halves = || target.split_once("..").ok_or_else(|| invalid(&"expected `base..head`"));
+        match kind {
+            "commit" => target.parse().map(Target::Commit).map_err(|e| invalid(&e)),
+            "range" => {
+                let (base, head) = halves()?;
+                Ok(Target::Range {
+                    base: base.parse().map_err(|e| invalid(&e))?,
+                    head: head.parse().map_err(|e| invalid(&e))?,
+                })
+            }
+            "tree" => {
+                let (base, tree) = halves()?;
+                let base = match base {
+                    "" => None,
+                    base => Some(base.parse().map_err(|e| invalid(&e))?),
+                };
+                Ok(Target::Snapshot(Snapshot {
+                    base,
+                    tree: tree.parse().map_err(|e| invalid(&e))?,
+                }))
+            }
+            _ => Err(format!("unknown target kind `{kind}`")),
+        }
+    }
+}
+
+/// How urgently a job should run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Priority {
+    /// A commit made by a coding agent.
+    AgentCommit,
+    /// A commit made by the user, or a review the user asked for.
+    UserCommit,
+    /// Uncommitted changes at the end of an agent's turn.
+    Uncommitted,
+}
+
+impl Priority {
+    /// Lower runs first.
+    fn value(self) -> i64 {
+        match self {
+            Priority::AgentCommit => 0,
+            Priority::UserCommit => 1,
+            Priority::Uncommitted => 2,
+        }
+    }
+
+    fn from_value(value: i64) -> Option<Priority> {
+        match value {
+            0 => Some(Priority::AgentCommit),
+            1 => Some(Priority::UserCommit),
+            2 => Some(Priority::Uncommitted),
+            _ => None,
+        }
+    }
+}
+
+/// Where a job is in its life: `queued → running → done | failed | cancelled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobState {
+    /// Waiting to run once its next attempt is due.
+    Queued,
+    /// Being reviewed now.
+    Running,
+    /// Reviewed.
+    Done,
+    /// Ended with an error that cannot be retried.
+    Failed,
+    /// Superseded before it ran.
+    Cancelled,
+}
+
+impl JobState {
+    const ALL: [JobState; 5] = [
+        JobState::Queued,
+        JobState::Running,
+        JobState::Done,
+        JobState::Failed,
+        JobState::Cancelled,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::Running => "running",
+            JobState::Done => "done",
+            JobState::Failed => "failed",
+            JobState::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(s: &str) -> Option<JobState> {
+        JobState::ALL.into_iter().find(|state| state.as_str() == s)
+    }
+}
+
+impl fmt::Display for JobState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Who asked for a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    /// A hook or an agent adapter reported a commit or a turn end.
+    Event,
+    /// The user asked for a review. It revives a failed or cancelled job, and with
+    /// `force` a done one too.
+    Review {
+        /// Review again even if this target was already reviewed.
+        force: bool,
+    },
+}
+
+/// A job to add to the queue.
+#[derive(Debug, Clone)]
+pub struct NewJob {
+    /// The repository to review.
+    pub repo: RepoId,
+    /// Absolute path of the worktree the request came from.
+    pub worktree: PathBuf,
+    /// What to review.
+    pub target: Target,
+    /// How urgently.
+    pub priority: Priority,
+    /// The agent that caused the request, if known.
+    pub agent: Option<Agent>,
+    /// The agent's session id, if known.
+    pub session: Option<String>,
+    /// Who asked.
+    pub requested: Request,
+}
+
+impl NewJob {
+    /// The states of an existing job with the same target that this request puts back in
+    /// the queue. A snapshot revives a cancelled job because the worktree has returned to a
+    /// state whose review was cancelled.
+    fn revives(&self) -> &'static [JobState] {
+        let snapshot = matches!(self.target, Target::Snapshot(_));
+        match self.requested {
+            Request::Event if snapshot => &[JobState::Cancelled],
+            Request::Event => &[],
+            Request::Review { force: false } => &[JobState::Failed, JobState::Cancelled],
+            Request::Review { force: true } => {
+                &[JobState::Failed, JobState::Cancelled, JobState::Done]
+            }
+        }
+    }
+}
+
+/// A job as stored in the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    /// The job.
+    pub id: JobId,
+    /// The repository it reviews.
+    pub repo: RepoId,
+    /// Absolute path of the worktree it came from.
+    pub worktree: PathBuf,
+    /// What it reviews.
+    pub target: Target,
+    /// How urgently it runs.
+    pub priority: Priority,
+    /// Where it is in its life.
+    pub state: JobState,
+    /// How many times it has been claimed.
+    pub attempts: u32,
+    /// The agent whose work it reviews, if known.
+    pub agent: Option<Agent>,
+    /// The agent's session id, if known.
+    pub session: Option<String>,
+    /// The last failure, if any.
+    pub error: Option<String>,
+}
+
+/// What [`enqueue`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    /// Added a new job.
+    New(JobId),
+    /// Merged into the existing job for this target, which keeps its state unless the
+    /// request put it back in the queue.
+    Merged(JobId),
+    /// The target was already reviewed, and the request did not force another review.
+    AlreadyDone(JobId),
+}
+
+/// How many jobs are in each state that needs attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobCounts {
+    /// Waiting to run, including those waiting for a retry.
+    pub queued: u32,
+    /// Being reviewed now.
+    pub running: u32,
+    /// Ended with an error.
+    pub failed: u32,
+}
+
+/// Why a queue operation failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum QueueError {
+    /// The database failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    /// A job was to leave `running`, but is in another state.
+    #[error(
+        "job {id} is {state}, not running, so its result was not recorded; another Archer \
+         process may have finished or requeued it"
+    )]
+    NotRunning {
+        /// The job.
+        id: JobId,
+        /// The state it is actually in.
+        state: JobState,
+    },
+
+    /// No job has this id.
+    #[error("there is no job {id} in the database; check the id with `archer status`")]
+    UnknownJob {
+        /// The id that was looked up.
+        id: JobId,
+    },
+
+    /// A job row holds a value this version of Archer cannot read.
+    #[error(
+        "job {id} in the database is malformed ({detail}); it was written by another version \
+         of Archer or edited by hand"
+    )]
+    InvalidRow {
+        /// The job.
+        id: JobId,
+        /// What is wrong with it.
+        detail: String,
+    },
+
+    /// A path the database must store as text is not valid UTF-8.
+    #[error(
+        "{} is not a valid UTF-8 path; Archer needs UTF-8 paths, so rename or move the repository",
+        escape_control(&path.to_string_lossy())
+    )]
+    NonUtf8Path {
+        /// The path, with invalid bytes replaced.
+        path: PathBuf,
+    },
+}
+
+/// Registers the repository whose git common directory is `git_dir`, or finds it if it is
+/// already registered.
+///
+/// # Errors
+///
+/// Fails if `git_dir` is not UTF-8 or the database fails.
+pub fn register_repo(
+    store: &mut Store,
+    git_dir: &Path,
+    now: Timestamp,
+) -> Result<RepoId, QueueError> {
+    let git_dir = utf8(git_dir)?;
+    let id = store.write(|tx| {
+        tx.execute(
+            "INSERT INTO repos (git_dir, created_at) VALUES (?1, ?2)
+             ON CONFLICT (git_dir) DO NOTHING",
+            params![git_dir, now.as_millis()],
+        )?;
+        Ok(tx.query_row("SELECT id FROM repos WHERE git_dir = ?1", [git_dir], |row| row.get(0))?)
+    })?;
+    Ok(RepoId(id))
+}
+
+/// Adds a job, or merges it into the existing job for the same repository, target and
+/// pipeline version. A snapshot job also cancels every other queued snapshot job from the
+/// same worktree.
+///
+/// # Errors
+///
+/// Fails if the worktree path is not UTF-8, the repository is not registered, or the
+/// database fails.
+pub fn enqueue(store: &mut Store, job: &NewJob, now: Timestamp) -> Result<Enqueued, QueueError> {
+    let worktree = utf8(&job.worktree)?;
+    let kind = job.target.kind();
+    let target = job.target.encode();
+    let revives = job.revives();
+    let revivable = |i: usize| revives.get(i).map(|state| state.as_str());
+    let (id, before) = store.write(|tx| {
+        let before: Option<String> = tx
+            .query_row(
+                "SELECT state FROM jobs
+                 WHERE repo_id = ?1 AND target_kind = ?2 AND target = ?3 AND pipeline_version = ?4",
+                params![job.repo.0, kind, target, PIPELINE_VERSION],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id: i64 = tx.query_row(
+            "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version, priority,
+                               state, next_attempt_at, agent, session, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?7, ?7)
+             ON CONFLICT (repo_id, target_kind, target, pipeline_version) DO UPDATE SET
+                 priority = min(priority, excluded.priority),
+                 agent = coalesce(agent, excluded.agent),
+                 session = CASE WHEN session IS NULL AND (agent IS NULL OR agent = excluded.agent)
+                                THEN excluded.session ELSE session END,
+                 state = CASE WHEN state IN (?10, ?11, ?12) THEN 'queued' ELSE state END,
+                 attempts = CASE WHEN state IN (?10, ?11, ?12) THEN 0 ELSE attempts END,
+                 next_attempt_at = CASE WHEN state IN (?10, ?11, ?12)
+                                        THEN excluded.next_attempt_at ELSE next_attempt_at END,
+                 updated_at = excluded.updated_at
+             RETURNING id",
+            params![
+                job.repo.0,
+                worktree,
+                kind,
+                target,
+                PIPELINE_VERSION,
+                job.priority.value(),
+                now.as_millis(),
+                job.agent.map(Agent::as_str),
+                job.session,
+                revivable(0),
+                revivable(1),
+                revivable(2),
+            ],
+            |row| row.get(0),
+        )?;
+        if let Target::Snapshot(_) = job.target {
+            tx.execute(
+                "UPDATE jobs SET state = 'cancelled', updated_at = ?4
+                 WHERE repo_id = ?1 AND worktree = ?2 AND target_kind = 'tree'
+                   AND state = 'queued' AND id != ?3",
+                params![job.repo.0, worktree, id, now.as_millis()],
+            )?;
+        }
+        Ok((id, before))
+    })?;
+    let id = JobId(id);
+    Ok(match before.as_deref() {
+        None => Enqueued::New(id),
+        Some("done") if !revives.contains(&JobState::Done) => Enqueued::AlreadyDone(id),
+        Some(_) => Enqueued::Merged(id),
+    })
+}
+
+/// Starts the most urgent job that is due: lowest priority value first, then the oldest,
+/// then the lowest id. The job becomes `running` and its attempt count goes up by one.
+///
+/// # Errors
+///
+/// Fails if the database fails, or if the claimed job's row is malformed. A malformed job
+/// is still claimed, so it cannot block the jobs behind it.
+pub fn claim_next(store: &mut Store, now: Timestamp) -> Result<Option<Job>, QueueError> {
+    let claimed = store.write(|tx| {
+        let sql = format!(
+            "UPDATE jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1
+             WHERE id = (SELECT id FROM jobs WHERE state = 'queued' AND next_attempt_at <= ?1
+                         ORDER BY priority, created_at, id LIMIT 1)
+             RETURNING {JOB_COLUMNS}"
+        );
+        let Some((id, job)) = tx.query_row(&sql, [now.as_millis()], read_job).optional()? else {
+            return Ok(None);
+        };
+        if let Err(detail) = &job {
+            tx.execute(
+                "UPDATE jobs SET state = 'failed', error = ?2, updated_at = ?3
+                 WHERE id = ?1 AND state = 'running'",
+                params![id.0, format!("malformed job row: {detail}"), now.as_millis()],
+            )?;
+        }
+        Ok(Some((id, job)))
+    })?;
+    claimed.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
+}
+
+/// Marks a running job as reviewed and clears its error.
+///
+/// # Errors
+///
+/// [`QueueError::NotRunning`] if the job is not running, [`QueueError::UnknownJob`] if it
+/// does not exist, or another error if the database fails.
+pub fn complete(store: &mut Store, id: JobId, now: Timestamp) -> Result<(), QueueError> {
+    finish_running(
+        store,
+        id,
+        "UPDATE jobs SET state = 'done', error = NULL, updated_at = ?2
+         WHERE id = ?1 AND state = 'running'",
+        None,
+        now,
+    )
+}
+
+/// Puts a running job back in the queue after a failure that may be temporary. The next
+/// attempt waits 5 seconds after the first failure, doubling each time up to 10 minutes.
+/// Returns when the next attempt is due.
+///
+/// # Errors
+///
+/// [`QueueError::NotRunning`] if the job is not running, [`QueueError::UnknownJob`] if it
+/// does not exist, or another error if the database fails.
+pub fn retry_later(
+    store: &mut Store,
+    id: JobId,
+    error: &str,
+    now: Timestamp,
+) -> Result<Timestamp, QueueError> {
+    let outcome = store.write(|tx| {
+        let attempts: Option<u32> = tx
+            .query_row(
+                "SELECT attempts FROM jobs WHERE id = ?1 AND state = 'running'",
+                [id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(attempts) = attempts else {
+            return Ok(Err(current_state(tx, id)?));
+        };
+        let next_attempt_at = now.saturating_add(retry_delay(attempts));
+        let changed = tx.execute(
+            "UPDATE jobs SET state = 'queued', next_attempt_at = ?2, error = ?3, updated_at = ?4
+             WHERE id = ?1 AND state = 'running'",
+            params![id.0, next_attempt_at.as_millis(), error, now.as_millis()],
+        )?;
+        if changed == 0 {
+            return Ok(Err(current_state(tx, id)?));
+        }
+        Ok(Ok(next_attempt_at))
+    })?;
+    outcome.map_err(|state| not_running(id, state.as_deref()))
+}
+
+/// Marks a running job as failed for good, recording why.
+///
+/// # Errors
+///
+/// [`QueueError::NotRunning`] if the job is not running, [`QueueError::UnknownJob`] if it
+/// does not exist, or another error if the database fails.
+pub fn fail(store: &mut Store, id: JobId, error: &str, now: Timestamp) -> Result<(), QueueError> {
+    finish_running(
+        store,
+        id,
+        "UPDATE jobs SET state = 'failed', error = ?3, updated_at = ?2
+         WHERE id = ?1 AND state = 'running'",
+        Some(error),
+        now,
+    )
+}
+
+/// Puts every running job back in the queue. Run when the engine starts, because a job
+/// still running then was left behind by an engine that stopped mid-review. Each job waits
+/// the same backoff as [`retry_later`], so a job that crashes the engine is retried ever
+/// more slowly. Returns how many jobs it moved.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn requeue_interrupted(store: &mut Store, now: Timestamp) -> Result<usize, QueueError> {
+    Ok(store.write(|tx| {
+        let interrupted = tx
+            .prepare("SELECT id, attempts FROM jobs WHERE state = 'running'")?
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for &(id, attempts) in &interrupted {
+            // A malformed count gets the longest delay rather than stopping the engine start.
+            let delay = retry_delay(u32::try_from(attempts).unwrap_or(u32::MAX));
+            tx.execute(
+                "UPDATE jobs SET state = 'queued', next_attempt_at = ?2, updated_at = ?3
+                 WHERE id = ?1 AND state = 'running'",
+                params![id, now.saturating_add(delay).as_millis(), now.as_millis()],
+            )?;
+        }
+        Ok(interrupted.len())
+    })?)
+}
+
+/// The job with this id, if there is one.
+///
+/// # Errors
+///
+/// Fails if the database fails or the job's row is malformed.
+pub fn get(store: &Store, id: JobId) -> Result<Option<Job>, QueueError> {
+    let found = store.read(|conn| {
+        let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
+        Ok(conn.query_row(&sql, [id.0], read_job).optional()?)
+    })?;
+    found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
+}
+
+/// How many jobs are queued, running and failed, across all repositories.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn counts(store: &Store) -> Result<JobCounts, QueueError> {
+    Ok(store.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT count(*) FILTER (WHERE state = 'queued'),
+                    count(*) FILTER (WHERE state = 'running'),
+                    count(*) FILTER (WHERE state = 'failed')
+             FROM jobs",
+            [],
+            |row| Ok(JobCounts { queued: row.get(0)?, running: row.get(1)?, failed: row.get(2)? }),
+        )?)
+    })?)
+}
+
+fn retry_delay(attempts: u32) -> Duration {
+    let doublings = attempts.saturating_sub(1);
+    FIRST_RETRY_DELAY.saturating_mul(2_u32.saturating_pow(doublings)).min(MAX_RETRY_DELAY)
+}
+
+/// Runs `sql`, a guarded `UPDATE` of one running job taking the id as `?1`, `now` as `?2`
+/// and `error` as `?3` when given.
+fn finish_running(
+    store: &mut Store,
+    id: JobId,
+    sql: &str,
+    error: Option<&str>,
+    now: Timestamp,
+) -> Result<(), QueueError> {
+    let refused = store.write(|tx| {
+        let changed = match error {
+            Some(error) => tx.execute(sql, params![id.0, now.as_millis(), error])?,
+            None => tx.execute(sql, params![id.0, now.as_millis()])?,
+        };
+        if changed == 0 { Ok(Some(current_state(tx, id)?)) } else { Ok(None) }
+    })?;
+    match refused {
+        None => Ok(()),
+        Some(state) => Err(not_running(id, state.as_deref())),
+    }
+}
+
+fn current_state(conn: &Connection, id: JobId) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT state FROM jobs WHERE id = ?1", [id.0], |row| row.get(0)).optional()
+}
+
+fn not_running(id: JobId, state: Option<&str>) -> QueueError {
+    match state {
+        None => QueueError::UnknownJob { id },
+        Some(state) => match JobState::parse(state) {
+            Some(state) => QueueError::NotRunning { id, state },
+            None => QueueError::InvalidRow {
+                id,
+                detail: escape_control(&format!("unknown state `{state}`")),
+            },
+        },
+    }
+}
+
+fn utf8(path: &Path) -> Result<&str, QueueError> {
+    path.to_str().ok_or_else(|| QueueError::NonUtf8Path { path: path.to_path_buf() })
+}
+
+/// Reads a row selected as [`JOB_COLUMNS`]. The id is always readable; any other value
+/// that is malformed is described in the inner error, with control characters escaped.
+fn read_job(row: &Row<'_>) -> rusqlite::Result<(JobId, Result<Job, String>)> {
+    let id = JobId(row.get("id")?);
+    Ok((id, parse_job(id, row).map_err(|detail| escape_control(&detail))))
+}
+
+fn parse_job(id: JobId, row: &Row<'_>) -> Result<Job, String> {
+    let kind: String = column(row, "target_kind")?;
+    let target: String = column(row, "target")?;
+    let priority: i64 = column(row, "priority")?;
+    let state: String = column(row, "state")?;
+    let agent: Option<String> = column(row, "agent")?;
+    Ok(Job {
+        id,
+        repo: RepoId(column(row, "repo_id")?),
+        worktree: PathBuf::from(column::<String>(row, "worktree")?),
+        target: Target::decode(&kind, &target)?,
+        priority: Priority::from_value(priority)
+            .ok_or_else(|| format!("unknown priority {priority}"))?,
+        state: JobState::parse(&state).ok_or_else(|| format!("unknown state `{state}`"))?,
+        attempts: column(row, "attempts")?,
+        agent: agent.map(|agent| agent.parse::<Agent>()).transpose().map_err(|e| e.to_string())?,
+        session: column(row, "session")?,
+        error: column(row, "error")?,
+    })
+}
+
+fn column<T: FromSql>(row: &Row<'_>, name: &str) -> Result<T, String> {
+    row.get(name).map_err(|e| format!("column `{name}`: {e}"))
+}
+
+/// Row values reach error messages and the terminal, so they must not carry control
+/// characters.
+fn escape_control(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: Timestamp = Timestamp::from_millis(1_000_000);
+
+    fn at(offset_ms: i64) -> Timestamp {
+        Timestamp::from_millis(T0.as_millis() + offset_ms)
+    }
+
+    fn commit(c: char) -> CommitId {
+        c.to_string().repeat(40).parse().unwrap()
+    }
+
+    fn snapshot(base: Option<char>, tree: char) -> Target {
+        Target::Snapshot(Snapshot {
+            base: base.map(commit),
+            tree: tree.to_string().repeat(40).parse().unwrap(),
+        })
+    }
+
+    fn setup() -> (Store, RepoId) {
+        let mut store = Store::open_in_memory().unwrap();
+        let repo = register_repo(&mut store, Path::new("/src/shop/.git"), T0).unwrap();
+        (store, repo)
+    }
+
+    fn new_job(repo: RepoId, target: Target) -> NewJob {
+        NewJob {
+            repo,
+            worktree: PathBuf::from("/src/shop"),
+            target,
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            requested: Request::Event,
+        }
+    }
+
+    fn id_of(enqueued: Enqueued) -> JobId {
+        match enqueued {
+            Enqueued::New(id) | Enqueued::Merged(id) | Enqueued::AlreadyDone(id) => id,
+        }
+    }
+
+    fn job(store: &Store, id: JobId) -> Job {
+        get(store, id).unwrap().unwrap()
+    }
+
+    fn job_state(store: &Store, id: JobId) -> JobState {
+        job(store, id).state
+    }
+
+    fn run_to_failure(store: &mut Store, job: &NewJob) -> JobId {
+        let id = id_of(enqueue(store, job, T0).unwrap());
+        assert_eq!(claim_next(store, T0).unwrap().unwrap().id, id);
+        fail(store, id, "commit no longer exists", T0).unwrap();
+        id
+    }
+
+    fn run_to_done(store: &mut Store, job: &NewJob) -> JobId {
+        let id = id_of(enqueue(store, job, T0).unwrap());
+        assert_eq!(claim_next(store, T0).unwrap().unwrap().id, id);
+        complete(store, id, T0).unwrap();
+        id
+    }
+
+    #[test]
+    fn register_repo_is_idempotent() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        let first = register_repo(&mut store, Path::new("/src/shop/.git"), T0).unwrap();
+        let again = register_repo(&mut store, Path::new("/src/shop/.git"), at(5)).unwrap();
+        let other = register_repo(&mut store, Path::new("/src/blog/.git"), T0).unwrap();
+
+        assert_eq!(first, again);
+        assert_ne!(first, other);
+    }
+
+    #[test]
+    fn enqueue_gives_new_then_merged_then_already_done() {
+        let (mut store, repo) = setup();
+        let job = new_job(repo, Target::Commit(commit('a')));
+
+        let Enqueued::New(id) = enqueue(&mut store, &job, T0).unwrap() else {
+            panic!("expected a new job");
+        };
+        assert_eq!(enqueue(&mut store, &job, at(1)).unwrap(), Enqueued::Merged(id));
+        claim_next(&mut store, at(2)).unwrap().unwrap();
+        complete(&mut store, id, at(3)).unwrap();
+        assert_eq!(enqueue(&mut store, &job, at(4)).unwrap(), Enqueued::AlreadyDone(id));
+        assert_eq!(job_state(&store, id), JobState::Done);
+    }
+
+    #[test]
+    fn merging_keeps_the_more_urgent_priority() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+
+        job.priority = Priority::AgentCommit;
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(self::job(&store, id).priority, Priority::AgentCommit);
+
+        job.priority = Priority::Uncommitted;
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(self::job(&store, id).priority, Priority::AgentCommit);
+    }
+
+    #[test]
+    fn merging_fills_agent_and_session_only_while_empty() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+        assert_eq!((self::job(&store, id).agent, self::job(&store, id).session), (None, None));
+
+        job.agent = Some(Agent::Claude);
+        job.session = Some("s1".to_owned());
+        enqueue(&mut store, &job, T0).unwrap();
+        let merged = self::job(&store, id);
+        assert_eq!(merged.agent, Some(Agent::Claude));
+        assert_eq!(merged.session.as_deref(), Some("s1"));
+
+        job.agent = Some(Agent::Codex);
+        job.session = Some("s2".to_owned());
+        enqueue(&mut store, &job, T0).unwrap();
+        let kept = self::job(&store, id);
+        assert_eq!(kept.agent, Some(Agent::Claude));
+        assert_eq!(kept.session.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn merging_never_pairs_one_agent_with_another_agents_session() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        job.agent = Some(Agent::Claude);
+        let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+
+        job.agent = Some(Agent::Codex);
+        job.session = Some("s2".to_owned());
+        enqueue(&mut store, &job, T0).unwrap();
+        let kept = self::job(&store, id);
+        assert_eq!((kept.agent, kept.session), (Some(Agent::Claude), None));
+
+        job.agent = Some(Agent::Claude);
+        job.session = Some("s1".to_owned());
+        enqueue(&mut store, &job, T0).unwrap();
+        let filled = self::job(&store, id);
+        assert_eq!((filled.agent, filled.session.as_deref()), (Some(Agent::Claude), Some("s1")));
+    }
+
+    #[test]
+    fn a_review_requeues_a_failed_job() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        let id = run_to_failure(&mut store, &job);
+
+        job.requested = Request::Review { force: false };
+        assert_eq!(enqueue(&mut store, &job, at(100)).unwrap(), Enqueued::Merged(id));
+
+        let requeued = self::job(&store, id);
+        assert_eq!((requeued.state, requeued.attempts), (JobState::Queued, 0));
+        assert_eq!(claim_next(&mut store, at(99)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(100)).unwrap().unwrap().id, id);
+    }
+
+    #[test]
+    fn only_a_review_requeues_a_cancelled_commit_job() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+        store
+            .write(|tx| {
+                tx.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?1", [id.0])?;
+                Ok(())
+            })
+            .unwrap();
+
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(job_state(&store, id), JobState::Cancelled);
+
+        job.requested = Request::Review { force: false };
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(job_state(&store, id), JobState::Queued);
+    }
+
+    #[test]
+    fn a_worktree_that_returns_to_a_cancelled_snapshot_is_reviewed() {
+        let (mut store, repo) = setup();
+        let t1 = new_job(repo, snapshot(Some('a'), '1'));
+        let t2 = new_job(repo, snapshot(Some('a'), '2'));
+        let t1_id = id_of(enqueue(&mut store, &t1, at(1)).unwrap());
+        let t2_id = id_of(enqueue(&mut store, &t2, at(2)).unwrap());
+        assert_eq!(job_state(&store, t1_id), JobState::Cancelled);
+
+        assert_eq!(enqueue(&mut store, &t1, at(3)).unwrap(), Enqueued::Merged(t1_id));
+
+        let revived = job(&store, t1_id);
+        assert_eq!((revived.state, revived.attempts), (JobState::Queued, 0));
+        assert_eq!(job_state(&store, t2_id), JobState::Cancelled);
+        assert_eq!(claim_next(&mut store, at(2)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(3)).unwrap().unwrap().id, t1_id);
+    }
+
+    #[test]
+    fn an_event_never_requeues_a_failed_job() {
+        let (mut store, repo) = setup();
+        let job = new_job(repo, Target::Commit(commit('a')));
+        let id = run_to_failure(&mut store, &job);
+
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Merged(id));
+
+        let failed = self::job(&store, id);
+        assert_eq!((failed.state, failed.attempts), (JobState::Failed, 1));
+    }
+
+    #[test]
+    fn only_a_forced_review_requeues_a_done_job() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        let id = run_to_done(&mut store, &job);
+
+        job.requested = Request::Review { force: false };
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::AlreadyDone(id));
+        assert_eq!(job_state(&store, id), JobState::Done);
+
+        job.requested = Request::Review { force: true };
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Merged(id));
+        let requeued = self::job(&store, id);
+        assert_eq!((requeued.state, requeued.attempts), (JobState::Queued, 0));
+    }
+
+    #[test]
+    fn a_snapshot_cancels_only_queued_snapshots_from_the_same_worktree() {
+        let (mut store, repo) = setup();
+        let running = id_of(enqueue(&mut store, &new_job(repo, snapshot(None, '1')), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        let mut elsewhere = new_job(repo, snapshot(None, '2'));
+        elsewhere.worktree = PathBuf::from("/src/shop-feature");
+        let elsewhere = id_of(enqueue(&mut store, &elsewhere, T0).unwrap());
+        let commit_job =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let older = id_of(enqueue(&mut store, &new_job(repo, snapshot(None, '3')), T0).unwrap());
+
+        let newer = id_of(enqueue(&mut store, &new_job(repo, snapshot(None, '4')), T0).unwrap());
+
+        assert_eq!(job_state(&store, older), JobState::Cancelled);
+        assert_eq!(job_state(&store, newer), JobState::Queued);
+        assert_eq!(job_state(&store, running), JobState::Running);
+        assert_eq!(job_state(&store, elsewhere), JobState::Queued);
+        assert_eq!(job_state(&store, commit_job), JobState::Queued);
+    }
+
+    #[test]
+    fn claims_go_by_priority_then_age() {
+        let (mut store, repo) = setup();
+        let enqueue_at = |store: &mut Store, c: char, priority: Priority, time: Timestamp| {
+            let mut job = new_job(repo, Target::Commit(commit(c)));
+            job.priority = priority;
+            id_of(enqueue(store, &job, time).unwrap())
+        };
+        let uncommitted = enqueue_at(&mut store, 'a', Priority::Uncommitted, at(1));
+        let user_old = enqueue_at(&mut store, 'b', Priority::UserCommit, at(2));
+        let agent = enqueue_at(&mut store, 'c', Priority::AgentCommit, at(3));
+        let user_new = enqueue_at(&mut store, 'd', Priority::UserCommit, at(4));
+
+        let order: Vec<JobId> = std::iter::from_fn(|| claim_next(&mut store, at(10)).unwrap())
+            .map(|job| job.id)
+            .collect();
+
+        assert_eq!(order, [agent, user_old, user_new, uncommitted]);
+    }
+
+    #[test]
+    fn a_claim_starts_the_job_and_counts_the_attempt() {
+        let (mut store, repo) = setup();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+
+        assert_eq!((claimed.id, claimed.state, claimed.attempts), (id, JobState::Running, 1));
+        assert_eq!(job(&store, id), claimed);
+        assert_eq!(claim_next(&mut store, T0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_job_is_not_claimable_before_its_next_attempt() {
+        let (mut store, repo) = setup();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+
+        let next = retry_later(&mut store, id, "model server not reachable", T0).unwrap();
+
+        assert_eq!(next, at(5_000));
+        assert_eq!(claim_next(&mut store, at(4_999)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(5_000)).unwrap().unwrap().id, id);
+    }
+
+    #[test]
+    fn retries_back_off_from_5_seconds_doubling_up_to_10_minutes() {
+        let (mut store, repo) = setup();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let mut now = T0;
+        let mut delays = Vec::new();
+
+        for _ in 0..10 {
+            claim_next(&mut store, now).unwrap().unwrap();
+            let next = retry_later(&mut store, id, "timeout", now).unwrap();
+            delays.push((next.as_millis() - now.as_millis()) / 1_000);
+            now = next;
+        }
+
+        assert_eq!(delays, [5, 10, 20, 40, 80, 160, 320, 600, 600, 600]);
+        assert_eq!(job(&store, id).error.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn complete_clears_the_error_of_an_earlier_attempt() {
+        let (mut store, repo) = setup();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        let next = retry_later(&mut store, id, "timeout", T0).unwrap();
+        claim_next(&mut store, next).unwrap().unwrap();
+
+        complete(&mut store, id, next).unwrap();
+
+        let done = job(&store, id);
+        assert_eq!((done.state, done.error), (JobState::Done, None));
+    }
+
+    #[test]
+    fn fail_records_the_error() {
+        let (mut store, repo) = setup();
+        let id = run_to_failure(&mut store, &new_job(repo, Target::Commit(commit('a'))));
+
+        let failed = job(&store, id);
+
+        assert_eq!(failed.state, JobState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("commit no longer exists"));
+    }
+
+    #[test]
+    fn finishing_a_job_that_is_not_running_is_refused() {
+        let (mut store, repo) = setup();
+        let done = run_to_done(&mut store, &new_job(repo, Target::Commit(commit('b'))));
+        let queued =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+
+        let not_running = |result: Result<(), QueueError>| match result {
+            Err(QueueError::NotRunning { id, state }) => (id, state),
+            other => panic!("expected NotRunning, got {other:?}"),
+        };
+        assert_eq!(not_running(complete(&mut store, queued, T0)), (queued, JobState::Queued));
+        assert_eq!(not_running(fail(&mut store, queued, "x", T0)), (queued, JobState::Queued));
+        assert_eq!(
+            not_running(retry_later(&mut store, queued, "x", T0).map(drop)),
+            (queued, JobState::Queued)
+        );
+        assert_eq!(not_running(complete(&mut store, done, T0)), (done, JobState::Done));
+        assert_eq!(not_running(fail(&mut store, done, "x", T0)), (done, JobState::Done));
+        assert_eq!(job_state(&store, queued), JobState::Queued);
+        assert_eq!(job_state(&store, done), JobState::Done);
+    }
+
+    #[test]
+    fn finishing_an_unknown_job_says_so() {
+        let (mut store, _) = setup();
+
+        let error = complete(&mut store, JobId(42), T0).unwrap_err();
+
+        assert!(matches!(error, QueueError::UnknownJob { id: JobId(42) }), "{error:?}");
+    }
+
+    #[test]
+    fn requeue_interrupted_returns_running_jobs_to_the_queue_with_backoff() {
+        let (mut store, repo) = setup();
+        let first =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let second =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('b'))), T0).unwrap());
+        let waiting = id_of(
+            enqueue(&mut store, &new_job(repo, Target::Commit(commit('c'))), at(50)).unwrap(),
+        );
+        claim_next(&mut store, T0).unwrap().unwrap();
+        claim_next(&mut store, T0).unwrap().unwrap();
+
+        assert_eq!(requeue_interrupted(&mut store, at(10)).unwrap(), 2);
+
+        for id in [first, second] {
+            let requeued = job(&store, id);
+            assert_eq!((requeued.state, requeued.attempts), (JobState::Queued, 1));
+        }
+        assert_eq!(claim_next(&mut store, at(5_009)).unwrap().unwrap().id, waiting);
+        assert_eq!(claim_next(&mut store, at(5_009)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(5_010)).unwrap().unwrap().id, first);
+
+        assert_eq!(requeue_interrupted(&mut store, at(6_000)).unwrap(), 2);
+
+        assert_eq!(claim_next(&mut store, at(15_999)).unwrap().unwrap().id, second);
+        assert_eq!(claim_next(&mut store, at(15_999)).unwrap().unwrap().id, waiting);
+        assert_eq!(claim_next(&mut store, at(15_999)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(16_000)).unwrap().unwrap().id, first);
+    }
+
+    #[test]
+    fn targets_are_stored_as_specified_and_read_back() {
+        let (mut store, repo) = setup();
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let cases = [
+            (Target::Commit(commit('a')), "commit", a.clone()),
+            (Target::Range { base: commit('a'), head: commit('b') }, "range", format!("{a}..{b}")),
+            (snapshot(Some('a'), 'b'), "tree", format!("{a}..{b}")),
+            (snapshot(None, 'b'), "tree", format!("..{b}")),
+        ];
+
+        for (target, kind, text) in cases {
+            let mut new = new_job(repo, target.clone());
+            new.worktree = PathBuf::from(format!("/src/shop-{kind}-{text}"));
+            let id = id_of(enqueue(&mut store, &new, T0).unwrap());
+
+            let stored: (String, String) = store
+                .read(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT target_kind, target FROM jobs WHERE id = ?1",
+                        [id.0],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(stored, (kind.to_owned(), text));
+            assert_eq!(job(&store, id).target, target);
+        }
+    }
+
+    #[test]
+    fn a_malformed_row_is_reported_not_trusted() {
+        let (mut store, repo) = setup();
+        let a = "a".repeat(40);
+        let cases = [
+            ("commit", "not-a-sha".to_owned()),
+            ("range", a.clone()),
+            ("range", format!("{a}..{a}..{a}")),
+            ("tree", "..".to_owned()),
+            ("tree", format!("{a}..")),
+        ];
+
+        for (kind, target) in cases {
+            let id = store
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version,
+                                           priority, state, next_attempt_at, created_at, updated_at)
+                         VALUES (?1, '/src/shop', ?2, ?3, 1, 1, 'queued', 0, 0, 0)",
+                        params![repo.0, kind, &target],
+                    )?;
+                    Ok(JobId(tx.last_insert_rowid()))
+                })
+                .unwrap();
+
+            let error = get(&store, id).unwrap_err();
+
+            assert!(
+                matches!(&error, QueueError::InvalidRow { id: bad, .. } if *bad == id),
+                "{kind} {target}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_job_is_failed_on_claim_and_does_not_block_the_queue() {
+        let (mut store, repo) = setup();
+        let good =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let bad = store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version,
+                                       priority, state, next_attempt_at, created_at, updated_at)
+                     VALUES (?1, '/src/shop', 'commit', 'bad\n\u{1b}[2J', 1, 0, 'queued', 0, 0, 0)",
+                    [repo.0],
+                )?;
+                Ok(JobId(tx.last_insert_rowid()))
+            })
+            .unwrap();
+
+        let error = claim_next(&mut store, T0).unwrap_err();
+
+        let QueueError::InvalidRow { id, detail } = error else {
+            panic!("expected InvalidRow, got {error:?}");
+        };
+        assert_eq!(id, bad);
+        assert!(!detail.contains(char::is_control), "{detail:?}");
+        let (state, stored_error): (String, String) = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT state, error FROM jobs WHERE id = ?1",
+                    [bad.0],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert!(stored_error.contains("bad\\n\\u{1b}[2J"), "{stored_error}");
+        assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, good);
+        assert_eq!(requeue_interrupted(&mut store, T0).unwrap(), 1);
+        assert_eq!(claim_next(&mut store, at(5_000)).unwrap().unwrap().id, good);
+    }
+
+    #[test]
+    fn counts_report_queued_running_and_failed_jobs() {
+        let (mut store, repo) = setup();
+        assert_eq!(counts(&store).unwrap(), JobCounts { queued: 0, running: 0, failed: 0 });
+        run_to_failure(&mut store, &new_job(repo, Target::Commit(commit('a'))));
+        run_to_done(&mut store, &new_job(repo, Target::Commit(commit('b'))));
+        enqueue(&mut store, &new_job(repo, Target::Commit(commit('c'))), T0).unwrap();
+        claim_next(&mut store, T0).unwrap().unwrap();
+        enqueue(&mut store, &new_job(repo, Target::Commit(commit('d'))), T0).unwrap();
+        enqueue(&mut store, &new_job(repo, Target::Commit(commit('e'))), at(60_000)).unwrap();
+
+        assert_eq!(counts(&store).unwrap(), JobCounts { queued: 2, running: 1, failed: 1 });
+    }
+}

@@ -66,10 +66,6 @@ impl Store {
 
     /// Runs `f` in a `BEGIN IMMEDIATE` transaction, committing if it returns `Ok` and
     /// rolling back if it returns `Err`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the queue and findings modules will call it")
-    )]
     pub(crate) fn write<T>(
         &mut self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
@@ -84,10 +80,6 @@ impl Store {
     }
 
     /// Runs the queries in `f` outside any transaction.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the queue and findings modules will call it")
-    )]
     pub(crate) fn read<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,

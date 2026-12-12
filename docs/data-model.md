@@ -134,7 +134,7 @@ CREATE TABLE jobs (
     updated_at       INTEGER NOT NULL,
     UNIQUE (repo_id, target_kind, target, pipeline_version)
 );
-CREATE INDEX jobs_ready ON jobs (state, priority, next_attempt_at);
+CREATE INDEX jobs_ready ON jobs (state, priority, created_at, id);
 
 CREATE TABLE findings (
     id             INTEGER PRIMARY KEY,
@@ -210,6 +210,9 @@ shares its findings and suppressions. A job records which worktree it came from.
   `HEAD` is unborn. The snapshot leaves unreferenced objects in the repository, which
   `git gc` removes as usual.
 - A newer `tree` job from the same worktree cancels any older one still queued.
+- Two worktrees with the same snapshot on the same base share one job, and its findings
+  go to whichever reported it first. This is accepted, because it needs identical
+  uncommitted changes on the same commit.
 
 ### Enqueueing
 
@@ -224,6 +227,9 @@ Enqueueing a job that already exists merges into the existing row instead of fai
   adapter often report the same commit, and the agent's report must win.
 - A `review` event, which comes from you, puts a `failed` or `cancelled` job back to
   `queued`. A `done` job stays done unless the command was given `--force`.
+- A `tree` job, whatever its source, puts a `cancelled` job with the same target back to
+  `queued`: the worktree has returned to a state whose review was cancelled, and nothing
+  else would review it.
 
 | Priority | Value | Source |
 | --- | --- | --- |
@@ -240,7 +246,8 @@ Job states move `queued → running → done | failed | cancelled`.
 - A job ends as `failed` only when its error cannot be retried, such as a commit that no
   longer exists.
 - When the engine starts, jobs still marked `running` are a crash leftover. They are set
-  back to `queued`.
+  back to `queued` with the same backoff as a failed attempt, so a job that crashes the
+  engine is retried at growing intervals rather than straight away.
 
 ## Findings
 
