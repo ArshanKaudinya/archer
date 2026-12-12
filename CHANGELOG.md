@@ -29,6 +29,7 @@ Linux best-effort, and Claude Code as the only agent.
   installed.
 - `archer uninstall` removes exactly what `archer init` added and keeps anything you have
   changed since.
+- `archer uninstall` now says when it deleted a file or folder that `archer init` created.
 - `archer status` shows whether the engine, the model and the queue are working, and what
   to do when one is not.
 - `archer findings`, `show`, `resolve` and `snooze` list this repository's findings (or

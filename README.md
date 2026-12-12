@@ -227,7 +227,7 @@ archer uninstall
 ```
 
 ```text
-Removed Archer's hooks from .claude/settings.local.json.
+Deleted .claude/settings.local.json and the .claude folder, which `archer init` had created.
 Removed /.claude/settings.local.json from .git/info/exclude.
 Removed the post-rewrite hook.
 Removed the post-commit hook.

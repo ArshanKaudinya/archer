@@ -35,7 +35,7 @@ const MAX_WRITTEN_BYTES: u64 = 1 << 20;
 
 /// One change `archer init` made to a repository. Git hooks are recorded by name, so that
 /// the record still applies after the repository moves: both commands act on the hooks
-/// directory git uses now. The manifest records these, and both commands report them.
+/// directory git uses now. The manifest records these, and `init` reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
@@ -197,6 +197,49 @@ pub enum Created {
     File,
     /// The file and its directory.
     FileAndDirectory,
+}
+
+/// What [`uninstall`] deleted of what `init` created, besides the lines or keys Archer
+/// added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Deleted {
+    /// Nothing: the file stays, without what Archer added.
+    Nothing,
+    /// The file.
+    File,
+    /// The file and its directory.
+    FileAndDirectory,
+}
+
+/// What [`uninstall`] did to undo one [`Change`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Undone {
+    /// Archer's hook was removed.
+    Wrote {
+        /// The hook.
+        hook: Hook,
+    },
+    /// Someone else's hook was moved back from `<hook>.archer-chained`.
+    Moved {
+        /// The hook.
+        hook: Hook,
+    },
+    /// Archer's Claude Code hooks were removed from the personal settings of a worktree.
+    ClaudeHooks {
+        /// The worktree.
+        worktree: WorktreeId,
+        /// What went with them.
+        deleted: Deleted,
+    },
+    /// Archer's line was removed from the repository's `info/exclude`.
+    Excluded {
+        /// The line.
+        line: ExcludeLine,
+        /// What went with it.
+        deleted: Deleted,
+    },
 }
 
 /// A line Archer adds to `info/exclude`.
@@ -433,29 +476,35 @@ impl fmt::Display for Notice {
 
 /// One thing a command did or reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Entry {
+pub enum Entry<C> {
     /// A change it made or undid.
-    Change(Change),
+    Change(C),
     /// Anything else it has to say.
     Notice(Notice),
 }
 
-/// What [`init`] or [`uninstall`] did, in order: one hook after the other for `init`, and
-/// newest change first for `uninstall`. It serializes as `{"v": 1, "changes": […],
-/// "notices": […]}`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Report {
-    entries: Vec<Entry>,
+/// What [`init`] or [`uninstall`] did, in order: one hook after the other for `init`, each
+/// a [`Change`], and newest change first for `uninstall`, each [`Undone`]. It serializes
+/// as `{"v": 1, "changes": […], "notices": […]}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report<C> {
+    entries: Vec<Entry<C>>,
 }
 
-impl Report {
+impl<C> Default for Report<C> {
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+impl<C: Clone> Report<C> {
     /// Everything the command did or reported, in order.
     #[must_use]
-    pub fn entries(&self) -> &[Entry] {
+    pub fn entries(&self) -> &[Entry<C>] {
         &self.entries
     }
 
-    fn changes(&self) -> Vec<Change> {
+    fn changes(&self) -> Vec<C> {
         self.entries
             .iter()
             .filter_map(|entry| match entry {
@@ -475,7 +524,7 @@ impl Report {
             .collect()
     }
 
-    fn change(&mut self, change: Change) {
+    fn change(&mut self, change: C) {
         self.entries.push(Entry::Change(change));
     }
 
@@ -484,7 +533,7 @@ impl Report {
     }
 }
 
-impl Serialize for Report {
+impl<C: Clone + Serialize> Serialize for Report<C> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut report = serializer.serialize_struct("Report", 3)?;
         report.serialize_field("v", &1)?;
@@ -602,7 +651,7 @@ pub enum InstallError {
 /// [`InstallError::NoHooksDir`] or [`InstallError::BadSettings`] before anything is
 /// changed. [`InstallError::Io`] when a file cannot be changed, after the changes before it
 /// were made and recorded; [`uninstall`] undoes them.
-pub fn init(repo: &Repo, archer: &Path) -> Result<Report, InstallError> {
+pub fn init(repo: &Repo, archer: &Path) -> Result<Report<Change>, InstallError> {
     let hooks_dir = hooks_dir(repo, true)?;
     if !hooks_dir.starts_with(repo.common_dir()) && !hooks_dir.starts_with(repo.worktree()) {
         return Err(InstallError::SharedHooksDir { path: hooks_dir });
@@ -655,7 +704,7 @@ pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
 /// than Archer's hooks in the hooks directory, and [`InstallError::Io`] when a file cannot
 /// be inspected, removed or moved. What was undone before that stays undone and out of the
 /// manifest, and running `uninstall` again finishes the rest.
-pub fn uninstall(repo: &Repo) -> Result<Report, InstallError> {
+pub fn uninstall(repo: &Repo) -> Result<Report<Undone>, InstallError> {
     let manifest_path = paths::install_manifest(repo.common_dir());
     if metadata_if_exists(&manifest_path)?.is_none() {
         return Ok(Report::default());
@@ -675,7 +724,7 @@ fn install_all(
     hooks_dir: &Path,
     tracked: bool,
     archer: &Path,
-) -> Result<Report, InstallError> {
+) -> Result<Report<Change>, InstallError> {
     claude::check(repo)?;
     let mut report = if tracked {
         let mut report = Report::default();
@@ -697,7 +746,7 @@ fn install_hooks(
     manifest: &mut Manifest,
     hooks_dir: &Path,
     archer: &Path,
-) -> Result<Report, InstallError> {
+) -> Result<Report<Change>, InstallError> {
     let mut plans = Vec::new();
     for hook in Hook::ALL {
         let recorded = last_wrote(manifest, hook).map(|(_, hash)| hash);
@@ -778,7 +827,7 @@ fn has_moved(manifest: &Manifest, hook: Hook) -> bool {
 fn make(
     change: Change,
     manifest: &mut Manifest,
-    report: &mut Report,
+    report: &mut Report<Change>,
     perform: impl FnOnce() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
     manifest.record(change.clone())?;
@@ -796,7 +845,7 @@ fn undo_all(
     manifest: &mut Manifest,
     hooks_dir: &Path,
     repo: &Repo,
-) -> Result<Report, InstallError> {
+) -> Result<Report<Undone>, InstallError> {
     let mut report = Report::default();
     let current = match WorktreeId::of(repo) {
         Ok(id) => Some(id),
@@ -805,20 +854,15 @@ fn undo_all(
     };
     if let Some(current) = &current
         && claude::recorded(manifest.changes(), current).is_none()
-        && claude::uninstall(repo.worktree(), None)? == Undo::Done
+        && let Undo::Done(deleted) = claude::uninstall(repo.worktree(), None)?
     {
-        report.change(Change::ClaudeHooks {
-            worktree: current.clone(),
-            created: Created::Nothing,
-            added_keys: Vec::new(),
-        });
+        report.change(Undone::ClaudeHooks { worktree: current.clone(), deleted });
     }
     for index in (0..manifest.changes().len()).rev() {
-        let change = manifest.changes()[index].clone();
-        match undo(&change, hooks_dir, repo, current.as_ref())? {
-            Undo::Done => {
+        match undo(&manifest.changes()[index], hooks_dir, repo, current.as_ref())? {
+            Undo::Done(undone) => {
                 manifest.remove(index)?;
-                report.change(change);
+                report.change(undone);
             }
             Undo::Gone => manifest.remove(index)?,
             Undo::Kept(notice) => report.notice(notice),
@@ -828,11 +872,21 @@ fn undo_all(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Undo {
-    Done,
+enum Undo<T> {
+    Done(T),
     /// There was nothing left to undo.
     Gone,
     Kept(Notice),
+}
+
+impl<T> Undo<T> {
+    fn map<U>(self, done: impl FnOnce(T) -> U) -> Undo<U> {
+        match self {
+            Self::Done(outcome) => Undo::Done(done(outcome)),
+            Self::Gone => Undo::Gone,
+            Self::Kept(notice) => Undo::Kept(notice),
+        }
+    }
 }
 
 fn undo(
@@ -840,15 +894,17 @@ fn undo(
     hooks_dir: &Path,
     repo: &Repo,
     current: Option<&WorktreeId>,
-) -> Result<Undo, InstallError> {
+) -> Result<Undo<Undone>, InstallError> {
     match change {
         Change::ClaudeHooks { worktree, created, added_keys } => {
-            match claude::locate(repo, worktree, current)? {
-                Some(path) => claude::uninstall(&path, Some((*created, added_keys))),
-                None => Ok(Undo::Gone),
-            }
+            let undo = match claude::locate(repo, worktree, current)? {
+                Some(path) => claude::uninstall(&path, Some((*created, added_keys)))?,
+                None => Undo::Gone,
+            };
+            Ok(undo.map(|deleted| Undone::ClaudeHooks { worktree: worktree.clone(), deleted }))
         }
-        Change::Excluded { line, created } => claude::unexclude(repo, *line, *created),
+        Change::Excluded { line, created } => Ok(claude::unexclude(repo, *line, *created)?
+            .map(|deleted| Undone::Excluded { line: *line, deleted })),
         Change::Wrote { hook, blake3 } => {
             let path = &hook.path(hooks_dir);
             let Some(metadata) = metadata_if_exists(path)? else {
@@ -873,7 +929,7 @@ fn undo(
                 path: path.clone(),
                 source,
             })?;
-            Ok(Undo::Done)
+            Ok(Undo::Done(Undone::Wrote { hook: *hook }))
         }
         Change::Moved { hook } => {
             let (from, to) = (&hook.path(hooks_dir), &hook.chained_path(hooks_dir));
@@ -881,7 +937,7 @@ fn undo(
                 return Ok(Undo::Gone);
             }
             match hook::move_without_replacing(to, from) {
-                Ok(()) => Ok(Undo::Done),
+                Ok(()) => Ok(Undo::Done(Undone::Moved { hook: *hook })),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     Ok(Undo::Kept(Notice::OriginalTaken { from: from.clone(), to: to.clone() }))
                 }
@@ -948,8 +1004,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Change, ClaudeEvent, Created, ExcludeLine, Hook, InstallError, Notice, Report, SettingsKey,
-        WorktreeId, claude_settings, exclude_file, init, is_installed, uninstall,
+        Change, ClaudeEvent, Created, Deleted, ExcludeLine, Hook, InstallError, Notice, Report,
+        SettingsKey, Undone, WorktreeId, claude_settings, exclude_file, init, is_installed,
+        uninstall,
     };
     use crate::git::Repo;
     use crate::paths;
@@ -1031,11 +1088,11 @@ mod tests {
             fs::read_to_string(paths::install_manifest(&self.worktree().join(".git"))).ok()
         }
 
-        fn init(&self) -> Report {
+        fn init(&self) -> Report<Change> {
             init(&self.repo(), &self.archer()).unwrap()
         }
 
-        fn uninstall(&self) -> Report {
+        fn uninstall(&self) -> Report<Undone> {
             uninstall(&self.repo()).unwrap()
         }
 
@@ -1083,7 +1140,7 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    fn git_hook_changes(report: &Report) -> Vec<Change> {
+    fn git_hook_changes(report: &Report<Change>) -> Vec<Change> {
         let changes = report.changes().into_iter();
         changes
             .filter(|change| matches!(change, Change::Wrote { .. } | Change::Moved { .. }))
@@ -1345,8 +1402,12 @@ mod tests {
 
         let report = fixture.uninstall();
 
-        let hooks = git_hook_changes(&report);
-        assert!(matches!(hooks.as_slice(), [change] if wrote(Hook::PostRewrite)(change)));
+        let hooks: Vec<Undone> = report
+            .changes()
+            .into_iter()
+            .filter(|undone| matches!(undone, Undone::Wrote { .. } | Undone::Moved { .. }))
+            .collect();
+        assert_eq!(hooks, [Undone::Wrote { hook: Hook::PostRewrite }]);
         assert_eq!(report.notices(), [Notice::Edited { path: hook.clone() }]);
         assert_eq!(fs::read_to_string(&hook).unwrap(), edited);
         let again = fixture.uninstall();
@@ -1697,7 +1758,18 @@ mod tests {
 
         let removed = fixture.uninstall();
 
-        assert_eq!(removed.changes().len(), 4, "{removed:?}");
+        assert_eq!(
+            removed.changes(),
+            [
+                Undone::ClaudeHooks {
+                    worktree: WorktreeId::Main,
+                    deleted: Deleted::FileAndDirectory,
+                },
+                Undone::Excluded { line: ExcludeLine::ClaudeSettings, deleted: Deleted::Nothing },
+                Undone::Wrote { hook: Hook::PostRewrite },
+                Undone::Wrote { hook: Hook::PostCommit },
+            ]
+        );
         assert!(!fixture.worktree().join(".claude").exists());
         assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
         assert_eq!(fixture.manifest(), None);
@@ -1858,15 +1930,40 @@ mod tests {
         fs::create_dir(&dir).unwrap();
 
         let report = fixture.init();
-        fixture.uninstall();
+        let removed = fixture.uninstall();
 
         assert!(report.changes().contains(&Change::ClaudeHooks {
             worktree: WorktreeId::Main,
             created: Created::File,
             added_keys: all_keys(),
         }));
+        assert!(
+            removed.changes().contains(&Undone::ClaudeHooks {
+                worktree: WorktreeId::Main,
+                deleted: Deleted::File
+            })
+        );
         assert!(!fixture.settings().exists());
         assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn a_settings_directory_archer_created_stays_while_it_holds_something_else() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let dir = fixture.worktree().join(".claude");
+        fs::write(dir.join("notes.md"), "mine\n").unwrap();
+
+        let removed = fixture.uninstall();
+
+        assert!(
+            removed.changes().contains(&Undone::ClaudeHooks {
+                worktree: WorktreeId::Main,
+                deleted: Deleted::File
+            })
+        );
+        assert!(!fixture.settings().exists());
+        assert_eq!(fs::read_to_string(dir.join("notes.md")).unwrap(), "mine\n");
     }
 
     #[test]
@@ -1935,10 +2032,9 @@ mod tests {
 
         let report = fixture.uninstall();
 
-        assert!(report.changes().contains(&Change::ClaudeHooks {
+        assert!(report.changes().contains(&Undone::ClaudeHooks {
             worktree: WorktreeId::Main,
-            created: Created::Nothing,
-            added_keys: Vec::new(),
+            deleted: Deleted::Nothing
         }));
         let without_record_of_added_keys: serde_json::Map<String, serde_json::Value> =
             ClaudeEvent::ALL
@@ -1982,7 +2078,7 @@ mod tests {
         let report = fixture.uninstall();
 
         assert!(
-            !report.changes().iter().any(|change| matches!(change, Change::ClaudeHooks { .. }))
+            !report.changes().iter().any(|undone| matches!(undone, Undone::ClaudeHooks { .. }))
         );
         assert_eq!(report.notices(), []);
         assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{\"model\": \"opus\"}");
@@ -2129,9 +2225,29 @@ mod tests {
             fs::read_to_string(fixture.exclude()).unwrap(),
             "/.claude/settings.local.json\n"
         );
-        fixture.uninstall();
+        let removed = fixture.uninstall();
 
+        assert!(removed.changes().contains(&Undone::Excluded {
+            line: ExcludeLine::ClaudeSettings,
+            deleted: Deleted::FileAndDirectory,
+        }));
         assert!(!fixture.worktree().join(".git/info").exists());
+    }
+
+    #[test]
+    fn an_exclude_file_archer_created_in_an_existing_directory_leaves_the_directory() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.exclude()).unwrap();
+
+        fixture.init();
+        let removed = fixture.uninstall();
+
+        assert!(removed.changes().contains(&Undone::Excluded {
+            line: ExcludeLine::ClaudeSettings,
+            deleted: Deleted::File,
+        }));
+        assert!(!fixture.exclude().exists());
+        assert!(fixture.worktree().join(".git/info").is_dir());
     }
 
     #[test]

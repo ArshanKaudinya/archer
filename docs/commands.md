@@ -464,12 +464,19 @@ removes the manifest and its lock once nothing is left in it. It never touches y
 findings.
 
 ```text
-Removed Archer's hooks from .claude/settings.local.json.
+Deleted .claude/settings.local.json and the .claude folder, which `archer init` had created.
 Removed /.claude/settings.local.json from .git/info/exclude.
 Removed the post-rewrite hook.
 Restored your own post-rewrite hook.
 Removed the post-commit hook.
 ```
+
+Each line says what happened on disk. When the settings file still holds something of
+yours, the first line is `Removed Archer's hooks from .claude/settings.local.json.` When
+the file goes but the `.claude/` folder stays, because it was there before `init` or holds
+something else, it is ``Deleted .claude/settings.local.json, which `archer init` had
+created.`` The exclude file is reported the same way: the line removed, the file deleted,
+or the file and the `info/` folder deleted.
 
 It removes Archer's Claude Code hooks, those whose command is exactly what `init` wrote,
 from this worktree's settings and from those of every other worktree `init` ran in that
@@ -493,10 +500,18 @@ It never removes anything Archer did not create:
 
 With nothing left to undo, it prints `Nothing to remove.`
 
-**JSON:** the same shape as for `init`. `changes` are what this run undid, and `notices`
-are what it kept: `edited` with the file's `path`, `original_taken` with `from` and
-`to`, or `claude_hooks_kept` with the settings file's `path` and the `detail` of what is
-wrong with it.
+**JSON:** the same shape as for `init`. `changes` are what this run undid, each with the
+`kind` and the `hook`, `worktree` or `line` of the change it undid. `claude_hooks` and
+`excluded` also say what was `deleted` with Archer's hooks or line: `nothing`, the `file`,
+or the `file_and_directory` (`.claude/` or `info/`) too:
+
+```json
+{"v": 1, "changes": [{"kind": "claude_hooks", "worktree": "main", "deleted": "file_and_directory"}, {"kind": "excluded", "line": "/.claude/settings.local.json", "deleted": "nothing"}, {"kind": "wrote", "hook": "post-rewrite"}, {"kind": "moved", "hook": "post-rewrite"}, {"kind": "wrote", "hook": "post-commit"}], "notices": []}
+```
+
+`notices` are what it kept: `edited` with the file's `path`, `original_taken` with `from`
+and `to`, or `claude_hooks_kept` with the settings file's `path` and the `detail` of what
+is wrong with it.
 
 **Exit status:** 1 when the directory is not in a git worktree, the manifest cannot be
 used, or a file cannot be removed or moved. Running it again finishes what is left.

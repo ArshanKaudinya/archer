@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use super::manifest::Manifest;
 use super::{
-    Change, Created, ExcludeLine, InstallError, Notice, Report, SettingsKey, Undo, WorktreeId,
-    hook, metadata_if_exists,
+    Change, Created, Deleted, ExcludeLine, InstallError, Notice, Report, SettingsKey, Undo,
+    WorktreeId, hook, metadata_if_exists,
 };
 use crate::git::{GitError, Repo};
 use settings::{MAX_BYTES, SettingsError};
@@ -172,7 +172,7 @@ pub(super) fn check(repo: &Repo) -> Result<(), InstallError> {
 pub(super) fn install(
     manifest: &mut Manifest,
     repo: &Repo,
-    report: &mut Report,
+    report: &mut Report<Change>,
 ) -> Result<(), InstallError> {
     let worktree = repo.worktree();
     let path = settings_path(worktree);
@@ -301,11 +301,12 @@ pub(super) fn locate(
     Ok(is_worktree_of(repo, &path)?.then_some(path))
 }
 
-/// Removes Archer's hooks from the settings of `worktree`. With `record`, what `init`
-/// created there and the keys it added: those keys go too once nothing is left in them, the
-/// file once nothing else is left in it if Archer created it, and `.claude` if Archer
-/// created that and it is empty. Without `record`, as for a worktree `init` did not record,
-/// no key goes, and a file Archer cannot use is passed over without a word.
+/// Removes Archer's hooks from the settings of `worktree`, and says what went with them.
+/// With `record`, what `init` created there and the keys it added: those keys go too once
+/// nothing is left in them, the file once nothing else is left in it if Archer created it,
+/// and `.claude` if Archer created that and it is empty. Without `record`, as for a
+/// worktree `init` did not record, no key goes, and a file Archer cannot use is passed over
+/// without a word.
 ///
 /// # Errors
 ///
@@ -313,7 +314,7 @@ pub(super) fn locate(
 pub(super) fn uninstall(
     worktree: &Path,
     record: Option<(Created, &[SettingsKey])>,
-) -> Result<Undo, InstallError> {
+) -> Result<Undo<Deleted>, InstallError> {
     let path = settings_path(worktree);
     let dir = worktree.join(SETTINGS_DIR);
     let (created, droppable) = record.unwrap_or((Created::Nothing, &[]));
@@ -348,25 +349,28 @@ pub(super) fn uninstall(
             Ok(None) => return Ok(Undo::Gone),
             Err(problem) => return kept(path, problem.to_string()),
         };
-        let deleted = removed.empty && created != Created::Nothing;
-        let written = if deleted {
+        let delete = removed.empty && created != Created::Nothing;
+        let written = if delete {
             remove_unchanged(&path, settings.text.as_bytes())?
         } else {
             replace(&path, settings.text.as_bytes(), removed.text.as_bytes(), settings.mode)?
         };
         if written == Written::Done {
-            if deleted && created == Created::FileAndDirectory {
-                remove_empty_dir(&dir, &path)?;
-            }
-            return Ok(Undo::Done);
+            let deleted = if delete {
+                remove_dir_if_created(created, &dir, &path)?
+            } else {
+                Deleted::Nothing
+            };
+            return Ok(Undo::Done(deleted));
         }
     }
     Err(kept_changing(&path))
 }
 
 /// Removes the line Archer added to `repo`'s `info/exclude`: the last one that is exactly
-/// `line`, so that one the user wrote before it stays. The file goes too once it is empty
-/// if Archer created it, and so does `info` if Archer created that and it is empty.
+/// `line`, so that one the user wrote before it stays, and says what went with it. The file
+/// goes too once it is empty if Archer created it, and so does `info` if Archer created
+/// that and it is empty.
 ///
 /// # Errors
 ///
@@ -375,7 +379,7 @@ pub(super) fn unexclude(
     repo: &Repo,
     line: ExcludeLine,
     created: Created,
-) -> Result<Undo, InstallError> {
+) -> Result<Undo<Deleted>, InstallError> {
     let path = exclude_path(repo);
     let info = repo.common_dir().join("info");
     for _ in 0..ATTEMPTS {
@@ -388,17 +392,19 @@ pub(super) fn unexclude(
         let Some(without) = without_line(&content, line.as_str().as_bytes()) else {
             return Ok(Undo::Gone);
         };
-        let deleted = without.is_empty() && created != Created::Nothing;
-        let written = if deleted {
+        let delete = without.is_empty() && created != Created::Nothing;
+        let written = if delete {
             remove_unchanged(&path, &content)?
         } else {
             replace(&path, &content, &without, mode)?
         };
         if written == Written::Done {
-            if deleted && created == Created::FileAndDirectory {
-                remove_empty_dir(&info, &path)?;
-            }
-            return Ok(Undo::Done);
+            let deleted = if delete {
+                remove_dir_if_created(created, &info, &path)?
+            } else {
+                Deleted::Nothing
+            };
+            return Ok(Undo::Done(deleted));
         }
     }
     Err(kept_changing(&path))
@@ -450,7 +456,7 @@ fn exclude(
     manifest: &mut Manifest,
     repo: &Repo,
     settings: &Path,
-    report: &mut Report,
+    report: &mut Report<Change>,
 ) -> Result<(), InstallError> {
     if repo.ignores(settings)? {
         return Ok(());
@@ -749,9 +755,22 @@ fn holds(path: &Path, expected: &[u8]) -> Result<bool, InstallError> {
     }
 }
 
+/// Once the file Archer created in `dir` is deleted, removes `dir` too if Archer created it
+/// and it is empty, and says what was deleted.
+fn remove_dir_if_created(
+    created: Created,
+    dir: &Path,
+    file: &Path,
+) -> Result<Deleted, InstallError> {
+    if created == Created::FileAndDirectory && remove_empty_dir(dir, file)? {
+        return Ok(Deleted::FileAndDirectory);
+    }
+    Ok(Deleted::File)
+}
+
 /// Removes `dir` if it is empty, after the temporary file Archer may have left beside
-/// `file` in it when it was stopped.
-fn remove_empty_dir(dir: &Path, file: &Path) -> Result<(), InstallError> {
+/// `file` in it when it was stopped, and says whether it removed it.
+fn remove_empty_dir(dir: &Path, file: &Path) -> Result<bool, InstallError> {
     let temporary = temporary_beside(file);
     match fs::remove_file(&temporary) {
         Ok(()) => {}
@@ -759,14 +778,14 @@ fn remove_empty_dir(dir: &Path, file: &Path) -> Result<(), InstallError> {
         Err(source) => return Err(InstallError::Io { action: "remove", path: temporary, source }),
     }
     match fs::remove_dir(dir) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
             ) =>
         {
-            Ok(())
+            Ok(false)
         }
         Err(source) => {
             Err(InstallError::Io { action: "remove the directory", path: dir.to_owned(), source })

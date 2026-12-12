@@ -217,7 +217,8 @@ fn uninstall_removes_the_hooks_and_then_has_nothing_to_remove() {
 
     assert_eq!(
         first,
-        "Removed Archer's hooks from .claude/settings.local.json.\n\
+        "Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
+         created.\n\
          Removed /.claude/settings.local.json from .git/info/exclude.\n\
          Removed the post-rewrite hook.\n\
          Removed the post-commit hook.\n"
@@ -225,6 +226,100 @@ fn uninstall_removes_the_hooks_and_then_has_nothing_to_remove() {
     assert_eq!(second, "Nothing to remove.\n");
     assert!(!sandbox.hooks().join("post-commit").exists());
     assert_eq!(sandbox.manifest(), None);
+}
+
+#[test]
+fn uninstall_says_it_deleted_the_settings_file_and_folder_archer_created() {
+    let sandbox = Sandbox::new();
+    sandbox.archer_ok(&["init"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert_eq!(
+        stdout,
+        "Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
+         created.\n\
+         Removed /.claude/settings.local.json from .git/info/exclude.\n\
+         Removed the post-rewrite hook.\n\
+         Removed the post-commit hook.\n"
+    );
+    assert!(!sandbox.repo().join(".claude").exists());
+}
+
+#[test]
+fn uninstall_says_it_deleted_the_settings_file_archer_created_in_the_users_claude_folder() {
+    let sandbox = Sandbox::new();
+    fs::create_dir(sandbox.repo().join(".claude")).unwrap();
+    sandbox.archer_ok(&["init"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert_eq!(
+        stdout,
+        "Deleted .claude/settings.local.json, which `archer init` had created.\n\
+         Removed /.claude/settings.local.json from .git/info/exclude.\n\
+         Removed the post-rewrite hook.\n\
+         Removed the post-commit hook.\n"
+    );
+    assert!(!sandbox.settings().exists());
+    assert!(sandbox.repo().join(".claude").is_dir());
+}
+
+#[test]
+fn uninstall_says_it_removed_archers_hooks_from_the_users_own_settings() {
+    let sandbox = Sandbox::new();
+    fs::create_dir(sandbox.repo().join(".claude")).unwrap();
+    fs::write(sandbox.settings(), "{\"model\": \"opus\"}\n").unwrap();
+    sandbox.archer_ok(&["init"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert_eq!(
+        stdout,
+        "Removed Archer's hooks from .claude/settings.local.json.\n\
+         Removed the post-rewrite hook.\n\
+         Removed the post-commit hook.\n"
+    );
+    assert_eq!(fs::read_to_string(sandbox.settings()).unwrap(), "{\"model\": \"opus\"}\n");
+}
+
+#[test]
+fn uninstall_says_it_deleted_the_exclude_file_archer_created() {
+    let sandbox = Sandbox::new();
+    fs::remove_file(sandbox.exclude()).unwrap();
+    sandbox.archer_ok(&["init"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert_eq!(
+        stdout,
+        "Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
+         created.\n\
+         Deleted .git/info/exclude, which `archer init` had created.\n\
+         Removed the post-rewrite hook.\n\
+         Removed the post-commit hook.\n"
+    );
+    assert!(!sandbox.exclude().exists());
+    assert!(sandbox.repo().join(".git/info").is_dir());
+}
+
+#[test]
+fn uninstall_says_it_deleted_the_exclude_file_and_info_folder_archer_created() {
+    let sandbox = Sandbox::new();
+    fs::remove_dir_all(sandbox.repo().join(".git/info")).unwrap();
+    sandbox.archer_ok(&["init"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert_eq!(
+        stdout,
+        "Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
+         created.\n\
+         Deleted .git/info/exclude and the info folder, which `archer init` had created.\n\
+         Removed the post-rewrite hook.\n\
+         Removed the post-commit hook.\n"
+    );
+    assert!(!sandbox.repo().join(".git/info").exists());
 }
 
 #[test]
@@ -240,7 +335,8 @@ fn an_edited_hook_is_kept_and_reported() {
     assert_eq!(
         stdout,
         format!(
-            "Removed Archer's hooks from .claude/settings.local.json.\n\
+            "Deleted .claude/settings.local.json and the .claude folder, which `archer init` \
+             had created.\n\
              Removed /.claude/settings.local.json from .git/info/exclude.\n\
              Removed the post-rewrite hook.\nKept {}: it changed after `archer init`. Delete \
              it yourself if you do not need it.\n",
@@ -392,11 +488,15 @@ fn uninstall_removes_the_settings_file_and_directory_archer_created() {
     let report: serde_json::Value =
         serde_json::from_str(&sandbox.archer_ok(&["uninstall", "--json"])).unwrap();
 
-    assert_eq!(report["changes"][0]["kind"], "claude_hooks");
-    assert_eq!(report["changes"][0]["created"], "file_and_directory");
-    assert_eq!(report["changes"][0]["worktree"], "main");
-    assert_eq!(report["changes"][1]["kind"], "excluded");
-    assert_eq!(report["changes"][1]["line"], "/.claude/settings.local.json");
+    assert_eq!(
+        report["changes"],
+        serde_json::json!([
+            {"kind": "claude_hooks", "worktree": "main", "deleted": "file_and_directory"},
+            {"kind": "excluded", "line": "/.claude/settings.local.json", "deleted": "nothing"},
+            {"kind": "wrote", "hook": "post-rewrite"},
+            {"kind": "wrote", "hook": "post-commit"},
+        ])
+    );
     assert!(!sandbox.repo().join(".claude").exists());
     assert_eq!(fs::read(sandbox.exclude()).unwrap(), exclude);
     assert_eq!(sandbox.manifest(), None);
