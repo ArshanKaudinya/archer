@@ -1,16 +1,26 @@
-//! What the author asked their coding agent for, read from the agent's session transcript.
+//! What the change was meant to do: the `intent` item, built from the user's requests to
+//! their coding agent, the commit messages, the branch and, when the user opts in, the
+//! linked issue.
 //!
-//! Claude Code's transcript is JSON Lines in an undocumented format that changes between
+//! The requests are read from the agent's session transcript. Claude Code's transcript is JSON Lines in an undocumented format that changes between
 //! versions, so the reader is lenient: a line it does not understand is skipped, never an
 //! error.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::issue;
+pub use super::issue::IssueError;
+use super::item::{Item as ContextItem, Source};
+use crate::diff::escape_for_prompt;
+use crate::escape;
+use crate::git::{CommitId, CommitInfo, GitError, Repo};
 use crate::time::Timestamp;
 
 /// How much of the end of a transcript is read. Older requests matter less than the cost of
@@ -100,7 +110,7 @@ pub fn requests(path: &Path, before_ms: i64, limit: usize) -> Result<Vec<String>
             }
         }
     }
-    Ok(latest.into_iter().map(capped).collect())
+    Ok(latest.into_iter().map(|request| cut(request, REQUEST_BYTES)).collect())
 }
 
 /// The last [`TAIL_BYTES`] of the file at `path`, starting at the first whole line in them.
@@ -233,17 +243,310 @@ fn is_typed(text: &str) -> bool {
     !text.is_empty() && !opens_with_scaffolding
 }
 
-fn capped(mut text: String) -> String {
-    if text.len() <= REQUEST_BYTES {
+/// `text`, or its first `max_bytes` cut on a character boundary and marked with
+/// [`CUT_MARKER`].
+pub(super) fn cut(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
         return text;
     }
-    let mut end = REQUEST_BYTES;
+    let mut end = max_bytes;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     text.truncate(end);
     text.push_str(CUT_MARKER);
     text
+}
+
+/// What was reviewed.
+#[derive(Debug, Clone, Copy)]
+pub enum Reviewed<'a> {
+    /// Commits, oldest first.
+    Commits(&'a [CommitId]),
+    /// Uncommitted changes, made on `base`: `HEAD` when they were taken, or `None` while it
+    /// was unborn.
+    Uncommitted {
+        /// The commit the changes were made on.
+        base: Option<&'a CommitId>,
+    },
+}
+
+/// What the intent item is built from.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    /// The repository.
+    pub repo: &'a Repo,
+    /// The commits, or the uncommitted changes, under review.
+    pub reviewed: Reviewed<'a>,
+    /// The session transcript of the agent that made the change, if one is known.
+    pub transcript: Option<&'a Path>,
+    /// Whether the user turned on `context.github_issues`, letting `gh` fetch the linked
+    /// issue over the network.
+    pub github_issues: bool,
+    /// Where to look for `gh`, in the form of `PATH`. Relative folders, and folders inside
+    /// the repository, are skipped.
+    pub search_path: &'a OsStr,
+    /// Now, which bounds the requests read for uncommitted changes.
+    pub now: Timestamp,
+}
+
+/// The intent item, and what was left out of it.
+#[derive(Debug)]
+pub struct IntentContext {
+    /// The one `intent` item. It is never empty.
+    pub item: ContextItem,
+    /// What the item lacks, in the order it was found.
+    pub left_out: Vec<LeftOut>,
+}
+
+/// Something about the change's intent that the item lacks.
+#[derive(Debug)]
+pub enum LeftOut {
+    /// The transcript could not be read, so the agent's requests are missing.
+    Requests(IntentError),
+    /// The linked issue could not be fetched.
+    Issue(IssueError),
+    /// The agent's older requests, dropped to keep the item within 12 KiB.
+    OlderRequests {
+        /// How many.
+        count: usize,
+    },
+    /// The messages of the oldest commits, dropped to keep the messages within 8 KiB or the
+    /// item within 12 KiB.
+    OlderMessages {
+        /// How many commits.
+        count: usize,
+    },
+}
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LeftOut::Requests(error) => write!(
+                f,
+                "the agent's requests could not be read: {}",
+                escape::for_display(&error.to_string())
+            ),
+            LeftOut::Issue(error) => write!(f, "{error}"),
+            LeftOut::OlderRequests { count } => write!(
+                f,
+                "the {count} oldest of the agent's latest requests, to keep the intent within \
+                 {} KiB",
+                MAX_ITEM_BYTES / 1024
+            ),
+            LeftOut::OlderMessages { count } => write!(
+                f,
+                "the messages of the {count} oldest commits, to keep the intent within its size"
+            ),
+        }
+    }
+}
+
+/// The latest requests to the agent shown.
+const MAX_REQUESTS: usize = 3;
+/// The longest commit message shown, once escaped.
+const MAX_MESSAGE_BYTES: usize = 2 * 1024;
+/// All commit messages shown together, once escaped; the newest are kept.
+const MAX_MESSAGES_BYTES: usize = 8 * 1024;
+const MAX_BRANCH_BYTES: usize = 256;
+/// The whole item. The budget never drops intent, so it must leave room for the diff: 12 KiB
+/// is about 4,000 tokens at the 3 bytes per token assumed before measuring, a quarter of the
+/// default 16,384-token window. The newest request, the newest message, the branch and the
+/// issue always fit in it, so only older requests and messages are ever cut.
+const MAX_ITEM_BYTES: usize = 12 * 1024;
+const SHORT_ID_LEN: usize = 12;
+
+const REQUESTS_LABEL: &str = "The user's latest requests to the coding agent, newest last:";
+const MESSAGES_LABEL: &str = "Commit messages, oldest first:";
+const NOTHING_SAID: &str =
+    "No commit message, and no request to a coding agent, says what this change is for.";
+
+/// Builds the `intent` item: what the change was meant to do. Each part is a labelled
+/// block, escaped for the prompt, in this order:
+///
+/// - **Requests:** the last 3 the user sent the agent before the newest reviewed commit was
+///   made, or before `now` for uncommitted changes, from `transcript`. A transcript that
+///   cannot be read gives one line saying so.
+/// - **Commit messages:** each reviewed commit's, oldest first, each cut to 2 KiB, and the
+///   newest kept within 8 KiB.
+/// - **Branch:** the checked-out branch, when it holds the newest commit, or for
+///   uncommitted changes the branch they were made on. Left out on a detached `HEAD`.
+/// - **Linked issue:** with `github_issues` on, the issue the newest message or the branch
+///   names, fetched with `gh`, its body cut to 4 KiB; or one line saying why it could not be.
+///
+/// With no commit and no request found, one line says so, so the item is never empty. Past
+/// 12 KiB, the oldest requests and then the oldest messages are dropped, keeping the newest
+/// of each.
+///
+/// # Errors
+///
+/// A [`GitError`] when a reviewed commit, or the branch holding it, cannot be read.
+pub fn item(request: &Request<'_>) -> Result<IntentContext, GitError> {
+    let repo = request.repo;
+    let mut left_out = Vec::new();
+    let (messages, branch_of) = match request.reviewed {
+        Reviewed::Commits(ids) => (Messages::read(repo, ids)?, ids.last()),
+        Reviewed::Uncommitted { base } => (Messages::default(), base),
+    };
+    let newest = messages.newest.as_ref();
+    let branch = branch_of.map(|commit| repo.branch_containing(commit)).transpose()?.flatten();
+
+    let before_ms = newest.map_or(request.now.as_millis(), |newest| newest.committer_time_ms);
+    let mut unreadable = None;
+    let requests = match request.transcript.map(|path| requests(path, before_ms, MAX_REQUESTS)) {
+        None => Vec::new(),
+        // The reader already cut each request; this cuts only what escaping lengthened.
+        Some(Ok(found)) => {
+            found.iter().map(|text| for_prompt(text, REQUEST_BYTES + CUT_MARKER.len())).collect()
+        }
+        Some(Err(error)) => {
+            unreadable = Some(format!(
+                "The agent's requests could not be read: {}",
+                escape_for_prompt(&error.to_string())
+            ));
+            left_out.push(LeftOut::Requests(error));
+            Vec::new()
+        }
+    };
+
+    let mut issue = None;
+    let message = newest.map(full_message);
+    let linked = issue::linked_number(message.as_deref(), branch.as_deref());
+    if let Some(number) = linked.filter(|_| request.github_issues) {
+        issue = Some(match issue::fetch(number, repo, request.search_path, issue::TIME_LIMIT) {
+            Ok(found) => found.render(),
+            Err(error) => {
+                let line = escape_for_prompt(&error.to_string()).into_owned();
+                left_out.push(LeftOut::Issue(error));
+                line
+            }
+        });
+    }
+
+    let mut blocks = Blocks {
+        nothing_said: newest.is_none() && requests.is_empty() && unreadable.is_none(),
+        requests,
+        unreadable,
+        messages: messages.shown,
+        branch: branch.map(|branch| for_prompt(&branch, MAX_BRANCH_BYTES)),
+        issue,
+    };
+    let (older_requests, older_messages) = blocks.fit(MAX_ITEM_BYTES);
+    if older_requests > 0 {
+        left_out.push(LeftOut::OlderRequests { count: older_requests });
+    }
+    let older_messages = messages.dropped + older_messages;
+    if older_messages > 0 {
+        left_out.push(LeftOut::OlderMessages { count: older_messages });
+    }
+    let item = ContextItem::new(Source::Intent, "Intent".to_owned(), Vec::new(), blocks.render());
+    Ok(IntentContext { item, left_out })
+}
+
+/// The reviewed commits' messages that fit, ready for the prompt.
+#[derive(Default)]
+struct Messages {
+    /// Each `id: message`, oldest first.
+    shown: Vec<String>,
+    /// How many older commits' messages did not fit, and were not read.
+    dropped: usize,
+    /// The newest commit, if any.
+    newest: Option<CommitInfo>,
+}
+
+impl Messages {
+    /// Reads the messages of `ids`, oldest first, from the newest back while they fit in
+    /// [`MAX_MESSAGES_BYTES`].
+    fn read(repo: &Repo, ids: &[CommitId]) -> Result<Self, GitError> {
+        let mut messages = Messages::default();
+        let mut bytes = 0;
+        for (read, id) in ids.iter().rev().enumerate() {
+            let commit = repo.commit_info(id)?;
+            let message = for_prompt(&full_message(&commit), MAX_MESSAGE_BYTES);
+            if read > 0 && bytes + message.len() > MAX_MESSAGES_BYTES {
+                messages.dropped = ids.len() - read;
+                break;
+            }
+            bytes += message.len();
+            let short_id = id.as_str().get(..SHORT_ID_LEN).unwrap_or(id.as_str());
+            messages.shown.push(format!("{short_id}: {message}"));
+            messages.newest.get_or_insert(commit);
+        }
+        messages.shown.reverse();
+        Ok(messages)
+    }
+}
+
+fn full_message(commit: &CommitInfo) -> String {
+    if commit.body.is_empty() {
+        commit.subject.clone()
+    } else {
+        format!("{}\n\n{}", commit.subject, commit.body)
+    }
+}
+
+/// `text` escaped for the prompt, then cut to `max_bytes`.
+fn for_prompt(text: &str, max_bytes: usize) -> String {
+    cut(escape_for_prompt(text).into_owned(), max_bytes)
+}
+
+/// The parts of the item, each already escaped and cut.
+struct Blocks {
+    nothing_said: bool,
+    /// Oldest first.
+    requests: Vec<String>,
+    unreadable: Option<String>,
+    /// Oldest first.
+    messages: Vec<String>,
+    branch: Option<String>,
+    issue: Option<String>,
+}
+
+impl Blocks {
+    /// Drops the oldest requests, then the oldest messages, keeping the newest of each,
+    /// until the item is within `max_bytes`. Returns how many of each were dropped.
+    fn fit(&mut self, max_bytes: usize) -> (usize, usize) {
+        let (mut requests, mut messages) = (0, 0);
+        while self.render().len() > max_bytes {
+            if self.requests.len() > 1 {
+                self.requests.remove(0);
+                requests += 1;
+            } else if self.messages.len() > 1 {
+                self.messages.remove(0);
+                messages += 1;
+            } else {
+                break;
+            }
+        }
+        (requests, messages)
+    }
+
+    fn render(&self) -> String {
+        let mut blocks = Vec::new();
+        if self.nothing_said {
+            blocks.push(NOTHING_SAID.to_owned());
+        }
+        if !self.requests.is_empty() {
+            blocks.push(labelled_list(REQUESTS_LABEL, &self.requests));
+        }
+        blocks.extend(self.unreadable.clone());
+        if !self.messages.is_empty() {
+            blocks.push(labelled_list(MESSAGES_LABEL, &self.messages));
+        }
+        if let Some(branch) = &self.branch {
+            blocks.push(format!("Branch: {branch}"));
+        }
+        blocks.extend(self.issue.clone());
+        blocks.join("\n\n")
+    }
+}
+
+fn labelled_list(label: &str, entries: &[String]) -> String {
+    let mut block = label.to_owned();
+    for entry in entries {
+        let _ = write!(block, "\n- {entry}");
+    }
+    block
 }
 
 #[cfg(test)]
@@ -536,5 +839,398 @@ mod tests {
         std::os::unix::fs::symlink(&path, &link).unwrap();
 
         assert_eq!(requests(&link, AFTER_EVERYTHING, 10).unwrap(), ["through a link"]);
+    }
+
+    /// 2026-12-12T12:00:30Z, between [`at_second`] 30 and 31.
+    const COMMITTED_AT: i64 = 1_797_076_830;
+
+    fn git_at(dir: &Path, args: &[&str], time: i64) -> String {
+        let date = format!("@{time} +0000");
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_NAME", "Ada")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    /// A repository on branch `branch` with no commits, and an empty folder for a fake `gh`.
+    fn new_repo(branch: &str) -> (TempDir, Repo, TempDir) {
+        let dir = TempDir::new().unwrap();
+        git_at(dir.path(), &["init", "-q", "-b", branch], COMMITTED_AT);
+        let repo = Repo::discover(dir.path()).unwrap();
+        (dir, repo, TempDir::new().unwrap())
+    }
+
+    fn commit(dir: &Path, message: &str) -> CommitId {
+        git_at(dir, &["commit", "-q", "--allow-empty", "-m", message], COMMITTED_AT);
+        git_at(dir, &["rev-parse", "HEAD"], COMMITTED_AT).parse().unwrap()
+    }
+
+    fn short(id: &CommitId) -> &str {
+        &id.as_str()[..12]
+    }
+
+    fn request<'a>(
+        repo: &'a Repo,
+        reviewed: Reviewed<'a>,
+        transcript: Option<&'a Path>,
+        bin: &'a TempDir,
+    ) -> Request<'a> {
+        Request {
+            repo,
+            reviewed,
+            transcript,
+            github_issues: false,
+            search_path: bin.path().as_os_str(),
+            now: Timestamp::from_millis(AFTER_EVERYTHING),
+        }
+    }
+
+    /// Writes an executable shell script. A child process writes it, so that no thread of the
+    /// tests holds it open for writing when another runs it.
+    fn write_program(folder: &Path, name: &str, script: &str) {
+        let status = Command::new("sh")
+            .args(["-c", r#"printf '%s\n' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(folder.join(name))
+            .arg(format!("#!/bin/sh\n{script}"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn left_out(context: &IntentContext) -> Vec<String> {
+        context.left_out.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_commit_gives_the_requests_before_it_its_message_and_its_branch() {
+        let (dir, repo, bin) = new_repo("retry-uploads");
+        let id = commit(
+            dir.path(),
+            "Retry uploads three times\n\nThe uploader gave up after one failure.",
+        );
+        let (_transcript_dir, transcript) = transcript(&[
+            prompt(&at_second(1), "Add a retry to the uploader"),
+            prompt(&at_second(2), "Make it three \u{7}attempts"),
+            prompt(&at_second(31), "Now write the docs"),
+        ]);
+        let ids = [id.clone()];
+
+        let context =
+            item(&request(&repo, Reviewed::Commits(&ids), Some(&transcript), &bin)).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            format!(
+                "The user's latest requests to the coding agent, newest last:\n\
+                 - Add a retry to the uploader\n\
+                 - Make it three \\u{{7}}attempts\n\n\
+                 Commit messages, oldest first:\n\
+                 - {}: Retry uploads three times\\n\\nThe uploader gave up after one failure.\n\n\
+                 Branch: retry-uploads",
+                short(&id)
+            )
+        );
+        assert_eq!(context.item.source(), Source::Intent);
+        assert_eq!(context.item.title(), "Intent");
+        assert!(context.item.paths().is_empty());
+        assert!(context.left_out.is_empty(), "{:?}", context.left_out);
+    }
+
+    #[test]
+    fn only_the_latest_three_requests_are_shown() {
+        let (dir, repo, bin) = new_repo("main");
+        let id = commit(dir.path(), "Retry");
+        let lines: Vec<String> = (1..=5)
+            .map(|second| prompt(&at_second(second), &format!("request {second}")))
+            .collect();
+        let (_transcript_dir, transcript) = transcript(&lines);
+        let ids = [id.clone()];
+
+        let context =
+            item(&request(&repo, Reviewed::Commits(&ids), Some(&transcript), &bin)).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            format!(
+                "The user's latest requests to the coding agent, newest last:\n\
+                 - request 3\n- request 4\n- request 5\n\n\
+                 Commit messages, oldest first:\n- {}: Retry\n\n\
+                 Branch: main",
+                short(&id)
+            )
+        );
+    }
+
+    #[test]
+    fn a_range_lists_every_message_oldest_first_and_a_detached_head_has_no_branch() {
+        let (dir, repo, bin) = new_repo("main");
+        let first = commit(dir.path(), "Add the uploader");
+        let second = commit(dir.path(), "Retry uploads");
+        git_at(dir.path(), &["checkout", "-q", "--detach"], COMMITTED_AT);
+        let ids = [first.clone(), second.clone()];
+
+        let context = item(&request(&repo, Reviewed::Commits(&ids), None, &bin)).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            format!(
+                "Commit messages, oldest first:\n- {}: Add the uploader\n- {}: Retry uploads",
+                short(&first),
+                short(&second)
+            )
+        );
+    }
+
+    #[test]
+    fn a_long_message_is_cut_to_2_kib() {
+        let (dir, repo, bin) = new_repo("main");
+        let id = commit(dir.path(), &"a".repeat(3000));
+        let ids = [id.clone()];
+
+        let context = item(&request(&repo, Reviewed::Commits(&ids), None, &bin)).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            format!(
+                "Commit messages, oldest first:\n- {}: {} (cut)\n\nBranch: main",
+                short(&id),
+                "a".repeat(2048)
+            )
+        );
+    }
+
+    #[test]
+    fn messages_over_8_kib_keep_the_newest() {
+        let (dir, repo, bin) = new_repo("main");
+        let ids: Vec<CommitId> =
+            (1..=5).map(|n| commit(dir.path(), &format!("{n}{}", "m".repeat(1999)))).collect();
+
+        let context = item(&request(&repo, Reviewed::Commits(&ids), None, &bin)).unwrap();
+
+        let shown: Vec<&str> = context
+            .item
+            .text()
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .map(|line| &line[..15])
+            .collect();
+        let expected: Vec<String> =
+            ids[1..].iter().zip(2..).map(|(id, n)| format!("{}: {n}", short(id))).collect();
+        assert_eq!(shown, expected);
+        assert_eq!(
+            left_out(&context),
+            ["the messages of the 1 oldest commits, to keep the intent within its size"]
+        );
+    }
+
+    #[test]
+    fn uncommitted_changes_without_a_transcript_say_so_in_one_line() {
+        let (dir, repo, bin) = new_repo("main");
+
+        let context =
+            item(&request(&repo, Reviewed::Uncommitted { base: None }, None, &bin)).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            "No commit message, and no request to a coding agent, says what this change is for."
+        );
+        assert!(context.left_out.is_empty(), "{:?}", context.left_out);
+
+        let base = commit(dir.path(), "Start");
+        let context =
+            item(&request(&repo, Reviewed::Uncommitted { base: Some(&base) }, None, &bin)).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            "No commit message, and no request to a coding agent, says what this change is for.\n\n\
+             Branch: main"
+        );
+    }
+
+    #[test]
+    fn uncommitted_changes_show_the_requests_sent_before_now() {
+        let (_dir, repo, bin) = new_repo("main");
+        let (_transcript_dir, transcript) =
+            transcript(&[prompt(&at_second(1), "first"), prompt(&at_second(2), "second")]);
+        let request = Request {
+            now: Timestamp::from_millis(millis_at_second(2)),
+            ..request(&repo, Reviewed::Uncommitted { base: None }, Some(&transcript), &bin)
+        };
+
+        let context = item(&request).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            "The user's latest requests to the coding agent, newest last:\n- first"
+        );
+    }
+
+    #[test]
+    fn a_transcript_that_cannot_be_read_is_one_line_and_left_out() {
+        let (_dir, repo, bin) = new_repo("main");
+        let gone = bin.path().join("gone\u{1b}.jsonl");
+
+        let context =
+            item(&request(&repo, Reviewed::Uncommitted { base: None }, Some(&gone), &bin)).unwrap();
+
+        let reason = |escaped: &str| {
+            format!(
+                "the agent's transcript {}/gone{escaped}.jsonl does not exist; the session may \
+                 have been deleted, so its requests are left out",
+                bin.path().display()
+            )
+        };
+        assert_eq!(
+            context.item.text(),
+            format!("The agent's requests could not be read: {}", reason("\\u{1b}"))
+        );
+        assert_eq!(
+            left_out(&context),
+            [format!("the agent's requests could not be read: {}", reason("\\u{001B}"))]
+        );
+    }
+
+    const GH_ANSWER: &str = r#"printf '%s\n' "$@" > "$0.called"
+printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","state":"OPEN"}'"#;
+
+    #[test]
+    fn the_linked_issue_is_fetched_when_github_issues_is_on() {
+        let (dir, repo, bin) = new_repo("main");
+        write_program(bin.path(), "gh", GH_ANSWER);
+        let id = commit(dir.path(), "Retry uploads\n\nSee #3. Fixes #12.");
+        let ids = [id.clone()];
+        let request =
+            Request { github_issues: true, ..request(&repo, Reviewed::Commits(&ids), None, &bin) };
+
+        let context = item(&request).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            format!(
+                "Commit messages, oldest first:\n- {}: Retry uploads\\n\\nSee #3. Fixes #12.\n\n\
+                 Branch: main\n\n\
+                 Linked issue #12 (open): Uploads fail\nOn slow networks.",
+                short(&id)
+            )
+        );
+        let called = fs::read_to_string(bin.path().join("gh.called")).unwrap();
+        assert_eq!(called, "issue\nview\n12\n--json\nnumber,title,body,state\n");
+    }
+
+    #[test]
+    fn the_branch_names_the_issue_of_uncommitted_changes() {
+        let (dir, repo, bin) = new_repo("ana/12-retry");
+        write_program(bin.path(), "gh", GH_ANSWER);
+        let base = commit(dir.path(), "Start");
+        let request = Request {
+            github_issues: true,
+            ..request(&repo, Reviewed::Uncommitted { base: Some(&base) }, None, &bin)
+        };
+
+        let context = item(&request).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            "No commit message, and no request to a coding agent, says what this change is for.\n\n\
+             Branch: ana/12-retry\n\n\
+             Linked issue #12 (open): Uploads fail\nOn slow networks."
+        );
+    }
+
+    #[test]
+    fn an_issue_that_cannot_be_fetched_is_one_line_and_left_out() {
+        let (dir, repo, bin) = new_repo("main");
+        write_program(
+            bin.path(),
+            "gh",
+            "echo 'GraphQL: Could not resolve to an issue or pull request with the number of 12.' >&2\nexit 1",
+        );
+        let id = commit(dir.path(), "Fixes #12");
+        let ids = [id.clone()];
+        let request =
+            Request { github_issues: true, ..request(&repo, Reviewed::Commits(&ids), None, &bin) };
+
+        let context = item(&request).unwrap();
+
+        let reason = "issue #12 could not be fetched: gh failed (exit status: 1): GraphQL: Could \
+                      not resolve to an issue or pull request with the number of 12.";
+        assert_eq!(
+            context.item.text(),
+            format!(
+                "Commit messages, oldest first:\n- {}: Fixes #12\n\nBranch: main\n\n{reason}",
+                short(&id)
+            )
+        );
+        assert_eq!(left_out(&context), [reason]);
+    }
+
+    #[test]
+    fn with_github_issues_off_gh_is_never_run() {
+        let (dir, repo, bin) = new_repo("main");
+        write_program(bin.path(), "gh", GH_ANSWER);
+        let id = commit(dir.path(), "Fixes #12");
+        let ids = [id.clone()];
+
+        let context = item(&request(&repo, Reviewed::Commits(&ids), None, &bin)).unwrap();
+
+        assert_eq!(
+            context.item.text(),
+            format!("Commit messages, oldest first:\n- {}: Fixes #12\n\nBranch: main", short(&id))
+        );
+        assert!(!bin.path().join("gh.called").exists());
+    }
+
+    #[test]
+    fn the_item_stays_within_12_kib_by_dropping_older_requests_then_older_messages() {
+        let (dir, repo, bin) = new_repo("main");
+        write_program(
+            bin.path(),
+            "gh",
+            &format!(
+                "printf '%s' '{{\"number\":12,\"title\":\"{}\",\"body\":\"{}\",\"state\":\"OPEN\"}}'",
+                "t".repeat(300),
+                "b".repeat(5000)
+            ),
+        );
+        let ids: Vec<CommitId> = (1..=5)
+            .map(|n| commit(dir.path(), &format!("Fixes #12 {n}{}", "m".repeat(3000))))
+            .collect();
+        let lines: Vec<String> = (1..=3)
+            .map(|second| prompt(&at_second(second), &format!("{second}{}", "r".repeat(3000))))
+            .collect();
+        let (_transcript_dir, transcript) = transcript(&lines);
+        let request = Request {
+            github_issues: true,
+            ..request(&repo, Reviewed::Commits(&ids), Some(&transcript), &bin)
+        };
+
+        let context = item(&request).unwrap();
+
+        let text = context.item.text();
+        assert!(text.len() <= MAX_ITEM_BYTES, "{}", text.len());
+        let kept: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix("- ")).collect();
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[0].starts_with(&format!("3{}", "r".repeat(100))), "{}", &kept[0][..20]);
+        assert!(kept[1].starts_with(&format!("{}: Fixes #12 4", short(&ids[3]))));
+        assert!(kept[2].starts_with(&format!("{}: Fixes #12 5", short(&ids[4]))));
+        assert!(text.ends_with(&format!("\n{} (cut)", "b".repeat(4096))));
+        assert_eq!(
+            left_out(&context),
+            [
+                "the 2 oldest of the agent's latest requests, to keep the intent within 12 KiB",
+                "the messages of the 3 oldest commits, to keep the intent within its size",
+            ]
+        );
     }
 }

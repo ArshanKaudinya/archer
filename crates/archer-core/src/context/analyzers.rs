@@ -366,7 +366,7 @@ fn admit(
 /// outside `repo`'s worktree and git directory. An activated `.venv/bin` or
 /// `node_modules/.bin`, or a direnv setting, can put the repository's own folders on `PATH`,
 /// and a program there is the repository's code. A folder that cannot be resolved is skipped.
-fn find_program(name: &str, search_path: &OsStr, repo: &Repo) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str, search_path: &OsStr, repo: &Repo) -> Option<PathBuf> {
     let repository = [repo.worktree(), repo.common_dir()]
         .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned()));
     std::env::split_paths(search_path)
