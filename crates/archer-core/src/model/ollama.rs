@@ -433,6 +433,33 @@ mod tests {
     }
 
     #[test]
+    fn chat_sends_schema_properties_in_their_written_order() {
+        let answer = json!({
+            "message": {"role": "assistant", "content": "{}"},
+            "done": true,
+            "done_reason": "stop",
+            "prompt_eval_count": 1,
+            "eval_count": 1
+        });
+        let (url, requests) = serve(vec![tags_reply(), reply(200, &answer.to_string())]);
+        let ollama = connect(&url, "qwen2.5-coder:14b").unwrap();
+        let schema: Value = serde_json::from_str(
+            r#"{"type": "object", "properties": {"path": {}, "evidence": {}, "line_start": {}, "body": {}, "confidence": {}}}"#,
+        )
+        .unwrap();
+
+        chat(&ollama, &schema).unwrap();
+
+        let _tags = requests.recv().unwrap();
+        let body = String::from_utf8(requests.recv().unwrap().body).unwrap();
+        let positions: Vec<usize> = ["path", "evidence", "line_start", "body", "confidence"]
+            .iter()
+            .map(|key| body.find(&format!("\"{key}\":{{}}")).unwrap())
+            .collect();
+        assert!(positions.is_sorted(), "{body}");
+    }
+
+    #[test]
     fn chat_reports_a_truncated_answer() {
         let answer = json!({
             "message": {"role": "assistant", "content": "{\"findings\": ["},

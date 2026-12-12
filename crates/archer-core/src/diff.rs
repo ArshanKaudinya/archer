@@ -237,7 +237,8 @@ pub(crate) fn escape_for_prompt(text: &str) -> Cow<'_, str> {
     escape(text, breaks_line)
 }
 
-fn escape_path(path: &str) -> Cow<'_, str> {
+/// The form a path takes in the prompt; see [`render`].
+pub(crate) fn escape_path(path: &str) -> Cow<'_, str> {
     escape(path, |c| matches!(c, '\\' | '\t') || breaks_line(c))
 }
 
