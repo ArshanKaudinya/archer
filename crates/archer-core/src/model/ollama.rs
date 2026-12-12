@@ -4,20 +4,19 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ureq::http::Response;
 
-use super::{Backend, ChatRequest, ChatResponse, ModelError};
+use super::{Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError};
 
 const KEEP_ALIVE: &str = "15m";
 const ERROR_BODY_LIMIT: u64 = 2048;
 const DONE_REASON_LENGTH: &str = "length";
+const EMBED_BATCH: usize = 32;
 
 /// A model served by a local Ollama server.
 #[derive(Debug)]
 pub struct Ollama {
-    base_url: BaseUrl,
+    server: Server,
     model: String,
     model_id: String,
-    timeout: Duration,
-    agent: ureq::Agent,
 }
 
 impl Ollama {
@@ -30,6 +29,112 @@ impl Ollama {
     /// Fails if the URL is not `http://`, the server cannot be reached, or the model is not
     /// installed.
     pub fn connect(base_url: &str, model: &str, timeout: Duration) -> Result<Self, ModelError> {
+        let server = Server::new(base_url, timeout)?;
+        let model_id = server
+            .installed(model)?
+            .ok_or_else(|| ModelError::ModelNotFound { model: model.to_owned() })?;
+        Ok(Self { server, model: model.to_owned(), model_id })
+    }
+}
+
+impl Backend for Ollama {
+    fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+        let body = ChatBody {
+            model: &self.model,
+            messages: [
+                Message { role: "system", content: request.system },
+                Message { role: "user", content: request.user },
+            ],
+            stream: false,
+            format: request.schema,
+            options: Options {
+                temperature: request.sampling.temperature,
+                seed: request.sampling.seed,
+                num_ctx: request.sampling.context_tokens,
+            },
+            keep_alive: KEEP_ALIVE,
+        };
+        let reply: ChatReply = self.server.post("/api/chat", &body, &self.model)?;
+        if reply.done_reason.as_deref() == Some(DONE_REASON_LENGTH) {
+            return Err(ModelError::Truncated { context_tokens: request.sampling.context_tokens });
+        }
+        Ok(ChatResponse {
+            content: reply.message.content,
+            prompt_tokens: reply.prompt_eval_count,
+            output_tokens: reply.eval_count,
+        })
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+}
+
+/// An embedding model served by a local Ollama server.
+#[derive(Debug)]
+pub struct OllamaEmbedder {
+    server: Server,
+    model: String,
+    model_id: String,
+}
+
+impl OllamaEmbedder {
+    /// Connects to the Ollama server at `base_url` and resolves `model` to its exact digest,
+    /// or returns `None` when `model` is not installed there.
+    ///
+    /// `timeout` bounds each request from connecting to reading the last byte.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the URL is not `http://` or the server cannot be reached or read.
+    pub fn connect(
+        base_url: &str,
+        model: &str,
+        timeout: Duration,
+    ) -> Result<Option<Self>, ModelError> {
+        let server = Server::new(base_url, timeout)?;
+        let Some(model_id) = server.installed(model)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self { server, model: model.to_owned(), model_id }))
+    }
+}
+
+impl Embedder for OllamaEmbedder {
+    fn embed(&self, texts: &[&str]) -> Result<Embeddings, ModelError> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(EMBED_BATCH) {
+            let body = EmbedBody { model: &self.model, input: batch };
+            let reply: EmbedReply = self.server.post("/api/embed", &body, &self.model)?;
+            if reply.embeddings.len() != batch.len() {
+                return Err(ModelError::InvalidResponse {
+                    detail: format!(
+                        "{} embeddings came back for {} texts",
+                        reply.embeddings.len(),
+                        batch.len()
+                    ),
+                });
+            }
+            vectors.extend(reply.embeddings);
+        }
+        Embeddings::new(vectors, texts.len())
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+}
+
+/// The HTTP connection to one Ollama server.
+#[derive(Debug)]
+struct Server {
+    base_url: BaseUrl,
+    timeout: Duration,
+    agent: ureq::Agent,
+}
+
+impl Server {
+    fn new(base_url: &str, timeout: Duration) -> Result<Self, ModelError> {
         let base_url = BaseUrl::parse(base_url)?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
@@ -39,27 +144,50 @@ impl Ollama {
             .proxy(None)
             .build()
             .into();
-        let mut ollama =
-            Self { base_url, model: model.to_owned(), model_id: String::new(), timeout, agent };
-        ollama.model_id = ollama.resolve_model_id()?;
-        Ok(ollama)
+        Ok(Self { base_url, timeout, agent })
     }
 
-    fn resolve_model_id(&self) -> Result<String, ModelError> {
+    /// The exact id of `model`, such as `qwen2.5-coder:14b@sha256:…`, or `None` when it is
+    /// not installed.
+    fn installed(&self, model: &str) -> Result<Option<String>, ModelError> {
         let response = self
             .agent
             .get(self.base_url.endpoint("/api/tags"))
             .call()
             .map_err(|error| self.request_error(error))?;
         let tags: Tags = self.read_json(response)?;
-        let wanted = with_default_tag(&self.model);
-        let installed = tags
-            .models
-            .into_iter()
-            .find(|entry| entry.name == wanted || entry.model == wanted)
-            .ok_or_else(|| ModelError::ModelNotFound { model: self.model.clone() })?;
-        let digest = installed.digest.strip_prefix("sha256:").unwrap_or(&installed.digest);
-        Ok(format!("{wanted}@sha256:{digest}"))
+        let wanted = with_default_tag(model);
+        Ok(tags.models.into_iter().find(|entry| entry.name == wanted || entry.model == wanted).map(
+            |installed| {
+                let digest = installed.digest.strip_prefix("sha256:").unwrap_or(&installed.digest);
+                format!("{wanted}@sha256:{digest}")
+            },
+        ))
+    }
+
+    /// Posts `body` as JSON to `path` and reads the JSON answer, reporting a 404 that says
+    /// `model` is not found as [`ModelError::ModelNotFound`].
+    fn post<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        model: &str,
+    ) -> Result<T, ModelError> {
+        let encoded = serde_json::to_vec(body).map_err(|error| ModelError::InvalidResponse {
+            detail: format!("cannot encode the request: {error}"),
+        })?;
+        let response = self
+            .agent
+            .post(self.base_url.endpoint(path))
+            .header("content-type", "application/json")
+            .send(&encoded[..])
+            .map_err(|error| self.request_error(error))?;
+        self.read_json(response).map_err(|error| match error {
+            ModelError::Http { status: 404, body } if says_model_not_found(&body) => {
+                ModelError::ModelNotFound { model: model.to_owned() }
+            }
+            other => other,
+        })
     }
 
     fn read_json<T: for<'de> Deserialize<'de>>(
@@ -102,53 +230,6 @@ impl Ollama {
             }
             other => ModelError::Transport { url, detail: other.to_string() },
         }
-    }
-}
-
-impl Backend for Ollama {
-    fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
-        let body = ChatBody {
-            model: &self.model,
-            messages: [
-                Message { role: "system", content: request.system },
-                Message { role: "user", content: request.user },
-            ],
-            stream: false,
-            format: request.schema,
-            options: Options {
-                temperature: request.sampling.temperature,
-                seed: request.sampling.seed,
-                num_ctx: request.sampling.context_tokens,
-            },
-            keep_alive: KEEP_ALIVE,
-        };
-        let encoded = serde_json::to_vec(&body).map_err(|error| ModelError::InvalidResponse {
-            detail: format!("cannot encode the request: {error}"),
-        })?;
-        let response = self
-            .agent
-            .post(self.base_url.endpoint("/api/chat"))
-            .header("content-type", "application/json")
-            .send(&encoded[..])
-            .map_err(|error| self.request_error(error))?;
-        let reply: ChatReply = self.read_json(response).map_err(|error| match error {
-            ModelError::Http { status: 404, body } if says_model_not_found(&body) => {
-                ModelError::ModelNotFound { model: self.model.clone() }
-            }
-            other => other,
-        })?;
-        if reply.done_reason.as_deref() == Some(DONE_REASON_LENGTH) {
-            return Err(ModelError::Truncated { context_tokens: request.sampling.context_tokens });
-        }
-        Ok(ChatResponse {
-            content: reply.message.content,
-            prompt_tokens: reply.prompt_eval_count,
-            output_tokens: reply.eval_count,
-        })
-    }
-
-    fn model_id(&self) -> &str {
-        &self.model_id
     }
 }
 
@@ -214,6 +295,17 @@ struct Options {
     num_ctx: u32,
 }
 
+#[derive(Serialize)]
+struct EmbedBody<'a> {
+    model: &'a str,
+    input: &'a [&'a str],
+}
+
+#[derive(Deserialize)]
+struct EmbedReply {
+    embeddings: Vec<Vec<f32>>,
+}
+
 #[derive(Deserialize)]
 struct ChatReply {
     message: ReplyMessage,
@@ -277,7 +369,8 @@ mod tests {
             &json!({"models": [
                 {"name": "other:7b", "model": "other:7b", "digest": "ffff"},
                 {"name": "qwen2.5-coder:14b", "model": "qwen2.5-coder:14b", "digest": DIGEST},
-                {"name": "llama3:latest", "model": "llama3:latest", "digest": "abcd"}
+                {"name": "llama3:latest", "model": "llama3:latest", "digest": "abcd"},
+                {"name": "nomic-embed-text:latest", "model": "nomic-embed-text:latest", "digest": "sha256:beef"}
             ]})
             .to_string(),
         )
@@ -525,5 +618,139 @@ mod tests {
         let ollama = connect(&url, "qwen2.5-coder:14b").unwrap();
         let error = chat(&ollama, &json!({})).unwrap_err();
         assert!(matches!(error, ModelError::InvalidResponse { .. }), "{error}");
+    }
+
+    fn connect_embedder(url: &str) -> OllamaEmbedder {
+        OllamaEmbedder::connect(url, "nomic-embed-text", Duration::from_secs(5)).unwrap().unwrap()
+    }
+
+    fn embeddings_reply(vectors: &[Vec<f32>]) -> Canned {
+        reply(200, &json!({"model": "nomic-embed-text", "embeddings": vectors}).to_string())
+    }
+
+    #[test]
+    fn embedder_connect_resolves_the_model_digest() {
+        let (url, requests) = serve(vec![tags_reply()]);
+        let embedder = connect_embedder(&url);
+        assert_eq!(embedder.model_id(), "nomic-embed-text:latest@sha256:beef");
+        assert_eq!(requests.recv().unwrap().request_line, "GET /api/tags HTTP/1.1");
+    }
+
+    #[test]
+    fn embedder_connect_says_when_the_model_is_not_installed() {
+        let (url, _requests) = serve(vec![tags_reply()]);
+        let connected = OllamaEmbedder::connect(&url, "mxbai-embed-large", Duration::from_secs(5));
+        assert!(matches!(connected, Ok(None)));
+    }
+
+    #[test]
+    fn embedder_connect_reports_a_server_it_cannot_read() {
+        let (url, _requests) = serve(vec![reply(500, "boom")]);
+        let error =
+            OllamaEmbedder::connect(&url, "nomic-embed-text", Duration::from_secs(5)).unwrap_err();
+        assert!(matches!(error, ModelError::Http { status: 500, .. }), "{error}");
+    }
+
+    #[test]
+    fn embed_sends_the_texts_and_returns_their_vectors() {
+        let (url, requests) =
+            serve(vec![tags_reply(), embeddings_reply(&[vec![0.5, -1.0], vec![0.0, 2.0]])]);
+        let embedder = connect_embedder(&url);
+
+        let vectors = embedder.embed(&["first", "second"]).unwrap().into_vectors();
+
+        assert_eq!(vectors, [vec![0.5, -1.0], vec![0.0, 2.0]]);
+        let _tags = requests.recv().unwrap();
+        let captured = requests.recv().unwrap();
+        assert_eq!(captured.request_line, "POST /api/embed HTTP/1.1");
+        let sent: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(sent, json!({"model": "nomic-embed-text", "input": ["first", "second"]}));
+    }
+
+    #[test]
+    fn embed_sends_at_most_32_texts_per_request() {
+        let texts: Vec<String> = (0..70).map(|index| format!("text {index}")).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        #[expect(clippy::cast_precision_loss, reason = "the indices are below 70")]
+        let vector_of = |index: usize| vec![index as f32, 1.0];
+        let replies = [0..32, 32..64, 64..70]
+            .into_iter()
+            .map(|range| embeddings_reply(&range.map(vector_of).collect::<Vec<_>>()));
+        let (url, requests) = serve([tags_reply()].into_iter().chain(replies).collect());
+        let embedder = connect_embedder(&url);
+
+        let vectors = embedder.embed(&texts).unwrap().into_vectors();
+
+        assert_eq!(vectors, (0..70).map(vector_of).collect::<Vec<_>>());
+        let _tags = requests.recv().unwrap();
+        let sent: Vec<Vec<String>> = (0..3)
+            .map(|_| {
+                let body: Value = serde_json::from_slice(&requests.recv().unwrap().body).unwrap();
+                serde_json::from_value(body["input"].clone()).unwrap()
+            })
+            .collect();
+        assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [32, 32, 6]);
+        assert_eq!(sent.concat(), texts);
+    }
+
+    #[test]
+    fn embed_of_no_texts_sends_nothing() {
+        let (url, requests) = serve(vec![tags_reply()]);
+        let embedder = connect_embedder(&url);
+
+        let vectors = embedder.embed(&[]).unwrap().into_vectors();
+
+        assert!(vectors.is_empty());
+        let _tags = requests.recv().unwrap();
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn embed_rejects_each_malformed_answer() {
+        let cases = [
+            (json!({"embeddings": [[1.0]]}).to_string(), "fewer vectors than texts"),
+            (json!({"embeddings": [[1.0], [1.0], [1.0]]}).to_string(), "more vectors than texts"),
+            (json!({"embeddings": [[], []]}).to_string(), "empty vectors"),
+            (json!({"embeddings": [[1.0, 2.0], [1.0]]}).to_string(), "unequal lengths"),
+            (json!({"embeddings": [[1.0], [null]]}).to_string(), "a value that is not a number"),
+            (r#"{"embeddings": [[1.0], [1e39]]}"#.to_owned(), "a value too large for f32"),
+            (json!({"embeddings": [[1.0], "x"]}).to_string(), "a vector that is not a list"),
+            (json!({"vectors": [[1.0], [1.0]]}).to_string(), "no embeddings field"),
+            ("{\"embeddings\": [[1.0".to_owned(), "a cut-off body"),
+        ];
+        for (body, case) in cases {
+            let (url, _requests) = serve(vec![tags_reply(), reply(200, &body)]);
+            let embedder = connect_embedder(&url);
+            let error = embedder.embed(&["a", "b"]).unwrap_err();
+            assert!(matches!(error, ModelError::InvalidResponse { .. }), "{case}: {error}");
+        }
+    }
+
+    #[test]
+    fn embed_rejects_batches_of_different_lengths() {
+        let texts: Vec<String> = (0..33).map(|index| format!("text {index}")).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let (url, _requests) = serve(vec![
+            tags_reply(),
+            embeddings_reply(&vec![vec![1.0, 0.0]; 32]),
+            embeddings_reply(&[vec![1.0]]),
+        ]);
+        let embedder = connect_embedder(&url);
+
+        let error = embedder.embed(&texts).unwrap_err();
+
+        assert!(matches!(error, ModelError::InvalidResponse { .. }), "{error}");
+    }
+
+    #[test]
+    fn embed_reports_a_model_removed_after_connect() {
+        let not_found = json!({"error": "model \"nomic-embed-text\" not found"}).to_string();
+        let (url, _requests) = serve(vec![tags_reply(), reply(404, &not_found)]);
+        let embedder = connect_embedder(&url);
+        let error = embedder.embed(&["a"]).unwrap_err();
+        assert!(
+            matches!(&error, ModelError::ModelNotFound { model } if model == "nomic-embed-text"),
+            "{error}"
+        );
     }
 }

@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::escape;
 use crate::glob::Glob;
 
+mod search;
+
+pub use search::{NoteEmbedder, SEARCH_LIMIT, Search, SearchError, search};
+
 const MAX_NOTE_BYTES: u64 = 16 * 1024;
 const MAX_NOTES: usize = 2000;
 const NOTE_EXTENSION: &str = ".md";

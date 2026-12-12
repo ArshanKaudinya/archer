@@ -86,9 +86,19 @@ A refund never exceeds the captured amount, even for a partial capture.
 
 - A note whose `scope` covers a changed file is always given to the reviewer.
 - Notes it links to with `[[name]]` follow, if there is room.
-- With an embedding model installed in Ollama (`nomic-embed-text` by default), notes are
-  also found by meaning, using a summary of the change as the query. Without one, this step
-  is skipped and everything else works the same.
+- With an embedding model installed in Ollama (`nomic-embed-text` by default), up to 3 more
+  notes are found by meaning, using a summary of the change, cut to 8 KiB, as the query. A
+  note is found only if its cosine similarity to the query is at least 0.6, a first value
+  that will be tuned on real reviews; the closest come first, ties by path.
+- Each note is embedded with its type and tags before its body, and its vector is cached in
+  Archer's database by the exact text and model, so only new and changed notes are embedded
+  again. With `nomic-embed-text`, notes and query carry the `search_document: ` and
+  `search_query: ` prefixes its model card asks for.
+- To turn the search on, run `ollama pull nomic-embed-text`. Archer never pulls a model
+  itself. To turn it off, set `notes.embed_model = ""` in your global configuration.
+- When the model is not installed, or the model server is unreachable or answers badly, the
+  search is skipped, `archer context` says why, and scope and link matching work the same.
+  It never fails a review.
 
 The full format is in [data-model.md](data-model.md#notes).
 

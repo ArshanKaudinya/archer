@@ -1,4 +1,5 @@
-//! Model backends: the Ollama client and the replay backend used by tests.
+//! Model backends: the Ollama client and the replay backend used by tests, for chat and for
+//! embeddings.
 
 mod ollama;
 mod replay;
@@ -6,8 +7,8 @@ mod replay;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub use ollama::Ollama;
-pub use replay::Replay;
+pub use ollama::{Ollama, OllamaEmbedder};
+pub use replay::{Replay, ReplayEmbedder};
 
 /// One prompt sent to a model, with the JSON schema its answer must follow.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +63,58 @@ pub trait Backend: Send + Sync {
     /// The exact model that answers, as stored with each finding,
     /// for example `qwen2.5-coder:14b@sha256:…`.
     fn model_id(&self) -> &str;
+}
+
+/// Something that turns texts into vectors whose closeness reflects closeness of meaning.
+///
+/// Separate from [`Backend`], because it is another model, called another way.
+pub trait Embedder: Send + Sync {
+    /// The vectors of `texts`, one per text and in their order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ModelError`] saying why no vectors were obtained.
+    fn embed(&self, texts: &[&str]) -> Result<Embeddings, ModelError>;
+
+    /// The exact model that embeds, as stored with each cached vector,
+    /// for example `nomic-embed-text:latest@sha256:…`.
+    fn model_id(&self) -> &str;
+}
+
+/// Vectors from an [`Embedder`]: all of the same nonzero length, every value finite.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Embeddings(Vec<Vec<f32>>);
+
+impl Embeddings {
+    /// Checks that `vectors` are the embeddings of `inputs` texts.
+    pub(crate) fn new(vectors: Vec<Vec<f32>>, inputs: usize) -> Result<Self, ModelError> {
+        let invalid = |detail: String| Err(ModelError::InvalidResponse { detail });
+        if vectors.len() != inputs {
+            return invalid(format!("{} embeddings came back for {inputs} texts", vectors.len()));
+        }
+        let length = vectors.first().map_or(0, Vec::len);
+        for (index, vector) in vectors.iter().enumerate() {
+            if vector.is_empty() {
+                return invalid(format!("embedding {index} is empty"));
+            }
+            if vector.len() != length {
+                return invalid(format!(
+                    "embedding {index} has {} values, but embedding 0 has {length}",
+                    vector.len()
+                ));
+            }
+            if vector.iter().any(|value| !value.is_finite()) {
+                return invalid(format!("embedding {index} holds a value that is not finite"));
+            }
+        }
+        Ok(Self(vectors))
+    }
+
+    /// The vectors, in the order of the texts.
+    #[must_use]
+    pub fn into_vectors(self) -> Vec<Vec<f32>> {
+        self.0
+    }
 }
 
 /// Why a model backend could not produce an answer.
@@ -134,7 +187,7 @@ pub enum ModelError {
         "no recorded model response for request key {key}: a test fixture is missing; record one for this request"
     )]
     NoRecording {
-        /// The request's [`request_key`].
+        /// The request's [`request_key`], or for an embedding, the blake3 of the text.
         key: String,
     },
     /// A replay fixture could not be read from disk.
@@ -263,6 +316,31 @@ mod tests {
             key_of("s", "u", &forward.into(), Sampling::default()),
             key_of("s", "u", &backward.into(), Sampling::default()),
         );
+    }
+
+    #[test]
+    fn embeddings_of_equal_nonzero_length_and_finite_values_are_accepted() {
+        let vectors = vec![vec![0.5, -1.0], vec![0.0, 2.0]];
+        let embeddings = Embeddings::new(vectors.clone(), 2).unwrap();
+        assert_eq!(embeddings.into_vectors(), vectors);
+        assert_eq!(Embeddings::new(Vec::new(), 0).unwrap().into_vectors(), Vec::<Vec<f32>>::new());
+    }
+
+    #[test]
+    fn embeddings_are_rejected_when_malformed() {
+        let cases = [
+            (vec![vec![1.0]], 2, "fewer vectors than texts"),
+            (vec![vec![1.0], vec![1.0]], 1, "more vectors than texts"),
+            (vec![vec![]], 1, "an empty vector"),
+            (vec![vec![], vec![]], 2, "all vectors empty"),
+            (vec![vec![1.0, 2.0], vec![1.0]], 2, "unequal lengths"),
+            (vec![vec![1.0], vec![f32::NAN]], 2, "NaN"),
+            (vec![vec![f32::INFINITY]], 1, "infinity"),
+        ];
+        for (vectors, inputs, case) in cases {
+            let error = Embeddings::new(vectors, inputs).unwrap_err();
+            assert!(matches!(error, ModelError::InvalidResponse { .. }), "{case}: {error}");
+        }
     }
 
     #[test]
