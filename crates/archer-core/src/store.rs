@@ -94,6 +94,23 @@ impl Store {
         Ok(value)
     }
 
+    /// Runs `f` as [`Store::write`] does, except that it also rolls back when `f` refuses,
+    /// returning `Ok(Err(refusal))`, so that a refusal after some writes leaves none of them.
+    pub(crate) fn write_unless_refused<T, R>(
+        &mut self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<Result<T, R>, StoreError>,
+    ) -> Result<Result<T, R>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| query_error(&self.path, e))?;
+        let value = f(&tx).map_err(|e| locate(&self.path, e))?;
+        if value.is_ok() {
+            tx.commit().map_err(|e| query_error(&self.path, e))?;
+        }
+        Ok(value)
+    }
+
     /// Runs the queries in `f` outside any transaction.
     pub(crate) fn read<T>(
         &self,
@@ -487,6 +504,7 @@ mod tests {
                     "definitions",
                     "deliveries",
                     "discarded",
+                    "finding_fingerprints",
                     "finding_reports",
                     "findings",
                     "imports",
@@ -512,6 +530,8 @@ mod tests {
                     "definitions_by_blob",
                     "definitions_by_name",
                     "discarded_by_job",
+                    "finding_fingerprints_by_fingerprint",
+                    "finding_reports_by_job",
                     "findings_by_state",
                     "findings_live_fingerprint",
                     "indexed_blobs_by_row_count",
@@ -1166,6 +1186,7 @@ mod tests {
             &mut store,
             &origin,
             &reported_as_security,
+            &[],
             Severity::Low,
             Timestamp::now(),
         );

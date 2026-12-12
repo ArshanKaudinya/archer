@@ -146,7 +146,7 @@ mod tests {
             body: format!("Why {title}."),
             evidence: format!("evidence of {title}"),
         };
-        match finding::store(store, &origin, &new, min_severity, T0).unwrap() {
+        match finding::store(store, &origin, &new, &[], min_severity, T0).unwrap() {
             Stored::Inserted(id) => id,
             other => panic!("expected a new finding, got {other:?}"),
         }

@@ -7,7 +7,6 @@ pub(crate) mod passes;
 pub(crate) mod triage;
 
 pub(crate) use chunking::TopLevel;
-pub use merge::Report;
 pub use triage::{NothingToReview, Risk, Tag, Triage};
 
 use std::borrow::Cow;
@@ -22,9 +21,10 @@ use crate::context::token_ratio::TokenRatio;
 use crate::context::{Context, LeftOut, Unavailable};
 use crate::diff::{FileDiff, render};
 use crate::escape;
-use crate::finding::{Category, NewFinding, Pass, Severity};
+use crate::finding::{Category, NewFinding, Pass, Report, Severity};
 use crate::model::{AnsweredBy, Backend, ChatRequest, ModelError, Sampling, StopReason};
 use grounding::{Grounded, Location};
+pub(crate) use merge::evidence_overlaps;
 use passes::{Definition, PASSES};
 
 /// The system message of every pass of every call.
@@ -55,12 +55,9 @@ pub struct Review {
     pub skipped: Vec<Skipped>,
     /// What the review read besides the diff, in brief.
     pub context: ContextSummary,
-    /// Model calls, including retries and those the call cache answered.
-    pub calls: u32,
-    /// Calls the call cache answered with the model's earlier answer to the same request.
-    pub cached_calls: u32,
-    /// Tokens the model read, over all calls.
-    pub prompt_tokens: u64,
+    /// Every model call, in the order made, retries and those the call cache answered
+    /// included.
+    pub calls: Vec<ModelCall>,
     /// Bytes of the system and user messages of the calls the model answered now and whose
     /// prompt it read whole: the text `whole_prompt_tokens` counted, without the chat template
     /// around it.
@@ -69,8 +66,84 @@ pub struct Review {
     /// because its count is not that of its bytes, and so is a cached answer, which was
     /// measured when the model gave it.
     pub whole_prompt_tokens: u64,
-    /// Tokens the model wrote, over all calls.
-    pub output_tokens: u64,
+}
+
+/// One model call of a review, made now or answered by the call cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCall {
+    /// What it was for.
+    pub stage: Stage,
+    /// The seed it was asked with.
+    pub seed: u64,
+    /// The answer, or why the model gave none, as the model backend said; escape it before
+    /// printing it.
+    pub reply: Result<Reply, String>,
+}
+
+/// What a model call was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// A pass reviewing one call of the plan.
+    Pass {
+        /// The pass.
+        pass: Pass,
+        /// The number of the call in the plan, from 1. A call planned again smaller, because
+        /// its prompt was cut, keeps its number.
+        chunk: u32,
+    },
+}
+
+/// An answer to a model call, and what the review made of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// Tokens the model read.
+    pub prompt_tokens: u32,
+    /// Tokens the model wrote.
+    pub output_tokens: u32,
+    /// The model, with the time its server reported, or the call cache.
+    pub answered_by: AnsweredBy,
+    /// What the review made of it.
+    pub outcome: CallOutcome,
+}
+
+/// What a review made of an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// It followed the pass's schema, and its findings were used.
+    Answered,
+    /// It broke the pass's schema.
+    Invalid {
+        /// What was wrong with it, quoting the answer; escape it before printing it.
+        detail: String,
+    },
+    /// It was cut off at the answer cap.
+    Capped,
+    /// Its prompt reached into the room kept for the answer, so the model server may have cut
+    /// it, and the answer was not used.
+    Truncated,
+}
+
+impl ModelCall {
+    /// What went wrong, in a few words, or `None` when the answer was used.
+    pub(crate) fn detail(&self) -> Option<String> {
+        match &self.reply {
+            Err(detail) => Some(detail.clone()),
+            Ok(reply) => match &reply.outcome {
+                CallOutcome::Answered => None,
+                CallOutcome::Invalid { detail } => Some(detail.clone()),
+                CallOutcome::Capped => Some(capped()),
+                CallOutcome::Truncated => Some(format!(
+                    "the prompt of {} tokens reached into the {ANSWER_TOKENS} tokens kept for \
+                     the answer",
+                    reply.prompt_tokens
+                )),
+            },
+        }
+    }
+}
+
+fn capped() -> String {
+    format!("cut off at the {ANSWER_TOKENS}-token answer cap")
 }
 
 /// A finding a review kept.
@@ -82,6 +155,24 @@ pub struct Found {
     pub prompt_version: u32,
     /// What each pass and call that found it reported, the one whose wording it uses first.
     pub reports: Vec<Report>,
+}
+
+impl Found {
+    /// The finding as one pass reported it, before it is merged with any other.
+    fn reported(report: Report) -> Found {
+        Found {
+            finding: report.finding.clone(),
+            prompt_version: report.prompt_version,
+            reports: vec![report],
+        }
+    }
+}
+
+/// Merges `reports` into findings as `context`'s review merges the reports of its passes. A
+/// review's finding made of some of its reports, because the others are dropped, may fall
+/// apart into several.
+pub(crate) fn merge_reports(reports: Vec<Report>, context: &Context) -> Vec<Found> {
+    merge::merge(reports.into_iter().map(Found::reported).collect(), &context.warnings)
 }
 
 /// A pass one call did not run.
@@ -127,23 +218,16 @@ impl ContextSummary {
     }
 }
 
-/// A finding, or a call's findings, a review left out. Text in it has control characters
-/// escaped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A finding, or a call's findings, a review left out. Text in a candidate is as the model
+/// wrote it; other text has control characters escaped.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Dropped {
-    /// The model's evidence is not in the lines it pointed at, in the diff of its call.
-    Ungrounded {
-        /// The file the finding named.
-        path: String,
-        /// The finding's title.
-        title: String,
-    },
-    /// The model named a file whose diff its call did not show, such as one it read only
-    /// as context.
-    UnknownPath {
-        /// The path as the model wrote it.
-        path: String,
-    },
+    /// A candidate whose evidence is not in the lines it pointed at, in the diff of its call.
+    /// Its lines are those the model claimed.
+    Ungrounded(NewFinding),
+    /// A candidate about a file whose diff its call did not show, such as one it read only
+    /// as context. Its path is as the model wrote it.
+    UnknownPath(NewFinding),
     /// A call with a prompt the model server may have cut: one that reached into the room
     /// kept for the answer, or that it read as far fewer tokens than its bytes predict,
     /// having dropped a message. None of the call's findings were used, from any pass.
@@ -198,6 +282,15 @@ pub enum ReviewError {
     },
 }
 
+/// A review that stopped before it was complete, and the calls it made until then.
+#[derive(Debug)]
+pub struct Unfinished {
+    /// Why it stopped.
+    pub error: ReviewError,
+    /// The model calls it made, as [`Review::calls`] lists them.
+    pub calls: Vec<ModelCall>,
+}
+
 /// Reviews the change in `context`: for each of its calls, one model call per pass that
 /// applies to it, in the order of [`PASSES`], with exactly the messages
 /// [`Context::messages`] gives, keeping only the findings whose evidence is in the diff that
@@ -209,19 +302,23 @@ pub enum ReviewError {
 ///
 /// # Errors
 ///
-/// [`ReviewError::Model`] if a model call fails, or [`ReviewError::InvalidOutput`] if both
-/// the answer of the `correctness` pass for a call and its retry are invalid.
-pub fn review(backend: &dyn Backend, context: &Context) -> Result<Review, ReviewError> {
+/// [`Unfinished`], with the calls made, if a model call fails ([`ReviewError::Model`]), or if
+/// both the answer of the `correctness` pass for a call and its retry are invalid
+/// ([`ReviewError::InvalidOutput`]).
+pub fn review(backend: &dyn Backend, context: &Context) -> Result<Review, Unfinished> {
     let mut review = Review { context: ContextSummary::of(context), ..Review::default() };
     let budget = Budget { context_tokens: context.budget.context_tokens };
-    for call in &context.calls {
+    for (call, chunk) in context.calls.iter().zip(1..) {
         let planned = Planned {
+            chunk,
             files: call.files(),
             kept: &context.kept(call),
             applying: &applying(context, call),
             top_level: &context.top_level,
         };
-        review_call(backend, &planned, &context.tasks, &budget, &mut review)?;
+        if let Err(error) = review_call(backend, &planned, &context.tasks, &budget, &mut review) {
+            return Err(Unfinished { error, calls: review.calls });
+        }
     }
     review.findings = merge::merge(std::mem::take(&mut review.findings), &context.warnings);
     Ok(review)
@@ -243,6 +340,8 @@ fn applying(context: &Context, call: &crate::context::Call) -> Vec<Item> {
 
 /// One model call as planned, with what planning it again needs.
 struct Planned<'a> {
+    /// Its number in the plan, from 1.
+    chunk: u32,
     /// Its piece of the diff.
     files: &'a [FileDiff],
     /// The items besides the diff it reads, in prompt order.
@@ -263,9 +362,10 @@ fn review_call(
     budget: &Budget,
     review: &mut Review,
 ) -> Result<(), ReviewError> {
-    let Planned { files, kept, applying, top_level } = *planned;
+    let Planned { chunk, files, kept, applying, top_level } = *planned;
+    let asking = Asking { backend, chunk, context_tokens: budget.context_tokens };
     let sources: Vec<Source> = applying.iter().map(Item::source).collect();
-    let Some(cut) = review_passes(backend, files, kept, &sources, tasks, budget, review)? else {
+    let Some(cut) = review_passes(&asking, files, kept, &sources, tasks, review)? else {
         return Ok(());
     };
     review.dropped.push(truncated(files, cut.prompt_tokens, Recovery::RetriedSmaller));
@@ -283,8 +383,7 @@ fn review_call(
         let kept: Vec<&Item> = call.packed.kept.iter().map(|&index| &applying[index]).collect();
         let left_out = call.packed.dropped.iter().map(|dropped| &applying[dropped.item]);
         let sources: Vec<Source> = kept.iter().copied().chain(left_out).map(Item::source).collect();
-        let asked = review_passes(backend, &call.files, &kept, &sources, tasks, budget, review)?;
-        if let Some(cut) = asked {
+        if let Some(cut) = review_passes(&asking, &call.files, &kept, &sources, tasks, review)? {
             review.dropped.push(truncated(&call.files, cut.prompt_tokens, Recovery::NotReviewed));
         }
     }
@@ -297,19 +396,18 @@ fn review_call(
 /// recorded as skipped. Returns the first prompt that was cut, and then keeps none of the
 /// call's findings and asks no later pass.
 fn review_passes(
-    backend: &dyn Backend,
+    asking: &Asking<'_>,
     files: &[FileDiff],
     kept: &[&Item],
     applying: &[Source],
     tasks: &[Task],
-    budget: &Budget,
     review: &mut Review,
 ) -> Result<Option<Cut>, ReviewError> {
     let messages = call_messages(files, kept, tasks);
     let mut answers = Vec::with_capacity(messages.tasks.len());
     for prompt in messages.prompts() {
         let definition = prompt.definition;
-        match ask(backend, &prompt, budget.context_tokens, review)? {
+        match ask(asking, &prompt, review)? {
             Asked::Claims(claims) => answers.push((definition, Ok(claims))),
             Asked::Cut(cut) => return Ok(Some(cut)),
             Asked::Invalid { detail } if definition.essential => {
@@ -358,13 +456,12 @@ fn keep_grounded(
             Location::Found(grounded) => {
                 review.findings.push(claim.into_found(definition, grounded));
             }
-            Location::UnknownPath => review
-                .dropped
-                .push(Dropped::UnknownPath { path: escape::for_display(&claim.path).into_owned() }),
-            Location::NotFound => review.dropped.push(Dropped::Ungrounded {
-                path: escape::for_display(&claim.path).into_owned(),
-                title: escape::for_display(&claim.title).into_owned(),
-            }),
+            Location::UnknownPath => {
+                review.dropped.push(Dropped::UnknownPath(claim.into_candidate(definition.pass)));
+            }
+            Location::NotFound => {
+                review.dropped.push(Dropped::Ungrounded(claim.into_candidate(definition.pass)));
+            }
         }
     }
 }
@@ -738,38 +835,60 @@ struct Cut {
     bytes: u64,
 }
 
-/// Asks the model about one pass of one call, retrying once with another seed if the answer
-/// is invalid.
-fn ask(
-    backend: &dyn Backend,
-    prompt: &Prompt,
+/// Where and how the passes of one call of the plan are asked.
+struct Asking<'a> {
+    backend: &'a dyn Backend,
+    /// The number of the call in the plan.
+    chunk: u32,
+    /// The window of every call.
     context_tokens: u32,
-    review: &mut Review,
-) -> Result<Asked, ReviewError> {
+}
+
+/// Asks the model about one pass of one call, retrying once with another seed if the answer
+/// is invalid, and records each call in `review`.
+fn ask(asking: &Asking<'_>, prompt: &Prompt, review: &mut Review) -> Result<Asked, ReviewError> {
+    let Asking { backend, chunk, context_tokens } = *asking;
+    let stage = Stage::Pass { pass: prompt.definition.pass, chunk };
     let bytes = u64::try_from(prompt.bytes()).unwrap_or(u64::MAX);
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
-        let response = backend.chat(&request(prompt, seed, context_tokens))?;
-        let cached = response.answered_by == AnsweredBy::Cache;
-        review.calls += 1;
-        review.cached_calls += u32::from(cached);
-        review.prompt_tokens += u64::from(response.prompt_tokens);
-        review.output_tokens += u64::from(response.output_tokens);
+        let response = match backend.chat(&request(prompt, seed, context_tokens)) {
+            Ok(response) => response,
+            Err(error) => {
+                review.calls.push(ModelCall { stage, seed, reply: Err(error.to_string()) });
+                return Err(error.into());
+            }
+        };
+        let answered = |outcome| ModelCall {
+            stage,
+            seed,
+            reply: Ok(Reply {
+                prompt_tokens: response.prompt_tokens,
+                output_tokens: response.output_tokens,
+                answered_by: response.answered_by,
+                outcome,
+            }),
+        };
         if fills_window(response.prompt_tokens, context_tokens) {
+            review.calls.push(answered(CallOutcome::Truncated));
             return Ok(Asked::Cut(Cut { prompt_tokens: response.prompt_tokens, bytes }));
         }
-        if !cached {
+        if response.answered_by != AnsweredBy::Cache {
             review.whole_prompt_bytes += bytes;
             review.whole_prompt_tokens += u64::from(response.prompt_tokens);
         }
-        let problem = match response.stop {
-            StopReason::TokenLimit => format!("cut off at the {ANSWER_TOKENS}-token answer cap"),
+        let (outcome, claims) = match response.stop {
+            StopReason::TokenLimit => (CallOutcome::Capped, Err(capped())),
             StopReason::Finished => match parse_answer(&response.content, prompt.definition) {
-                Ok(claims) => return Ok(Asked::Claims(claims)),
-                Err(problem) => problem,
+                Ok(claims) => (CallOutcome::Answered, Ok(claims)),
+                Err(problem) => (CallOutcome::Invalid { detail: problem.clone() }, Err(problem)),
             },
         };
-        problems.push(format!("answer with seed {seed}: {problem}"));
+        review.calls.push(answered(outcome));
+        match claims {
+            Ok(claims) => return Ok(Asked::Claims(claims)),
+            Err(problem) => problems.push(format!("answer with seed {seed}: {problem}")),
+        }
     }
     Ok(Asked::Invalid { detail: escape::for_display(&problems.join("; ")).into_owned() })
 }
@@ -855,28 +974,31 @@ impl Claim {
         Ok(())
     }
 
-    fn into_found(self, definition: &Definition, grounded: Grounded) -> Found {
-        let finding = NewFinding {
-            path: grounded.path,
-            line_start: grounded.line_start,
-            line_end: grounded.line_end,
-            pass: definition.pass,
+    /// The finding as `pass` stated it, before grounding.
+    fn into_candidate(self, pass: Pass) -> NewFinding {
+        NewFinding {
+            path: self.path,
+            line_start: self.line_start,
+            line_end: self.line_end,
+            pass,
             category: self.category,
             severity: self.severity,
             confidence: self.confidence,
             title: self.title,
             body: self.body,
+            evidence: self.evidence,
+        }
+    }
+
+    fn into_found(self, definition: &Definition, grounded: Grounded) -> Found {
+        let finding = NewFinding {
+            path: grounded.path,
+            line_start: grounded.line_start,
+            line_end: grounded.line_end,
             evidence: grounded.evidence,
+            ..self.into_candidate(definition.pass)
         };
-        let report = Report {
-            pass: definition.pass,
-            category: finding.category,
-            severity: finding.severity,
-            confidence: finding.confidence,
-            title: finding.title.clone(),
-            prompt_version: definition.prompt_version,
-        };
-        Found { finding, prompt_version: definition.prompt_version, reports: vec![report] }
+        Found::reported(Report { finding, prompt_version: definition.prompt_version })
     }
 }
 
@@ -1047,8 +1169,13 @@ index 1111111..2222222 100644
         passes: &[&'static Definition],
     ) -> Result<Review, ReviewError> {
         let applying: Vec<Item> = context.iter().map(|item| (*item).clone()).collect();
-        let planned =
-            Planned { files, kept: context, applying: &applying, top_level: &TopLevel::new() };
+        let planned = Planned {
+            chunk: 1,
+            files,
+            kept: context,
+            applying: &applying,
+            top_level: &TopLevel::new(),
+        };
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
         review_call(backend, &planned, &untagged(passes), &budget, &mut review)?;
@@ -1064,6 +1191,36 @@ index 1111111..2222222 100644
         assert!(matches!(result, Err(ReviewError::InvalidOutput { .. })), "{what}: {result:?}");
     }
 
+    /// A call of the first call of the plan, answered by the model as [`response`] does.
+    fn answered(pass: Pass, seed: u64, outcome: CallOutcome) -> ModelCall {
+        ModelCall {
+            stage: Stage::Pass { pass, chunk: 1 },
+            seed,
+            reply: Ok(Reply {
+                prompt_tokens: PROMPT_TOKENS,
+                output_tokens: 50,
+                answered_by: AnsweredBy::Model(Timings::default()),
+                outcome,
+            }),
+        }
+    }
+
+    /// The candidate [`claim`] states, from the correctness pass.
+    fn candidate(path: &str, line_start: u32, line_end: u32, evidence: &str) -> NewFinding {
+        NewFinding {
+            path: path.to_owned(),
+            line_start,
+            line_end,
+            pass: Pass::Correctness,
+            category: Category::Logic,
+            severity: Severity::High,
+            confidence: 0.9,
+            title: TITLE.to_owned(),
+            body: BODY.to_owned(),
+            evidence: evidence.to_owned(),
+        }
+    }
+
     fn findings(review: &Review) -> Vec<&NewFinding> {
         review.findings.iter().map(|found| &found.finding).collect()
     }
@@ -1072,37 +1229,28 @@ index 1111111..2222222 100644
     fn keeps_a_grounded_finding_and_corrects_its_lines() {
         let review = review_one_call(REFUND_DIFF, &[grounded_answer()]).unwrap();
 
+        let finding = NewFinding {
+            path: "payments/refund.py".to_owned(),
+            line_start: 43,
+            line_end: 43,
+            pass: Pass::Correctness,
+            category: Category::Logic,
+            severity: Severity::High,
+            confidence: 0.9,
+            title: TITLE.to_owned(),
+            body: BODY.to_owned(),
+            evidence: "if amount <= order.total:".to_owned(),
+        };
         assert_eq!(
             review.findings,
             [Found {
-                finding: NewFinding {
-                    path: "payments/refund.py".to_owned(),
-                    line_start: 43,
-                    line_end: 43,
-                    pass: Pass::Correctness,
-                    category: Category::Logic,
-                    severity: Severity::High,
-                    confidence: 0.9,
-                    title: TITLE.to_owned(),
-                    body: BODY.to_owned(),
-                    evidence: "if amount <= order.total:".to_owned(),
-                },
+                finding: finding.clone(),
                 prompt_version: CORRECTNESS.prompt_version,
-                reports: vec![Report {
-                    pass: Pass::Correctness,
-                    category: Category::Logic,
-                    severity: Severity::High,
-                    confidence: 0.9,
-                    title: TITLE.to_owned(),
-                    prompt_version: CORRECTNESS.prompt_version,
-                }],
+                reports: vec![Report { finding, prompt_version: CORRECTNESS.prompt_version }],
             }]
         );
         assert!(review.dropped.is_empty() && review.skipped.is_empty());
-        assert_eq!(
-            (review.calls, review.prompt_tokens, review.output_tokens),
-            (1, u64::from(PROMPT_TOKENS), 50)
-        );
+        assert_eq!(review.calls, [answered(Pass::Correctness, 0, CallOutcome::Answered)]);
     }
 
     #[test]
@@ -1113,7 +1261,7 @@ index 1111111..2222222 100644
 
         let review = review_one_call(REFUND_DIFF, &["not json".to_owned(), answer(&[])]).unwrap();
 
-        assert_eq!(review.calls, 2);
+        assert_eq!(review.calls.len(), 2);
         assert_eq!(review.whole_prompt_bytes, 2 * u64::try_from(message_bytes).unwrap());
     }
 
@@ -1128,10 +1276,12 @@ index 1111111..2222222 100644
         assert!(review.findings.is_empty());
         assert_eq!(
             review.dropped,
-            [Dropped::Ungrounded {
-                path: "payments/refund.py".to_owned(),
-                title: TITLE.to_owned()
-            }]
+            [Dropped::Ungrounded(candidate(
+                "payments/refund.py",
+                46,
+                46,
+                "raise NotCaptured(order.id)"
+            ))]
         );
     }
 
@@ -1166,11 +1316,8 @@ index 1111111..2222222 100644
         assert_eq!(
             review.dropped,
             [
-                Dropped::Ungrounded {
-                    path: "payments/refund.py".to_owned(),
-                    title: TITLE.to_owned()
-                },
-                Dropped::UnknownPath { path: "api/orders.py".to_owned() },
+                Dropped::Ungrounded(candidate("payments/refund.py", 90, 90, evidence)),
+                Dropped::UnknownPath(candidate("api/orders.py", 12, 12, evidence)),
             ]
         );
     }
@@ -1230,7 +1377,12 @@ index 1111111..2222222 100644
         assert!(review.findings.is_empty());
         assert_eq!(
             review.dropped,
-            [Dropped::UnknownPath { path: "payments/refunds.py".to_owned() }]
+            [Dropped::UnknownPath(candidate(
+                "payments/refunds.py",
+                43,
+                43,
+                "if amount <= order.total:"
+            ))]
         );
     }
 
@@ -1256,10 +1408,13 @@ index 1111111..2222222 100644
             review_one_call(REFUND_DIFF, &["not json".to_owned(), grounded_answer()]).unwrap();
 
         assert_eq!(review.findings.len(), 1);
-        assert_eq!(
-            (review.calls, review.prompt_tokens, review.output_tokens),
-            (2, 2 * u64::from(PROMPT_TOKENS), 100)
-        );
+        let [first, retry] = review.calls.as_slice() else { panic!("{:?}", review.calls) };
+        let Ok(Reply { outcome: CallOutcome::Invalid { detail }, .. }) = &first.reply else {
+            panic!("{first:?}")
+        };
+        assert!(detail.contains("expected ident"), "{detail}");
+        assert_eq!(first.seed, 0);
+        assert_eq!(*retry, answered(Pass::Correctness, 1, CallOutcome::Answered));
     }
 
     #[test]
@@ -1284,7 +1439,13 @@ index 1111111..2222222 100644
             review_answered(REFUND_DIFF, &[], &[cut_off(&valid), response(&valid)]).unwrap();
 
         assert_eq!(review.findings.len(), 1);
-        assert_eq!(review.calls, 2);
+        let outcomes: Vec<CallOutcome> =
+            review.calls.iter().map(|call| call.reply.clone().unwrap().outcome).collect();
+        assert_eq!(outcomes, [CallOutcome::Capped, CallOutcome::Answered]);
+        assert_eq!(
+            review.calls[0].detail().as_deref(),
+            Some("cut off at the 2048-token answer cap")
+        );
     }
 
     #[test]
@@ -1342,9 +1503,7 @@ index 1111111..2222222 100644
         assert_eq!(
             review,
             Review {
-                calls: 1,
-                prompt_tokens: u64::from(PROMPT_TOKENS),
-                output_tokens: 50,
+                calls: vec![answered(Pass::Correctness, 0, CallOutcome::Answered)],
                 whole_prompt_bytes: review.whole_prompt_bytes,
                 whole_prompt_tokens: u64::from(PROMPT_TOKENS),
                 ..Review::default()
@@ -1357,6 +1516,31 @@ index 1111111..2222222 100644
         let result = review_one_call(REFUND_DIFF, &[]);
 
         assert!(matches!(result, Err(ReviewError::Model(ModelError::NoRecording { .. }))));
+    }
+
+    #[test]
+    fn a_call_the_model_fails_is_recorded_with_its_error() {
+        let files = parse(REFUND_DIFF).unwrap();
+        let planned = Planned {
+            chunk: 2,
+            files: &files,
+            kept: &[],
+            applying: &[],
+            top_level: &TopLevel::new(),
+        };
+        let mut review = Review::default();
+        let budget = Budget { context_tokens: CONTEXT_TOKENS };
+        let backend = Replay::new("model@sha256:test", []);
+
+        let result =
+            review_call(&backend, &planned, &untagged(&CORRECTNESS_ONLY), &budget, &mut review);
+
+        assert!(matches!(result, Err(ReviewError::Model(ModelError::NoRecording { .. }))));
+        let [failed] = review.calls.as_slice() else { panic!("{:?}", review.calls) };
+        assert_eq!(failed.stage, Stage::Pass { pass: Pass::Correctness, chunk: 2 });
+        let Err(detail) = &failed.reply else { panic!("{failed:?}") };
+        assert!(detail.starts_with("no recorded model response"), "{detail}");
+        assert_eq!(failed.detail().as_ref(), Some(detail));
     }
 
     /// A model that answers every pass with `answer` of the pass's instructions, and keeps the
@@ -1447,7 +1631,7 @@ index 1111111..2222222 100644
         let reports: Vec<(Pass, Category, u32)> = merged
             .reports
             .iter()
-            .map(|report| (report.pass, report.category, report.prompt_version))
+            .map(|report| (report.finding.pass, report.finding.category, report.prompt_version))
             .collect();
         assert_eq!(
             reports,
@@ -1489,6 +1673,27 @@ index 1111111..2222222 100644
         let review = review_on(&model, &files, &[], &WITH_OPTIONAL).unwrap();
 
         assert_eq!(model.requests().len(), 3, "correctness once, the other pass twice");
+        let calls: Vec<(Stage, u64, &'static str)> = review
+            .calls
+            .iter()
+            .map(|call| {
+                let outcome = match call.reply.clone().unwrap().outcome {
+                    CallOutcome::Answered => "valid",
+                    CallOutcome::Invalid { .. } => "invalid",
+                    CallOutcome::Capped | CallOutcome::Truncated => "cut",
+                };
+                (call.stage, call.seed, outcome)
+            })
+            .collect();
+        let stage = |pass| Stage::Pass { pass, chunk: 1 };
+        assert_eq!(
+            calls,
+            [
+                (stage(Pass::Correctness), 0, "valid"),
+                (stage(Pass::Security), 0, "invalid"),
+                (stage(Pass::Security), 1, "invalid"),
+            ]
+        );
         let [found] = review.findings.as_slice() else { panic!("{review:?}") };
         assert_eq!(found.finding.pass, Pass::Correctness);
         let [Dropped::InvalidAnswer { pass, paths, detail }] = review.dropped.as_slice() else {
@@ -1519,7 +1724,7 @@ index 1111111..2222222 100644
         applying: &[Item],
         tasks: &[Task],
     ) -> Review {
-        let planned = Planned { files, kept: &[], applying, top_level: &TopLevel::new() };
+        let planned = Planned { chunk: 1, files, kept: &[], applying, top_level: &TopLevel::new() };
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
         review_call(backend, &planned, tasks, &budget, &mut review).unwrap();
@@ -1615,8 +1820,17 @@ index 1111111..2222222 100644
         assert_eq!(model.calls(), 2, "the second review made no model call");
         assert_eq!(first.findings.len(), 1);
         assert_eq!(second.findings, first.findings);
-        assert_eq!((first.calls, first.cached_calls), (2, 0));
-        assert_eq!((second.calls, second.cached_calls), (2, 2));
+        let answered_by = |review: &Review| -> Vec<(u64, AnsweredBy)> {
+            let replies = review.calls.iter().map(|call| (call.seed, call.reply.clone().unwrap()));
+            replies.map(|(seed, reply)| (seed, reply.answered_by)).collect()
+        };
+        let model = AnsweredBy::Model(Timings::default());
+        assert_eq!(answered_by(&first), [(0, model), (1, model)]);
+        assert_eq!(answered_by(&second), [(0, AnsweredBy::Cache), (1, AnsweredBy::Cache)]);
+        let outcomes = |review: &Review| -> Vec<CallOutcome> {
+            review.calls.iter().map(|call| call.reply.clone().unwrap().outcome).collect()
+        };
+        assert_eq!(outcomes(&second), outcomes(&first));
     }
 
     #[test]
@@ -1630,7 +1844,14 @@ index 1111111..2222222 100644
         assert!(first.whole_prompt_bytes > 0);
         assert_eq!(first.whole_prompt_tokens, u64::from(PROMPT_TOKENS));
         assert_eq!((second.whole_prompt_bytes, second.whole_prompt_tokens), (0, 0));
-        assert_eq!((second.prompt_tokens, second.output_tokens), (u64::from(PROMPT_TOKENS), 50));
+        let cached = ModelCall {
+            reply: Ok(Reply {
+                answered_by: AnsweredBy::Cache,
+                ..answered(Pass::Correctness, 0, CallOutcome::Answered).reply.unwrap()
+            }),
+            ..answered(Pass::Correctness, 0, CallOutcome::Answered)
+        };
+        assert_eq!(second.calls, [cached], "the tokens of the answer the cache kept");
     }
 
     /// A model server on which a prompt of some bytes takes `tokens_of` them, which cuts a
@@ -1722,7 +1943,18 @@ index 1111111..2222222 100644
         assert_eq!(review.findings.len(), 1, "only the retry's finding is kept");
         let [first, retry] = users.as_slice() else { panic!("{users:?}") };
         assert!(retry.len() < first.len(), "the retry reads less history");
-        assert_eq!(review.calls, 2);
+        let outcomes: Vec<(Stage, CallOutcome)> = review
+            .calls
+            .iter()
+            .map(|call| (call.stage, call.reply.clone().unwrap().outcome))
+            .collect();
+        let stage = Stage::Pass { pass: Pass::Correctness, chunk: 1 };
+        assert_eq!(
+            outcomes,
+            [(stage, CallOutcome::Truncated), (stage, CallOutcome::Answered)],
+            "the smaller call keeps the number of the call it replaces"
+        );
+        assert!(review.calls[0].detail().unwrap().contains("reached into the 2048 tokens"));
         let retry_bytes = SYSTEM_PROMPT.len() + retry.len();
         assert_eq!(
             (review.whole_prompt_bytes, review.whole_prompt_tokens),
@@ -1767,8 +1999,13 @@ index 1111111..2222222 100644
         let files = parse(REFUND_DIFF).unwrap();
         let history = history();
         let kept: Vec<&Item> = history.iter().collect();
-        let planned =
-            Planned { files: &files, kept: &kept, applying: &history, top_level: &TopLevel::new() };
+        let planned = Planned {
+            chunk: 1,
+            files: &files,
+            kept: &kept,
+            applying: &history,
+            top_level: &TopLevel::new(),
+        };
         let with_long: [&'static Definition; 2] = [&CORRECTNESS, &*LONG];
 
         let mut review = Review::default();
@@ -1811,7 +2048,8 @@ index 1111111..2222222 100644
             answer: answer(&[]),
             users: Mutex::default(),
         };
-        let planned = Planned { files: &files, kept: &[], applying: &[], top_level: &top_level };
+        let planned =
+            Planned { chunk: 1, files: &files, kept: &[], applying: &[], top_level: &top_level };
 
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
@@ -2280,8 +2518,13 @@ index 1111111..2222222 100644
         let files = parse(REFUND_DIFF).unwrap();
         let tasks = tasks(&files, &BTreeSet::from([Tag::Auth]), &[], false);
         let model = Passes::new(|_| r#"{"findings": []}"#);
-        let planned =
-            Planned { files: &files, kept: &[], applying: &[], top_level: &TopLevel::new() };
+        let planned = Planned {
+            chunk: 1,
+            files: &files,
+            kept: &[],
+            applying: &[],
+            top_level: &TopLevel::new(),
+        };
 
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
@@ -2299,7 +2542,7 @@ index 1111111..2222222 100644
         assert_eq!(shared, security_shared);
         assert!(correctness_task.starts_with("\"correctness\">\n"), "{correctness_task}");
         assert!(security_task.starts_with("\"security\">\n"), "{security_task}");
-        assert_eq!(review.calls, 2);
+        assert_eq!(review.calls.len(), 2);
     }
 
     #[test]
@@ -2383,8 +2626,13 @@ index 1111111..2222222 100644
                 r#"{"findings": []}"#
             }
         });
-        let planned =
-            Planned { files: &files, kept: &[], applying: &[], top_level: &TopLevel::new() };
+        let planned = Planned {
+            chunk: 1,
+            files: &files,
+            kept: &[],
+            applying: &[],
+            top_level: &TopLevel::new(),
+        };
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
 
         let mut review = Review::default();
@@ -2727,8 +2975,13 @@ index 1111111..2222222 100644
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
         let review_reading = |model: &Passes, kept: &[&Item]| {
             let applying: Vec<Item> = kept.iter().map(|item| (*item).clone()).collect();
-            let planned =
-                Planned { files: &files, kept, applying: &applying, top_level: &TopLevel::new() };
+            let planned = Planned {
+                chunk: 1,
+                files: &files,
+                kept,
+                applying: &applying,
+                top_level: &TopLevel::new(),
+            };
             let mut review = Review::default();
             review_call(model, &planned, &tasks, &budget, &mut review).unwrap();
             review
@@ -2757,6 +3010,7 @@ index 1111111..2222222 100644
         let model = Passes::new(|_| r#"{"findings": []}"#);
         let applying = [intent.clone()];
         let planned = Planned {
+            chunk: 1,
             files: &files,
             kept: &[&intent],
             applying: &applying,
@@ -2783,7 +3037,7 @@ index 1111111..2222222 100644
             format!("<task pass={intent_task}"),
             format!("<task pass=\"intent\">\n{}</task>\n", INTENT.instructions)
         );
-        assert_eq!(review.calls, 3);
+        assert_eq!(review.calls.len(), 3);
     }
 
     #[test]
@@ -2794,6 +3048,7 @@ index 1111111..2222222 100644
         let tasks = tasks(&files, &BTreeSet::new(), std::slice::from_ref(&intent), true);
         let applying = [intent.clone()];
         let planned = Planned {
+            chunk: 1,
             files: &files,
             kept: &[&intent],
             applying: &applying,

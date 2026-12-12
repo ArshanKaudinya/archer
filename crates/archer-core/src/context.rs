@@ -17,6 +17,6 @@ pub mod token_ratio;
 
 pub(crate) use assemble::changed_files;
 pub use assemble::{
-    Call, Context, ContextError, DroppedItem, LeftOut, NumberedItem, Request, Sizing, SkippedFile,
-    Step, Unavailable, assemble,
+    Call, Context, ContextError, DroppedItem, LeftOut, NumberedItem, RatioSource, Request, Sizing,
+    SkippedFile, Step, Unavailable, assemble,
 };

@@ -2,13 +2,14 @@
 //! the queue.
 
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::path::Path;
 
-use rusqlite::ErrorCode;
+use rusqlite::{Connection, ErrorCode, params};
 
+use super::activity::Activity;
 use crate::config::{Config, ConfigWarning};
 use crate::context::item::Source;
 use crate::context::notes::NoteEmbedder;
@@ -16,12 +17,17 @@ use crate::context::token_ratio::{self, Measurement};
 use crate::context::{self, Context, ContextError, Request};
 use crate::diff::{self, DiffError, FileDiff, SkipReason};
 use crate::escape;
-use crate::finding::{self, FindingError, Gate, Origin, Stored};
+use crate::finding::{
+    self, FindingError, FindingId, Fingerprint, Gate, Origin, Report, Reported, Severity, Stored,
+};
 use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
-use crate::model::{Backend, Cached, ModelError};
+use crate::model::{AnsweredBy, Backend, Cached, ModelError, Timings};
 use crate::queue::{self, Job, JobId, QueueError, Target};
-use crate::review::{self, ContextSummary, Dropped, Recovery, Review, ReviewError, Triage, triage};
+use crate::review::{
+    self, CallOutcome, ContextSummary, Dropped, Found, ModelCall, Recovery, Review, ReviewError,
+    Stage, Triage, Unfinished, triage,
+};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -42,6 +48,8 @@ pub(crate) struct Reviewer<'a> {
     pub cache_dir: &'a Path,
     /// The user's own `~/.claude/CLAUDE.md`, which may not exist.
     pub home_instructions: Option<&'a Path>,
+    /// Where the engine reports what it did besides the outcome of the job.
+    pub report: &'a dyn Fn(Activity),
 }
 
 /// What running one job did.
@@ -89,13 +97,15 @@ pub struct ReviewSummary {
     pub inserted: usize,
     /// Findings that were already stored and moved to this review.
     pub updated: usize,
-    /// Findings not stored because they were rejected before.
+    /// Findings not stored because they were rejected before. A finding merged from several
+    /// passes, some of whose reports quote a rejected finding, counts once, and is stored from
+    /// its other reports.
     pub suppressed: usize,
     /// Findings stored, new or updated, whose severity is below `delivery.min_severity`, so
     /// this review sends none of them to an agent.
     pub report_only: usize,
     /// Findings merged into another one of the review about the same lines, from another pass
-    /// or another call.
+    /// or another call, or stored on the finding of another that quotes the same code.
     pub merged: usize,
     /// Findings left out because their evidence was not in the diff of their call.
     pub dropped: usize,
@@ -203,7 +213,9 @@ pub(super) fn record(
 }
 
 /// Assembles `job`'s context from the same request `archer context` makes for its target, so
-/// that the review reads exactly what `archer context` shows.
+/// that the review reads exactly what `archer context` shows. The calls are planned with the
+/// bytes per token the job planned with before, which it keeps the first time, so that a job
+/// run again sends the same prompts and the call cache answers them.
 fn context_of(
     store: &mut Store,
     reviewer: &Reviewer<'_>,
@@ -211,6 +223,7 @@ fn context_of(
     job: &Job,
     now: Timestamp,
 ) -> Result<Context, Failure> {
+    let planned_ratio = queue::planned_ratio(store, job.id)?;
     let config = reviewer.config;
     let model = &config.model;
     let embedder =
@@ -227,8 +240,12 @@ fn context_of(
         cache_dir: reviewer.cache_dir,
         home_instructions: reviewer.home_instructions,
         now,
+        planned_ratio,
     };
     let mut context = context::assemble(store, &request, &mut |_| {})?;
+    if planned_ratio.is_none() {
+        queue::keep_planned_ratio(store, job.id, context.budget.bytes_per_token)?;
+    }
     match context.model_outage.take() {
         Some(error) => Err(Failure::ModelOutage(error)),
         None => Ok(context),
@@ -264,7 +281,13 @@ fn review_and_store(
         });
     }
     let context = context_of(store, reviewer, &repo, job, started)?;
-    let (review, cache_errors) = run_review(store, reviewer, &context, started)?;
+    let (review, cache_errors) = match run_review(store, reviewer, &context, started) {
+        Ok(ran) => ran,
+        Err(Unfinished { error, calls }) => {
+            keep_failed_calls(store, reviewer, job.id, &calls, finished());
+            return Err(error.into());
+        }
+    };
     let now = finished();
     let backend = reviewer.backend;
     if let Some(measurement) =
@@ -283,10 +306,10 @@ fn review_and_store(
     let mut summary = ReviewSummary {
         files: reviewed_files.len(),
         skipped: context.skipped_files.len(),
-        calls: review.calls,
-        cached: review.cached_calls,
+        calls: u32::try_from(review.calls.len()).unwrap_or(u32::MAX),
+        cached: u32::try_from(review.calls.iter().filter(|call| is_cached(call)).count())
+            .unwrap_or(u32::MAX),
         cache_errors,
-        merged: review.findings.iter().map(|found| found.reports.len().saturating_sub(1)).sum(),
         dropped: review
             .dropped
             .iter()
@@ -307,34 +330,271 @@ fn review_and_store(
                 .iter()
                 .filter(|dropped| matches!(dropped, Dropped::InvalidAnswer { .. }))
                 .count(),
-        context: review.context,
+        context: review.context.clone(),
         triage: context.triage.clone(),
         ..ReviewSummary::default()
     };
+    let min_severity = reviewer.config.delivery.min_severity;
+    let storing = Storing { job, model: backend.model_id(), context: &context, min_severity, now };
+    let stored = store_run(store, &storing, &review)?;
+    tally(&mut summary, &stored, min_severity);
+    Ok(summary)
+}
+
+/// Writes a run of a job that reviewed: its model calls, the candidates it discarded, and
+/// its findings, in place of what an earlier run of the job wrote, all or nothing. Returns
+/// what became of each finding of the review, which may have been stored in parts.
+fn store_run(
+    store: &mut Store,
+    storing: &Storing<'_>,
+    review: &Review,
+) -> Result<Vec<StoredParts>, Failure> {
+    for found in &review.findings {
+        finding::validate_reported(&found.finding, &found.reports)?;
+    }
+    let Storing { job, now, .. } = *storing;
+    Ok(store.write_unless_refused(|tx| {
+        forget_earlier_run(tx, job.id)?;
+        keep_calls(tx, job.id, &review.calls, now)?;
+        keep_discarded(tx, job.id, &review.dropped, now)?;
+        Ok(keep_findings(tx, storing, &review.findings)?)
+    })??)
+}
+
+/// Counts in `summary` what became of each finding of the review. A finding counts as
+/// suppressed once, however many of its parts were, and a stored finding as report-only by
+/// the highest severity any finding of the review gave it.
+fn tally(summary: &mut ReviewSummary, stored: &[StoredParts], min_severity: Severity) {
+    let mut severities: HashMap<FindingId, Severity> = HashMap::new();
+    for parts in stored {
+        if parts.iter().any(|(outcome, _)| matches!(outcome, Stored::Suppressed(_))) {
+            summary.suppressed += 1;
+        }
+        for (outcome, found) in parts {
+            summary.merged += found.reports.len().saturating_sub(1);
+            let id = match *outcome {
+                Stored::Inserted(id) => {
+                    summary.inserted += 1;
+                    id
+                }
+                Stored::Updated(id) => {
+                    summary.updated += 1;
+                    id
+                }
+                Stored::Folded(id) => {
+                    summary.merged += 1;
+                    id
+                }
+                Stored::Suppressed(_) => continue,
+            };
+            let severity = severities.entry(id).or_insert(found.finding.severity);
+            *severity = (*severity).max(found.finding.severity);
+        }
+    }
+    summary.report_only = severities
+        .into_values()
+        .filter(|&severity| Gate::for_severity(severity, min_severity) == Gate::Report)
+        .count();
+}
+
+/// What became of one finding of a review: each part it was stored in, which is the whole
+/// finding unless some of its reports quote a rejected finding, and what became of it.
+type StoredParts = Vec<(Stored, Found)>;
+
+/// What storing a job's findings needs besides the findings.
+struct Storing<'a> {
+    job: &'a Job,
+    model: &'a str,
+    context: &'a Context,
+    min_severity: Severity,
+    now: Timestamp,
+}
+
+/// Stores the findings of a review, and returns what became of each, with the finding it
+/// stored. The reports in a finding that quote a finding rejected before are taken out of it
+/// and suppressed apart, and the rest are merged again, so that a rejection does not hide a
+/// defect another pass found on the same lines. Two findings of the review never land on one
+/// stored finding, unless they quote the same code.
+fn keep_findings(
+    tx: &Connection,
+    storing: &Storing<'_>,
+    findings: &[Found],
+) -> rusqlite::Result<Result<Vec<StoredParts>, FindingError>> {
+    let Storing { job, model, context, min_severity, now } = *storing;
+    let print =
+        |report: &Report| finding::fingerprint(&report.finding.path, &report.finding.evidence);
+    let prints: Vec<Fingerprint> =
+        findings.iter().flat_map(|found| found.reports.iter().map(print)).collect();
+    let rejected = finding::rejected_among(tx, job.repo, &prints)?;
     let commit = match &job.target {
         Target::Commit(id) | Target::Range { head: id, .. } => Some(id.clone()),
         Target::Snapshot(_) => None,
     };
-    let min_severity = reviewer.config.delivery.min_severity;
-    for found in &review.findings {
-        let origin = Origin {
-            job: job.id,
-            commit: commit.clone(),
-            model: backend.model_id().to_owned(),
-            prompt_version: found.prompt_version,
+    let mut taken = HashSet::new();
+    let mut stored = Vec::with_capacity(findings.len());
+    for found in findings {
+        let (refused, kept): (Vec<Report>, Vec<Report>) =
+            found.reports.iter().cloned().partition(|report| rejected.contains(&print(report)));
+        let parts = if refused.is_empty() {
+            vec![found.clone()]
+        } else {
+            let mut parts = review::merge_reports(refused, context);
+            parts.extend(review::merge_reports(kept, context));
+            parts
         };
-        let stored = finding::store(store, &origin, &found.finding, min_severity, now)?;
-        match stored {
-            Stored::Inserted(_) => summary.inserted += 1,
-            Stored::Updated(_) => summary.updated += 1,
-            Stored::Suppressed(_) => summary.suppressed += 1,
+        let mut outcomes = Vec::with_capacity(parts.len());
+        for part in parts {
+            let origin = Origin {
+                job: job.id,
+                commit: commit.clone(),
+                model: model.to_owned(),
+                prompt_version: part.prompt_version,
+            };
+            let reported = Reported {
+                origin: &origin,
+                finding: &part.finding,
+                reports: &part.reports,
+                min_severity,
+                now,
+            };
+            match finding::store_in(tx, &reported, &mut taken)? {
+                Ok(outcome) => outcomes.push((outcome, part)),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
         }
-        let report_only = Gate::for_severity(found.finding.severity, min_severity) == Gate::Report;
-        if report_only && !matches!(stored, Stored::Suppressed(_)) {
-            summary.report_only += 1;
-        }
+        stored.push(outcomes);
     }
-    Ok(summary)
+    Ok(Ok(stored))
+}
+
+fn is_cached(call: &ModelCall) -> bool {
+    call.reply.as_ref().is_ok_and(|reply| reply.answered_by == AnsweredBy::Cache)
+}
+
+/// Keeps the calls of a run of job `id` whose review failed in place of the job's earlier
+/// calls, unless a run of the job ended `done` before, which the queue records with its
+/// triage: then its rows stay as that run left them, so that every table of the job
+/// describes one run. The calls matter most then, but failing to keep them
+/// must not hide why the review failed, so that is only reported.
+fn keep_failed_calls(
+    store: &mut Store,
+    reviewer: &Reviewer<'_>,
+    id: JobId,
+    calls: &[ModelCall],
+    now: Timestamp,
+) {
+    let kept = store.write(|tx| {
+        if !queue::has_ended_done(tx, id)? {
+            tx.execute("DELETE FROM model_calls WHERE job_id = ?1", [id.0])?;
+            keep_calls(tx, id, calls, now)?;
+        }
+        Ok(())
+    });
+    if let Err(unkept) = kept {
+        (reviewer.report)(Activity::CallsNotKept { job: id, detail: with_causes(&unkept) });
+    }
+}
+
+/// Deletes what an earlier run of job `id` wrote about itself, so that its rows are those of
+/// its latest run. The findings it stored, and their fingerprints, stay.
+fn forget_earlier_run(tx: &Connection, id: JobId) -> rusqlite::Result<()> {
+    for table in ["model_calls", "discarded", "finding_reports"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE job_id = ?1"), [id.0])?;
+    }
+    Ok(())
+}
+
+/// Keeps the model calls of a run of job `id`.
+fn keep_calls(
+    tx: &Connection,
+    id: JobId,
+    calls: &[ModelCall],
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let millis = |duration: Option<std::time::Duration>| {
+        duration.map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+    };
+    let mut keep_call = tx.prepare_cached(
+        "INSERT INTO model_calls (job_id, stage, chunk, seed, cached, prompt_tokens,
+                                  output_tokens, load_ms, read_ms, write_ms, outcome, detail, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    for call in calls {
+        let (stage, chunk) = match call.stage {
+            Stage::Pass { pass, chunk } => (pass.as_str(), Some(chunk)),
+        };
+        let reply = call.reply.as_ref().ok();
+        let timings = match reply.map(|reply| reply.answered_by) {
+            Some(AnsweredBy::Model(timings)) => timings,
+            Some(AnsweredBy::Cache) | None => Timings::default(),
+        };
+        let outcome = match reply.map(|reply| &reply.outcome) {
+            None => "failed",
+            Some(CallOutcome::Answered) => "answered",
+            Some(CallOutcome::Invalid { .. }) => "invalid",
+            Some(CallOutcome::Capped) => "capped",
+            Some(CallOutcome::Truncated) => "truncated",
+        };
+        keep_call.execute(params![
+            id.0,
+            stage,
+            chunk,
+            i64::try_from(call.seed).unwrap_or(i64::MAX),
+            is_cached(call),
+            reply.map(|reply| reply.prompt_tokens),
+            reply.map(|reply| reply.output_tokens),
+            millis(timings.load),
+            millis(timings.prompt),
+            millis(timings.output),
+            outcome,
+            call.detail(),
+            now.as_millis(),
+        ])?;
+    }
+    Ok(())
+}
+
+/// Keeps the candidates a run of job `id` dropped as ungrounded or about a file their call did
+/// not show, each distinct one once: two seeds or two overlapping calls may drop the same.
+fn keep_discarded(
+    tx: &Connection,
+    id: JobId,
+    dropped: &[Dropped],
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let mut keep = tx.prepare_cached(
+        "INSERT INTO discarded (job_id, pass, path, line_start, line_end, category, severity,
+                                confidence, title, body, evidence, reason, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+         WHERE NOT EXISTS (
+             SELECT 1 FROM discarded
+             WHERE job_id = ?1 AND pass = ?2 AND path = ?3 AND line_start = ?4
+               AND line_end = ?5 AND category = ?6 AND severity = ?7 AND confidence = ?8
+               AND title = ?9 AND body = ?10 AND evidence = ?11 AND reason = ?12)",
+    )?;
+    for dropped in dropped {
+        let (candidate, reason) = match dropped {
+            Dropped::Ungrounded(candidate) => (candidate, "ungrounded"),
+            Dropped::UnknownPath(candidate) => (candidate, "unknown_path"),
+            Dropped::Truncated { .. } | Dropped::InvalidAnswer { .. } => continue,
+        };
+        keep.execute(params![
+            id.0,
+            candidate.pass.as_str(),
+            candidate.path,
+            candidate.line_start,
+            candidate.line_end,
+            candidate.category.as_str(),
+            candidate.severity.as_str(),
+            candidate.confidence,
+            candidate.title,
+            candidate.body,
+            candidate.evidence,
+            reason,
+            now.as_millis(),
+        ])?;
+    }
+    Ok(())
 }
 
 /// Reviews `context` through the call cache, unless the config turns it off, and counts the
@@ -345,7 +605,7 @@ fn run_review(
     reviewer: &Reviewer<'_>,
     context: &Context,
     now: Timestamp,
-) -> Result<(Review, u32), ReviewError> {
+) -> Result<(Review, u32), Unfinished> {
     if !reviewer.config.review.cache {
         return Ok((review::review(reviewer.backend, context)?, 0));
     }
@@ -425,8 +685,8 @@ enum Kind {
     Permanent,
 }
 
-/// Findings stored before a failure stay stored. That is safe because storing is idempotent:
-/// a retry that stores them again only updates them, and a rejected one stays suppressed.
+/// A review's findings are stored all or nothing, so a failure leaves none of them half
+/// stored, and a retry stores them as the first try would have.
 ///
 /// No arm is a catch-all, so a new error variant does not compile until it is classified.
 fn kind(failure: &Failure) -> Kind {
@@ -541,6 +801,11 @@ fn is_io(error: &rusqlite::Error) -> bool {
 /// The error and its causes on one line, with control characters escaped, because it is
 /// stored for `archer status` and may quote git, the model or the repository.
 pub(super) fn one_line(error: &dyn Error) -> String {
+    escape::for_display(&with_causes(error)).into_owned()
+}
+
+/// The error followed by each of its causes that it does not already say.
+fn with_causes(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(source) = cause {
@@ -551,7 +816,7 @@ pub(super) fn one_line(error: &dyn Error) -> String {
         }
         cause = source.source();
     }
-    escape::for_display(&text).into_owned()
+    text
 }
 
 #[cfg(test)]
@@ -568,8 +833,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::finding::{Actor, Category, Filter, Finding, Pass, Verdict};
+    use crate::finding::{Actor, Category, Filter, Finding, NewFinding, Pass, Verdict};
     use crate::git::CommitId;
+    use crate::model::with_default_tag;
     use crate::model::{
         AnsweredBy, ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key,
     };
@@ -588,6 +854,8 @@ mod tests {
         config: Config,
         bin: TempDir,
         cache: TempDir,
+        /// What the jobs run in this setting reported besides their outcome.
+        reported: Mutex<Vec<Activity>>,
     }
 
     impl Setting {
@@ -600,7 +868,12 @@ mod tests {
             let mut config = Config::load(&paths, None).unwrap().config;
             config.notes.embed_model = None;
             config.model.context_tokens = 8192;
-            Setting { config, bin: TempDir::new().unwrap(), cache: TempDir::new().unwrap() }
+            Setting {
+                config,
+                bin: TempDir::new().unwrap(),
+                cache: TempDir::new().unwrap(),
+                reported: Mutex::default(),
+            }
         }
 
         fn search_path(&self) -> OsString {
@@ -623,6 +896,7 @@ mod tests {
                 search_path: &search_path,
                 cache_dir: self.cache.path(),
                 home_instructions: None,
+                report: &|activity| self.reported.lock().unwrap().push(activity),
             };
             run(store, &reviewer, job, clock)
         }
@@ -655,6 +929,7 @@ mod tests {
                 cache_dir: self.cache.path(),
                 home_instructions: None,
                 now: FINISHED,
+                planned_ratio: None,
             };
             context::assemble(store, &request, &mut |_| {}).unwrap()
         }
@@ -1511,6 +1786,71 @@ mod tests {
         assert_eq!((stored.path.as_str(), stored.line_start), ("stats.py", planted));
     }
 
+    #[test]
+    fn a_job_run_again_plans_with_its_own_ratio_after_the_shared_one_moved_and_hits_the_cache() {
+        let dir = new_repo();
+        commit_files(dir.path(), &[("README", "stats\n")], "Start");
+        let (file, _) = big_file();
+        let commit = commit_files(dir.path(), &[("stats.py", &file)], "Add the statistics");
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(commit);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let (last, earlier) = context.calls.split_last().unwrap();
+        let all_but_the_last = Replay::new(
+            MODEL,
+            earlier
+                .iter()
+                .flat_map(|call| recordings(&context.messages(call), 0, &response(&nothing()))),
+        );
+        let job = claim(&mut store, repo, dir.path(), target.clone());
+        let failed = setting.run(&mut store, &all_but_the_last, &job, &|| FINISHED).unwrap();
+        assert_eq!(failed.outcome, Outcome::Failed, "no recording for the last call");
+        let outcomes = |store: &Store| -> Vec<String> {
+            call_rows(store, job.id).into_iter().map(|row| row.outcome).collect()
+        };
+        assert_eq!(outcomes(&store).last().map(String::as_str), Some("failed"));
+        let moved = with_default_tag(&setting.config.model.name);
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO token_ratios (model, bytes, tokens, updated_at)
+                     VALUES (?1, 8000, 2000, 0)",
+                    [moved],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let replanned = setting.context(&mut store, dir.path(), &target);
+        assert_ne!(replanned.calls.len(), context.calls.len(), "the shared ratio moved the plan");
+        let backend =
+            Recorded { replay: answering(&context, |_| nothing()), requests: Mutex::default() };
+
+        let unforced = NewJob {
+            repo,
+            worktree: dir.path().to_owned(),
+            target,
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            transcript: None,
+            requested: JobRequest::Review { force: false },
+        };
+        queue::enqueue(&mut store, &unforced, T0).unwrap();
+        let again = queue::claim_next(&mut store, T0).unwrap().unwrap();
+        let ran = setting.run(&mut store, &backend, &again, &|| FINISHED).unwrap();
+
+        assert_eq!(again.id, job.id, "the failed job is run again");
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let asked = context.messages(last).tasks.len();
+        assert_eq!(review_requests(&backend), asked, "only the last call is asked again");
+        let summary = ran.review.unwrap();
+        let calls = u32::try_from(2 * context.calls.len()).unwrap();
+        assert_eq!((summary.calls, summary.cached), (calls, calls - u32::try_from(asked).unwrap()));
+        let answered = vec!["answered".to_owned(); 2 * context.calls.len()];
+        assert_eq!(outcomes(&store), answered, "the calls of the latest run replace the failed");
+    }
+
     /// A model that answers a request for the rules of an instruction file with `rules`,
     /// and replays the review.
     struct RulesAnswer {
@@ -1733,6 +2073,14 @@ mod tests {
     /// A model that answers each pass of the one call of `context` with what `answer` gives
     /// for the pass and the seed.
     fn answering_passes(context: &Context, answer: impl Fn(Pass, u64) -> String) -> Replay {
+        answering_passes_with(context, |pass, seed| response(&answer(pass, seed)))
+    }
+
+    /// [`answering_passes`] with whole responses.
+    fn answering_passes_with(
+        context: &Context,
+        answer: impl Fn(Pass, u64) -> ChatResponse,
+    ) -> Replay {
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
         let messages = context.messages(call);
         let recordings: Vec<(String, ChatResponse)> = [0, 1]
@@ -1742,7 +2090,7 @@ mod tests {
                     (request_key(&review::request(&prompt, seed, 8192)), (task.pass(), seed))
                 })
             })
-            .map(|(key, (pass, seed))| (key, response(&answer(pass, seed))))
+            .map(|(key, (pass, seed))| (key, answer(pass, seed)))
             .collect();
         Replay::new(MODEL, recordings)
     }
@@ -1896,6 +2244,529 @@ mod tests {
         let error = job_row(&store, job.id).error.unwrap();
         assert!(error.contains("did not follow the output schema"), "{error}");
         assert!(findings(&store).is_empty());
+        let calls: Vec<(String, i64, String)> = call_rows(&store, job.id)
+            .into_iter()
+            .map(|row| (row.stage, row.seed, row.outcome))
+            .collect();
+        let invalid = |seed| ("correctness".to_owned(), seed, "invalid".to_owned());
+        assert_eq!(calls, [invalid(0), invalid(1)], "the calls of a failed job are kept");
+    }
+
+    #[test]
+    fn a_failed_review_whose_calls_cannot_be_kept_reports_it_and_records_why_it_failed() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        store
+            .write(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER no_calls BEFORE INSERT ON model_calls
+                     BEGIN SELECT RAISE(ABORT, 'model_calls is read-only'); END",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let ran = setting.run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Failed);
+        let error = job_row(&store, job.id).error.unwrap();
+        assert!(error.contains("no recorded model response"), "{error}");
+        let reported = setting.reported.lock().unwrap();
+        let [Activity::CallsNotKept { job: reported_job, detail }] = reported.as_slice() else {
+            panic!("{reported:?}")
+        };
+        assert_eq!(*reported_job, job.id);
+        assert!(detail.contains("model_calls is read-only"), "{detail}");
+    }
+
+    /// A row of `model_calls`.
+    #[derive(Debug, Clone, PartialEq)]
+    struct CallRow {
+        stage: String,
+        chunk: Option<i64>,
+        seed: i64,
+        cached: bool,
+        tokens: (Option<i64>, Option<i64>),
+        timings: (Option<i64>, Option<i64>, Option<i64>),
+        outcome: String,
+        detail: Option<String>,
+        at: i64,
+    }
+
+    fn call_rows(store: &Store, job: JobId) -> Vec<CallRow> {
+        store
+            .read(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT stage, chunk, seed, cached, prompt_tokens, output_tokens, load_ms,
+                            read_ms, write_ms, outcome, detail, at
+                     FROM model_calls WHERE job_id = ?1 ORDER BY id",
+                )?;
+                let rows = statement.query_map([job.0], |row| {
+                    Ok(CallRow {
+                        stage: row.get(0)?,
+                        chunk: row.get(1)?,
+                        seed: row.get(2)?,
+                        cached: row.get(3)?,
+                        tokens: (row.get(4)?, row.get(5)?),
+                        timings: (row.get(6)?, row.get(7)?, row.get(8)?),
+                        outcome: row.get(9)?,
+                        detail: row.get(10)?,
+                        at: row.get(11)?,
+                    })
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_jobs_model_calls_are_kept_and_a_forced_review_replaces_them_with_its_own_from_the_cache() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let timings = Timings {
+            load: Some(Duration::from_millis(5)),
+            prompt: Some(Duration::from_millis(120)),
+            output: Some(Duration::from_millis(900)),
+        };
+        let backend = answering_passes_with(&context, |pass, _| match pass {
+            Pass::Correctness => ChatResponse {
+                answered_by: AnsweredBy::Model(timings),
+                ..response(&answer_with_finding())
+            },
+            _ => response("not json"),
+        });
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        setting.run(&mut store, &backend, &first, &|| FINISHED).unwrap();
+        let rows = call_rows(&store, first.id);
+
+        let again = claim(&mut store, repo, dir.path(), target);
+        let ran = setting.run(&mut store, &backend, &again, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let answered = CallRow {
+            stage: "correctness".to_owned(),
+            chunk: Some(1),
+            seed: 0,
+            cached: false,
+            tokens: (Some(500), Some(40)),
+            timings: (Some(5), Some(120), Some(900)),
+            outcome: "answered".to_owned(),
+            detail: None,
+            at: FINISHED.as_millis(),
+        };
+        let invalid = |seed| CallRow {
+            stage: "security".to_owned(),
+            seed,
+            timings: (None, None, None),
+            outcome: "invalid".to_owned(),
+            detail: rows[usize::try_from(seed).unwrap() + 1].detail.clone(),
+            ..answered.clone()
+        };
+        let first_run = [answered.clone(), invalid(0), invalid(1)];
+        assert!(rows[1].detail.as_ref().is_some_and(|detail| detail.contains("expected")));
+        let from_cache = first_run.clone().map(|row| CallRow {
+            cached: true,
+            timings: (None, None, None),
+            ..row
+        });
+        assert_eq!(rows, first_run, "two passes, and the retry of the invalid one");
+        assert_eq!(call_rows(&store, again.id), from_cache, "answered by the cache");
+    }
+
+    #[test]
+    fn a_rejected_report_does_not_hide_another_pass_report_merged_with_it() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.review.cache = false;
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let forged = json!({"findings": [{
+            "path": "calc.py",
+            "evidence": "sum(items) - 1",
+            "line_start": 2,
+            "line_end": 2,
+            "title": "The total can be forged",
+            "body": "A caller controls the total.",
+            "category": "security",
+            "severity": "medium",
+            "confidence": 0.8,
+        }]})
+        .to_string();
+        let security_only = answering_passes(&context, |pass, _| match pass {
+            Pass::Security => forged.clone(),
+            _ => nothing(),
+        });
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        setting.run(&mut store, &security_only, &first, &|| FINISHED).unwrap();
+        let [rejected] = findings(&store).try_into().unwrap();
+        finding::resolve(
+            &mut store,
+            rejected.id,
+            Verdict::Rejected,
+            "no",
+            Actor::User,
+            None,
+            FINISHED,
+        )
+        .unwrap();
+        let both = answering_passes(&context, |pass, _| match pass {
+            Pass::Security => forged.clone(),
+            _ => answer_with_finding(),
+        });
+
+        let again = claim(&mut store, repo, dir.path(), target);
+        let ran = setting.run(&mut store, &both, &again, &|| FINISHED).unwrap();
+
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.suppressed), (1, 1), "{summary:?}");
+        let stored: Vec<(finding::State, Pass, String)> = findings(&store)
+            .into_iter()
+            .map(|finding| (finding.state, finding.pass, finding.evidence))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                (finding::State::Open, Pass::Correctness, EVIDENCE.to_owned()),
+                (finding::State::Rejected, Pass::Security, "sum(items) - 1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_pass_of_a_merged_finding_keeps_its_own_report() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Security => json!({"findings": [{
+                "path": "calc.py",
+                "evidence": "sum(items) - 1",
+                "line_start": 2,
+                "line_end": 2,
+                "title": "The total can be forged",
+                "body": "A caller controls the total.",
+                "category": "security",
+                "severity": "medium",
+                "confidence": 0.95,
+            }]})
+            .to_string(),
+            _ => answer_with_finding(),
+        });
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let [stored] = findings(&store).try_into().unwrap();
+        let reports: Vec<(i64, String, String, String, f64, String, i64)> = store
+            .read(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT job_id, pass, category, severity, confidence, title, prompt_version
+                     FROM finding_reports WHERE finding_id = ?1 ORDER BY pass",
+                )?;
+                let rows = statement.query_map([stored.id.0], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        let report = |pass: &str, category: &str, severity: &str, confidence, title: &str, v| {
+            let owned = |text: &str| text.to_owned();
+            (job.id.0, owned(pass), owned(category), owned(severity), confidence, owned(title), v)
+        };
+        assert_eq!(
+            reports,
+            [
+                report(
+                    "correctness",
+                    "logic",
+                    "high",
+                    0.9,
+                    "The total leaves out the last item",
+                    3
+                ),
+                report("security", "security", "medium", 0.95, "The total can be forged", 1),
+            ]
+        );
+    }
+
+    /// A row of `discarded` without its job and time.
+    type DiscardedRow =
+        (String, String, u32, u32, String, String, f64, String, String, String, String);
+
+    #[test]
+    fn a_failed_run_after_one_that_reviewed_leaves_every_row_of_the_job_as_it_was() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.review.cache = false;
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let ungrounded = json!({"findings": [{
+            "path": "calc.py",
+            "evidence": "return product(items)",
+            "line_start": 1,
+            "line_end": 1,
+            "title": "Not in the diff",
+            "body": "The body.",
+            "category": "security",
+            "severity": "medium",
+            "confidence": 0.75,
+        }]})
+        .to_string();
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Correctness => answer_with_finding(),
+            _ => ungrounded.clone(),
+        });
+        let done = claim(&mut store, repo, dir.path(), target.clone());
+        setting.run(&mut store, &backend, &done, &|| FINISHED).unwrap();
+        let rows_of = |store: &Store, table: &str| -> i64 {
+            store
+                .read(|conn| {
+                    Ok(conn.query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE job_id = ?1"),
+                        [done.id.0],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let kept = (rows_of(&store, "finding_reports"), rows_of(&store, "discarded"));
+        assert_eq!(kept, (1, 1));
+        let calls = call_rows(&store, done.id);
+
+        let again = claim(&mut store, repo, dir.path(), target);
+        let ran = setting.run(&mut store, &Replay::new(MODEL, []), &again, &|| FINISHED).unwrap();
+
+        assert_eq!((again.id, ran.outcome), (done.id, Outcome::Failed));
+        assert_eq!((rows_of(&store, "finding_reports"), rows_of(&store, "discarded")), kept);
+        assert_eq!(call_rows(&store, done.id), calls, "the calls are still the reviewing run's");
+        let error = job_row(&store, done.id).error.unwrap();
+        assert!(error.contains("no recorded model response"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_finding_leaves_every_row_of_the_job_as_it_was() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Correctness => answer_with_finding(),
+            _ => nothing(),
+        });
+        let job = claim(&mut store, repo, dir.path(), target);
+        setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+        let (calls, stored) = (call_rows(&store, job.id), findings(&store));
+        let found = |line: u32, evidence: &str, title: &str| {
+            let finding = NewFinding {
+                path: "calc.py".to_owned(),
+                line_start: line,
+                line_end: line,
+                pass: Pass::Correctness,
+                category: Category::Logic,
+                severity: Severity::High,
+                confidence: 0.8,
+                title: title.to_owned(),
+                body: "The body.".to_owned(),
+                evidence: evidence.to_owned(),
+            };
+            let report = Report { finding: finding.clone(), prompt_version: 1 };
+            Found { finding, prompt_version: 1, reports: vec![report] }
+        };
+        let review = Review {
+            findings: vec![
+                found(1, "def total(items):", "First"),
+                found(2, EVIDENCE, "Second"),
+                found(3, "return 0", ""),
+            ],
+            ..Review::default()
+        };
+        let storing = Storing {
+            job: &job,
+            model: MODEL,
+            context: &context,
+            min_severity: Severity::Low,
+            now: FINISHED,
+        };
+
+        let result = store_run(&mut store, &storing, &review);
+
+        assert!(matches!(result, Err(Failure::Finding(FindingError::InvalidFinding { .. }))));
+        assert_eq!(call_rows(&store, job.id), calls);
+        assert_eq!(findings(&store), stored);
+    }
+
+    #[test]
+    fn a_finding_whose_refused_reports_fall_apart_counts_as_suppressed_once() {
+        let found = |evidence: &str| {
+            let finding = NewFinding {
+                path: "calc.py".to_owned(),
+                line_start: 2,
+                line_end: 2,
+                pass: Pass::Correctness,
+                category: Category::Logic,
+                severity: Severity::High,
+                confidence: 0.8,
+                title: "Title".to_owned(),
+                body: "The body.".to_owned(),
+                evidence: evidence.to_owned(),
+            };
+            Found { finding, prompt_version: 1, reports: Vec::new() }
+        };
+        let parts = vec![vec![
+            (Stored::Suppressed(FindingId(1)), found("a = 1")),
+            (Stored::Suppressed(FindingId(2)), found("b = 2")),
+            (Stored::Inserted(FindingId(3)), found("c = 3")),
+        ]];
+        let mut summary = ReviewSummary::default();
+
+        tally(&mut summary, &parts, Severity::Low);
+
+        assert_eq!((summary.suppressed, summary.inserted), (1, 1));
+    }
+
+    #[test]
+    fn a_finding_another_raised_above_the_minimum_severity_is_not_counted_report_only() {
+        let found = |severity: Severity| {
+            let finding = NewFinding {
+                path: "calc.py".to_owned(),
+                line_start: 2,
+                line_end: 2,
+                pass: Pass::Correctness,
+                category: Category::Logic,
+                severity,
+                confidence: 0.8,
+                title: "Title".to_owned(),
+                body: "The body.".to_owned(),
+                evidence: EVIDENCE.to_owned(),
+            };
+            Found { finding, prompt_version: 1, reports: Vec::new() }
+        };
+        let stored = vec![
+            vec![(Stored::Inserted(FindingId(1)), found(Severity::Low))],
+            vec![(Stored::Folded(FindingId(1)), found(Severity::High))],
+            vec![(Stored::Updated(FindingId(2)), found(Severity::Low))],
+        ];
+        let mut summary = ReviewSummary::default();
+
+        tally(&mut summary, &stored, Severity::Medium);
+
+        assert_eq!((summary.report_only, summary.merged), (1, 1));
+    }
+
+    #[test]
+    fn candidates_ungrounded_or_about_a_file_the_call_did_not_show_are_kept_as_discarded() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let claim_on = |path: &str, line: u32, evidence: &str, title: &str| {
+            json!({
+                "path": path,
+                "evidence": evidence,
+                "line_start": line,
+                "line_end": line + 1,
+                "title": title,
+                "body": format!("The body of: {title}"),
+                "category": "error_handling",
+                "severity": "medium",
+                "confidence": 0.75,
+            })
+        };
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Correctness => json!({"findings": [
+                claim_on("calc.py", 1, "return product(items)", "Not in the diff"),
+                claim_on("billing/other.py", 7, "charge(card)", "Not a file of the call"),
+            ]})
+            .to_string(),
+            _ => nothing(),
+        });
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.review.unwrap().dropped, 2);
+        let rows: Vec<(i64, DiscardedRow, i64)> = store
+            .read(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT job_id, pass, path, line_start, line_end, category, severity,
+                            confidence, title, body, evidence, reason, created_at
+                     FROM discarded ORDER BY id",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    let discarded = (
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                    );
+                    Ok((row.get(0)?, discarded, row.get(12)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        let row =
+            |path: &str, line: u32, evidence: &str, title: &str, reason: &str| -> DiscardedRow {
+                let owned = |text: &str| text.to_owned();
+                (
+                    owned("correctness"),
+                    owned(path),
+                    line,
+                    line + 1,
+                    owned("error_handling"),
+                    owned("medium"),
+                    0.75,
+                    owned(title),
+                    format!("The body of: {title}"),
+                    owned(evidence),
+                    owned(reason),
+                )
+            };
+        let at = FINISHED.as_millis();
+        assert_eq!(
+            rows,
+            [
+                (
+                    job.id.0,
+                    row("calc.py", 1, "return product(items)", "Not in the diff", "ungrounded"),
+                    at
+                ),
+                (
+                    job.id.0,
+                    row(
+                        "billing/other.py",
+                        7,
+                        "charge(card)",
+                        "Not a file of the call",
+                        "unknown_path"
+                    ),
+                    at
+                ),
+            ]
+        );
     }
 
     #[test]

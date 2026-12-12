@@ -3,9 +3,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::str::FromStr;
 
-use rusqlite::types::FromSql;
+use rusqlite::types::{FromSql, Value};
+use rusqlite::vtab::array::Array;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -13,6 +15,7 @@ use crate::agent::Agent;
 use crate::escape;
 use crate::git::CommitId;
 use crate::queue::{JobId, RepoId};
+use crate::review::evidence_overlaps;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -404,6 +407,16 @@ pub struct NewFinding {
     pub evidence: String,
 }
 
+/// What one pass reported about a finding: the finding as that pass worded it and grounding
+/// placed it, before it was merged with the reports of others.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    /// The finding as the pass reported it.
+    pub finding: NewFinding,
+    /// The prompt version of the pass.
+    pub prompt_version: u32,
+}
+
 /// The review that produced a finding. The repository is the job's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
@@ -422,11 +435,13 @@ pub struct Origin {
 pub enum Stored {
     /// Added it as a new open finding.
     Inserted(FindingId),
-    /// Moved the existing live finding with the same fingerprint to the new location, job and
-    /// severity.
+    /// Moved the existing live finding it is to the new location, job and severity.
     Updated(FindingId),
-    /// Dropped it, because a finding with the same fingerprint was rejected.
+    /// Dropped it, because the finding it is was rejected.
     Suppressed(FindingId),
+    /// Kept only its reports, on a finding another finding of the same review was stored as,
+    /// which holds its fingerprint: the same code, quoted at another place.
+    Folded(FindingId),
 }
 
 /// Whether a lifecycle operation changed the finding.
@@ -568,108 +583,326 @@ pub enum FindingError {
     },
 }
 
-/// Stores a finding from a review. A new fingerprint becomes an open finding. A
-/// fingerprint that already has a live finding moves that finding to this review's
-/// location, job, commit and severity, unless it was rejected, in which case nothing is
-/// written. The finding is delivered only when its severity is at least `min_severity`,
-/// but one already delivered to a session stays deliverable.
+/// Stores a finding from a review, with what each pass that found it reported, as one
+/// transaction. [`store_in`] says how.
 ///
 /// # Errors
 ///
-/// [`FindingError::InvalidFinding`] if the finding's lines, confidence, text or path are
-/// not valid, [`FindingError::UnknownJob`] if the origin's job does not exist, or another
-/// error if the database fails.
+/// [`FindingError::InvalidFinding`] if the finding or a report is not valid,
+/// [`FindingError::UnknownJob`] if the origin's job does not exist, or another error if the
+/// database fails.
 pub fn store(
     store: &mut Store,
     origin: &Origin,
     finding: &NewFinding,
+    reports: &[Report],
     min_severity: Severity,
     now: Timestamp,
 ) -> Result<Stored, FindingError> {
-    validate(finding).map_err(|detail| invalid(&detail))?;
-    let fingerprint = fingerprint(&finding.path, &finding.evidence);
+    let reported = Reported { origin, finding, reports, min_severity, now };
+    store.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut HashSet::new())?))?
+}
+
+/// Refuses `finding` if it, or one of the `reports` it was merged from, is not valid.
+///
+/// # Errors
+///
+/// [`FindingError::InvalidFinding`], naming what is wrong.
+pub(crate) fn validate_reported(
+    finding: &NewFinding,
+    reports: &[Report],
+) -> Result<(), FindingError> {
+    let reported = reports.iter().map(|report| &report.finding);
+    std::iter::once(finding)
+        .chain(reported)
+        .try_for_each(validate)
+        .map_err(|detail| invalid(&detail))
+}
+
+/// A finding a review reported, and what storing it needs.
+pub(crate) struct Reported<'a> {
+    pub(crate) origin: &'a Origin,
+    pub(crate) finding: &'a NewFinding,
+    pub(crate) reports: &'a [Report],
+    pub(crate) min_severity: Severity,
+    pub(crate) now: Timestamp,
+}
+
+/// Stores `reported` in the transaction `tx`.
+///
+/// It is the same finding as each live finding of the repository that holds the fingerprint
+/// of its own evidence or of a report's, as its own or as one it was reported under before
+/// (`finding_fingerprints`), so a finding worded by another pass than last time is still the
+/// same. If one of them was rejected, nothing is written. Otherwise the first of them not in
+/// `taken`, the rows this review already stored, moves to this review's location, job,
+/// commit and severity, preferring one on the finding's lines, then the oldest. With none,
+/// the finding is added as open, unless a row in `taken` holds its own fingerprint, which
+/// can hold only one live finding: then that row keeps its lines and takes the higher
+/// severity and confidence of the two, and the finding's reports. The row keeps the
+/// fingerprints of the finding's own evidence and of the reports whose evidence overlaps it,
+/// but not of a report merged only for its lines, which may be another defect; and each
+/// pass's strongest report, by severity then confidence, for the row and the job.
+///
+/// A refusal is returned before this finding writes anything, but after what earlier calls
+/// in `tx` wrote: the caller must roll `tx` back, as [`Store::write_unless_refused`] does.
+///
+/// The `gate` is `deliver` when the severity is at least `min_severity`, and stays `deliver`
+/// on a finding already delivered to a session.
+pub(crate) fn store_in(
+    tx: &Connection,
+    reported: &Reported<'_>,
+    taken: &mut HashSet<FindingId>,
+) -> rusqlite::Result<Result<Stored, FindingError>> {
+    let Reported { origin, finding, reports, min_severity, now } = *reported;
+    if let Err(refusal) = validate_reported(finding, reports) {
+        return Ok(Err(refusal));
+    }
+    let repo: Option<i64> = tx
+        .query_row("SELECT repo_id FROM jobs WHERE id = ?1", [origin.job.0], |row| row.get(0))
+        .optional()?;
+    let Some(repo) = repo else {
+        return Ok(Err(FindingError::UnknownJob(origin.job)));
+    };
+    let own = fingerprint(&finding.path, &finding.evidence);
+    let prints: Vec<Fingerprint> = reports
+        .iter()
+        .map(|report| fingerprint(&report.finding.path, &report.finding.evidence))
+        .chain([own.clone()])
+        .collect();
+    let matching = match live_with(tx, RepoId(repo), &prints)? {
+        Ok(matching) => matching,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Some(rejected) = matching.iter().find(|row| row.state == State::Rejected) {
+        return Ok(Ok(Stored::Suppressed(rejected.id)));
+    }
+    let mut free = matching.iter().filter(|row| !taken.contains(&row.id));
+    let on_its_lines = |row: &&LiveRow| {
+        row.path == finding.path
+            && row.line_start <= finding.line_end
+            && finding.line_start <= row.line_end
+    };
+    let chosen = free.clone().find(on_its_lines).or_else(|| free.next());
     let gate = Gate::for_severity(finding.severity, min_severity);
     let commit = origin.commit.as_ref().map(CommitId::as_str);
-    store.write(|tx| {
-        let repo: Option<i64> = tx
-            .query_row("SELECT repo_id FROM jobs WHERE id = ?1", [origin.job.0], |row| row.get(0))
-            .optional()?;
-        let Some(repo) = repo else {
-            return Ok(Err(FindingError::UnknownJob(origin.job)));
+    let stored = if let Some(row) = chosen {
+        tx.execute(
+            "UPDATE findings
+             SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5, commit_sha = ?6,
+                 severity = ?7, updated_at = ?8,
+                 gate = CASE WHEN EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
+                             THEN ?9 ELSE ?10 END
+             WHERE id = ?1",
+            params![
+                row.id.0,
+                finding.path,
+                finding.line_start,
+                finding.line_end,
+                origin.job.0,
+                commit,
+                finding.severity.as_str(),
+                now.as_millis(),
+                Gate::Deliver.as_str(),
+                gate.as_str(),
+            ],
+        )?;
+        Stored::Updated(row.id)
+    } else if let Some(holder) = matching.iter().find(|row| row.fingerprint == own.0) {
+        let severity = holder.severity.max(finding.severity);
+        tx.execute(
+            "UPDATE findings
+             SET severity = ?2, confidence = max(confidence, ?3), updated_at = ?4,
+                 gate = CASE WHEN EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
+                             THEN ?5 ELSE ?6 END
+             WHERE id = ?1",
+            params![
+                holder.id.0,
+                severity.as_str(),
+                finding.confidence,
+                now.as_millis(),
+                Gate::Deliver.as_str(),
+                Gate::for_severity(severity, min_severity).as_str(),
+            ],
+        )?;
+        Stored::Folded(holder.id)
+    } else {
+        Stored::Inserted(insert_open(tx, RepoId(repo), &own, reported, gate)?)
+    };
+    let (Stored::Inserted(id) | Stored::Updated(id) | Stored::Folded(id)) = stored else {
+        return Ok(Ok(stored));
+    };
+    taken.insert(id);
+    let mut keep_print = tx.prepare_cached(
+        "INSERT OR IGNORE INTO finding_fingerprints (finding_id, fingerprint) VALUES (?1, ?2)",
+    )?;
+    let names_it = |report: &&Report| {
+        report.finding.path == finding.path
+            && evidence_overlaps(&report.finding.evidence, &finding.evidence)
+    };
+    let names = reports.iter().filter(names_it).map(|report| &report.finding);
+    for named in names.chain([finding]) {
+        keep_print.execute(params![id.0, fingerprint(&named.path, &named.evidence).0])?;
+    }
+    keep_reports(tx, id, origin.job, reports)?;
+    Ok(Ok(stored))
+}
+
+/// Adds `reported` to `repo` as a new open finding whose fingerprint is `own`.
+fn insert_open(
+    tx: &Connection,
+    repo: RepoId,
+    own: &Fingerprint,
+    reported: &Reported<'_>,
+    gate: Gate,
+) -> rusqlite::Result<FindingId> {
+    let Reported { origin, finding, now, .. } = *reported;
+    tx.query_row(
+        "INSERT INTO findings (repo_id, fingerprint, job_id, commit_sha, path, line_start,
+                               line_end, pass, category, severity, confidence, title, body,
+                               evidence, model, prompt_version, state, gate, created_at,
+                               updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'open',
+                 ?17, ?18, ?18)
+         RETURNING id",
+        params![
+            repo.0,
+            own.0,
+            origin.job.0,
+            origin.commit.as_ref().map(CommitId::as_str),
+            finding.path,
+            finding.line_start,
+            finding.line_end,
+            finding.pass.as_str(),
+            finding.category.as_str(),
+            finding.severity.as_str(),
+            finding.confidence,
+            finding.title,
+            finding.body,
+            finding.evidence,
+            origin.model,
+            origin.prompt_version,
+            gate.as_str(),
+            now.as_millis(),
+        ],
+        |row| row.get(0).map(FindingId),
+    )
+}
+
+/// The fingerprints among `prints` under which a rejected finding of `repo` was reported, as
+/// its own or as one it was reported under before.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn rejected_among(
+    tx: &Connection,
+    repo: RepoId,
+    prints: &[Fingerprint],
+) -> rusqlite::Result<HashSet<Fingerprint>> {
+    let prints: Array = Rc::new(prints.iter().map(|print| Value::from(print.0.clone())).collect());
+    let mut statement = tx.prepare_cached(&format!(
+        "SELECT f.fingerprint FROM findings f
+         WHERE f.repo_id = ?1 AND f.state = '{rejected}' AND f.fingerprint IN rarray(?2)
+         UNION
+         SELECT k.fingerprint FROM finding_fingerprints k JOIN findings f ON f.id = k.finding_id
+         WHERE f.repo_id = ?1 AND f.state = '{rejected}' AND k.fingerprint IN rarray(?2)",
+        rejected = State::Rejected
+    ))?;
+    let rows = statement.query_map((repo.0, prints), |row| row.get::<_, String>(0))?;
+    rows.map(|print| print.map(Fingerprint)).collect()
+}
+
+/// A live finding a stored finding may be.
+struct LiveRow {
+    id: FindingId,
+    state: State,
+    severity: Severity,
+    fingerprint: String,
+    path: String,
+    line_start: u32,
+    line_end: u32,
+}
+
+/// The live findings of `repo` that hold one of `prints`, as their own or as one they were
+/// reported under, oldest first, or the first whose state cannot be read.
+fn live_with(
+    tx: &Connection,
+    repo: RepoId,
+    prints: &[Fingerprint],
+) -> rusqlite::Result<Result<Vec<LiveRow>, FindingError>> {
+    let prints: Array = Rc::new(prints.iter().map(|print| Value::from(print.0.clone())).collect());
+    let mut statement = tx.prepare_cached(&format!(
+        "SELECT id, state, severity, fingerprint, path, line_start, line_end FROM findings
+         WHERE repo_id = ?1 AND state NOT IN ({})
+           AND (fingerprint IN rarray(?2)
+                OR id IN (SELECT finding_id FROM finding_fingerprints
+                          WHERE fingerprint IN rarray(?2)))
+         ORDER BY id",
+        sql_list(&State::FINAL)
+    ))?;
+    let rows = statement.query_map((repo.0, prints), |row| {
+        Ok((
+            FindingId(row.get(0)?),
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+        ))
+    })?;
+    let mut live = Vec::new();
+    for row in rows {
+        let (id, state, severity, fingerprint, path, line_start, line_end) = row?;
+        let parsed = state.parse::<State>().map_err(|error| error.to_string()).and_then(|state| {
+            Ok((state, severity.parse::<Severity>().map_err(|error| error.to_string())?))
+        });
+        let (state, severity) = match parsed {
+            Ok(parsed) => parsed,
+            Err(detail) => return Ok(Err(FindingError::InvalidRow { id, detail })),
         };
-        let live: Option<(i64, String)> = tx
-            .query_row(
-                &format!(
-                    "SELECT id, state FROM findings
-                     WHERE repo_id = ?1 AND fingerprint = ?2 AND state NOT IN ({})",
-                    sql_list(&State::FINAL)
-                ),
-                params![repo, fingerprint.0],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((id, state)) = live else {
-            let id = tx.query_row(
-                "INSERT INTO findings (repo_id, fingerprint, job_id, commit_sha, path, line_start,
-                                       line_end, pass, category, severity, confidence, title,
-                                       body, evidence, model, prompt_version, state, gate,
-                                       created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         'open', ?17, ?18, ?18)
-                 RETURNING id",
-                params![
-                    repo,
-                    fingerprint.0,
-                    origin.job.0,
-                    commit,
-                    finding.path,
-                    finding.line_start,
-                    finding.line_end,
-                    finding.pass.as_str(),
-                    finding.category.as_str(),
-                    finding.severity.as_str(),
-                    finding.confidence,
-                    finding.title,
-                    finding.body,
-                    finding.evidence,
-                    origin.model,
-                    origin.prompt_version,
-                    gate.as_str(),
-                    now.as_millis(),
-                ],
-                |row| row.get(0),
-            )?;
-            return Ok(Ok(Stored::Inserted(FindingId(id))));
-        };
-        let id = FindingId(id);
-        match state.parse::<State>() {
-            Ok(State::Rejected) => Ok(Ok(Stored::Suppressed(id))),
-            Ok(_) => {
-                tx.execute(
-                    "UPDATE findings
-                     SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5, commit_sha = ?6,
-                         severity = ?7, updated_at = ?8,
-                         gate = CASE WHEN EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
-                                     THEN ?9 ELSE ?10 END
-                     WHERE id = ?1",
-                    params![
-                        id.0,
-                        finding.path,
-                        finding.line_start,
-                        finding.line_end,
-                        origin.job.0,
-                        commit,
-                        finding.severity.as_str(),
-                        now.as_millis(),
-                        Gate::Deliver.as_str(),
-                        gate.as_str(),
-                    ],
-                )?;
-                Ok(Ok(Stored::Updated(id)))
-            }
-            Err(error) => Ok(Err(FindingError::InvalidRow { id, detail: error.to_string() })),
-        }
-    })?
+        live.push(LiveRow { id, state, severity, fingerprint, path, line_start, line_end });
+    }
+    Ok(Ok(live))
+}
+
+/// Keeps each pass's strongest report of `finding` in `job`, by severity then confidence. A
+/// pass reports a finding twice when two calls that overlap, parts of one split file, find
+/// it, or when two findings of one review land on one row.
+fn keep_reports(
+    tx: &Connection,
+    finding: FindingId,
+    job: JobId,
+    reports: &[Report],
+) -> rusqlite::Result<()> {
+    let rank = |table: &str| {
+        format!("({}, {table}.confidence)", severity_rank(&format!("{table}.severity")))
+    };
+    let mut keep = tx.prepare_cached(&format!(
+        "INSERT INTO finding_reports (finding_id, job_id, pass, category, severity, confidence,
+                                      title, prompt_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (finding_id, job_id, pass) DO UPDATE SET
+             category = excluded.category, severity = excluded.severity,
+             confidence = excluded.confidence, title = excluded.title,
+             prompt_version = excluded.prompt_version
+         WHERE {} > {}",
+        rank("excluded"),
+        rank("finding_reports")
+    ))?;
+    for Report { finding: reported, prompt_version } in reports {
+        keep.execute(params![
+            finding.0,
+            job.0,
+            reported.pass.as_str(),
+            reported.category.as_str(),
+            reported.severity.as_str(),
+            reported.confidence,
+            reported.title,
+            prompt_version,
+        ])?;
+    }
+    Ok(())
 }
 
 /// Records `actor`'s verdict on a finding and moves it to the matching state, following
@@ -830,17 +1063,12 @@ pub fn list(store: &Store, filter: &Filter) -> Result<Vec<Finding>, FindingError
     } else {
         format!("f.state IN ({})", sql_list(&filter.states))
     };
-    let severity_rank = Severity::ALL
-        .iter()
-        .enumerate()
-        .map(|(rank, severity)| format!("WHEN '{severity}' THEN {rank}"))
-        .collect::<Vec<_>>()
-        .join(" ");
     let sql = format!(
         "{FINDING_QUERY}
          WHERE (?1 IS NULL OR f.repo_id = ?1) AND {states}
-         ORDER BY CASE f.severity {severity_rank} END DESC, f.confidence DESC, f.id
-         LIMIT ?2"
+         ORDER BY {} DESC, f.confidence DESC, f.id
+         LIMIT ?2",
+        severity_rank("f.severity")
     );
     // SQLite treats a negative limit as no limit.
     let limit = filter.limit.map_or(-1, i64::from);
@@ -1004,6 +1232,16 @@ fn validate(finding: &NewFinding) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// An SQL expression that orders the severity in `column` from least to most severe.
+fn severity_rank(column: &str) -> String {
+    let arms: Vec<String> = Severity::ALL
+        .iter()
+        .enumerate()
+        .map(|(rank, severity)| format!("WHEN '{severity}' THEN {rank}"))
+        .collect();
+    format!("CASE {column} {} END", arms.join(" "))
 }
 
 fn invalid(detail: &str) -> FindingError {
@@ -1172,7 +1410,7 @@ mod tests {
     }
 
     fn insert(db: &mut Store, origin: &Origin, finding: &NewFinding, now: Timestamp) -> FindingId {
-        match store(db, origin, finding, Severity::Low, now).unwrap() {
+        match store(db, origin, finding, &[], Severity::Low, now).unwrap() {
             Stored::Inserted(id) => id,
             other => panic!("expected an insert, got {other:?}"),
         }
@@ -1362,7 +1600,7 @@ mod tests {
         let as_security = NewFinding { category: Category::Security, ..refund() };
 
         assert_eq!(
-            store(&mut db, &origin, &as_security, Severity::Low, at(5)).unwrap(),
+            store(&mut db, &origin, &as_security, &[], Severity::Low, at(5)).unwrap(),
             Stored::Updated(id)
         );
         assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
@@ -1409,7 +1647,7 @@ mod tests {
             };
 
             assert_eq!(
-                store(&mut db, &later, &moved, Severity::Low, at(5)).unwrap(),
+                store(&mut db, &later, &moved, &[], Severity::Low, at(5)).unwrap(),
                 Stored::Updated(id),
                 "{state}"
             );
@@ -1452,12 +1690,13 @@ mod tests {
         let low = NewFinding { severity: Severity::Low, ..quoting("low") };
         let medium = NewFinding { severity: Severity::Medium, ..quoting("medium") };
 
-        let Stored::Inserted(low) = store(&mut db, &origin, &low, Severity::Medium, T0).unwrap()
+        let Stored::Inserted(low) =
+            store(&mut db, &origin, &low, &[], Severity::Medium, T0).unwrap()
         else {
             panic!("expected an insert");
         };
         let Stored::Inserted(medium) =
-            store(&mut db, &origin, &medium, Severity::Medium, T0).unwrap()
+            store(&mut db, &origin, &medium, &[], Severity::Medium, T0).unwrap()
         else {
             panic!("expected an insert");
         };
@@ -1473,7 +1712,7 @@ mod tests {
         mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(1)).unwrap();
         let lowered = NewFinding { severity: Severity::Low, ..refund() };
 
-        store(&mut db, &origin, &lowered, Severity::Medium, at(5)).unwrap();
+        store(&mut db, &origin, &lowered, &[], Severity::Medium, at(5)).unwrap();
 
         let updated = finding(&db, id);
         assert_eq!(updated.severity, Severity::Low);
@@ -1486,7 +1725,7 @@ mod tests {
         let id = insert(&mut db, &origin, &refund(), T0);
         let lowered = NewFinding { severity: Severity::Low, ..refund() };
 
-        store(&mut db, &origin, &lowered, Severity::Medium, at(5)).unwrap();
+        store(&mut db, &origin, &lowered, &[], Severity::Medium, at(5)).unwrap();
 
         assert_eq!(finding(&db, id).gate, Gate::Report);
     }
@@ -1495,12 +1734,13 @@ mod tests {
     fn a_re_review_that_raises_a_report_only_findings_severity_makes_it_deliverable() {
         let (mut db, origin) = setup();
         let low = NewFinding { severity: Severity::Low, ..refund() };
-        let Stored::Inserted(id) = store(&mut db, &origin, &low, Severity::Medium, T0).unwrap()
+        let Stored::Inserted(id) =
+            store(&mut db, &origin, &low, &[], Severity::Medium, T0).unwrap()
         else {
             panic!("expected an insert");
         };
 
-        let raised = store(&mut db, &origin, &refund(), Severity::Medium, at(5)).unwrap();
+        let raised = store(&mut db, &origin, &refund(), &[], Severity::Medium, at(5)).unwrap();
 
         assert_eq!(raised, Stored::Updated(id));
         let updated = finding(&db, id);
@@ -1521,6 +1761,7 @@ mod tests {
             &mut db,
             &later,
             &NewFinding { line_start: 1, line_end: 1, ..refund() },
+            &[],
             Severity::Low,
             at(5),
         );
@@ -1528,6 +1769,324 @@ mod tests {
         assert_eq!(stored.unwrap(), Stored::Suppressed(id));
         assert_eq!(finding(&db, id), before);
         assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
+    }
+
+    fn report(pass: Pass, evidence: &str, severity: Severity, confidence: f64) -> Report {
+        Report {
+            finding: NewFinding {
+                pass,
+                category: if pass == Pass::Security { Category::Security } else { Category::Logic },
+                severity,
+                confidence,
+                title: format!("{pass} says {severity} at {confidence}"),
+                ..quoting(evidence)
+            },
+            prompt_version: if pass == Pass::Security { 2 } else { 3 },
+        }
+    }
+
+    /// A finding merged from a security report quoting `security_evidence`, whose wording it
+    /// uses, and a correctness report quoting `correctness_evidence`.
+    fn merged(security_evidence: &str, correctness_evidence: &str) -> (NewFinding, Vec<Report>) {
+        let finding = NewFinding {
+            pass: Pass::Security,
+            category: Category::Security,
+            severity: Severity::Critical,
+            evidence: security_evidence.to_owned(),
+            ..refund()
+        };
+        let reports = vec![
+            report(Pass::Security, security_evidence, Severity::Critical, 0.9),
+            report(Pass::Correctness, correctness_evidence, Severity::High, 0.8),
+        ];
+        (finding, reports)
+    }
+
+    type ReportRow = (i64, i64, String, String, String, f64, String, i64);
+
+    fn report_rows(db: &Store) -> Vec<ReportRow> {
+        db.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT finding_id, job_id, pass, category, severity, confidence, title,
+                        prompt_version
+                 FROM finding_reports ORDER BY finding_id, job_id, pass",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_finding_rejected_under_one_passs_evidence_is_suppressed_when_only_a_report_quotes_it() {
+        let (mut db, origin) = setup();
+        let correctness_evidence = "if amount <= order.total:";
+        let id = insert(&mut db, &origin, &quoting(correctness_evidence), T0);
+        resolve(&mut db, id, Verdict::Rejected, "intended", Actor::User, None, at(1)).unwrap();
+        let repo = repo_of(&db, &origin);
+        let job = enqueue_job(&mut db, repo, "/home/ana/src/shop", OTHER_COMMIT);
+        let later = Origin { job, ..origin.clone() };
+        let (finding, reports) = merged("amount <= order.total", correctness_evidence);
+
+        let stored = store(&mut db, &later, &finding, &reports, Severity::Low, at(5));
+
+        assert_eq!(stored.unwrap(), Stored::Suppressed(id));
+        assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
+        assert!(report_rows(&db).is_empty(), "nothing is written for a suppressed finding");
+    }
+
+    #[test]
+    fn a_live_finding_quoted_only_by_a_report_is_moved_rather_than_added_again() {
+        let (mut db, origin) = setup();
+        let correctness_evidence = "if amount <= order.total:";
+        let id = insert(&mut db, &origin, &quoting(correctness_evidence), T0);
+        let (reworded, reports) = merged("amount <= order.total", correctness_evidence);
+
+        let stored = store(&mut db, &origin, &reworded, &reports, Severity::Low, at(5));
+
+        assert_eq!(stored.unwrap(), Stored::Updated(id));
+        assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
+        assert_eq!(finding(&db, id).severity, Severity::Critical);
+    }
+
+    #[test]
+    fn each_pass_keeps_its_strongest_report_per_job_and_a_later_job_adds_its_own() {
+        let (mut db, origin) = setup();
+        let evidence = "if amount <= order.total:";
+        let overlapping = [
+            report(Pass::Correctness, evidence, Severity::Medium, 0.95),
+            report(Pass::Correctness, evidence, Severity::High, 0.7),
+            report(Pass::Correctness, evidence, Severity::High, 0.75),
+            report(Pass::Security, evidence, Severity::Low, 0.8),
+        ];
+        let Stored::Inserted(id) =
+            store(&mut db, &origin, &refund(), &overlapping, Severity::Low, T0).unwrap()
+        else {
+            panic!("expected an insert");
+        };
+        let repo = repo_of(&db, &origin);
+        let job = enqueue_job(&mut db, repo, "/home/ana/src/shop", OTHER_COMMIT);
+        let later = Origin { job, ..origin.clone() };
+        let again = [report(Pass::Correctness, evidence, Severity::Low, 0.9)];
+
+        let stored = store(&mut db, &later, &refund(), &again, Severity::Low, at(5));
+
+        assert_eq!(stored.unwrap(), Stored::Updated(id));
+        let row = |job: JobId, report: &Report| -> ReportRow {
+            (
+                id.0,
+                job.0,
+                report.finding.pass.as_str().to_owned(),
+                report.finding.category.as_str().to_owned(),
+                report.finding.severity.as_str().to_owned(),
+                report.finding.confidence,
+                report.finding.title.clone(),
+                i64::from(report.prompt_version),
+            )
+        };
+        assert_eq!(
+            report_rows(&db),
+            [
+                row(origin.job, &overlapping[2]),
+                row(origin.job, &overlapping[3]),
+                row(job, &again[0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rejected_finding_stays_suppressed_under_any_fingerprint_it_was_reported_under() {
+        let (mut db, origin) = setup();
+        let (correctness_evidence, security_evidence) =
+            ("if amount <= order.total:", "amount <= order.total");
+        let id = insert(&mut db, &origin, &quoting(correctness_evidence), T0);
+        let (worded_by_security, both) = merged(security_evidence, correctness_evidence);
+        let updated = store(&mut db, &origin, &worded_by_security, &both, Severity::Low, at(1));
+        assert_eq!(updated.unwrap(), Stored::Updated(id));
+        resolve(&mut db, id, Verdict::Rejected, "intended", Actor::User, None, at(2)).unwrap();
+        let security_only = [report(Pass::Security, security_evidence, Severity::Critical, 0.9)];
+
+        let stored =
+            store(&mut db, &origin, &worded_by_security, &security_only, Severity::Low, at(3));
+
+        assert_eq!(stored.unwrap(), Stored::Suppressed(id));
+        assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
+    }
+
+    #[test]
+    fn of_several_live_findings_it_matches_a_finding_takes_the_one_on_its_lines() {
+        let (mut db, origin) = setup();
+        let (early, late) = ("if amount <= order.total:", "if amount <= order.captured:");
+        let elsewhere = NewFinding { line_start: 10, line_end: 10, ..quoting(early) };
+        let older = insert(&mut db, &origin, &elsewhere, T0);
+        let on_its_lines = insert(&mut db, &origin, &quoting(late), at(1));
+        let reports = [
+            report(Pass::Correctness, early, Severity::High, 0.8),
+            report(Pass::Security, late, Severity::High, 0.8),
+        ];
+
+        let reworded = quoting("amount <= order");
+
+        let stored = store(&mut db, &origin, &reworded, &reports, Severity::Low, at(2));
+
+        assert_ne!(older, on_its_lines);
+        assert_eq!(stored.unwrap(), Stored::Updated(on_its_lines));
+    }
+
+    /// Stores `findings` as the findings of one review, in one transaction.
+    fn store_review(
+        db: &mut Store,
+        origin: &Origin,
+        findings: &[(NewFinding, Vec<Report>)],
+        min_severity: Severity,
+        now: Timestamp,
+    ) -> Vec<Stored> {
+        let mut taken = HashSet::new();
+        db.write(|tx| {
+            let mut stored = Vec::new();
+            for (finding, reports) in findings {
+                let reported = Reported { origin, finding, reports, min_severity, now };
+                stored.push(store_in(tx, &reported, &mut taken)?.unwrap());
+            }
+            Ok(stored)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_finding_one_review_stored_is_not_matched_again_by_another_finding_of_the_review() {
+        let (mut db, origin) = setup();
+        let (early, late) = ("if amount <= order.total:", "if amount <= order.captured:");
+        let both = [
+            report(Pass::Correctness, early, Severity::High, 0.8),
+            report(Pass::Security, late, Severity::High, 0.8),
+        ];
+        let id = match store(&mut db, &origin, &quoting(early), &both, Severity::Low, T0) {
+            Ok(Stored::Inserted(id)) => id,
+            other => panic!("expected an insert, got {other:?}"),
+        };
+        let apart = [
+            (quoting(early), vec![report(Pass::Correctness, early, Severity::High, 0.8)]),
+            (quoting(late), vec![report(Pass::Security, late, Severity::High, 0.8)]),
+        ];
+
+        let stored = store_review(&mut db, &origin, &apart, Severity::Low, at(1));
+
+        let [Stored::Updated(first), Stored::Inserted(second)] = stored[..] else {
+            panic!("{stored:?}")
+        };
+        assert_eq!(first, id);
+        assert_eq!(finding(&db, second).evidence, late);
+    }
+
+    #[test]
+    fn the_same_line_quoted_at_two_places_in_one_review_keeps_both_reports_on_one_finding() {
+        let (mut db, origin) = setup();
+        let evidence = "if amount <= order.total:";
+        let here = NewFinding { line_start: 10, line_end: 10, ..quoting(evidence) };
+        let there = NewFinding { line_start: 90, line_end: 90, ..quoting(evidence) };
+        let weaker = report(Pass::Correctness, evidence, Severity::Medium, 0.6);
+        let stronger = report(Pass::Correctness, evidence, Severity::High, 0.7);
+        let security = report(Pass::Security, evidence, Severity::Low, 0.5);
+        let twice = [(here, vec![weaker]), (there, vec![stronger.clone(), security.clone()])];
+
+        let stored = store_review(&mut db, &origin, &twice, Severity::Low, T0);
+
+        let [Stored::Inserted(id), Stored::Folded(folded)] = stored[..] else {
+            panic!("{stored:?}")
+        };
+        assert_eq!(folded, id);
+        assert_eq!((finding(&db, id).line_start, finding(&db, id).line_end), (10, 10));
+        let titles: Vec<String> = report_rows(&db).into_iter().map(|row| row.6).collect();
+        assert_eq!(titles, [stronger.finding.title, security.finding.title]);
+    }
+
+    #[test]
+    fn a_weaker_report_of_a_pass_does_not_replace_a_stronger_one_of_the_same_review() {
+        let (mut db, origin) = setup();
+        let evidence = "if amount <= order.total:";
+        let stronger = report(Pass::Correctness, evidence, Severity::High, 0.7);
+        let weaker = report(Pass::Correctness, evidence, Severity::High, 0.6);
+        let order = [
+            (quoting(evidence), vec![stronger.clone()]),
+            (NewFinding { line_start: 1, line_end: 1, ..quoting(evidence) }, vec![weaker]),
+        ];
+
+        store_review(&mut db, &origin, &order, Severity::Low, T0);
+
+        let titles: Vec<String> = report_rows(&db).into_iter().map(|row| row.6).collect();
+        assert_eq!(titles, [stronger.finding.title]);
+    }
+
+    #[test]
+    fn the_same_line_quoted_again_in_one_review_raises_the_findings_severity_and_gate() {
+        let (mut db, origin) = setup();
+        let evidence = "if amount <= order.total:";
+        let low = NewFinding {
+            line_start: 10,
+            line_end: 10,
+            severity: Severity::Low,
+            confidence: 0.6,
+            ..quoting(evidence)
+        };
+        let high = NewFinding {
+            line_start: 90,
+            line_end: 90,
+            severity: Severity::High,
+            confidence: 0.9,
+            ..quoting(evidence)
+        };
+        let twice = [(low, Vec::new()), (high, Vec::new())];
+
+        let stored = store_review(&mut db, &origin, &twice, Severity::Medium, T0);
+
+        let [Stored::Inserted(id), Stored::Folded(_)] = stored[..] else { panic!("{stored:?}") };
+        let row = finding(&db, id);
+        assert_eq!((row.severity, row.gate), (Severity::High, Gate::Deliver));
+        assert!((row.confidence - 0.9).abs() < f64::EPSILON, "{}", row.confidence);
+        assert_eq!((row.line_start, row.line_end), (10, 10), "the first finding's lines");
+    }
+
+    #[test]
+    fn a_report_merged_only_for_its_lines_is_not_kept_as_another_name_of_the_finding() {
+        let (mut db, origin) = setup();
+        let (worded, beside) = ("if amount <= order.total:", "refund.status = 'paid'");
+        let merged = [
+            report(Pass::Correctness, worded, Severity::High, 0.8),
+            report(Pass::Correctness, beside, Severity::Medium, 0.7),
+        ];
+        let first = match store(&mut db, &origin, &quoting(worded), &merged, Severity::Low, T0) {
+            Ok(Stored::Inserted(id)) => id,
+            other => panic!("expected an insert, got {other:?}"),
+        };
+        let alone = [report(Pass::Correctness, beside, Severity::Medium, 0.7)];
+
+        let stored = store(&mut db, &origin, &quoting(beside), &alone, Severity::Low, at(1));
+
+        let Ok(Stored::Inserted(second)) = stored else { panic!("{stored:?}") };
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn a_report_with_a_confidence_out_of_range_is_refused() {
+        let (mut db, origin) = setup();
+        let reports = [report(Pass::Correctness, "if amount <= order.total:", Severity::High, 1.5)];
+
+        let result = store(&mut db, &origin, &refund(), &reports, Severity::Low, T0);
+
+        assert!(matches!(result, Err(FindingError::InvalidFinding { .. })), "{result:?}");
+        assert_eq!(count(&db, "SELECT count(*) FROM findings"), 0);
     }
 
     #[test]
@@ -1565,7 +2124,7 @@ mod tests {
         let (mut db, origin) = setup();
         let missing = Origin { job: JobId(99), ..origin };
 
-        let result = store(&mut db, &missing, &refund(), Severity::Low, T0);
+        let result = store(&mut db, &missing, &refund(), &[], Severity::Low, T0);
 
         assert!(matches!(result, Err(FindingError::UnknownJob(JobId(99)))), "{result:?}");
         assert_eq!(count(&db, "SELECT count(*) FROM findings"), 0);
@@ -1599,7 +2158,7 @@ mod tests {
         for (case, invalid) in cases {
             let (mut db, origin) = setup();
 
-            let result = store(&mut db, &origin, &invalid, Severity::Low, T0);
+            let result = store(&mut db, &origin, &invalid, &[], Severity::Low, T0);
 
             assert!(
                 matches!(result, Err(FindingError::InvalidFinding { .. })),
@@ -1628,7 +2187,8 @@ mod tests {
         let (mut db, origin) = setup();
         let hostile = NewFinding { path: "/\x1b[2Jboom".to_owned(), ..refund() };
 
-        let error = store(&mut db, &origin, &hostile, Severity::Low, T0).unwrap_err().to_string();
+        let error =
+            store(&mut db, &origin, &hostile, &[], Severity::Low, T0).unwrap_err().to_string();
 
         assert!(!error.contains('\x1b'), "{error:?}");
         assert!(error.contains("absolute"), "{error}");

@@ -191,6 +191,11 @@ impl Worker {
             search_path: &self.setup.search_path,
             cache_dir: self.paths.cache_dir(),
             home_instructions: self.setup.home_instructions.as_deref(),
+            // Only the sender is borrowed, so the job can have the store. The loop thread only
+            // goes away after this thread has ended.
+            report: &|activity| {
+                let _ = self.activity.send(activity);
+            },
         };
         let ran = match job::run(&mut self.store, &reviewer, &job, &Timestamp::now) {
             Ok(ran) => ran,

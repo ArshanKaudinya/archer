@@ -394,7 +394,16 @@ CREATE TABLE model_calls (
 );
 CREATE INDEX model_calls_by_job ON model_calls (job_id);
 
--- What each pass said about a finding, in each job that reported it.
+-- Every fingerprint a finding was reported under, by any pass, so that a later review that
+-- quotes any of them finds it. Rows are only ever added.
+CREATE TABLE finding_fingerprints (
+    finding_id  INTEGER NOT NULL REFERENCES findings (id),
+    fingerprint TEXT    NOT NULL,
+    PRIMARY KEY (finding_id, fingerprint)
+);
+CREATE INDEX finding_fingerprints_by_fingerprint ON finding_fingerprints (fingerprint);
+
+-- What each pass said about a finding, in the latest run of each job that reported it.
 CREATE TABLE finding_reports (
     finding_id     INTEGER NOT NULL REFERENCES findings (id),
     job_id         INTEGER NOT NULL REFERENCES jobs (id),
@@ -406,6 +415,7 @@ CREATE TABLE finding_reports (
     prompt_version INTEGER NOT NULL,
     PRIMARY KEY (finding_id, job_id, pass)
 );
+CREATE INDEX finding_reports_by_job ON finding_reports (job_id);
 
 -- The refutation of a finding that was kept.
 CREATE TABLE refutations (
@@ -467,9 +477,42 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   reviews with others; see [Joining queued commits](#joining-queued-commits).
 - `jobs.requested` becomes `review` when you ask for its target with `archer review`, and
   stays so when a hook reports the same target again.
-- `model_calls.chunk` is null for `whole_change_plan` and `whole_change`, which read the
-  whole job, not one chunk. Its token counts are null when the call failed before the
-  server answered.
+- `model_calls.chunk` is the number of the call in the job's plan, from 1; a call planned
+  again smaller, because its prompt was cut, keeps the number of the call it replaces. It is
+  null for `whole_change_plan` and `whole_change`, which read the whole job, not one chunk.
+  Its token counts are null when the call failed before the server answered, and its times
+  when the cache answered or the server did not say. `detail` is null for an `answered`
+  call; it is stored as the model server or the schema check said it, and escaped only when
+  printed, like the text of `discarded`. `at` is when the job recorded the call, once the
+  review ended.
+- A job's `model_calls`, `discarded` and `finding_reports` rows always describe one run.
+  A run that reviews writes them, its findings and their `finding_fingerprints` in one
+  transaction, all or nothing, which first deletes the job's rows of earlier runs; every
+  finding and report is validated before the first write, and a refusal rolls it all back.
+  A run whose review failed stores no findings: it writes its `model_calls` rows, in a
+  transaction of their own that first deletes the job's earlier ones, only when no run of
+  the job ended `done` before (its `triage` is null). After one did, a failed run leaves
+  every table as it is, and only its error is recorded on the job. When writing
+  the calls fails, the engine logs it as `calls_not_kept`. Findings and
+  `finding_fingerprints` are never deleted.
+- `finding_fingerprints` holds, for each finding, the fingerprint of its own evidence and of
+  each report's evidence it was ever stored from whose evidence overlaps the finding's, by
+  the test that [merging](review.md#merge) uses. A report merged with it only for its lines
+  and category quotes other code, which may be another defect, so it is matched within its
+  review but not kept as another name of the finding. Rows are only added, so a finding
+  keeps every fingerprint it was reported under, even after a later review words it
+  otherwise.
+- `finding_reports` is written for each finding stored, never for one a rejection
+  suppressed. A pass that reported the finding twice in one run keeps its stronger report,
+  by severity then confidence: a later report replaces it only when it ranks higher.
+- `discarded` keeps a candidate as the model stated it: an ungrounded one with the lines it
+  claimed, one about a file its call did not show with the path it gave. A run keeps each
+  distinct candidate once, since two seeds or two overlapping calls may drop the same one;
+  the `dropped` count of the job's summary counts every one, so it may exceed the rows.
+- `jobs.token_ratio` is the bytes per token the job planned with, kept the first time it is
+  planned and used by every later run of it, so it plans the same calls. A forced review
+  clears it, whether the job ended `done`, `failed` or `cancelled`; see
+  [the call cache](review.md#the-call-cache).
 - `discarded` holds candidates that passed validation, so its lines, severity and
   confidence have the same `CHECK`s as `findings`. An invalid answer has no candidates to
   keep: its `model_calls` row says `invalid`, and `call_cache` holds its raw text.
@@ -628,7 +671,8 @@ migration. The `summary` of a `job_finished` line carries the same object.
   `paths`, `crypto`, `web`, `config`, `cross_file` and `public_api`. A skipped change has
   none.
 - `risk` is 0 to 3. A skipped change has 0.
-- A job that is not `done`, or was done before triage existed, has `NULL`.
+- A job never `done`, or done before triage existed, has `NULL`. A job reviewed again keeps
+  the triage of its last run that ended `done` until another does.
 
 ## Findings
 
@@ -702,6 +746,24 @@ A fingerprint has at most one *live* row: one whose state is anything but `fixed
   severity, except that a finding already sent to a session stays `deliver`: the
   [gate](review.md#gate) decides what is pushed, and never takes back what was.
 - **Live row that is rejected:** drop the new finding. A rejected finding never comes back.
+
+A finding is matched under the fingerprint of its own evidence and of each of its reports'
+evidence, against both `findings.fingerprint` and `finding_fingerprints`, in one query, so
+a finding worded by another pass than last time is still the same.
+
+- **A report quotes a rejected finding:** a review first takes out of each finding the
+  reports whose fingerprint a rejected finding holds, and merges the rest again, as the
+  review merged them, so the best of them words it. A rejection hides only what it
+  rejected, never another pass's defect merged with it. Only a finding all of whose reports
+  were rejected is dropped.
+- **Several live rows match:** the finding takes one whose lines overlap its own, or else
+  the oldest; the others are left as they are.
+- **Two findings of one review:** a row one finding of the review was stored as is not
+  matched again by another; that one takes the remaining matches, or a new row. When it
+  quotes the same code as the row, at another place, its fingerprint is that row's, which
+  can have only one live row: the row keeps its lines, takes the higher severity and
+  confidence of the two and its gate again from that severity, never taking back a
+  delivered finding, and keeps the other's reports.
 
 ### Lifecycle
 
@@ -861,7 +923,7 @@ and validated like a review pass's output:
   "repo": "/home/ana/src/shop",
   "target": {"commit": "9fceb02d0ae598e95dc970b74767f19372d61af8"},
   "model": "qwen2.5-coder:14b",
-  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "measured": false},
+  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "ratio": "default"},
   "items": [
     {"id": 1, "source": "diff", "title": "payments/refund.py", "paths": ["payments/refund.py"], "tokens": 812, "text": "…"},
     {"id": 2, "source": "callers", "title": "Callers of refund (payments/refund.py)", "paths": ["payments/refund.py"], "tokens": 240, "text": "…"},
@@ -877,6 +939,10 @@ and validated like a review pass's output:
 ```
 
 - `target` has the same shape as in an [event](#events).
+- `budget.ratio` says where `bytes_per_token` came from: `default` until the model's ratio
+  is measured, then `measured`. A review job run again plans with the ratio it stored,
+  which is `planned`; `archer context` never shows that. `bytes_per_token` is shown rounded
+  to 3 decimals; the calls are planned with the exact ratio.
 - `source` is one of the sources in [context.md](context.md#sources), in that order of
   importance. Items of one source are listed most relevant first.
 - `paths` names the changed files an item is about. An item about the whole change, such

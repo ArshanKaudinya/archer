@@ -204,10 +204,10 @@ mod tests {
             runs_per_case: 2,
             cases: vec![(bug.name.clone(), bug.kind), (clean.name.clone(), clean.kind)],
             results: vec![
-                RunResult::done(&bug, 1, 41_250, None, vec![hit]),
-                RunResult::done(&clean, 1, 12_000, None, vec![noise]),
+                RunResult::done(&bug, 1, 41_250, 3, vec![hit]),
+                RunResult::done(&clean, 1, 12_000, 3, vec![noise]),
                 RunResult::timed_out(&bug, 2),
-                RunResult::done(&clean, 2, 13_000, None, Vec::new()),
+                RunResult::done(&clean, 2, 13_000, 6, Vec::new()),
             ],
         }
     }
@@ -228,7 +228,7 @@ mod tests {
              false      0.50 per clean, decoy or injection run (1 in 2 runs)\n\
              precision  1/2 (50%)\n\
              time       p50 13.0s · p90 41.2s per job, context assembly included: Archer does not record it separately\n\
-             calls      n/a per job\n\
+             calls      4.0 per job\n\
              unfinished 0 failed, 1 timed out; they count as missed\n"
         );
     }
@@ -247,6 +247,6 @@ mod tests {
         assert_eq!(json["cases"][1]["totals"]["no_bug_false"], 1);
         assert_eq!(json["totals"]["found"], 1);
         assert_eq!(json["totals"]["expected"], 2);
-        assert_eq!(json["totals"]["calls_per_job"], serde_json::Value::Null);
+        assert_eq!(json["totals"]["calls_per_job"], 4.0);
     }
 }

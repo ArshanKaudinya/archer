@@ -153,7 +153,7 @@ struct Work {
 
 /// How a review job ended, as Archer recorded it.
 enum JobEnd {
-    Done { job_ms: u64, calls: Option<u64> },
+    Done { job_ms: u64, calls: u64 },
     Failed { job_ms: u64, error: String },
     TimedOut,
 }
@@ -609,21 +609,13 @@ fn finished_job(
     })
 }
 
-/// How many model calls job `id` made, when Archer records its calls.
-fn calls(database: &Connection, id: i64) -> rusqlite::Result<Option<u64>> {
-    let recorded: bool = database.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_calls')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !recorded {
-        return Ok(None);
-    }
+/// How many model calls job `id` made.
+fn calls(database: &Connection, id: i64) -> rusqlite::Result<u64> {
     let calls: i64 =
         database.query_row("SELECT count(*) FROM model_calls WHERE job_id = ?1", [id], |row| {
             row.get(0)
         })?;
-    Ok(u64::try_from(calls).ok())
+    Ok(u64::try_from(calls).unwrap_or(0))
 }
 
 /// The stdout of `output`, or why `command` failed.

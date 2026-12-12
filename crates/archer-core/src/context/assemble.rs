@@ -73,6 +73,9 @@ pub struct Request<'a> {
     pub home_instructions: Option<&'a Path>,
     /// Now, which bounds the agent's requests read and stamps the use of the code index.
     pub now: Timestamp,
+    /// The bytes per token a job planned its calls with before, so that it plans the same calls
+    /// again, or `None` to plan with the ratio measured for the model.
+    pub planned_ratio: Option<f64>,
 }
 
 /// A stage of building a context, reported as it starts, so that the caller can say what a
@@ -192,10 +195,45 @@ pub struct Sizing {
     pub context_tokens: u32,
     /// The tokens kept for the answer.
     pub answer_tokens: u32,
-    /// How many bytes of prompt make a token.
+    /// How many bytes of prompt make a token, exactly as planned with. Shown as
+    /// [`Sizing::shown_bytes_per_token`].
+    #[serde(serialize_with = "shown_bytes_per_token")]
     pub bytes_per_token: f64,
-    /// Whether that ratio was measured for the model, rather than the default.
-    pub measured: bool,
+    /// Where that ratio came from.
+    pub ratio: RatioSource,
+}
+
+impl Sizing {
+    /// The bytes per token rounded to 3 decimals, as shown: the exact ratio is a multiple of
+    /// 2^-20, whose last digits mean nothing to a reader.
+    #[must_use]
+    pub fn shown_bytes_per_token(&self) -> f64 {
+        three_decimals(self.bytes_per_token)
+    }
+}
+
+fn three_decimals(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's `serialize_with` lends the field")]
+fn shown_bytes_per_token<S: serde::Serializer>(
+    bytes_per_token: &f64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(three_decimals(*bytes_per_token))
+}
+
+/// Where the bytes per token a context was planned with came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RatioSource {
+    /// The default, because the model's ratio is not measured yet.
+    Default,
+    /// The ratio measured for the model.
+    Measured,
+    /// The ratio the job planned with the first time, so that it plans the same calls.
+    Planned,
 }
 
 /// An item and its number.
@@ -327,6 +365,34 @@ const TIME_LIMITS: TimeLimits = TimeLimits {
     line_history: line_history::TIME_BUDGET,
 };
 
+/// The ratio to plan `request`'s calls with, and where it came from: the one a job planned
+/// with before, or else the one measured for the model.
+fn ratio_to_plan_with(
+    store: &Store,
+    request: &Request<'_>,
+) -> Result<(TokenRatio, RatioSource), StoreError> {
+    if let Some(planned) = request.planned_ratio {
+        return Ok((planning_ratio(planned), RatioSource::Planned));
+    }
+    let shared = token_ratio::read(store, &request.config.model.name)?;
+    let source = if shared.is_measured() { RatioSource::Measured } else { RatioSource::Default };
+    Ok((planning_ratio(shared.bytes_per_token()), source))
+}
+
+/// `bytes_per_token` rounded to a multiple of 2^-20, which a float holds exactly, so that a
+/// job that stores the ratio it planned with plans with exactly that ratio again.
+fn planning_ratio(bytes_per_token: f64) -> TokenRatio {
+    const SCALE: u64 = 1 << 20;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "the cast saturates, and `clamped` brings any value into the sane range"
+    )]
+    let bytes = (bytes_per_token * SCALE as f64).round() as u64;
+    TokenRatio::clamped(bytes, SCALE)
+}
+
 /// Builds what a review of `request.target` would read: the items of every source, and the
 /// model calls the review would make with them.
 ///
@@ -367,7 +433,7 @@ fn assemble_within(
         reviewed_files(repo, &change.spec, &change.head)?;
     missing.unavailable.extend(unavailable);
     let context_tokens = request.config.model.context_tokens;
-    let ratio = token_ratio::read(store, &request.config.model.name)?;
+    let (ratio, source) = ratio_to_plan_with(store, request)?;
     let window = review::window(&Budget { context_tokens }, ratio);
     let mut context = Context {
         repo: repo.worktree().to_owned(),
@@ -377,7 +443,7 @@ fn assemble_within(
             context_tokens,
             answer_tokens: window.answer_tokens,
             bytes_per_token: ratio.bytes_per_token(),
-            measured: ratio.is_measured(),
+            ratio: source,
         },
         items: Vec::new(),
         calls: Vec::new(),
@@ -1786,6 +1852,7 @@ mod tests {
                 cache_dir: self.home.path(),
                 home_instructions: None,
                 now: T0,
+                planned_ratio: None,
             };
             assemble_within(&mut self.store, &request, &mut |_| {}, limits).unwrap()
         }
@@ -1859,7 +1926,7 @@ mod tests {
             body: "Explained.".to_owned(),
             evidence: "amount".to_owned(),
         };
-        finding::store(store, &origin, &found, Severity::Low, T0).unwrap();
+        finding::store(store, &origin, &found, &[], Severity::Low, T0).unwrap();
     }
 
     /// A replayed model that extracts one rule from `CLAUDE.md`, as `instructions` asks it.
@@ -1973,8 +2040,8 @@ mod tests {
         assert!(context.skipped_files.is_empty());
         assert_eq!(context.target, Target::Commit(fixture.head.clone()));
         assert_eq!(
-            (context.budget.context_tokens, context.budget.answer_tokens, context.budget.measured),
-            (WINDOW, 2048, false)
+            (context.budget.context_tokens, context.budget.answer_tokens, context.budget.ratio),
+            (WINDOW, 2048, RatioSource::Default)
         );
     }
 
@@ -2068,7 +2135,7 @@ mod tests {
                 .any(|detail| detail.starts_with("gitleaks was left out, because it failed")),
             "{analysis:?}"
         );
-        assert!(!context.budget.measured);
+        assert_eq!(context.budget.ratio, RatioSource::Default);
     }
 
     #[test]
@@ -2080,8 +2147,12 @@ mod tests {
 
         let context = fixture.assemble(Err(&down));
 
-        assert!(context.budget.measured);
-        assert!((context.budget.bytes_per_token - 3.1).abs() < f64::EPSILON);
+        assert_eq!(context.budget.ratio, RatioSource::Measured);
+        assert!((context.budget.bytes_per_token - 3.1).abs() < 1e-6, "to the nearest 2^-20");
+        assert_ne!(context.budget.bytes_per_token.to_string(), "3.1");
+        let shown = serde_json::to_value(context.budget).unwrap();
+        assert_eq!(shown["bytes_per_token"], json!(3.1), "rounded to 3 decimals");
+        assert_eq!(format!("{:?}", context.budget.shown_bytes_per_token()), "3.1");
     }
 
     /// 200 documented functions of 10 lines each, with a blank line inside each body too,

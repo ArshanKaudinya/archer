@@ -192,8 +192,10 @@ built the context engine that every review reads. Against the design above:
   The intent pass runs only when the intent holds a request from the agent's user or a
   linked issue, or on a call that reads a scoped note.
   The findings of every call and pass about the same lines are merged into one, which
-  mentions the analyzers' warnings on its lines; what each pass reported is kept with it but
-  not stored yet. The gate stores each finding as `deliver` or `report` by
+  mentions the analyzers' warnings on its lines. A job records every model call it made,
+  even when it fails, each pass's own report of each finding it stored, and the candidates
+  it discarded, and plans a run of it again with the bytes per token it planned with first.
+  The gate stores each finding as `deliver` or `report` by
   `delivery.min_severity`, after merging, so by its merged severity, and only `deliver`
   findings reach an agent. The whole-change pass and refutation are not built.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's

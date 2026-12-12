@@ -132,6 +132,14 @@ pub enum Activity {
         /// Why.
         detail: String,
     },
+    /// A review failed, and the model calls it made could not be kept either. The job's
+    /// outcome says why the review failed.
+    CallsNotKept {
+        /// The job.
+        job: JobId,
+        /// Why they could not be kept.
+        detail: String,
+    },
 }
 
 /// What kind of event arrived.
@@ -241,6 +249,11 @@ impl fmt::Display for Activity {
             Activity::CallCachePruneFailed { detail } => write!(
                 f,
                 "warning  could not prune the call cache: {}; it is tried again in a day",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+            Activity::CallsNotKept { job, detail } => write!(
+                f,
+                "warning  could not keep the model calls of job {job}, whose review failed: {}",
                 for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
         }
@@ -699,6 +712,22 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&failed).unwrap(),
             r#"{"kind":"call_cache_prune_failed","detail":"disk full\u001b[2J"}"#
+        );
+    }
+
+    #[test]
+    fn calls_not_kept_names_the_job_and_escapes_why() {
+        let unkept =
+            Activity::CallsNotKept { job: JobId(12), detail: "disk full\u{1b}[2J".to_owned() };
+
+        assert_eq!(
+            unkept.to_string(),
+            "warning  could not keep the model calls of job 12, whose review failed: disk \
+             full\\u{001B}[2J"
+        );
+        assert_eq!(
+            serde_json::to_string(&unkept).unwrap(),
+            r#"{"kind":"calls_not_kept","job":12,"detail":"disk full\u001b[2J"}"#
         );
     }
 

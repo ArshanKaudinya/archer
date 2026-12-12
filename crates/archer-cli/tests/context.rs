@@ -289,7 +289,7 @@ fn json_has_every_field_of_the_documented_shape() {
     assert_eq!(json["model"], "qwen2.5-coder:14b");
     assert_eq!(
         json["budget"],
-        json!({"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "measured": false})
+        json!({"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "ratio": "default"})
     );
     let items = json["items"].as_array().unwrap();
     for (index, item) in items.iter().enumerate() {

@@ -134,10 +134,10 @@ impl Sandbox {
             body: "The loop skips the last item.".to_owned(),
             evidence: "for i in 0..len - 1".to_owned(),
         };
-        finding::store(&mut store, &origin, &new, Severity::Low, now).unwrap();
+        finding::store(&mut store, &origin, &new, &[], Severity::Low, now).unwrap();
         let hidden = NewFinding { evidence: "let last = items[len]".to_owned(), ..new };
         let Stored::Inserted(hidden) =
-            finding::store(&mut store, &origin, &hidden, Severity::Low, now).unwrap()
+            finding::store(&mut store, &origin, &hidden, &[], Severity::Low, now).unwrap()
         else {
             panic!("the second finding was not inserted");
         };

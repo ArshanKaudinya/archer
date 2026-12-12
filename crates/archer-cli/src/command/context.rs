@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use archer_core::config::Config;
 use archer_core::context::notes::NoteEmbedder;
-use archer_core::context::{self, Context, NumberedItem, Request, Step};
+use archer_core::context::{self, Context, NumberedItem, RatioSource, Request, Step};
 use archer_core::escape;
 use archer_core::event::ReviewTarget;
 use archer_core::git::Repo;
@@ -103,6 +103,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         cache_dir: paths.cache_dir(),
         home_instructions: home_instructions.as_deref(),
         now: Timestamp::now(),
+        planned_ratio: None,
     };
     let context = with_progress(|progress| context::assemble(&mut store, &request, progress))?;
 
@@ -192,14 +193,19 @@ fn warn(message: &str) {
 
 fn print_summary(out: &mut Output, described: &str, context: &Context) -> io::Result<()> {
     let budget = &context.budget;
-    let ratio = if budget.measured { "measured" } else { "the default until measured" };
+    let ratio = match budget.ratio {
+        RatioSource::Default => "the default until measured",
+        RatioSource::Measured => "measured",
+        RatioSource::Planned => "as the job first planned",
+    };
+    // The debug form of a float is the one JSON shows: `3.0`, `3.142`.
     out.line(format_args!(
         "Context of {described} for {}: a {}-token window, {} of them kept for the answer, at \
-         {:.1} bytes per token ({ratio}).",
+         {:?} bytes per token ({ratio}).",
         escape::for_display(&context.model),
         grouped(u64::from(budget.context_tokens)),
         grouped(u64::from(budget.answer_tokens)),
-        budget.bytes_per_token,
+        budget.shown_bytes_per_token(),
     ))?;
     if context.calls.is_empty() {
         out.line("")?;

@@ -74,6 +74,7 @@ Linux best-effort, and Claude Code as the only agent.
 - A review that is retried, or run again on an unchanged commit, reuses the model's earlier answers. The `review.cache` setting turns this off, and the engine's line for a review, and its `job_finished` JSON, say how many calls the cache answered.
 - Commits that queue up while a review runs are reviewed together as one range, so reviews keep up with a fast agent. The engine says `joined   3 commits into 4abc2bb..3c697c4`, the hook of the range's last commit wakes Claude with the range's findings, and `archer review` counts each commit as reviewed.
 - The `delivery.min_severity` setting, `medium` by default. Low-severity findings are kept in `archer findings`, marked `report only`, but not pushed into your agent's session; a repository may raise the setting but not lower it. `archer findings --json` and `archer show --json` carry each finding's `gate`, and the engine's line for a review, and its `job_finished` JSON, count the findings kept as report-only.
+- Each review records its model calls, each pass's own report of each finding and the findings it discarded, for Archer to learn from later. A finding you rejected stays suppressed when a later review words it from another pass, as long as one of the passes quotes code it was ever reported under, and a rejection no longer hides another pass's finding merged with it. The engine warns, as `calls_not_kept`, when a failed review's calls could not be recorded either.
 - Findings of different passes, or of overlapping calls, about the same lines are merged into one. An analyzer warning on its lines is mentioned in it, and raises its confidence when the warning is of the finding's kind, such as a security rule on a security finding. The `job_finished` JSON counts the findings `merged`.
 
 ### Changed
@@ -85,6 +86,7 @@ Linux best-effort, and Claude Code as the only agent.
 - An invalid repository config is ignored with a warning, so no repository can stop Archer.
 - A review the model server stops answering part way through is retried later, not done without its context.
 - Reviews queued before an upgrade run with the current review pipeline.
+- `archer context --json` says where the bytes per token came from as `budget.ratio`, `default`, `measured` or `planned`, in place of the `budget.measured` true or false. `bytes_per_token` is shown rounded to 3 decimals, in text and JSON alike.
 - Findings of the same defect from different passes now share a fingerprint, so rejecting one suppresses all.
 - The reviewer's instructions are split into rules shared by every pass and each pass's own instructions, at the end of the user message, so later passes reuse the model's reading of the change. A pass reports at most 5 findings, `archer context --prompt` shows the shared messages and each pass's task (its JSON is now version 2, with `user_start` in place of `user`), the `job_finished` JSON counts `passes_not_reviewed`, and a commit reviewed with the old instructions no longer counts as already reviewed.
 

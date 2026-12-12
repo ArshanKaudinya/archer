@@ -341,8 +341,21 @@ global config turns the cache off; the eval runner does, so every run asks the m
 
 A cached answer says so (`AnsweredBy::Cache`) and carries no timings. It never feeds the
 bytes-per-token ratio again, because the call that measured it already did. A review counts
-the calls the cache answered, and the engine's line for the job shows them. A job stores the
-ratio it planned with, so a resumed job plans the same calls. A target's own findings are
+the calls the cache answered, and the engine's line for the job shows them.
+
+**The ratio a job plans with.** A job stores in `jobs.token_ratio` the bytes per token it
+planned its calls with, the first time it plans them. A job run again, retried after a
+failure or a crash or revived by `archer review` without `--force`, plans with that ratio rather than the
+shared one, which other reviews have moved since, so it sends the same prompts and the cache
+answers them. Every ratio is rounded to a multiple of 2^-20 before planning, which a float
+holds exactly, so the stored ratio plans exactly the same calls, and `archer context` plans
+as a new job would.
+
+**Decision: a forced review plans afresh.** `archer review --force` clears the ratio of a
+job that ended, `done`, `failed` or `cancelled`, so it plans with the current shared one. You asked for a
+new review, and every other input, the config, the prompts, the context, is read afresh too;
+a ratio measured since plans calls that fit better. The cache still answers every call whose
+prompt is unchanged, so on a small change the forced review usually makes no call at all. A target's own findings are
 left out of its `past_findings`, so a second review of an unchanged commit sends the same
 prompts.
 
@@ -370,17 +383,36 @@ Schema version 3:
 - `call_cache`: one row per answered request.
 - `model_calls`: one row per call a job made or found in the cache. It records the stage
   (a pass, `whole_change_plan` or `refutation`), the chunk (none for the whole-change
-  pass), whether the cache answered, tokens, the time Ollama reports for reading and
-  writing, and the outcome. This is where "the pass did not run" and "the prompt was cut"
-  show up.
-- `finding_reports`: one row per pass and job that reported a finding. It holds that pass's
-  own category, severity, confidence, title and prompt version. A finding merged from two
-  passes has two rows, and a re-review adds rows rather than losing the old values.
+  pass), the seed, whether the cache answered, tokens, the time Ollama reports for loading,
+  reading and writing, and the outcome: `answered`, `invalid`, `capped` (cut off at the
+  answer cap), `truncated` (the prompt reached into the answer's room) or `failed` (a model
+  error), with a short detail when it is not `answered`, stored raw and escaped when
+  printed. This is where "the pass did not run" and "the prompt was cut" show up. The
+  review collects them as it runs, and the job writes them after the model has answered,
+  in the transaction that stores the findings, or, when the review fails, in one of their
+  own, since that is when they matter most; if even that fails, the engine logs
+  `calls_not_kept`. A job's rows always describe one run: a run that reviews replaces the
+  job's `model_calls`, `discarded` and `finding_reports` rows, all or nothing; a run that
+  fails writes its `model_calls` only when no run of the job ended `done` before, and otherwise
+  leaves every table as it is, its error recorded on the job. A job forced again and
+  answered by the cache has rows with `cached = 1`.
+- `finding_reports`: one row per pass and job that reported a stored finding. It holds that
+  pass's own category, severity, confidence, title and prompt version. A finding merged from
+  two passes has two rows; a pass that reported it twice in one run, from two overlapping
+  calls of a split file, keeps its stronger report, by severity then confidence. A review
+  by another job adds rows rather than losing the old values. A finding is matched to the
+  stored one by the fingerprint of any of its reports' evidence, against every fingerprint
+  the stored one was ever reported under (`finding_fingerprints`), so a merge worded by
+  another pass than last time is still the same finding. A report that quotes a rejected
+  finding is taken out of its merged finding, which the other reports still store; see
+  [Storing a finding](data-model.md#storing-a-finding).
 - `refutations`: one row per finding and job that was refuted and kept: the verdict (`real`
   or `unsure`), the failing input, the trace and the reason.
 - `discarded`: each candidate that did not become a finding: ungrounded, about a file not
-  in the diff, or refuted `not_real`. Each row keeps its pass, location, title, evidence
-  and reason. Phase 5's miss diagnosis needs these. An invalid answer has no candidates;
+  in the diff, or refuted `not_real`. Each row keeps the whole candidate as the model
+  stated it, its pass, location, category, severity, confidence, title, body and evidence,
+  and the reason. A run keeps each distinct candidate once, so the job's `dropped` count
+  may exceed its rows. Phase 5's miss diagnosis needs these. An invalid answer has no candidates;
   its `model_calls` row and cached raw text record it.
 - `jobs` gains `triage` (JSON: tags, risk, the passes run and skipped, and why) and
   `token_ratio` (the ratio the job planned with).

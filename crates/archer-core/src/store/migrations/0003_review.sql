@@ -30,7 +30,16 @@ CREATE TABLE model_calls (
 );
 CREATE INDEX model_calls_by_job ON model_calls (job_id);
 
--- What each pass said about a finding, in each job that reported it.
+-- Every fingerprint a finding was reported under, by any pass, so that a later review that
+-- quotes any of them finds it. Rows are only ever added.
+CREATE TABLE finding_fingerprints (
+    finding_id  INTEGER NOT NULL REFERENCES findings (id),
+    fingerprint TEXT    NOT NULL,
+    PRIMARY KEY (finding_id, fingerprint)
+);
+CREATE INDEX finding_fingerprints_by_fingerprint ON finding_fingerprints (fingerprint);
+
+-- What each pass said about a finding, in the latest run of each job that reported it.
 CREATE TABLE finding_reports (
     finding_id     INTEGER NOT NULL REFERENCES findings (id),
     job_id         INTEGER NOT NULL REFERENCES jobs (id),
@@ -42,6 +51,7 @@ CREATE TABLE finding_reports (
     prompt_version INTEGER NOT NULL,
     PRIMARY KEY (finding_id, job_id, pass)
 );
+CREATE INDEX finding_reports_by_job ON finding_reports (job_id);
 
 -- The refutation of a finding that was kept.
 CREATE TABLE refutations (

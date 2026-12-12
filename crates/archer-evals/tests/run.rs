@@ -237,6 +237,12 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
     );
     assert_eq!((totals["failed"].as_u64(), totals["timed_out"].as_u64()), (Some(0), Some(0)));
     assert!(totals["p50_ms"].is_u64(), "{report}");
+    assert_eq!(
+        totals["calls_per_job"],
+        json!(3.0),
+        "correctness once, and security twice, since the stub answers it with a category it \
+         does not report: {report}"
+    );
     assert_eq!(report["model"], json!({ "name": MODEL, "url": model.url }));
     let first = &report["results"][0];
     assert_eq!(first["state"], "done", "{report}");

@@ -208,7 +208,7 @@ fn seed(
     findings
         .iter()
         .map(|finding| {
-            match finding::store(store, &origin, finding, Severity::Medium, now).unwrap() {
+            match finding::store(store, &origin, finding, &[], Severity::Medium, now).unwrap() {
                 Stored::Inserted(id) => id,
                 other => panic!("expected a new finding, got {other:?}"),
             }

@@ -263,9 +263,11 @@ lock, the next start replaces the socket, and a review that was cut off runs aga
 
 The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
 `config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `commits_joined`,
-`job_started`, `job_finished`, `snoozes_reopened`, `index_pruned`, `index_prune_failed` and
-`call_cache_prune_failed`. `config_invalid`, `config_warning`, `index_prune_failed` and
-`call_cache_prune_failed` carry the message as `detail`,
+`job_started`, `job_finished`, `snoozes_reopened`, `index_pruned`, `index_prune_failed`,
+`call_cache_prune_failed` and `calls_not_kept`. `config_invalid`, `config_warning`,
+`index_prune_failed`, `call_cache_prune_failed` and `calls_not_kept` carry the message as
+`detail`; `calls_not_kept`, for a review that failed and whose model calls could not be
+recorded either, also names the `job`,
 and `index_pruned` counts the file versions it deleted as `files`. An `event_accepted`
 line counts what the event did to the queue: `queued` new jobs, finished jobs for the same
 target `requeued` (as a forced review does), jobs `merged` into the existing job for the
@@ -296,9 +298,11 @@ A `job_finished` line has the job's `outcome`, and for a finished review a `summ
 changed `files` reviewed and `skipped`, the model `calls`, of which the
 [call cache](review.md#the-call-cache) answered `cached`, the reads and writes of that cache
 that failed as `cache_errors` (the review goes on without it), the findings `inserted`,
-`updated`, `suppressed` as rejected before, `report_only` of those inserted or updated
-because their severity is below `delivery.min_severity`, so no agent is sent them, `merged`
-into another of the review about the same lines (see [review.md](review.md#merge)), and
+`updated`, `suppressed` as rejected before (a merged finding some of whose passes quote a
+rejected one counts here once, and is stored from its other passes), `report_only` of those
+inserted or updated because their severity is below `delivery.min_severity`, so no agent is
+sent them, `merged` into another of the review about the same lines or quoting the same
+code (see [review.md](review.md#merge)), and
 `dropped` because their evidence was not in the diff of their call; the calls `truncated`, not reviewed because the model server may have
 cut their prompt even when asked again smaller (see
 [context.md](context.md#fitting-it-into-the-context-window)); the `passes_not_reviewed`,

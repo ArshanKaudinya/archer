@@ -186,7 +186,8 @@ mod tests {
     }
 
     fn add(db: &mut Store, origin: &Origin, finding: &NewFinding, now: Timestamp) -> FindingId {
-        let Stored::Inserted(id) = finding::store(db, origin, finding, Severity::Low, now).unwrap()
+        let Stored::Inserted(id) =
+            finding::store(db, origin, finding, &[], Severity::Low, now).unwrap()
         else {
             panic!("expected a new finding");
         };

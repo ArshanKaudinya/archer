@@ -617,6 +617,8 @@ fn enqueue_in(
              next_attempt_at = CASE WHEN state IN (?11, ?12, ?13)
                                     THEN excluded.next_attempt_at ELSE next_attempt_at END,
              joined_into = CASE WHEN state IN (?11, ?12, ?13) THEN NULL ELSE joined_into END,
+             token_ratio = CASE WHEN ?15 AND state IN (?11, ?12, ?13)
+                                THEN NULL ELSE token_ratio END,
              requested = CASE WHEN excluded.requested = 'review' THEN 'review' ELSE requested END,
              updated_at = excluded.updated_at
          RETURNING id",
@@ -635,6 +637,7 @@ fn enqueue_in(
             revivable(1),
             revivable(2),
             job.requested.stored(),
+            forced,
         ],
         |row| row.get(0),
     )?;
@@ -898,6 +901,45 @@ pub(crate) fn complete_triaged(
         Some(&triage),
         now,
     )
+}
+
+/// Whether a run of job `id` has ever ended `done`: every such run keeps its triage.
+pub(crate) fn has_ended_done(conn: &Connection, id: JobId) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT triage IS NOT NULL FROM jobs WHERE id = ?1", [id.0], |row| row.get(0))
+}
+
+/// The bytes per token job `id` planned its calls with the first time, if it has been
+/// planned since it was last queued as a new review.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn planned_ratio(store: &Store, id: JobId) -> Result<Option<f64>, StoreError> {
+    store.read(|conn| {
+        Ok(conn
+            .query_row("SELECT token_ratio FROM jobs WHERE id = ?1", [id.0], |row| row.get(0))
+            .optional()?
+            .flatten())
+    })
+}
+
+/// Keeps `bytes_per_token` as the ratio job `id` plans with, unless it already has one.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn keep_planned_ratio(
+    store: &mut Store,
+    id: JobId,
+    bytes_per_token: f64,
+) -> Result<(), StoreError> {
+    store.write(|tx| {
+        tx.execute(
+            "UPDATE jobs SET token_ratio = ?2 WHERE id = ?1 AND token_ratio IS NULL",
+            params![id.0, bytes_per_token],
+        )?;
+        Ok(())
+    })
 }
 
 /// Puts a running job back in the queue after a failure that may be temporary. The next
@@ -1554,6 +1596,32 @@ mod tests {
         assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Requeued(id));
         let requeued = self::job(&store, id);
         assert_eq!((requeued.state, requeued.attempts), (JobState::Queued, 0));
+    }
+
+    #[test]
+    fn a_job_keeps_the_first_ratio_it_planned_with_until_a_forced_review_of_it() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        keep_planned_ratio(&mut store, id, 3.25).unwrap();
+        keep_planned_ratio(&mut store, id, 4.0).unwrap();
+        fail(&mut store, id, "the model answered badly", T0).unwrap();
+        job.requested = Request::Review { force: false };
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Requeued(id));
+        assert_eq!(planned_ratio(&store, id).unwrap(), Some(3.25), "a failed job resumes");
+        claim_next(&mut store, T0).unwrap().unwrap();
+        fail(&mut store, id, "the model answered badly again", T0).unwrap();
+        job.requested = Request::Review { force: true };
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Requeued(id));
+        assert_eq!(planned_ratio(&store, id).unwrap(), None, "a forced review of a failed job");
+        claim_next(&mut store, T0).unwrap().unwrap();
+        keep_planned_ratio(&mut store, id, 3.5).unwrap();
+        complete(&mut store, id, T0).unwrap();
+
+        assert_eq!(enqueue(&mut store, &job, T0).unwrap(), Enqueued::Requeued(id));
+
+        assert_eq!(planned_ratio(&store, id).unwrap(), None, "a forced review of a done job");
     }
 
     #[test]

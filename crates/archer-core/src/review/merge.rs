@@ -8,27 +8,10 @@ use super::Found;
 use super::grounding::MIN_EVIDENCE_CHARS;
 use crate::context::analyzers::{Analyzer, Hint};
 use crate::escape;
-use crate::finding::{Category, NewFinding, Pass, Severity, normalize_evidence};
+use crate::finding::{Category, NewFinding, Pass, normalize_evidence};
 
 /// How much a warning of the finding's own kind on its lines raises its confidence.
 const CORROBORATION: f64 = 0.1;
-
-/// What one pass reported about a finding, before it was merged with the reports of others.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Report {
-    /// The pass.
-    pub pass: Pass,
-    /// The category it gave.
-    pub category: Category,
-    /// The severity it gave.
-    pub severity: Severity,
-    /// The confidence it gave.
-    pub confidence: f64,
-    /// Its title.
-    pub title: String,
-    /// The prompt version of the pass.
-    pub prompt_version: u32,
-}
 
 /// Which rules of an analyzer a row of [`KINDS`] covers.
 enum Rules {
@@ -158,7 +141,7 @@ fn same_defect(a: &NewFinding, b: &NewFinding) -> bool {
 
 /// Whether one quote contains the other, or both quote a whole line long enough to mean
 /// something, whitespace runs counted as one space.
-fn evidence_overlaps(a: &str, b: &str) -> bool {
+pub(crate) fn evidence_overlaps(a: &str, b: &str) -> bool {
     let (whole_a, whole_b) = (normalize_evidence(a), normalize_evidence(b));
     if whole_a.contains(&whole_b) || whole_b.contains(&whole_a) {
         return true;
@@ -224,6 +207,7 @@ fn attach(finding: &mut NewFinding, warnings: &[Hint]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::finding::{Report, Severity};
 
     const PATH: &str = "payments/refund.py";
 
@@ -266,28 +250,22 @@ mod tests {
             Pass::Correctness => 3,
             _ => 1,
         };
+        let finding = NewFinding {
+            path: PATH.to_owned(),
+            line_start: reported.lines.0,
+            line_end: reported.lines.1,
+            pass: reported.pass,
+            category: reported.category,
+            severity: reported.severity,
+            confidence: reported.confidence,
+            title: reported.title.to_owned(),
+            body: format!("The body of: {}", reported.title),
+            evidence: reported.evidence.to_owned(),
+        };
         Found {
-            finding: NewFinding {
-                path: PATH.to_owned(),
-                line_start: reported.lines.0,
-                line_end: reported.lines.1,
-                pass: reported.pass,
-                category: reported.category,
-                severity: reported.severity,
-                confidence: reported.confidence,
-                title: reported.title.to_owned(),
-                body: format!("The body of: {}", reported.title),
-                evidence: reported.evidence.to_owned(),
-            },
+            finding: finding.clone(),
             prompt_version,
-            reports: vec![Report {
-                pass: reported.pass,
-                category: reported.category,
-                severity: reported.severity,
-                confidence: reported.confidence,
-                title: reported.title.to_owned(),
-                prompt_version,
-            }],
+            reports: vec![Report { finding, prompt_version }],
         }
     }
 
@@ -322,7 +300,7 @@ mod tests {
         let [merged] = merged(&[first, second]).try_into().unwrap();
 
         assert_eq!((merged.finding.line_start, merged.finding.line_end), (43, 46));
-        let passes: Vec<Pass> = merged.reports.iter().map(|report| report.pass).collect();
+        let passes: Vec<Pass> = merged.reports.iter().map(|report| report.finding.pass).collect();
         assert_eq!(passes, [Pass::Correctness, Pass::Security]);
     }
 
@@ -420,7 +398,9 @@ mod tests {
         let raw: Vec<(Category, Severity, f64)> = merged
             .reports
             .iter()
-            .map(|report| (report.category, report.severity, report.confidence))
+            .map(|report| {
+                (report.finding.category, report.finding.severity, report.finding.confidence)
+            })
             .collect();
         assert_eq!(
             raw,

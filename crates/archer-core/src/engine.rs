@@ -491,6 +491,7 @@ mod tests {
             cache_dir: paths.cache_dir(),
             home_instructions: None,
             now: Timestamp::now(),
+            planned_ratio: None,
         };
         let mut store = Store::open_in_memory().unwrap();
         let context = context::assemble(&mut store, &request, &mut |_| {}).unwrap();
