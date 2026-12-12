@@ -18,6 +18,7 @@ pub mod model;
 pub mod paths;
 pub mod queue;
 pub mod store;
+pub mod time;
 
 /// The version of Archer this crate was built as.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
