@@ -12,6 +12,7 @@
 
 pub mod agent;
 pub mod config;
+pub mod deliver;
 pub mod diff;
 pub mod engine;
 pub mod escape;
