@@ -44,20 +44,24 @@ a single line of JSON, at most 64 KiB.
 | --- | --- | --- |
 | `v` | integer | Protocol version, currently `1` |
 | `kind` | `commit` · `rewrite` · `turn_end` · `review` | What happened |
-| `repo` | string | Absolute path of the worktree the event came from |
+| `repo` | string | Absolute path of the worktree the event came from: at most 4096 bytes, no control characters |
 | `target` | object | What to review; see below. Absent for `rewrite` |
-| `rewrites` | array of `[old, new]` commit pairs | Only for `rewrite`, from git's `post-rewrite` input. At most 512 pairs; a longer rewrite is sent as several events |
+| `force` | boolean, optional | Only for `review`: review again even if already done |
+| `rewrites` | array of `[old, new]` commit pairs | Only for `rewrite`, from git's `post-rewrite` input. At most 256 pairs; a longer rewrite is sent as several events |
 | `agent` | `claude` · `codex` · `cursor` · `gemini`, optional | The agent that caused it, when an adapter knows |
-| `session` | string, optional | The agent's session id |
+| `session` | string, optional | The agent's session id: at most 256 bytes, no control characters |
 | `at` | integer | When it happened |
 
 `target` is exactly one of:
 
 - `{"commit": "<sha>"}`: one commit.
 - `{"range": {"base": "<sha>", "head": "<sha>"}}`: the commits after `base`, up to and
-  including `head`.
+  including `head`. `base` and `head` must differ.
 - `{"worktree": null}`: the uncommitted changes in `repo`. The hook snapshots nothing, so
   it stays within its budget. The engine takes the snapshot (see [Jobs](#jobs)).
+
+Every commit id in one event has the same length: 40 hex characters (SHA-1) or 64
+(SHA-256). With these limits the largest valid event fits within 64 KiB.
 
 ### Getting an event to the engine
 
