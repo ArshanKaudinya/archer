@@ -361,6 +361,22 @@ pub fn register_repo(
     Ok(RepoId(id))
 }
 
+/// The registered repository whose git common directory is `git_dir`, or `None` if it has
+/// never been registered. Registers nothing.
+///
+/// # Errors
+///
+/// Fails if `git_dir` is not UTF-8 or the database fails.
+pub fn find_repo(store: &Store, git_dir: &Path) -> Result<Option<RepoId>, QueueError> {
+    let git_dir = utf8(git_dir)?;
+    let id = store.read(|conn| {
+        Ok(conn
+            .query_row("SELECT id FROM repos WHERE git_dir = ?1", [git_dir], |row| row.get(0))
+            .optional()?)
+    })?;
+    Ok(id.map(RepoId))
+}
+
 /// Adds a job, or merges it into the existing job for the same repository, target and
 /// pipeline version. A snapshot job also cancels every other queued snapshot job from the
 /// same worktree.
@@ -881,6 +897,23 @@ mod tests {
 
         assert_eq!(first, again);
         assert_ne!(first, other);
+    }
+
+    #[test]
+    fn find_repo_finds_a_registered_repo() {
+        let (store, repo) = setup();
+
+        assert_eq!(find_repo(&store, Path::new("/src/shop/.git")).unwrap(), Some(repo));
+    }
+
+    #[test]
+    fn find_repo_never_registers_an_unknown_repo() {
+        let (mut store, _) = setup();
+
+        assert_eq!(find_repo(&store, Path::new("/src/blog/.git")).unwrap(), None);
+        assert_eq!(find_repo(&store, Path::new("/src/blog/.git")).unwrap(), None);
+        let blog = register_repo(&mut store, Path::new("/src/blog/.git"), T0).unwrap();
+        assert_eq!(find_repo(&store, Path::new("/src/blog/.git")).unwrap(), Some(blog));
     }
 
     #[test]

@@ -33,6 +33,25 @@ impl fmt::Display for FindingId {
     }
 }
 
+impl FromStr for FindingId {
+    type Err = InvalidFindingId;
+
+    /// Parses an id written in decimal digits, such as `43`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let digits_only = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        s.parse::<i64>()
+            .ok()
+            .filter(|&id| digits_only && id >= 1)
+            .map(FindingId)
+            .ok_or_else(|| InvalidFindingId(escape::for_display(s).into_owned()))
+    }
+}
+
+/// Text that is not a finding id.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not a finding id; ids are whole numbers from 1, such as 43")]
+pub struct InvalidFindingId(String);
+
 /// A value that is not in one of the closed sets of this module.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("`{value}` is not a valid {set}; expected one of {expected}")]
@@ -193,7 +212,9 @@ impl State {
 }
 
 impl Verdict {
-    fn state(self) -> State {
+    /// The state a finding moves to when it gets this verdict.
+    #[must_use]
+    pub fn state(self) -> State {
         match self {
             Verdict::Accepted => State::Accepted,
             Verdict::Rejected => State::Rejected,
@@ -1038,6 +1059,26 @@ mod tests {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn finding_id_parses_positive_decimal_numbers() {
+        assert_eq!("43".parse::<FindingId>(), Ok(FindingId(43)));
+        assert_eq!("007".parse::<FindingId>(), Ok(FindingId(7)));
+    }
+
+    #[test]
+    fn finding_id_rejects_anything_else() {
+        for text in ["", "0", "-3", "+3", "#43", " 43", "4.3", "abc", "99999999999999999999"] {
+            assert!(text.parse::<FindingId>().is_err(), "{text:?} parsed");
+        }
+    }
+
+    #[test]
+    fn finding_id_error_escapes_the_text() {
+        let error = "4\u{1b}[2J".parse::<FindingId>().unwrap_err();
+
+        assert!(!error.to_string().contains('\u{1b}'), "{error}");
     }
 
     #[test]

@@ -6,9 +6,22 @@ What each `archer` command does, what it prints and how it exits. Every command:
 - prints results on stdout and errors on stderr;
 - prints JSON instead of text with `--json`, errors included, as
   `{"error": {"message": "…", "causes": ["…"]}}` on stdout;
-- exits 0 on success, 1 on failure and 2 when its arguments are wrong.
 
 The event and target shapes are specified in [data-model.md](data-model.md#events).
+
+## Exit status
+
+| Status | Meaning |
+| --- | --- |
+| 0 | The command did what was asked, or it was already done |
+| 1 | The command failed; the reason is on stderr, or on stdout as JSON with `--json` |
+| 2 | The command line could not be read, such as an unknown flag or a malformed argument |
+
+## Finding ids
+
+A finding is named by its number: `43`. `#43` works too, but quote it (`'#43'`), because the
+shell reads an unquoted `#` as the start of a comment. Ids are shared by all repositories, so
+`show`, `resolve` and `snooze` work from any directory.
 
 ## `archer review`
 
@@ -47,6 +60,139 @@ range is empty, or the request could be neither sent nor saved.
   `{"range": {"base": …, "head": …}}` or `{"worktree": null}`, with full commit ids.
 - `delivered` is `engine` when the engine took the request, or `spool` when it was saved.
 - With nothing to review, `"nothing_to_review": true` replaces `delivered`.
+
+## `archer findings`
+
+```text
+archer findings [--state <state>]... [--all] [--all-repos] [--limit <n>] [--json]
+```
+
+Lists the findings of the repository you are in, one per line, most severe first, then most
+confident, then oldest:
+
+```text
+#43  high  payments/refund.py:88                     Refund can exceed the captured amount
+#39  med   api/routes.py:142-150                     New endpoint has no rate limit (delivered)
+#51  med   services/billing/i…/refund_handler.rs:12  Handler logs the card number
+#7   low   README.md:3                               Install step names the wrong binary (snooze ended)
+```
+
+- Severity is shown as `crit`, `high`, `med` or `low`.
+- A finding's state is added at the end unless it is `open`. A snoozed finding whose snooze
+  has ended is marked `(snooze ended)`: the engine has not reopened it yet.
+- A location longer than 40 characters is shortened in the middle with `…`, keeping the file
+  name whole when it fits.
+- By default it lists the findings you can act on now: `open` and `delivered` ones, and
+  snoozed ones whose snooze has ended. `--state` picks states instead, and can be repeated.
+  `--all` lists every state. A snooze that is still running shows only with `--all` or
+  `--state snoozed`.
+- `--all-repos` lists the findings of every repository, under one header per repository,
+  and works outside a repository. Your home directory is written as `~`:
+
+  ```text
+  ~/src/shop
+    #43  high  payments/refund.py:88  Refund can exceed the captured amount
+
+  ~/src/blog
+    #12  low   templates/post.html:7  Title is not escaped
+  ```
+
+- `--limit <n>` lists at most `n` findings.
+- With nothing to list it prints `No open findings.`, or `No findings.` when `--state` or
+  `--all` is given.
+- It only reads, and never creates the database. Without one, there are no findings.
+
+Exits 1 if the current directory is not inside a git worktree and `--all-repos` is not
+given.
+
+With `--json` it prints one object whose `findings` hold each finding as described in
+[Finding JSON for other programs](data-model.md#finding-json-for-other-programs), in the
+same order and with the same filters as the text:
+
+```json
+{"v": 1, "findings": [{"id": 43, "fingerprint": "6885aecd…", "repo": "/home/ana/src/shop", …}]}
+```
+
+## `archer show`
+
+```text
+archer show <id> [--json]
+```
+
+Prints one finding in full:
+
+```text
+#43 Refund can exceed the captured amount
+payments/refund.py:88-91
+Repository ~/src/shop
+Severity high, confidence 0.82, category logic, state snoozed
+Snoozed until 2026-12-19 14:03 UTC
+Commit 9fceb02, model qwen2.5-coder:14b@sha256:…
+
+`amount` is compared with the order total, not with `captured`.
+
+Evidence:
+    if amount <= order.total:
+```
+
+The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` once the
+time has passed. Control characters in text from the model are shown escaped, such as
+`\u{001B}`. It only reads, and never creates the database.
+
+Exits 1 with `there is no finding #43` if there is no such finding.
+
+With `--json` it prints the finding's
+[JSON object](data-model.md#finding-json-for-other-programs).
+
+## `archer resolve`
+
+```text
+archer resolve <id> <accepted|rejected|fixed> [--reason <text>] [--json]
+```
+
+Records your verdict on a finding and moves it to that state. `accept`, `reject` and `fix`
+work as well.
+
+- Rejecting needs `--reason`, so that the same finding is not raised again. For the other
+  verdicts the reason is optional.
+- It prints `Rejected #43.`, `Accepted #43.` or `Marked #43 as fixed.`, or
+  `#43 is already rejected.` when the finding was already in that state, with or without a
+  reason. Running it twice changes nothing the second time.
+- You can accept a finding that was rejected. `fixed` and `stale` are final. Other changes
+  follow the [lifecycle](data-model.md#lifecycle), and a refused one says why, such as
+  `#43 is fixed, which is final.`
+
+Exits 1 if a rejection has no reason, the finding does not exist, or the lifecycle does
+not allow the change.
+
+With `--json` it prints:
+
+```json
+{"id": 43, "state": "rejected", "changed": true}
+```
+
+## `archer snooze`
+
+```text
+archer snooze <id> <duration> [--json]
+```
+
+Hides an open, delivered or snoozed finding from the default `archer findings` until the
+duration has passed. A duration is a whole number and one unit: `30m`, `12h`, `7d` or `2w`,
+from 1 minute to 365 days.
+
+It prints `Snoozed #43 for 7 days.`, or `#43 was already snoozed until then.` when nothing
+changed.
+
+Exits 1 if the finding does not exist or is in a state that cannot be snoozed, such as
+`#43 is accepted; only open, delivered or snoozed findings can be snoozed.` Exits 2 if the
+duration cannot be read.
+
+With `--json` it prints the time the snooze ends, in Unix milliseconds:
+
+```json
+{"id": 43, "snoozed_until": 1766137261000, "changed": true}
+```
 
 ## Plumbing
 

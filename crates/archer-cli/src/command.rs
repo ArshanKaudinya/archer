@@ -12,9 +12,127 @@ pub(crate) mod snooze;
 pub(crate) mod status;
 pub(crate) mod uninstall;
 
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use archer_core::escape;
+use archer_core::finding::{Finding, FindingError, FindingId, InvalidFindingId, State};
+use archer_core::paths::Paths;
+use archer_core::store::Store;
+
 use crate::output::{Failure, Message};
+
+/// Commits are shown by their first 7 characters, as the engine's activity lines show them.
+const SHORT_COMMIT_LEN: usize = 7;
 
 /// The error of a command whose task has not landed yet on this branch.
 fn not_built(command: &str) -> Failure {
     Box::new(Message(format!("`{command}` is not built yet on this branch")))
+}
+
+/// Reads a finding id as the user writes it: `43`, or `#43` quoted for the shell.
+fn parse_id(text: &str) -> Result<FindingId, InvalidFindingId> {
+    text.strip_prefix('#').unwrap_or(text).parse()
+}
+
+/// The database, or `None` if it does not exist yet. A command that only reads or changes
+/// findings has nothing to do without one, so it must not create it.
+fn open_existing_store() -> Result<Option<Store>, Failure> {
+    let database = Paths::from_env()?.database();
+    // When existence cannot be checked, opening reports why.
+    if let Ok(false) = database.try_exists() {
+        return Ok(None);
+    }
+    Ok(Some(Store::open(&database)?))
+}
+
+fn no_such_finding(id: FindingId) -> Failure {
+    Box::new(Message(format!("there is no finding #{id}")))
+}
+
+/// `error` in the user's words: the finding as `#N`, and what the lifecycle allows.
+fn finding_failure(error: FindingError) -> Failure {
+    let message = match error {
+        FindingError::NotFound(id) => format!("there is no finding #{id}"),
+        FindingError::IllegalTransition {
+            id, from: from @ (State::Fixed | State::Stale), ..
+        } => {
+            format!("#{id} is {from}, which is final.")
+        }
+        FindingError::IllegalTransition { id, from, to } => match to {
+            State::Accepted => format!(
+                "#{id} is {from}; only open, delivered, snoozed or rejected findings can be \
+                 accepted."
+            ),
+            State::Rejected => format!(
+                "#{id} is {from}; only open, delivered, snoozed or accepted findings can be \
+                 rejected."
+            ),
+            State::Fixed => format!(
+                "#{id} is {from}; only open, delivered, snoozed or accepted findings can be \
+                 marked fixed."
+            ),
+            State::Snoozed => {
+                format!("#{id} is {from}; only open, delivered or snoozed findings can be snoozed.")
+            }
+            State::Open | State::Delivered | State::Stale => {
+                format!("#{id} is {from} and cannot become {to}.")
+            }
+        },
+        FindingError::OnlyUserMayOverride { id } => {
+            format!("#{id} is rejected, and only you can accept it again.")
+        }
+        other => return Box::new(other),
+    };
+    Box::new(Message(message))
+}
+
+/// `path:line`, or `path:start-end` for a range, with the path escaped.
+fn location(finding: &Finding) -> String {
+    format!("{}{}", escape::for_display(&finding.path), line_suffix(finding))
+}
+
+/// `:line`, or `:start-end` for a range.
+fn line_suffix(finding: &Finding) -> String {
+    if finding.line_start == finding.line_end {
+        format!(":{}", finding.line_start)
+    } else {
+        format!(":{}-{}", finding.line_start, finding.line_end)
+    }
+}
+
+fn short_commit(commit: &str) -> &str {
+    commit.get(..SHORT_COMMIT_LEN).unwrap_or(commit)
+}
+
+/// A worktree path for people to read: escaped, with the home directory written as `~`.
+fn display_worktree(worktree: &Path) -> String {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| fs::canonicalize(&home).unwrap_or(home));
+    let shown = match home.as_deref().and_then(|home| worktree.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => PathBuf::from("~"),
+        Some(rest) => Path::new("~").join(rest),
+        None => worktree.to_path_buf(),
+    };
+    escape::for_display(&shown.to_string_lossy()).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_id;
+
+    #[test]
+    fn an_id_may_be_written_with_or_without_a_hash() {
+        assert_eq!(parse_id("43").unwrap(), parse_id("#43").unwrap());
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_number_is_refused() {
+        for text in ["", "#", "##43", "43#", "x43", "#-1", "0"] {
+            assert!(parse_id(text).is_err(), "{text:?} was accepted");
+        }
+    }
 }

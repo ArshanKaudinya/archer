@@ -14,7 +14,7 @@ pub mod agent;
 pub mod config;
 pub mod diff;
 pub mod engine;
-mod escape;
+pub mod escape;
 pub mod event;
 pub mod finding;
 pub mod git;

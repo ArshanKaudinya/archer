@@ -32,7 +32,8 @@ impl Output {
 
     /// Writes `value` as one line of JSON.
     pub(crate) fn json(&mut self, value: &impl Serialize) -> io::Result<()> {
-        serde_json::to_writer(&mut self.stdout, value).map_err(io::Error::other)?;
+        // `io::Error::from` keeps the kind of a write error, so a closed pipe stays recognisable.
+        serde_json::to_writer(&mut self.stdout, value).map_err(io::Error::from)?;
         writeln!(self.stdout)
     }
 }
