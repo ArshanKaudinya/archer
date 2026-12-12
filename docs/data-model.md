@@ -2,8 +2,9 @@
 
 The shapes Archer stores and exchanges: events, the database schema, findings and where
 everything lives on disk. A change to anything here is a migration or a protocol version
-bump, so this document changes before the code does. For how the parts use this data, see
-[architecture.md](architecture.md).
+bump, so this document changes before the code does. Back to the [README](../README.md).
+For how the parts use this data, see [architecture.md](architecture.md); for the commands
+that read and write it, see [commands.md](commands.md).
 
 ## Conventions
 
@@ -26,11 +27,14 @@ bump, so this document changes before the code does. For how the parts use this 
 | Socket            | `$XDG_STATE_HOME/archer/archer.sock`                            | Mode `0600`; created by the lock holder                  |
 | Spool             | `$XDG_STATE_HOME/archer/spool.jsonl`                            | Events the engine has not taken yet                      |
 | Draining spool    | `$XDG_STATE_HOME/archer/spool.draining`                         | Events a drain took from the spool and has not finished  |
-| Logs              | `$XDG_STATE_HOME/archer/archer.log`                             |                                                          |
+| Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
-| Install manifest  | `<git dir>/archer/manifest.json`                                | Every file `archer init` changed, for `archer uninstall` |
+| Install manifest  | `<git common dir>/archer/manifest.json`                         | See [Install manifest](#install-manifest)                |
+| Install lock      | `<git common dir>/archer/install.lock`                          | Held while `archer init` or `archer uninstall` runs      |
 
-The same paths are used on macOS and Linux. Only the `paths` module resolves them.
+The same paths are used on macOS and Linux. Only the `paths` module resolves them. An XDG
+variable that is unset, empty or relative falls back to the path in parentheses, under `HOME`.
+Archer creates its data and state directories with mode `0700`.
 
 ## Events
 
@@ -362,6 +366,10 @@ A fingerprint has at most one *live* row: one whose state is anything but `fixed
 
 ### Lifecycle
 
+Two rows are not built yet: Archer does not mark a finding `fixed` on its own when its
+`evidence` leaves the file, and nothing moves a finding to `stale`. Both arrive with the
+learning milestone. Every other row is built.
+
 | From | To | When |
 | --- | --- | --- |
 | `open` | `delivered` | Sent to an agent session |
@@ -416,3 +424,45 @@ Rules for transitions:
 
 A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
 object lets later versions add fields without breaking readers.
+
+## Install manifest
+
+`archer init` records every change it makes to a repository in the install manifest,
+`<git common dir>/archer/manifest.json`, which is `.git/archer/manifest.json` in a
+plain clone. `archer uninstall` reads it to undo exactly those changes, newest first.
+One manifest serves all the worktrees of a repository. After `archer init` in a fresh
+clone, it holds this, written on one line, with the hashes shortened here:
+
+```json
+{
+  "v": 1,
+  "changes": [
+    {"kind": "wrote", "hook": "post-commit", "blake3": "860436566b7d75a7…"},
+    {"kind": "wrote", "hook": "post-rewrite", "blake3": "9a38cdebb242fcc7…"},
+    {"kind": "excluded", "line": "/.claude/settings.local.json", "created": "nothing"},
+    {
+      "kind": "claude_hooks",
+      "worktree": "main",
+      "created": "file_and_directory",
+      "added_keys": ["hooks", "PostToolUse", "PostToolUseFailure", "Stop", "UserPromptSubmit",
+                     "SessionStart"]
+    }
+  ]
+}
+```
+
+- `changes` holds one record per change, in the order they were made. Its kinds are
+  `wrote`, `moved`, `excluded` and `claude_hooks`. Their fields are described once, with
+  the JSON `init` prints, in [commands.md](commands.md#the-install-manifest).
+- Each change is recorded before it is made, and the file is saved after every change, so
+  a run that stops part way leaves a manifest `uninstall` can still use.
+- The file is written to a temporary file beside it and renamed into place, so a reader
+  sees one whole version. Once it records nothing, it is removed, with the lock file and
+  the `archer/` directory.
+- A reader refuses a manifest that is not a regular file, is over 1 MiB, does not parse,
+  has an unknown field, or has a `v` other than `1`.
+- `install.lock` beside it is an exclusive lock that `init` and `uninstall` hold while they
+  run, so two runs take turns.
+- A repository counts as one where Archer is installed while its manifest records anything.
+  The Claude Code hooks act only in such a repository (see
+  [agents.md](agents.md#where-the-hooks-go)).

@@ -1,7 +1,8 @@
 # Configuration
 
 Archer works without any configuration. Every setting has a default, and you change only
-the ones you need. For where other files live, see [data-model.md](data-model.md).
+the ones you need. Back to the [README](../README.md). For where other files live, see
+[data-model.md](data-model.md).
 
 ## Files
 

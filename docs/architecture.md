@@ -1,7 +1,8 @@
 # Architecture
 
-This document describes what Archer is meant to become. Almost none of it is built yet; the
-[roadmap](#roadmap) says what comes in which order.
+This document describes what Archer is meant to become. Phase 1, the core loop, is built:
+[What is built](#what-is-built) says which parts of the design exist and lists the modules,
+and the [roadmap](#roadmap) says what comes next. Back to the [README](../README.md).
 
 ## What Archer is
 
@@ -45,8 +46,8 @@ git hooks / agent hooks / CLI
 - The queue is stored in SQLite and survives restarts. A job is identified by repository,
   commit (or a hash of uncommitted changes) and pipeline version, so running one twice is a
   no-op.
-- Commits that land close together are reviewed as one range. A job for a commit that was
-  amended or rebased away is cancelled.
+- Commits that land close together are to be reviewed as one range (not built yet). A job
+  for a commit that was amended or rebased away is cancelled.
 - One worker thread runs one job at a time, so one model call runs at a time. While the
   model server is unreachable, jobs wait in the queue without spending an attempt.
 - When Archer is not running, hooks append events to a spool file that is replayed on the
@@ -111,7 +112,7 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
 | Crate | Role |
 | --- | --- |
 | `archer-core` | The engine: queue, context, review passes, findings, learning |
-| `archer-cli` | The `archer` binary: commands, live terminal, MCP and LSP servers |
+| `archer-cli` | The `archer` binary: commands now; the live terminal, MCP and LSP servers later |
 
 More crates will be split out of `archer-core` when a boundary becomes clear, not before.
 
@@ -130,19 +131,64 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   `serde_json`, `toml`, `ureq` (blocking HTTP to Ollama), `thiserror`, `blake3`
   (fingerprints and content hashes), and `tempfile` for tests only.
 
-Events, the database schema, findings and file locations are specified in
-[data-model.md](data-model.md).
+Events, the database schema, findings, the install manifest and file locations are
+specified in [data-model.md](data-model.md).
 Settings and their safe layering are specified in [configuration.md](configuration.md).
 The commands are described in [commands.md](commands.md).
 How findings reach agents, and the Claude Code hooks, are described in [agents.md](agents.md).
+How the code is built and tested is in [development.md](development.md).
+
+## What is built
+
+Phase 1 built the loop from a commit to a finding in front of Claude Code or you. Against
+the design above:
+
+- **Triggers and the job queue:** built, with the git hooks, Claude Code's hooks and
+  `archer review` as triggers. Merging commits that land close together into one range is
+  not.
+- **Context engine:** only the diff, with whole surrounding functions and a line number on
+  every line. Lockfiles, vendored, binary and generated files are left out.
+- **Review engine:** one correctness pass, split into chunks that fit the model's context,
+  with strict validation of the model's output and grounding. Triage, the other passes,
+  refutation and the gate are not built.
+- **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
+  manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
+- **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the
+  language server, SARIF, notifications and the live terminal are not built.
+- **Learning:** not built.
+
+The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
+
+| Module | What it does |
+| --- | --- |
+| `agent` | The coding agents Archer knows: `claude`, `codex`, `cursor` and `gemini` |
+| `config` | Defaults, the global and repository config files, and environment overrides |
+| `deliver` | Which findings an agent session sees next, the message it reads, and recognising a shell command that commits |
+| `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers |
+| `engine` | Taking events, running one job at a time on a worker thread, and reporting what it does |
+| `escape` | Making text from outside Archer safe to print on one line |
+| `event` | Events and their one-line JSON encoding |
+| `finding` | Fingerprints, storage, lifecycle transitions, verdicts and deliveries |
+| `git` | Typed access to git, through the `git` command |
+| `install` | What `archer init` adds and `archer uninstall` removes, and the install manifest |
+| `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
+| `model` | The Ollama client, and the replay backend that tests use |
+| `paths` | Where Archer keeps its files |
+| `queue` | The job queue: idempotent enqueueing, priorities, retries and cancellation |
+| `review` | Prompts, model calls, output validation, chunking and grounding |
+| `store` | The SQLite database: connections, transactions and migrations |
+| `time` | Points in time, as Unix milliseconds in UTC |
+
+`archer-cli` has one module per command in `crates/archer-cli/src/command/`, and
+`output.rs`, which prints text or JSON.
 
 ## Roadmap
 
 | Milestone | Scope | Done when |
 | --- | --- | --- |
-| M1 · Core loop | Engine, queue, git hooks, findings store, Claude Code adapter | A commit is reviewed end to end and no commit is ever blocked |
+| M1 · Core loop (done) | Engine, queue, git hooks, findings store, Claude Code adapter, `archer init` | A commit is reviewed end to end and no commit is ever blocked |
 | M2 · Context engine | Symbols, callers, tests, analyzers, notes, budgeter | The assembled context for a review can be inspected |
 | M3 · Review engine | Triage, specialist passes, refutation, caching | Agents accept at least 40% of delivered findings |
 | M4 · Delivery | MCP, other agent adapters, LSP, live terminal | The loop works in four agents |
 | M5 · Learning | Lifecycle, suppressions, stats, self-tuning, bug memory | Rejected findings never return |
-| M6 · v0.1 | `archer init`, `archer doctor`, packaging, docs | First review within five minutes of install |
+| M6 · v0.1 | `archer doctor`, packaging, docs | First review within five minutes of install |

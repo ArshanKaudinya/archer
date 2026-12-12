@@ -1,7 +1,9 @@
 # Development guide
 
-How Archer is built and the conventions its code follows. For what Archer is and how its
-parts fit together, see [architecture.md](architecture.md).
+How Archer is built and the conventions its code follows. Back to the
+[README](../README.md). For what Archer is and how its parts fit together, see
+[architecture.md](architecture.md); for how to propose a change, see
+[CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Toolchain
 
@@ -21,21 +23,30 @@ cargo build                                              # debug build
 cargo run -p archer-cli -- --help                        # run the CLI
 cargo test --workspace                                   # all tests
 cargo fmt --all                                          # format
-cargo clippy --workspace --all-targets -- -D warnings    # lint
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release                                    # optimized binary in target/release/
+cargo install --locked --path crates/archer-cli          # put `archer` on your PATH
 ```
 
-CI runs format, lint and tests on Linux and macOS for every pull request and fails on any
-warning.
+CI (`.github/workflows/ci.yml`) runs on every pull request and fails on any warning: format
+and lint on Linux, tests on Linux and macOS, and `cargo check` with the minimum supported
+Rust.
+
+When you run `archer` by hand while developing, give it a home of its own, so it never
+touches your real config, database or repositories. Set `HOME` and every `XDG_*_HOME`
+variable to temporary directories, and work in a scratch git repository. The end-to-end
+tests in `crates/archer-cli/tests/` do the same.
 
 ## Workspace layout
 
 | Path | Contents |
 | --- | --- |
-| `crates/archer-core/` | The engine: queue, context, review passes, findings, learning |
-| `crates/archer-cli/` | The `archer` binary: commands, live terminal, MCP and LSP servers |
+| `crates/archer-core/` | The engine: queue, review, findings, delivery and install; its modules are listed in [architecture.md](architecture.md#what-is-built) |
+| `crates/archer-core/prompts/` | The review prompt and the JSON schema the model's answer must match |
+| `crates/archer-core/src/store/migrations/` | Numbered SQL migrations of the database |
+| `crates/archer-cli/` | The `archer` binary: one module per command in `src/command/` |
 | `crates/archer-cli/tests/` | End-to-end tests that run the compiled binary |
-| `docs/` | Design and development documentation |
+| `docs/` | User, design and development documentation, mapped in the [README](../README.md#documentation) |
 
 Shared dependency versions live in `[workspace.dependencies]` in the root `Cargo.toml`.
 A new crate is split out of `archer-core` only when a boundary has become clear.

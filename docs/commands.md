@@ -1,13 +1,29 @@
 # Commands
 
-What each `archer` command does, what it prints and how it exits. Every command:
+What each `archer` command does, what it prints and how it exits, in the order you meet
+them. Back to the [README](../README.md). How findings reach agents is in
+[agents.md](agents.md), and the shapes of events and findings are in
+[data-model.md](data-model.md).
+
+Every command:
 
 - runs without asking questions and is safe to run twice;
-- prints results on stdout and errors on stderr;
+- prints results on stdout and errors on stderr, as `archer: <message>`;
 - prints JSON instead of text with `--json`, errors included, as
   `{"error": {"message": "…", "causes": ["…"]}}` on stdout.
 
-The event and target shapes are specified in [data-model.md](data-model.md#events).
+| Command | What it does |
+| --- | --- |
+| [`archer init`](#archer-init) | Installs the git hooks and the Claude Code hooks in this repository |
+| [`archer`](#archer) | Runs the engine that reviews commits |
+| [`archer status`](#archer-status) | Says whether the engine, the model and the queue are working |
+| [`archer findings`](#archer-findings) | Lists the findings of this repository |
+| [`archer show`](#archer-show) | Prints one finding in full |
+| [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
+| [`archer snooze`](#archer-snooze) | Hides a finding for a while |
+| [`archer review`](#archer-review) | Asks for a review of a commit, a range or your uncommitted changes |
+| [`archer uninstall`](#archer-uninstall) | Removes everything `archer init` added |
+| [`archer notify`, `archer hook`](#plumbing) | Run by the hooks, not by you |
 
 ## Exit status
 
@@ -22,6 +38,7 @@ The event and target shapes are specified in [data-model.md](data-model.md#event
 A finding is named by its number: `43`. `#43` works too, but quote it (`'#43'`), because the
 shell reads an unquoted `#` as the start of a comment. Ids are shared by all repositories, so
 `show`, `resolve` and `snooze` work from any directory.
+
 ## `archer init`
 
 ```text
@@ -48,13 +65,21 @@ Added Archer's hooks to .claude/settings.local.json.
 Next: run `archer` in a terminal and commit as usual.
 ```
 
+Run again, it changes nothing and says so:
+
+```text
+The post-commit hook is already installed.
+The post-rewrite hook is already installed.
+Archer's Claude Code hooks are already in /Users/ana/src/shop/.claude/settings.local.json.
+```
+
 The exclude file is shown where it is, relative to the worktree when it is inside it.
-When the settings already have Archer's hooks, it prints
-`Archer's Claude Code hooks are already in <path>.` instead. It leaves the settings file
-alone and says why when git tracks it, printing the settings to add by hand, or when it
-is read-only or has other hard links. When there is no `archer` on `PATH`, where Claude
-Code looks for the command its hooks run, it installs them anyway and says that Claude
-Code cannot run them until there is.
+`init` leaves the settings file alone and says why when git tracks it, printing the
+settings to add by hand, or when it is read-only or has other hard links. When there is
+no `archer` on `PATH`, where Claude Code looks for the command its hooks run, it installs
+them anyway and says that Claude Code cannot run them until there is.
+
+### The git hooks
 
 Each hook is a short shell script that starts with
 ``# Installed by `archer init`; remove it with `archer uninstall`.`` It runs the `archer`
@@ -97,25 +122,22 @@ Two cases change none of the git hooks:
   repository that uses it would run Archer's hooks, so `init` fails, changing nothing,
   and names the directory and the lines above to add by hand.
 
+### The install manifest
+
 Every check is made before anything changes. Each change is recorded in the install
-manifest, `<git dir>/archer/manifest.json`, before it is made, so `archer uninstall` can
-undo it. While `init` or `uninstall` runs, it holds a lock, `<git dir>/archer/install.lock`,
-so runs at the same time take turns. Running `init` again changes nothing that is
-already in place.
+manifest, `<git common dir>/archer/manifest.json` (usually `.git/archer/manifest.json`),
+before it is made, so `archer uninstall` can undo it. While `init` or `uninstall` runs, it
+holds a lock, `<git common dir>/archer/install.lock`, so runs at the same time take turns.
+[data-model.md](data-model.md#install-manifest) describes the file.
 
 The manifest records hooks by name and worktrees by their name in git, and both commands
 act on the hooks directory git uses now, so the manifest still applies after you move the
 repository.
 
-**Exit status:** 1 when the directory is not in a git worktree, the hooks directory does
-not exist or is outside the repository, a `<hook>.archer-chained` already exists, the
-Claude Code settings are not valid JSON or have a key of the wrong type, or a file cannot
-be written. All but the last are found before anything changes.
-
 **JSON:**
 
 ```json
-{"v": 1, "changes": [{"kind": "moved", "hook": "post-rewrite"}, {"kind": "wrote", "hook": "post-rewrite", "blake3": "13ca…"}], "notices": [{"kind": "already_installed", "path": "/home/ana/src/shop/.git/hooks/post-commit"}]}
+{"v": 1, "changes": [{"kind": "moved", "hook": "post-rewrite"}, {"kind": "wrote", "hook": "post-rewrite", "blake3": "13ca…"}], "notices": [{"kind": "already_installed", "path": "/Users/ana/src/shop/.git/hooks/post-commit"}]}
 ```
 
 - `changes` are what this run did, in order. The manifest, `{"v": 1, "changes": […]}`,
@@ -142,24 +164,30 @@ be written. All but the last are found before anything changes.
   `similar_claude_hook` with its `path`, the `event` and the `command` that looks like
   Archer's; and `archer_not_on_path`.
 
+**Exit status:** 1 when the directory is not in a git worktree, the hooks directory does
+not exist or is outside the repository, a `<hook>.archer-chained` already exists, the
+Claude Code settings are not valid JSON or have a key of the wrong type, or a file cannot
+be written. All but the last are found before anything changes.
+
 ## `archer`
 
 ```text
 archer [--json]
 ```
 
-Runs the engine: it takes events from the git hooks and `archer review`, reviews one job at
-a time, and prints what it does. It runs from any directory, because there is one engine
-per user; inside a repository it also reads that repository's config. It never fails on
-the model server being down: jobs wait until it answers.
+Runs the engine: it takes events from the git hooks, the Claude Code hooks and
+`archer review`, reviews one job at a time, and prints what it does. It runs from any
+directory, because there is one engine per user; inside a repository it also reads that
+repository's config. It never fails on the model server being down: jobs wait until it
+answers.
 
 ```text
 archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
-09:14:54Z listen   on /home/ana/.local/state/archer/archer.sock
-09:14:54Z model    qwen2.5-coder:14b@sha256:… is ready
-09:15:02Z commit   shop: 1 queued
-09:15:02Z review   9fceb02  shop
-09:15:31Z found    2 new  in 9fceb02 (1 call)
+10:35:02Z listen   on /Users/ana/.local/state/archer/archer.sock
+10:35:02Z model    qwen2.5-coder:14b@sha256:0a8c2669… is ready
+10:35:04Z commit   shop: 1 queued
+10:35:04Z review   3c697c4  shop
+10:35:04Z found    1 new  in 3c697c4 (1 call)
 ```
 
 Each line starts with the time in UTC, marked `Z`, because the standard library cannot
@@ -171,18 +199,20 @@ and exits 0.
 Ctrl-C stops it, and that is safe at any moment: the operating system releases the engine
 lock, the next start replaces the socket, and a review that was cut off runs again.
 
-**Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
-error it cannot wait out, such as an unusable database.
-
 **JSON:** no header; one object per line, each with `"v": 1`, a `kind` and the time
 `at` in Unix milliseconds:
 
 ```json
-{"v": 1, "kind": "listening", "socket": "/home/ana/.local/state/archer/archer.sock", "at": 1765532094000}
+{"v": 1, "kind": "listening", "socket": "/Users/ana/.local/state/archer/archer.sock", "at": 1765532094000}
 ```
 
-A config warning is `{"v": 1, "kind": "warning", "message": "…"}`, and a running engine is
-`{"v": 1, "kind": "already_running"}`.
+The kinds are `listening`, `model_ready`, `model_unavailable`, `event_accepted`,
+`events_waiting`, `event_rejected`, `spool_drained`, `job_started`, `job_finished` and
+`snoozes_reopened`. A config warning is `{"v": 1, "kind": "warning", "message": "…"}`, and
+a running engine is `{"v": 1, "kind": "already_running"}`.
+
+**Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
+error it cannot wait out, such as an unusable database.
 
 ## `archer status`
 
@@ -195,71 +225,33 @@ Says whether Archer is working and, if not, what to do:
 ```text
 engine    running
 model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready
-queue     1 running, 2 queued, 0 failed
-findings  3 open in this repository
+queue     empty
+findings  1 open in this repository
 ```
 
 | Line | Shows |
 | --- | --- |
 | `engine` | `running`, or `` not running · start it with `archer` `` |
 | `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
-| `queue` | Jobs running, queued and failed in every repository, or `empty` |
+| `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty` |
 | `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
 | `findings` | Findings in this repository that are open, delivered, or snoozed with the snooze ended, as `archer findings` lists them; `none yet` before the first review; or `not in a repository` |
 
 It starts nothing, pulls no model, and creates no database or lock file.
 
-**Exit status:** 0 whatever it finds. 1 only when it cannot look, for example when `HOME`
-is not set or the database cannot be read.
-
 **JSON:**
 
 ```json
-{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 2, "running": 1, "failed": 0}, "findings": {"open": 3}}
+{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "running": 0, "failed": 0}, "findings": {"open": 1}}
 ```
 
 - `model.detail` is the error's message when `ready` is `false`.
 - `queue.last_failure` is `{"target": …, "error": …}` when a job has failed, with the
   target as the database stores it.
-- `findings` is `null` outside a repository.
+- `findings` is `null` outside a repository, and `{"open": 0}` before the first review.
 
-## `archer review`
-
-```text
-archer review [<target>] [--force] [--json]
-```
-
-Asks the engine to review:
-
-| `<target>` | What is reviewed |
-| --- | --- |
-| left out | Your uncommitted changes, untracked files included |
-| `<rev>` | One commit, such as `HEAD` or `a1b2c3d` |
-| `<base>..<head>` | The commits after `base`, up to and including `head`. An empty side means `HEAD`, as in git |
-
-Revisions are resolved before anything is sent, so a name git does not know fails at once.
-A finished review is not repeated unless you pass `--force`.
-
-With no target and nothing uncommitted, it prints
-`Nothing to review: no uncommitted changes.` and sends nothing.
-
-If the engine is running, the request is queued at once:
-`Queued a1b2c3d for review.` Otherwise it is saved for the engine's next start:
-`` Archer isn't running, so the request was saved. Run `archer` to review it. ``
-
-**Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
-range is empty, or the request could be neither sent nor saved.
-
-**JSON:**
-
-```json
-{"v": 1, "target": {"commit": "9fceb02d0ae598e95dc970b74767f19372d61af8"}, "delivered": "engine"}
-```
-
-- `target` is shaped like an event's target: `{"commit": …}`,
-  `{"range": {"base": …, "head": …}}` or `{"worktree": null}`, with full commit ids.
-- `delivered` is `engine` when the engine took the request, or `spool` when it was saved.
-- With nothing to review, `"nothing_to_review": true` replaces `delivered`.
+**Exit status:** 0 whatever it finds. 1 only when it cannot look, for example when `HOME`
+is not set or the database cannot be read.
 
 ## `archer findings`
 
@@ -283,9 +275,9 @@ confident, then oldest:
 - A location longer than 40 characters is shortened in the middle with `…`, keeping the file
   name whole when it fits.
 - By default it lists the findings you can act on now: `open` and `delivered` ones, and
-  snoozed ones whose snooze has ended. `--state` picks states instead, and can be repeated.
-  `--all` lists every state. A snooze that is still running shows only with `--all` or
-  `--state snoozed`.
+  snoozed ones whose snooze has ended. `--state` picks states instead, and can be repeated:
+  `open`, `delivered`, `accepted`, `fixed`, `rejected`, `snoozed` or `stale`. `--all` lists
+  every state. A snooze that is still running shows only with `--all` or `--state snoozed`.
 - `--all-repos` lists the findings of every repository, under one header per repository,
   and works outside a repository. Your home directory is written as `~`:
 
@@ -302,16 +294,16 @@ confident, then oldest:
   `--all` is given.
 - It only reads, and never creates the database. Without one, there are no findings.
 
-Exits 1 if the current directory is not inside a git worktree and `--all-repos` is not
-given.
-
-With `--json` it prints one object whose `findings` hold each finding as described in
+**JSON:** one object whose `findings` hold each finding as described in
 [Finding JSON for other programs](data-model.md#finding-json-for-other-programs), in the
 same order and with the same filters as the text:
 
 ```json
-{"v": 1, "findings": [{"id": 43, "fingerprint": "6885aecd…", "repo": "/home/ana/src/shop", …}]}
+{"v": 1, "findings": [{"id": 43, "fingerprint": "6885aecd…", "repo": "/Users/ana/src/shop", …}]}
 ```
+
+**Exit status:** 1 when the current directory is not in a git worktree and `--all-repos`
+is not given.
 
 ## `archer show`
 
@@ -339,10 +331,9 @@ The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` o
 time has passed. Control characters in text from the model are shown escaped, such as
 `\u{001B}`. It only reads, and never creates the database.
 
-Exits 1 with `there is no finding #43` if there is no such finding.
+**JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs).
 
-With `--json` it prints the finding's
-[JSON object](data-model.md#finding-json-for-other-programs).
+**Exit status:** 1 with `there is no finding #43` when there is no such finding.
 
 ## `archer resolve`
 
@@ -366,14 +357,14 @@ work as well.
   deliver findings tell agents to use it (see [agents.md](agents.md)). An agent cannot
   accept a finding that was rejected; only you can.
 
-Exits 1 if a rejection has no reason, the finding does not exist, or the lifecycle does
-not allow the change.
-
-With `--json` it prints:
+**JSON:**
 
 ```json
 {"id": 43, "state": "rejected", "changed": true}
 ```
+
+**Exit status:** 1 when a rejection has no reason, the finding does not exist, or the
+lifecycle does not allow the change.
 
 ## `archer snooze`
 
@@ -383,29 +374,76 @@ archer snooze <id> <duration> [--json]
 
 Hides an open, delivered or snoozed finding from the default `archer findings` until the
 duration has passed. A duration is a whole number and one unit: `30m`, `12h`, `7d` or `2w`,
-from 1 minute to 365 days.
+from 1 minute to 365 days. When the snooze ends, the engine opens the finding again.
 
 It prints `Snoozed #43 for 7 days.`, or `#43 was already snoozed until then.` when nothing
 changed.
 
-Exits 1 if the finding does not exist or is in a state that cannot be snoozed, such as
-`#43 is accepted; only open, delivered or snoozed findings can be snoozed.` Exits 2 if the
-duration cannot be read.
-
-With `--json` it prints the time the snooze ends, in Unix milliseconds:
+**JSON:** the time the snooze ends, in Unix milliseconds:
 
 ```json
 {"id": 43, "snoozed_until": 1766137261000, "changed": true}
 ```
+
+**Exit status:** 1 when the finding does not exist or is in a state that cannot be
+snoozed, such as `#43 is accepted; only open, delivered or snoozed findings can be
+snoozed.` 2 when the duration cannot be read.
+
+## `archer review`
+
+```text
+archer review [<target>] [--force] [--json]
+```
+
+Asks the engine to review:
+
+| `<target>` | What is reviewed |
+| --- | --- |
+| left out | Your uncommitted changes, untracked files included |
+| `<rev>` | One commit, such as `HEAD` or `a1b2c3d` |
+| `<base>..<head>` | The commits after `base`, up to and including `head`. An empty side means `HEAD`, as in git |
+
+Revisions are resolved before anything is sent, so a name git does not know fails at once.
+A finished review is not repeated unless you pass `--force`.
+
+If the engine is running, the request is queued at once:
+
+```text
+Queued 3c697c4 for review.
+```
+
+A range prints `Queued 4abc2bb..3c697c4 for review.`, and your uncommitted changes
+`Queued your uncommitted changes for review.` When the engine is not running, the request
+is saved for its next start:
+`` Archer isn't running, so the request was saved. Run `archer` to review it. `` With no
+target and nothing uncommitted, it prints `Nothing to review: no uncommitted changes.` and
+sends nothing.
+
+**JSON:**
+
+```json
+{"v": 1, "target": {"commit": "3c697c4b19ecc7206f4cb0844a344912f78fba25"}, "delivered": "engine"}
+```
+
+- `target` is shaped like an event's target: `{"commit": …}`,
+  `{"range": {"base": …, "head": …}}` or `{"worktree": null}`, with full commit ids. See
+  [data-model.md](data-model.md#events).
+- `delivered` is `engine` when the engine took the request, or `spool` when it was saved.
+- With nothing to review, `"nothing_to_review": true` replaces `delivered`.
+
+**Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
+range is empty, or the request could be neither sent nor saved.
+
 ## `archer uninstall`
 
 ```text
 archer uninstall [--json]
 ```
 
-Undoes what `archer init` recorded in the install manifest, in the hooks directory git
-uses now, newest first, saving the manifest after each change. It removes the manifest and
-its lock once nothing is left in it.
+Undoes what `archer init` recorded in the [install manifest](#the-install-manifest), in
+the hooks directory git uses now, newest first, saving the manifest after each change. It
+removes the manifest and its lock once nothing is left in it. It never touches your
+findings.
 
 ```text
 Removed Archer's hooks from .claude/settings.local.json.
@@ -437,13 +475,13 @@ It never removes anything Archer did not create:
 
 With nothing left to undo, it prints `Nothing to remove.`
 
-**Exit status:** 1 when the directory is not in a git worktree, the manifest cannot be
-used, or a file cannot be removed or moved. Running it again finishes what is left.
-
 **JSON:** the same shape as for `init`. `changes` are what this run undid, and `notices`
 are what it kept: `edited` with the file's `path`, `original_taken` with `from` and
 `to`, or `claude_hooks_kept` with the settings file's `path` and the `detail` of what is
 wrong with it.
+
+**Exit status:** 1 when the directory is not in a git worktree, the manifest cannot be
+used, or a file cannot be removed or moved. Running it again finishes what is left.
 
 ## Plumbing
 
@@ -459,13 +497,15 @@ archer notify [--agent <claude|codex|cursor|gemini>] [--session <id>] rewrite <a
 The git hooks `archer init` installs run it: `post-commit` runs `notify commit`, and
 `post-rewrite` runs `notify rewrite`, passing git's `<old> <new>` lines on stdin. It sends
 the event to the engine, or saves it when the engine is not running. `--agent` and
-`--session` name the agent and session that caused it, for agent adapters.
+`--session` name the agent and session that caused it, for agent adapters. How an event
+reaches the engine is in [data-model.md](data-model.md#getting-an-event-to-the-engine).
 
-It never fails or slows down a commit. Whatever its arguments, it prints nothing, exits 0
-and finishes within 50 ms; only `--help` prints. Arguments after the event's own are
-ignored, in case a later git passes more. When something goes wrong, it records
-nothing and writes one line to `archer.log` in the state directory (see
+It prints nothing, whatever its arguments; only `--help` prints. Arguments after the
+event's own are ignored, in case a later git passes more. When something goes wrong, it
+records nothing and writes one line to `archer.log` in the state directory (see
 [data-model.md](data-model.md#where-data-lives)).
+
+**Exit status:** always 0, within 50 ms, so it never fails or slows down a commit.
 
 ### `archer hook`
 
@@ -490,3 +530,6 @@ event and an agent Archer has no hooks for yet. Working outside a git repository
 one where Archer is not installed, is not a failure: the hook does nothing, exits 0 and
 logs nothing. Archer counts as installed while the repository's install manifest records
 anything. Arguments after the event are ignored.
+
+**Exit status:** 2 only to wake Claude with a commit's findings, as the table shows;
+otherwise 0.

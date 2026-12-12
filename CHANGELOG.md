@@ -7,20 +7,39 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The first working version of the core loop, built from source. It supports macOS, with
+Linux best-effort, and Claude Code as the only agent.
+
 ### Added
 
-- Project scaffolding: Cargo workspace with the `archer-cli` and `archer-core` crates,
-  continuous integration, and contributor documentation.
+- `archer` runs the engine in a terminal of its own. It reviews each commit with a local
+  model served by Ollama and prints what it reviews and finds. Events that arrive while it
+  is stopped are saved and reviewed when it next starts.
+- `archer init` sets up a repository. It installs `post-commit` and `post-rewrite` git
+  hooks that report each commit in under 50 ms and never fail it. A hook you already had
+  still runs after Archer's, and for husky, pre-commit and lefthook it prints the line to
+  add instead.
+- `archer init` also adds Archer's hooks to the worktree's Claude Code settings,
+  `.claude/settings.local.json`. It keeps everything else in the file, and keeps a file it
+  creates out of git.
+- Claude Code integration. Claude's own commits are reviewed first, and their findings wake
+  Claude as soon as the review is done. Findings Claude has not seen arrive at the end of
+  its turn and with your next prompt. Claude records its verdicts with
+  `archer resolve --agent claude`. The hooks act only in repositories where Archer is
+  installed.
+- `archer uninstall` removes exactly what `archer init` added and keeps anything you have
+  changed since.
+- `archer status` shows whether the engine, the model and the queue are working, and what
+  to do when one is not.
+- `archer findings`, `show`, `resolve` and `snooze` list this repository's findings (or
+  every repository's with `--all-repos`), print one in full, record your verdict on it, or
+  hide it for a while.
 - `archer review` asks for a review of a commit, a range or your uncommitted changes.
-- `archer findings`, `show`, `resolve` and `snooze`: list this repository's findings, read
-  one in full, record your verdict on it, or hide it for a while.
-- `archer` runs the engine and prints what it reviews and finds.
-- `archer status` shows whether the engine, the model and the queue are working.
-- Claude Code hooks (`archer hook claude`): Claude's commits are reviewed first and their
-  findings wake Claude, unseen findings arrive at the end of its turn and with your next
-  prompt, and Claude records its verdicts with `archer resolve --agent claude`.
-- `archer init` installs git hooks that report each commit, running any hook you already
-  had, and `archer uninstall` removes exactly what it added.
-- `archer init` also adds Archer's Claude Code hooks to the worktree's
-  `.claude/settings.local.json`, keeping everything else in it, and the hooks now act only
-  in repositories where Archer is installed.
+- A correctness review pass. A finding must quote code the model was shown, or it is
+  dropped, and a finding you reject is never raised again.
+- Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and
+  the `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file
+  cannot choose the model or the model server.
+- `--json` output for every command.
+- A README with a quickstart, and reference docs for the commands, the agent integration,
+  the configuration and the data model.

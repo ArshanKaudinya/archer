@@ -7,8 +7,9 @@ right now are design feedback and small, focused changes.
 
 - For anything larger than a small fix, open an issue first so the approach can be agreed
   before you write code.
-- Read [docs/architecture.md](docs/architecture.md). It explains what each part is for and
-  the order things are being built in.
+- Read [docs/architecture.md](docs/architecture.md). It explains what each part is for,
+  what is built, and the order the rest is being built in. The
+  [README](README.md#documentation) maps the other docs.
 - By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Development setup
@@ -29,7 +30,7 @@ CI runs these on every pull request. Run them locally before you push:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace
 ```
 
@@ -37,9 +38,10 @@ cargo test --workspace
 
 1. Fork the repository and create a branch from `main`.
 2. Keep each pull request to one logical change. Smaller pull requests get reviewed sooner.
-3. Add or update tests for any behaviour you change.
+3. Add or update tests for any behaviour you change. A bug fix starts with a failing test.
+   Tests never call a live model.
 4. Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for anything a user would
-   notice.
+   notice, and update the docs it affects in the same commit.
 5. Open the pull request and fill in the template.
 
 ## Commit messages
