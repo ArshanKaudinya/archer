@@ -18,13 +18,19 @@ use std::path::{Path, PathBuf};
 
 use archer_core::escape;
 use archer_core::finding::{Finding, FindingError, FindingId, InvalidFindingId, State};
+use archer_core::git::{GitError, Repo};
 use archer_core::paths::Paths;
 use archer_core::store::Store;
+use archer_core::time::Timestamp;
 
 use crate::output::{Failure, Message};
 
 /// Commits are shown by their first 7 characters, as the engine's activity lines show them.
 const SHORT_COMMIT_LEN: usize = 7;
+
+/// The states a finding can still be acted on in. A snoozed one counts only once its
+/// snooze has ended.
+const ACTIONABLE: [State; 3] = [State::Open, State::Delivered, State::Snoozed];
 
 /// The error of a command whose task has not landed yet on this branch.
 fn not_built(command: &str) -> Failure {
@@ -34,6 +40,22 @@ fn not_built(command: &str) -> Failure {
 /// Reads a finding id as the user writes it: `43`, or `#43` quoted for the shell.
 fn parse_id(text: &str) -> Result<FindingId, InvalidFindingId> {
     text.strip_prefix('#').unwrap_or(text).parse()
+}
+
+/// The repository the current directory is in, if it is in one.
+fn current_repo() -> Result<Option<Repo>, Failure> {
+    let cwd = env::current_dir()
+        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
+    match Repo::discover(&cwd) {
+        Ok(repo) => Ok(Some(repo)),
+        Err(GitError::NotARepository { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether `finding` is snoozed and its snooze has not ended at `now`.
+fn is_snooze_running(finding: &Finding, now: Timestamp) -> bool {
+    finding.state == State::Snoozed && finding.snoozed_until.is_some_and(|until| until > now)
 }
 
 /// The database, or `None` if it does not exist yet. A command that only reads or changes

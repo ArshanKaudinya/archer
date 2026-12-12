@@ -1,21 +1,16 @@
 //! `archer findings`: lists findings in this repository.
 
-use std::env;
-
 use archer_core::escape;
 use archer_core::finding::{self, Filter, Finding, Severity, State};
-use archer_core::git::{GitError, Repo};
 use archer_core::queue::{self, RepoId};
 use archer_core::time::Timestamp;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use serde::Serialize;
 
-use super::{display_worktree, line_suffix, open_existing_store};
+use super::{
+    ACTIONABLE, current_repo, display_worktree, is_snooze_running, line_suffix, open_existing_store,
+};
 use crate::output::{Failure, Message, Output};
-
-/// The states a finding can still be acted on in. A snoozed one counts only once its
-/// snooze has ended.
-const ACTIONABLE: [State; 3] = [State::Open, State::Delivered, State::Snoozed];
 
 /// The widest the location column gets. Longer paths are shortened in the middle.
 const MAX_LOCATION_CHARS: usize = 40;
@@ -90,7 +85,17 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 
 fn load(args: Args, now: Timestamp) -> Result<Vec<Finding>, Failure> {
     let Args { states, all, all_repos, limit } = args;
-    let only_repo = if all_repos { None } else { Some(current_repo()?) };
+    let only_repo = if all_repos {
+        None
+    } else {
+        Some(current_repo()?.ok_or_else(|| {
+            Message(
+                "this directory is not in a git repository; cd into one, or add --all-repos to list \
+                 the findings of every repository"
+                    .to_owned(),
+            )
+        })?)
+    };
     let Some(store) = open_existing_store()? else {
         return Ok(Vec::new());
     };
@@ -116,22 +121,6 @@ fn load(args: Args, now: Timestamp) -> Result<Vec<Finding>, Failure> {
         findings.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     }
     Ok(findings)
-}
-
-fn is_snooze_running(finding: &Finding, now: Timestamp) -> bool {
-    finding.state == State::Snoozed && finding.snoozed_until.is_some_and(|until| until > now)
-}
-
-fn current_repo() -> Result<Repo, Failure> {
-    let cwd = env::current_dir().map_err(|error| {
-        Message(format!("could not read the current directory ({error}); cd into a repository"))
-    })?;
-    Repo::discover(&cwd).map_err(|error| match error {
-        GitError::NotARepository { .. } => Box::new(Message(format!(
-            "{error}, or add --all-repos to list the findings of every repository"
-        ))) as Failure,
-        other => Box::new(other),
-    })
 }
 
 /// One line per finding, with the id, severity and location columns aligned.

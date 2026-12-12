@@ -3,20 +3,22 @@
 //! Status reports problems rather than failing on them, so it exits 0 unless it cannot
 //! look at all. It starts nothing, pulls no model and creates no database or lock file.
 
-use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
 use archer_core::config::{Config, ModelConfig};
-use archer_core::finding::{self, Filter, State};
-use archer_core::git::{CommitId, GitError, Repo};
+use archer_core::escape;
+use archer_core::finding::{self, Filter};
+use archer_core::git::{CommitId, Repo};
 use archer_core::ipc::EngineLock;
 use archer_core::model::{ModelError, Ollama};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, JobCounts, Target};
 use archer_core::store::Store;
+use archer_core::time::Timestamp;
 use serde_json::{Value, json};
 
+use super::{ACTIONABLE, current_repo, is_snooze_running};
 use crate::output::{Failure, Message, Output};
 
 /// Long enough for a local server to answer, short enough not to keep a person waiting.
@@ -26,9 +28,6 @@ const MODEL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ERROR_CHARS: usize = 120;
 
 const SHORT_ID_CHARS: usize = 7;
-
-/// Findings someone still has to act on.
-const OPEN_STATES: [State; 3] = [State::Open, State::Delivered, State::Snoozed];
 
 /// Arguments of `archer status`.
 #[derive(Debug, clap::Args)]
@@ -81,7 +80,7 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
     let findings = match (&repo, &store) {
         (None, _) => Findings::NotInRepository,
         (Some(_), None) => Findings::NoDatabase,
-        (Some(repo), Some(store)) => Findings::Open(open_findings(store, repo.worktree())?),
+        (Some(repo), Some(store)) => Findings::Open(open_findings(store, repo)?),
     };
 
     let status = Status { engine_running, model, model_check, queue, findings };
@@ -93,17 +92,6 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         }
     }
     Ok(())
-}
-
-/// The repository the current directory is in, if it is in one.
-fn current_repo() -> Result<Option<Repo>, Failure> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
-    match Repo::discover(&cwd) {
-        Ok(repo) => Ok(Some(repo)),
-        Err(GitError::NotARepository { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }
 
 /// Whether another process holds the engine lock. Taking the lock would create the lock
@@ -121,15 +109,15 @@ fn exists(path: &Path) -> Result<bool, Message> {
     })
 }
 
-/// How many findings that still need acting on came from this worktree.
-//
-// Findings belong to the repository, which every worktree of a clone shares. Until the
-// queue can look a repository up by its git directory, this counts by worktree instead,
-// so findings made in another worktree of the same clone are left out.
-fn open_findings(store: &Store, worktree: &Path) -> Result<usize, finding::FindingError> {
-    let filter = Filter { repo: None, states: OPEN_STATES.to_vec(), limit: None };
+/// How many of `repo`'s findings can be acted on now, as `archer findings` lists them.
+fn open_findings(store: &Store, repo: &Repo) -> Result<usize, Failure> {
+    let Some(id) = queue::find_repo(store, repo.common_dir())? else {
+        return Ok(0);
+    };
+    let filter = Filter { repo: Some(id), states: ACTIONABLE.to_vec(), limit: None };
+    let now = Timestamp::now();
     let found = finding::list(store, &filter)?;
-    Ok(found.iter().filter(|finding| finding.worktree == worktree).count())
+    Ok(found.iter().filter(|finding| !is_snooze_running(finding, now)).count())
 }
 
 fn to_lines(status: &Status) -> Vec<String> {
@@ -158,15 +146,11 @@ fn model_text(model: &ModelConfig, error: Option<&ModelError>) -> String {
             "not reachable · start Ollama with `ollama serve`".to_owned()
         }
         Some(ModelError::ModelNotFound { .. }) => {
-            format!("model not pulled · run `ollama pull {}`", one_line(&model.name, usize::MAX))
+            format!("model not pulled · run `ollama pull {}`", escape::for_display(&model.name))
         }
-        Some(error) => one_line(&error.to_string(), MAX_ERROR_CHARS),
+        Some(error) => truncated(&error.to_string(), MAX_ERROR_CHARS),
     };
-    format!(
-        "{} at {} · {state}",
-        one_line(&model.name, usize::MAX),
-        one_line(&model.url, usize::MAX)
-    )
+    format!("{} at {} · {state}", escape::for_display(&model.name), escape::for_display(&model.url))
 }
 
 fn queue_text(queue: Option<&Queue>) -> String {
@@ -181,7 +165,7 @@ fn queue_text(queue: Option<&Queue>) -> String {
 fn failure_text(failure: &LastFailure) -> String {
     let target = short(&failure.target);
     match &failure.error {
-        Some(error) => format!("{target}: {}", one_line(error, MAX_ERROR_CHARS)),
+        Some(error) => format!("{target}: {}", truncated(error, MAX_ERROR_CHARS)),
         None => target,
     }
 }
@@ -246,41 +230,12 @@ fn short(target: &Target) -> String {
     }
 }
 
-/// `text` on one line, cut to `max_chars` characters with `…`, with every character that
-/// could break or disguise the line escaped as `archer-core` escapes them, whose escaper is
-/// private to it.
-fn one_line(text: &str, max_chars: usize) -> String {
-    let mut line = String::with_capacity(text.len());
-    for (index, c) in text.chars().enumerate() {
-        if index == max_chars {
-            line.push('…');
-            break;
-        }
-        match c {
-            '\n' => line.push_str("\\n"),
-            '\r' => line.push_str("\\r"),
-            '\t' => line.push_str("\\t"),
-            c if needs_escape(c) => {
-                let _ = write!(line, "\\u{{{:04X}}}", u32::from(c));
-            }
-            c => line.push(c),
-        }
+/// `text` escaped, keeping at most `max_chars` of its characters and adding `…` when cut.
+fn truncated(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        None => escape::for_display(text).into_owned(),
+        Some((cut, _)) => format!("{}…", escape::for_display(&text[..cut])),
     }
-    line
-}
-
-fn needs_escape(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-        )
 }
 
 #[cfg(test)]
@@ -292,7 +247,7 @@ mod tests {
     use archer_core::queue::{JobCounts, Target};
     use serde_json::json;
 
-    use super::{Findings, LastFailure, Queue, Status, one_line, to_json, to_lines};
+    use super::{Findings, LastFailure, Queue, Status, to_json, to_lines, truncated};
 
     const SHA: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 
@@ -451,9 +406,9 @@ mod tests {
     }
 
     #[test]
-    fn one_line_escapes_and_cuts_by_characters() {
-        assert_eq!(one_line("a\u{202E}b\tc", usize::MAX), "a\\u{202E}b\\tc");
-        assert_eq!(one_line("naïve text", 5), "naïve…");
-        assert_eq!(one_line("short", 5), "short");
+    fn truncated_escapes_and_cuts_by_characters() {
+        assert_eq!(truncated("a\u{202E}b\tc", 10), "a\\u{202E}b\\tc");
+        assert_eq!(truncated("naïve text", 5), "naïve…");
+        assert_eq!(truncated("short", 5), "short");
     }
 }

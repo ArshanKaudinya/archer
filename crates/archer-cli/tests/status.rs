@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use archer_core::finding::{self, Category, NewFinding, Origin, Pass, Severity};
+use archer_core::finding::{self, Category, NewFinding, Origin, Pass, Severity, Stored};
 use archer_core::queue::{self, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -81,7 +81,8 @@ impl Sandbox {
         serde_json::from_str(&stdout(&self.status_in(&self.repo(), true))).unwrap()
     }
 
-    /// A database holding one failed job and one open finding from this sandbox's repo.
+    /// A database holding one failed job, one open finding and one snoozed finding from
+    /// this sandbox's repo.
     fn seed_database(&self, error: &str) {
         fs::create_dir_all(self.database().parent().unwrap()).unwrap();
         let mut store = Store::open(&self.database()).unwrap();
@@ -123,6 +124,13 @@ impl Sandbox {
             evidence: "for i in 0..len - 1".to_owned(),
         };
         finding::store(&mut store, &origin, &new, now).unwrap();
+        let hidden = NewFinding { evidence: "let last = items[len]".to_owned(), ..new };
+        let Stored::Inserted(hidden) = finding::store(&mut store, &origin, &hidden, now).unwrap()
+        else {
+            panic!("the second finding was not inserted");
+        };
+        let in_an_hour = Timestamp::from_millis(now.as_millis() + 3_600_000);
+        finding::snooze(&mut store, hidden, in_an_hour, now).unwrap();
         queue::complete(&mut store, reviewed.id, now).unwrap();
     }
 }

@@ -519,7 +519,7 @@ fn findings_outside_a_repository_fail_unless_all_repos() {
 
     assert_eq!(scoped.status.code(), Some(1));
     assert!(
-        stderr(&scoped).contains("is not a directory inside a git worktree"),
+        stderr(&scoped).contains("not in a git repository; cd into one, or add --all-repos"),
         "{}",
         stderr(&scoped)
     );

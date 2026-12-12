@@ -8,7 +8,8 @@ use std::io::{self, Write};
 
 use archer_core::config::{Config, ConfigWarning};
 use archer_core::engine::{self, Activity, Connect, Start};
-use archer_core::git::{GitError, Repo};
+use archer_core::escape;
+use archer_core::git::Repo;
 use archer_core::model::{Backend, Ollama};
 use archer_core::paths::Paths;
 use archer_core::review::Budget;
@@ -16,7 +17,8 @@ use archer_core::time::Timestamp;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::output::{Failure, Message, Output};
+use super::current_repo;
+use crate::output::{Failure, Output};
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 
@@ -84,22 +86,11 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
     }
 }
 
-/// The repository the current directory is in, if it is in one.
-fn current_repo() -> Result<Option<Repo>, Failure> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
-    match Repo::discover(&cwd) {
-        Ok(repo) => Ok(Some(repo)),
-        Err(GitError::NotARepository { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn warn(out: &mut Output, warning: &ConfigWarning) -> io::Result<()> {
     if out.is_json() {
         out.json(&json!({ "v": 1, "kind": "warning", "message": warning.to_string() }))
     } else {
-        writeln!(io::stderr().lock(), "warning: {warning}")
+        writeln!(io::stderr().lock(), "warning: {}", escape::for_display(&warning.to_string()))
     }
 }
 

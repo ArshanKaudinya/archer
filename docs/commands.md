@@ -85,10 +85,7 @@ findings  3 open in this repository
 | `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
 | `queue` | Jobs running, queued and failed in every repository, or `empty` |
 | `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
-| `findings` | Findings open, delivered or snoozed in this repository; `none yet` before the first review; or `not in a repository` |
-
-Until Archer can look up a repository by its git directory, `findings` counts the findings
-made in the current worktree, leaving out those from other worktrees of the same clone.
+| `findings` | Findings in this repository that are open, delivered, or snoozed with the snooze ended, as `archer findings` lists them; `none yet` before the first review; or `not in a repository` |
 
 It starts nothing, pulls no model, and creates no database or lock file.
 
