@@ -345,6 +345,115 @@ CREATE TABLE note_embeddings (
   [context.md](context.md#fitting-it-into-the-context-window).
 - `language` and `kind` have no `CHECK`, because both sets grow with each language.
 
+### Schema version 3
+
+Adds what the review engine records: the call cache, every model call, what each pass
+reported, refutations and discarded candidates. [review.md](review.md#data) says what each
+table is for.
+
+```sql
+-- Every answer the model gave, under its request's identity, so no call is made twice.
+CREATE TABLE call_cache (
+    key           TEXT    PRIMARY KEY,   -- model::request_key, plus the answer cap and the model digest
+    model         TEXT    NOT NULL,      -- the exact model digest
+    answer        TEXT    NOT NULL,      -- the raw answer, before validation
+    prompt_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    used_at       INTEGER NOT NULL
+);
+CREATE INDEX call_cache_by_use ON call_cache (used_at);
+
+-- Every call a job made or found in the cache.
+CREATE TABLE model_calls (
+    id            INTEGER PRIMARY KEY,
+    job_id        INTEGER NOT NULL REFERENCES jobs (id),
+    stage         TEXT    NOT NULL,      -- correctness · security · intent · whole_change_plan · whole_change · refutation
+    chunk         INTEGER CHECK (chunk >= 1),  -- null for whole_change_plan and whole_change, which read the whole job
+    seed          INTEGER NOT NULL,
+    cached        INTEGER NOT NULL CHECK (cached IN (0, 1)),
+    prompt_tokens INTEGER,               -- null when the call failed before the server answered
+    output_tokens INTEGER,
+    load_ms       INTEGER,               -- null when cached, or when the server did not say
+    read_ms       INTEGER,
+    write_ms      INTEGER,
+    outcome       TEXT    NOT NULL CHECK (outcome IN ('answered', 'invalid', 'capped', 'truncated', 'failed')),
+    detail        TEXT,
+    at            INTEGER NOT NULL
+);
+CREATE INDEX model_calls_by_job ON model_calls (job_id);
+
+-- What each pass said about a finding, in each job that reported it.
+CREATE TABLE finding_reports (
+    finding_id     INTEGER NOT NULL REFERENCES findings (id),
+    job_id         INTEGER NOT NULL REFERENCES jobs (id),
+    pass           TEXT    NOT NULL,
+    category       TEXT    NOT NULL,
+    severity       TEXT    NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    confidence     REAL    NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    title          TEXT    NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    PRIMARY KEY (finding_id, job_id, pass)
+);
+
+-- The refutation of a finding that was kept.
+CREATE TABLE refutations (
+    finding_id    INTEGER NOT NULL REFERENCES findings (id),
+    job_id        INTEGER NOT NULL REFERENCES jobs (id),
+    verdict       TEXT    NOT NULL CHECK (verdict IN ('real', 'unsure')),
+    failing_input TEXT    NOT NULL,
+    trace         TEXT    NOT NULL,
+    reason        TEXT    NOT NULL,
+    PRIMARY KEY (finding_id, job_id)
+);
+
+-- Candidates that did not become findings, and why.
+CREATE TABLE discarded (
+    id         INTEGER PRIMARY KEY,
+    job_id     INTEGER NOT NULL REFERENCES jobs (id),
+    pass       TEXT    NOT NULL,
+    path       TEXT    NOT NULL,
+    line_start INTEGER NOT NULL CHECK (line_start >= 1),
+    line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
+    category   TEXT    NOT NULL,
+    severity   TEXT    NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    confidence REAL    NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    title      TEXT    NOT NULL,
+    body       TEXT    NOT NULL,
+    evidence   TEXT    NOT NULL,
+    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path', 'refuted')),
+    detail     TEXT,                     -- for refuted: the quoted code that prevents it, and why
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX discarded_by_job ON discarded (job_id);
+
+ALTER TABLE jobs ADD COLUMN triage TEXT;        -- JSON: tags, risk, passes run and skipped, and why
+ALTER TABLE jobs ADD COLUMN token_ratio REAL;   -- the bytes per token the job planned with
+ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate IN ('deliver', 'report'));
+```
+
+- **Fingerprints are recomputed.** Migration 3 also gives every finding the
+  `archer-finding-v2` [fingerprint](#fingerprint), which leaves out the category, in the
+  same transaction as its SQL. Live findings that come to share a fingerprint, because
+  passes gave the same evidence different categories, keep one of them live: a rejected
+  one, so a rejection still suppresses, then an accepted one, then the oldest. The others
+  become `stale`; `findings` has no column for why, and `verdicts` records only verdicts.
+  `fixed` and `stale` rows are recomputed too, so they stay the history of their new
+  fingerprint.
+- **Old findings are deliverable.** `gate` is `deliver` on every finding stored before
+  version 3, because each was already delivered under the rules of its time.
+- `model_calls.chunk` is null for `whole_change_plan` and `whole_change`, which read the
+  whole job, not one chunk. Its token counts are null when the call failed before the
+  server answered.
+- `discarded` holds candidates that passed validation, so its lines, severity and
+  confidence have the same `CHECK`s as `findings`. An invalid answer has no candidates to
+  keep: its `model_calls` row says `invalid`, and `call_cache` holds its raw text.
+- `stage`, `pass` and `category` have no `CHECK`, for the same reason as in `findings`.
+- **Nothing is deleted on cascade.** No command deletes jobs or findings, so the new
+  foreign keys have no `ON DELETE` rule: a delete that would leave a report, refutation or
+  call without its job or finding fails instead. Only `call_cache` is pruned, and nothing
+  references it.
+
 ## Repositories
 
 A repository is identified by its git common directory, so every worktree of one clone
@@ -474,10 +583,14 @@ reported it, not in its context items or the rest of the prompt.
 ### Fingerprint
 
 ```text
-fingerprint = hex(blake3("archer-finding-v1\0" + path + "\0" + category + "\0" + normalize(evidence)))
+fingerprint = hex(blake3("archer-finding-v2\0" + path + "\0" + normalize(evidence)))
 normalize(s) = s with every run of whitespace replaced by one space, then trimmed
 ```
 
+- The category is not hashed in. Two passes can report one defect under different
+  categories, such as `logic` and `security`, and rejecting it once must suppress both.
+  Version 1 of the recipe hashed it in, and migration 3 recomputed the stored fingerprints
+  (see [Schema version 3](#schema-version-3)).
 - The repository is not hashed in, because fingerprints are compared only within one
   repository.
 - Line numbers are left out because they shift.
@@ -499,8 +612,8 @@ A fingerprint has at most one *live* row: one whose state is anything but `fixed
 ### Lifecycle
 
 Two rows are not built yet: Archer does not mark a finding `fixed` on its own when its
-`evidence` leaves the file, and nothing moves a finding to `stale`. Both arrive with the
-learning milestone. Every other row is built.
+`evidence` leaves the file, and nothing moves a finding to `stale` except migration 3.
+Both arrive with the learning milestone. Every other row is built.
 
 | From | To | When |
 | --- | --- | --- |
@@ -512,6 +625,7 @@ learning milestone. Every other row is built.
 | `open`, `delivered`, `snoozed` | `snoozed` | `archer snooze`; `snoozed_until` is set, or replaced on a snoozed finding |
 | `snoozed` | `open` | The engine's periodic tick finds `snoozed_until` has passed |
 | `open`, `delivered`, `snoozed`, `accepted` | `stale` | The file was deleted, or 30 days pass with no action |
+| any but `fixed` and `stale` | `stale` | Migration 3 found another live finding with its new fingerprint, and kept that one |
 
 Rules for transitions:
 
@@ -535,7 +649,7 @@ Rules for transitions:
 ```json
 {
   "id": 43,
-  "fingerprint": "6885aecd137c2445089ad632018e96b193694e762a17b54dcb435ee5acd9a207",
+  "fingerprint": "62f34de6bcf1df026bae1379cdbe3ef173b1adcab818ab0ba102f82c8772cc28",
   "repo": "/home/ana/src/shop",
   "commit": "9fceb02d0ae598e95dc970b74767f19372d61af8",
   "path": "payments/refund.py",

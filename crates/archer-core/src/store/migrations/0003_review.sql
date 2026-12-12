@@ -1,0 +1,78 @@
+-- Every answer the model gave, under its request's identity, so no call is made twice.
+CREATE TABLE call_cache (
+    key           TEXT    PRIMARY KEY,   -- model::request_key, plus the answer cap and the model digest
+    model         TEXT    NOT NULL,      -- the exact model digest
+    answer        TEXT    NOT NULL,      -- the raw answer, before validation
+    prompt_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    used_at       INTEGER NOT NULL
+);
+CREATE INDEX call_cache_by_use ON call_cache (used_at);
+
+-- Every call a job made or found in the cache.
+CREATE TABLE model_calls (
+    id            INTEGER PRIMARY KEY,
+    job_id        INTEGER NOT NULL REFERENCES jobs (id),
+    stage         TEXT    NOT NULL,      -- correctness · security · intent · whole_change_plan · whole_change · refutation
+    chunk         INTEGER CHECK (chunk >= 1),  -- null for whole_change_plan and whole_change, which read the whole job
+    seed          INTEGER NOT NULL,
+    cached        INTEGER NOT NULL CHECK (cached IN (0, 1)),
+    prompt_tokens INTEGER,               -- null when the call failed before the server answered
+    output_tokens INTEGER,
+    load_ms       INTEGER,               -- null when cached, or when the server did not say
+    read_ms       INTEGER,
+    write_ms      INTEGER,
+    outcome       TEXT    NOT NULL CHECK (outcome IN ('answered', 'invalid', 'capped', 'truncated', 'failed')),
+    detail        TEXT,
+    at            INTEGER NOT NULL
+);
+CREATE INDEX model_calls_by_job ON model_calls (job_id);
+
+-- What each pass said about a finding, in each job that reported it.
+CREATE TABLE finding_reports (
+    finding_id     INTEGER NOT NULL REFERENCES findings (id),
+    job_id         INTEGER NOT NULL REFERENCES jobs (id),
+    pass           TEXT    NOT NULL,
+    category       TEXT    NOT NULL,
+    severity       TEXT    NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    confidence     REAL    NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    title          TEXT    NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    PRIMARY KEY (finding_id, job_id, pass)
+);
+
+-- The refutation of a finding that was kept.
+CREATE TABLE refutations (
+    finding_id    INTEGER NOT NULL REFERENCES findings (id),
+    job_id        INTEGER NOT NULL REFERENCES jobs (id),
+    verdict       TEXT    NOT NULL CHECK (verdict IN ('real', 'unsure')),
+    failing_input TEXT    NOT NULL,
+    trace         TEXT    NOT NULL,
+    reason        TEXT    NOT NULL,
+    PRIMARY KEY (finding_id, job_id)
+);
+
+-- Candidates that did not become findings, and why.
+CREATE TABLE discarded (
+    id         INTEGER PRIMARY KEY,
+    job_id     INTEGER NOT NULL REFERENCES jobs (id),
+    pass       TEXT    NOT NULL,
+    path       TEXT    NOT NULL,
+    line_start INTEGER NOT NULL CHECK (line_start >= 1),
+    line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
+    category   TEXT    NOT NULL,
+    severity   TEXT    NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    confidence REAL    NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    title      TEXT    NOT NULL,
+    body       TEXT    NOT NULL,
+    evidence   TEXT    NOT NULL,
+    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path', 'refuted')),
+    detail     TEXT,                     -- for refuted: the quoted code that prevents it, and why
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX discarded_by_job ON discarded (job_id);
+
+ALTER TABLE jobs ADD COLUMN triage TEXT;        -- JSON: tags, risk, passes run and skipped, and why
+ALTER TABLE jobs ADD COLUMN token_ratio REAL;   -- the bytes per token the job planned with
+ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate IN ('deliver', 'report'));

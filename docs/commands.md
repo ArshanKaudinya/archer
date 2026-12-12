@@ -384,7 +384,7 @@ confident, then oldest:
 same order and with the same filters as the text:
 
 ```json
-{"v": 1, "findings": [{"id": 43, "fingerprint": "6885aecd…", "repo": "/Users/ana/src/shop", …}]}
+{"v": 1, "findings": [{"id": 43, "fingerprint": "62f34de6…", "repo": "/Users/ana/src/shop", …}]}
 ```
 
 **Exit status:** 1 when the current directory is not in a git worktree and `--all-repos`

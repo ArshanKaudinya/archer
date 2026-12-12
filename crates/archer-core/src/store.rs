@@ -7,12 +7,24 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::finding;
+
 /// Migration *n* (counting from 1) moves the schema from version *n − 1* to *n*.
 /// Released migrations are never edited.
-const MIGRATIONS: &[&str] = &[
-    include_str!("store/migrations/0001_initial.sql"),
-    include_str!("store/migrations/0002_context.sql"),
+const MIGRATIONS: &[Migration] = &[
+    Migration { sql: include_str!("store/migrations/0001_initial.sql"), backfill: None },
+    Migration { sql: include_str!("store/migrations/0002_context.sql"), backfill: None },
+    Migration {
+        sql: include_str!("store/migrations/0003_review.sql"),
+        backfill: Some(finding::recompute_fingerprints),
+    },
 ];
+
+struct Migration {
+    sql: &'static str,
+    /// Rewrites rows in a way SQL alone cannot, after `sql` and in the same transaction.
+    backfill: Option<fn(&Connection) -> rusqlite::Result<()>>,
+}
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -259,7 +271,10 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
     let found = refuse_newer(path, user_version(&tx).map_err(failed)?)?;
     for migration in MIGRATIONS.iter().skip(found as usize) {
-        tx.execute_batch(migration).map_err(failed)?;
+        tx.execute_batch(migration.sql).map_err(failed)?;
+        if let Some(backfill) = migration.backfill {
+            backfill(&tx).map_err(failed)?;
+        }
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(failed)?;
     tx.commit().map_err(failed)
@@ -317,10 +332,14 @@ mod tests {
     use std::collections::BTreeSet;
     use std::ffi::c_int;
 
+    use rusqlite::types::Value;
     use rusqlite::{ffi, params};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::finding::{Category, FindingId, NewFinding, Origin, Pass, Severity, Stored};
+    use crate::queue::JobId;
+    use crate::time::Timestamp;
 
     fn temp_db() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -431,7 +450,7 @@ mod tests {
     fn the_first_migration_is_the_schema_in_the_data_model_doc() {
         assert_eq!(
             doc_schema("### Schema version 1"),
-            MIGRATIONS[0],
+            MIGRATIONS[0].sql,
             "update docs/data-model.md and 0001_initial.sql together"
         );
     }
@@ -440,8 +459,17 @@ mod tests {
     fn the_second_migration_is_the_schema_in_the_data_model_doc() {
         assert_eq!(
             doc_schema("### Schema version 2"),
-            MIGRATIONS[1],
+            MIGRATIONS[1].sql,
             "update docs/data-model.md and 0002_context.sql together"
+        );
+    }
+
+    #[test]
+    fn the_third_migration_is_the_schema_in_the_data_model_doc() {
+        assert_eq!(
+            doc_schema("### Schema version 3"),
+            MIGRATIONS[2].sql,
+            "update docs/data-model.md and 0003_review.sql together"
         );
     }
 
@@ -450,19 +478,24 @@ mod tests {
         let (_dir, path) = temp_db();
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         assert_eq!(
             names(&store, "table"),
             BTreeSet::from(
                 [
+                    "call_cache",
                     "definitions",
                     "deliveries",
+                    "discarded",
+                    "finding_reports",
                     "findings",
                     "imports",
                     "indexed_blobs",
                     "instruction_rules",
                     "jobs",
+                    "model_calls",
                     "note_embeddings",
+                    "refutations",
                     "repos",
                     "symbol_references",
                     "token_ratios",
@@ -475,11 +508,14 @@ mod tests {
             names(&store, "index"),
             BTreeSet::from(
                 [
+                    "call_cache_by_use",
                     "definitions_by_blob",
                     "definitions_by_name",
+                    "discarded_by_job",
                     "findings_by_state",
                     "findings_live_fingerprint",
                     "jobs_ready",
+                    "model_calls_by_job",
                     "symbol_references_by_blob",
                 ]
                 .map(String::from)
@@ -496,7 +532,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         assert_eq!(count_repos(&store), 1);
     }
 
@@ -506,8 +542,11 @@ mod tests {
         let mut other = Connection::open(&path).unwrap();
         other.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(())).unwrap();
         let migration = other.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
-        for sql in MIGRATIONS {
-            migration.execute_batch(sql).unwrap();
+        for step in MIGRATIONS {
+            migration.execute_batch(step.sql).unwrap();
+            if let Some(backfill) = step.backfill {
+                backfill(&migration).unwrap();
+            }
         }
         migration.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
 
@@ -518,7 +557,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         migration.commit().unwrap();
 
-        assert_eq!(opener.join().unwrap().unwrap(), 2);
+        assert_eq!(opener.join().unwrap().unwrap(), 3);
     }
 
     #[test]
@@ -531,7 +570,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::SchemaTooNew { path: p, found: 99, supported: 2 } if *p == path
+                StoreError::SchemaTooNew { path: p, found: 99, supported: 3 } if *p == path
             ),
             "{error:?}"
         );
@@ -724,7 +763,7 @@ mod tests {
 
     fn version_1_database(path: &Path) -> Connection {
         let conn = Connection::open(path).unwrap();
-        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[0].sql).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
         let repo = insert_repo(&conn, "/src/shop/.git");
         let job = insert_job(&conn, repo, "abc", "done").unwrap();
@@ -732,7 +771,7 @@ mod tests {
         conn
     }
 
-    fn rows(conn: &Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    fn rows(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
         let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
         let width = stmt.column_count();
         stmt.query_map([], |row| (0..width).map(|i| row.get(i)).collect())
@@ -741,7 +780,7 @@ mod tests {
             .unwrap()
     }
 
-    fn schema(conn: &Connection) -> Vec<Vec<rusqlite::types::Value>> {
+    fn schema(conn: &Connection) -> Vec<Vec<Value>> {
         let mut stmt =
             conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY name").unwrap();
         stmt.query_map([], |row| (0..3).map(|i| row.get(i)).collect())
@@ -789,17 +828,20 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_database_migrates_to_version_2_keeping_every_row() {
+    fn a_version_1_database_migrates_keeping_every_row_but_the_fingerprint() {
         let (_dir, path) = temp_db();
         let tables = ["repos", "jobs", "findings"];
         let conn = version_1_database(&path);
-        let before = tables.map(|table| rows(&conn, table));
+        let mut expected = tables.map(|table| rows(&conn, table));
         drop(conn);
+        let fingerprint_column = 2;
+        expected[2][0][fingerprint_column] =
+            Value::Text(finding::fingerprint("a.py", "e").to_string());
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 2);
-        for (table, old) in tables.into_iter().zip(before) {
+        assert_eq!(store.schema_version().unwrap(), 3);
+        for (table, old) in tables.into_iter().zip(expected) {
             assert_eq!(old.len(), 1, "{table}");
             let kept: Vec<_> = rows(&store.conn, table)
                 .into_iter()
@@ -839,7 +881,7 @@ mod tests {
 
         migrate(&mut store.conn, &path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         assert_eq!(schema(&store.conn), schema_before);
         assert_eq!(
             ["repos", "jobs", "findings"].map(|table| rows(&store.conn, table)),
@@ -897,5 +939,230 @@ mod tests {
         let result = store.write(|tx| Ok(insert_definition(tx, blob, 4, 3)?));
 
         assert_eq!(extended_code(result), ffi::SQLITE_CONSTRAINT_CHECK);
+    }
+
+    #[test]
+    fn columns_added_by_version_3_take_their_defaults_on_old_rows() {
+        let (_dir, path) = temp_db();
+        drop(version_1_database(&path));
+
+        let store = Store::open(&path).unwrap();
+
+        let (triage, token_ratio, gate) = store
+            .read(|conn| {
+                let (triage, token_ratio): (Option<String>, Option<f64>) =
+                    conn.query_row("SELECT triage, token_ratio FROM jobs", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
+                let gate: String =
+                    conn.query_row("SELECT gate FROM findings", [], |row| row.get(0))?;
+                Ok((triage, token_ratio, gate))
+            })
+            .unwrap();
+        assert_eq!(triage, None);
+        assert_eq!(token_ratio, None);
+        assert_eq!(gate, "deliver");
+    }
+
+    #[test]
+    fn the_review_tables_reject_values_outside_their_closed_sets() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (job, finding) = store
+            .write(|tx| {
+                let repo = insert_repo(tx, "/src/shop/.git");
+                let job = insert_job(tx, repo, "abc", "done")?;
+                Ok((job, insert_finding(tx, repo, job, "f1", "high", "open")?))
+            })
+            .unwrap();
+        let invalid = [
+            format!("UPDATE findings SET gate = 'hidden' WHERE id = {finding}"),
+            format!(
+                "INSERT INTO model_calls (job_id, stage, chunk, seed, cached, outcome, at)
+                 VALUES ({job}, 'correctness', 1, 0, 0, 'timed_out', 0)"
+            ),
+            format!(
+                "INSERT INTO model_calls (job_id, stage, chunk, seed, cached, outcome, at)
+                 VALUES ({job}, 'correctness', 0, 0, 0, 'answered', 0)"
+            ),
+            format!(
+                "INSERT INTO refutations (finding_id, job_id, verdict, failing_input, trace, reason)
+                 VALUES ({finding}, {job}, 'not_real', '', '', '')"
+            ),
+            format!(
+                "INSERT INTO discarded (job_id, pass, path, line_start, line_end, category,
+                                        severity, confidence, title, body, evidence, reason,
+                                        created_at)
+                 VALUES ({job}, 'correctness', 'a.py', 1, 1, 'logic', 'high', 0.9, 't', 'b',
+                         'e', 'merged', 0)"
+            ),
+        ];
+
+        for sql in invalid {
+            let result = store.write(|tx| Ok(tx.execute(&sql, [])?));
+            assert_eq!(extended_code(result), ffi::SQLITE_CONSTRAINT_CHECK, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_model_call_for_a_missing_job_is_rejected() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        let result = store.write(|tx| {
+            Ok(tx.execute(
+                "INSERT INTO model_calls (job_id, stage, chunk, seed, cached, outcome, at)
+                 VALUES (42, 'correctness', 1, 0, 0, 'answered', 0)",
+                [],
+            )?)
+        });
+
+        assert_eq!(extended_code(result), ffi::SQLITE_CONSTRAINT_FOREIGNKEY);
+    }
+
+    fn fingerprint_v1(path: &str, category: &str, evidence: &str) -> String {
+        let normalized = evidence.split_whitespace().collect::<Vec<_>>().join(" ");
+        let input = format!("archer-finding-v1\0{path}\0{category}\0{normalized}");
+        blake3::hash(input.as_bytes()).to_hex().to_string()
+    }
+
+    struct V1Finding {
+        category: &'static str,
+        evidence: &'static str,
+        state: &'static str,
+        created_at: i64,
+        snoozed_until: Option<i64>,
+    }
+
+    fn insert_v1_finding(conn: &Connection, repo: i64, job: i64, finding: &V1Finding) -> i64 {
+        conn.execute(
+            "INSERT INTO findings (repo_id, fingerprint, job_id, path, line_start, line_end, pass,
+                                   category, severity, confidence, title, body, evidence, model,
+                                   prompt_version, state, snoozed_until, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'a.py', 1, 1, 'correctness', ?4, 'high', 0.9, 't', 'b', ?5, 'm',
+                     1, ?6, ?7, ?8, ?8)",
+            params![
+                repo,
+                fingerprint_v1("a.py", finding.category, finding.evidence),
+                job,
+                finding.category,
+                finding.evidence,
+                finding.state,
+                finding.snoozed_until,
+                finding.created_at,
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn version_2_database(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+        conn.execute_batch(MIGRATIONS[1].sql).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn
+    }
+
+    type MigratedFinding = (String, String, Option<i64>, i64);
+
+    fn migrated(store: &Store, id: i64) -> MigratedFinding {
+        store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT state, fingerprint, snoozed_until, updated_at FROM findings WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn migration_3_keeps_one_live_finding_per_new_fingerprint() {
+        let (_dir, path) = temp_db();
+        let conn = version_2_database(&path);
+        let repo = insert_repo(&conn, "/src/shop/.git");
+        let other_repo = insert_repo(&conn, "/src/blog/.git");
+        let job = insert_job(&conn, repo, "abc", "done").unwrap();
+        let other_job = insert_job(&conn, other_repo, "abc", "done").unwrap();
+        let v1 = |category, evidence, state, created_at| V1Finding {
+            category,
+            evidence,
+            state,
+            created_at,
+            snoozed_until: None,
+        };
+        let fixed_earlier = insert_v1_finding(&conn, repo, job, &v1("logic", "a", "fixed", 1));
+        let older_open = insert_v1_finding(&conn, repo, job, &v1("logic", "a", "open", 2));
+        let newer_open = insert_v1_finding(&conn, repo, job, &v1("security", "a", "open", 3));
+        let open = insert_v1_finding(&conn, repo, job, &v1("logic", "b", "open", 2));
+        let rejected = insert_v1_finding(&conn, repo, job, &v1("security", "b", "rejected", 3));
+        let snoozed = insert_v1_finding(
+            &conn,
+            repo,
+            job,
+            &V1Finding { snoozed_until: Some(99), ..v1("logic", "c", "snoozed", 2) },
+        );
+        let accepted = insert_v1_finding(&conn, repo, job, &v1("security", "c", "accepted", 3));
+        let other_repos =
+            insert_v1_finding(&conn, other_repo, other_job, &v1("rule", "a", "open", 4));
+        drop(conn);
+        let before = Timestamp::now().as_millis();
+
+        let store = Store::open(&path).unwrap();
+
+        let print = |evidence| finding::fingerprint("a.py", evidence).to_string();
+        let kept = |state: &str, evidence, at| (state.to_owned(), print(evidence), None, at);
+        assert_eq!(migrated(&store, fixed_earlier), kept("fixed", "a", 1), "history");
+        assert_eq!(migrated(&store, older_open), kept("open", "a", 2), "the oldest");
+        assert_eq!(migrated(&store, rejected), kept("rejected", "b", 3), "a rejection");
+        assert_eq!(migrated(&store, accepted), kept("accepted", "c", 3), "an acceptance");
+        assert_eq!(migrated(&store, other_repos), kept("open", "a", 4), "another repository");
+        for (superseded, evidence) in [(newer_open, "a"), (open, "b"), (snoozed, "c")] {
+            let (state, fingerprint, snoozed_until, updated_at) = migrated(&store, superseded);
+            assert_eq!(state, "stale", "{superseded}");
+            assert_eq!(fingerprint, print(evidence), "{superseded}");
+            assert_eq!(snoozed_until, None, "{superseded}");
+            assert!(updated_at >= before, "{superseded}");
+        }
+    }
+
+    #[test]
+    fn a_finding_rejected_before_migration_3_still_suppresses_every_category() {
+        let (_dir, path) = temp_db();
+        let conn = version_2_database(&path);
+        let repo = insert_repo(&conn, "/src/shop/.git");
+        let job = insert_job(&conn, repo, "abc", "done").unwrap();
+        let rejected = insert_v1_finding(
+            &conn,
+            repo,
+            job,
+            &V1Finding {
+                category: "logic",
+                evidence: "if amount <= order.total:",
+                state: "rejected",
+                created_at: 1,
+                snoozed_until: None,
+            },
+        );
+        drop(conn);
+        let mut store = Store::open(&path).unwrap();
+        let origin =
+            Origin { job: JobId(job), commit: None, model: "m".to_owned(), prompt_version: 1 };
+        let reported_as_security = NewFinding {
+            path: "a.py".to_owned(),
+            line_start: 7,
+            line_end: 7,
+            pass: Pass::Security,
+            category: Category::Security,
+            severity: Severity::Critical,
+            confidence: 0.9,
+            title: "Refund can exceed the captured amount".to_owned(),
+            body: "b".to_owned(),
+            evidence: "if amount  <=  order.total:".to_owned(),
+        };
+
+        let stored = finding::store(&mut store, &origin, &reported_as_security, Timestamp::now());
+
+        assert_eq!(stored.unwrap(), Stored::Suppressed(FindingId(rejected)));
     }
 }

@@ -1,6 +1,6 @@
 //! Findings: fingerprints, storage, lifecycle transitions, verdicts and deliveries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -172,6 +172,12 @@ closed_set! {
     Pass as "pass" {
         /// Looks for code that does the wrong thing.
         Correctness = "correctness",
+        /// Looks for vulnerabilities.
+        Security = "security",
+        /// Looks for code that contradicts what its author was asked to do.
+        Intent = "intent",
+        /// Looks across the whole change for what one chunk cannot show.
+        WholeChange = "whole_change",
     }
 }
 
@@ -293,8 +299,8 @@ impl<'de> Deserialize<'de> for Actor {
     }
 }
 
-/// What identifies a finding across reviews within one repository: a hash of its path,
-/// category and evidence, which does not change when lines shift.
+/// What identifies a finding across reviews within one repository: a hash of its path and
+/// evidence, which does not change when lines shift, or when passes disagree on its category.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Fingerprint(String);
@@ -321,16 +327,13 @@ impl fmt::Display for Fingerprint {
     }
 }
 
-/// The fingerprint of a finding at `path` in `category` that quotes `evidence`. Runs of
-/// whitespace in the evidence count as one space, and leading and trailing whitespace is
-/// ignored.
+/// The fingerprint of a finding at `path` that quotes `evidence`. Runs of whitespace in the
+/// evidence count as one space, and leading and trailing whitespace is ignored.
 #[must_use]
-pub fn fingerprint(path: &str, category: Category, evidence: &str) -> Fingerprint {
+pub fn fingerprint(path: &str, evidence: &str) -> Fingerprint {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"archer-finding-v1\0");
+    hasher.update(b"archer-finding-v2\0");
     hasher.update(path.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(category.as_str().as_bytes());
     hasher.update(b"\0");
     for (i, word) in evidence.split_whitespace().enumerate() {
         if i > 0 {
@@ -543,7 +546,7 @@ pub fn store(
     now: Timestamp,
 ) -> Result<Stored, FindingError> {
     validate(finding).map_err(|detail| invalid(&detail))?;
-    let fingerprint = fingerprint(&finding.path, finding.category, &finding.evidence);
+    let fingerprint = fingerprint(&finding.path, &finding.evidence);
     let commit = origin.commit.as_ref().map(CommitId::as_str);
     store.write(|tx| {
         let repo: Option<i64> = tx
@@ -862,6 +865,57 @@ pub(crate) fn live_or_rejected_on(
     Ok(found)
 }
 
+/// Migration 3's backfill: gives every finding the current recipe's fingerprint, which
+/// leaves out the category. Of the live findings that come to share a fingerprint, one stays
+/// live: a rejected one, so its suppression holds, then an accepted one, then the oldest.
+/// The others become `stale`.
+pub(crate) fn recompute_fingerprints(conn: &Connection) -> rusqlite::Result<()> {
+    let sql = format!(
+        "SELECT id, repo_id, path, evidence, state NOT IN ({}) FROM findings
+         ORDER BY CASE state WHEN '{}' THEN 0 WHEN '{}' THEN 1 ELSE 2 END, created_at, id",
+        sql_list(&State::FINAL),
+        State::Rejected,
+        State::Accepted,
+    );
+    let mut select = conn.prepare(&sql)?;
+    let rows = select.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, bool>(4)?,
+        ))
+    })?;
+    let mut live_prints = HashSet::new();
+    let mut superseded = Vec::new();
+    let mut recomputed = Vec::new();
+    for row in rows {
+        let (id, repo, path, evidence, live) = row?;
+        let print = fingerprint(&path, &evidence);
+        if live && !live_prints.insert((repo, print.clone())) {
+            superseded.push(id);
+        }
+        recomputed.push((id, print));
+    }
+
+    // Superseded rows leave the live set first, so the partial unique index on live
+    // fingerprints never sees two of them share one.
+    let mut make_stale = conn.prepare(&format!(
+        "UPDATE findings SET state = '{}', snoozed_until = NULL, updated_at = ?2 WHERE id = ?1",
+        State::Stale
+    ))?;
+    let now = Timestamp::now().as_millis();
+    for id in superseded {
+        make_stale.execute(params![id, now])?;
+    }
+    let mut set_fingerprint = conn.prepare("UPDATE findings SET fingerprint = ?2 WHERE id = ?1")?;
+    for (id, print) in recomputed {
+        set_fingerprint.execute(params![id, print.0])?;
+    }
+    Ok(())
+}
+
 fn validate(finding: &NewFinding) -> Result<(), String> {
     if finding.line_start == 0 {
         return Err("line_start is 0; lines are numbered from 1".to_owned());
@@ -1163,7 +1217,10 @@ mod tests {
                 "rule"
             ]
         );
-        assert_eq!(texts(&Pass::ALL.map(Pass::as_str)), ["correctness"]);
+        assert_eq!(
+            texts(&Pass::ALL.map(Pass::as_str)),
+            ["correctness", "security", "intent", "whole_change"]
+        );
         assert_eq!(
             texts(&State::ALL.map(State::as_str)),
             ["open", "delivered", "accepted", "fixed", "rejected", "snoozed", "stale"]
@@ -1218,30 +1275,38 @@ mod tests {
 
     #[test]
     fn fingerprint_follows_the_recipe() {
-        // blake3("archer-finding-v1\0payments/refund.py\0logic\0if amount <= order.total:")
-        let expected = "6885aecd137c2445089ad632018e96b193694e762a17b54dcb435ee5acd9a207";
+        // blake3("archer-finding-v2\0payments/refund.py\0if amount <= order.total:")
+        let expected = "62f34de6bcf1df026bae1379cdbe3ef173b1adcab818ab0ba102f82c8772cc28";
 
-        let print = fingerprint("payments/refund.py", Category::Logic, "if amount <= order.total:");
+        let print = fingerprint("payments/refund.py", "if amount <= order.total:");
 
         assert_eq!(print.to_string(), expected);
-        assert_eq!(print.short(), "6885aecd137c");
+        assert_eq!(print.short(), &expected[..12]);
     }
 
     #[test]
     fn fingerprint_ignores_whitespace_runs_and_surrounding_whitespace() {
-        let plain = fingerprint("a.py", Category::Logic, "if amount <= order.total:");
-        let spaced =
-            fingerprint("a.py", Category::Logic, "\n  if amount\t\t<=  \r\n order.total:  ");
+        let plain = fingerprint("a.py", "if amount <= order.total:");
+        let spaced = fingerprint("a.py", "\n  if amount\t\t<=  \r\n order.total:  ");
         assert_eq!(plain, spaced);
     }
 
     #[test]
-    fn fingerprint_depends_on_path_category_and_evidence() {
-        let base = fingerprint("a.py", Category::Logic, "x = 1");
-        assert_ne!(base, fingerprint("b.py", Category::Logic, "x = 1"));
-        assert_ne!(base, fingerprint("a.py", Category::Security, "x = 1"));
-        assert_ne!(base, fingerprint("a.py", Category::Logic, "x = 2"));
-        assert_ne!(base, fingerprint("a.py", Category::Logic, "x=1"));
+    fn fingerprint_depends_on_path_and_evidence() {
+        let base = fingerprint("a.py", "x = 1");
+        assert_ne!(base, fingerprint("b.py", "x = 1"));
+        assert_ne!(base, fingerprint("a.py", "x = 2"));
+        assert_ne!(base, fingerprint("a.py", "x=1"));
+    }
+
+    #[test]
+    fn the_same_evidence_in_another_category_is_the_same_finding() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        let as_security = NewFinding { category: Category::Security, ..refund() };
+
+        assert_eq!(store(&mut db, &origin, &as_security, at(5)).unwrap(), Stored::Updated(id));
+        assert_eq!(count(&db, "SELECT count(*) FROM findings"), 1);
     }
 
     #[test]
@@ -1258,7 +1323,7 @@ mod tests {
         assert_eq!((stored.line_start, stored.line_end), (88, 91));
         assert_eq!(
             stored.fingerprint,
-            fingerprint("payments/refund.py", Category::Logic, "if amount <= order.total:")
+            fingerprint("payments/refund.py", "if amount <= order.total:")
         );
         assert_eq!(stored.model, MODEL);
         assert_eq!(stored.prompt_version, 1);
@@ -1765,7 +1830,7 @@ mod tests {
 
         let expected = r#"{
   "id": 1,
-  "fingerprint": "6885aecd137c2445089ad632018e96b193694e762a17b54dcb435ee5acd9a207",
+  "fingerprint": "62f34de6bcf1df026bae1379cdbe3ef173b1adcab818ab0ba102f82c8772cc28",
   "repo": "/home/ana/src/shop",
   "commit": "9fceb02d0ae598e95dc970b74767f19372d61af8",
   "path": "payments/refund.py",

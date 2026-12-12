@@ -251,7 +251,8 @@ Schema version 3:
 
 - `call_cache`: one row per answered request.
 - `model_calls`: one row per call a job made or found in the cache. It records the stage
-  (a pass, `whole_change_plan` or `refutation`), the chunk, whether the cache answered, tokens, the time Ollama reports for reading and
+  (a pass, `whole_change_plan` or `refutation`), the chunk (none for the whole-change
+  pass), whether the cache answered, tokens, the time Ollama reports for reading and
   writing, and the outcome. This is where "the pass did not run" and "the prompt was cut"
   show up.
 - `finding_reports`: one row per pass and job that reported a finding. It holds that pass's
@@ -259,9 +260,10 @@ Schema version 3:
   passes has two rows, and a re-review adds rows rather than losing the old values.
 - `refutations`: one row per finding and job that was refuted and kept: the verdict (`real`
   or `unsure`), the failing input, the trace and the reason.
-- `discarded`: each candidate that did not become a finding: ungrounded, refuted
-  `not_real`, or from an invalid answer. Each row keeps its pass, location, title, evidence
-  and reason. Phase 5's miss diagnosis needs these.
+- `discarded`: each candidate that did not become a finding: ungrounded, about a file not
+  in the diff, or refuted `not_real`. Each row keeps its pass, location, title, evidence
+  and reason. Phase 5's miss diagnosis needs these. An invalid answer has no candidates;
+  its `model_calls` row and cached raw text record it.
 - `jobs` gains `triage` (JSON: tags, risk, the passes run and skipped, and why) and
   `token_ratio` (the ratio the job planned with).
 - `findings` gains `gate` (`deliver` or `report`). Its `severity` and `confidence` are the

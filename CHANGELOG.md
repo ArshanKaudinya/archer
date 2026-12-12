@@ -69,6 +69,7 @@ Linux best-effort, and Claude Code as the only agent.
 - An invalid repository config is ignored with a warning, so no repository can stop Archer.
 - A review the model server stops answering part way through is retried later, not done without its context.
 - Reviews queued before an upgrade run with the current review pipeline.
+- Findings of the same defect from different passes now share a fingerprint, so rejecting one suppresses all.
 
 ### Fixed
 

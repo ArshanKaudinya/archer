@@ -171,7 +171,7 @@ mod tests {
     fn finding(id: i64, title: &str) -> Finding {
         Finding {
             id: FindingId(id),
-            fingerprint: fingerprint("payments/refund.py", Category::Logic, "evidence"),
+            fingerprint: fingerprint("payments/refund.py", "evidence"),
             worktree: PathBuf::from("/home/ana/src/shop"),
             commit: Some(COMMIT.parse().unwrap()),
             path: "payments/refund.py".to_owned(),
