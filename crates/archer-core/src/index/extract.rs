@@ -104,10 +104,16 @@ impl Rules {
         static GO: OnceLock<Result<Rules, String>> = OnceLock::new();
         static PYTHON: OnceLock<Result<Rules, String>> = OnceLock::new();
         static RUST: OnceLock<Result<Rules, String>> = OnceLock::new();
+        static JAVASCRIPT: OnceLock<Result<Rules, String>> = OnceLock::new();
+        static TYPESCRIPT: OnceLock<Result<Rules, String>> = OnceLock::new();
+        static TSX: OnceLock<Result<Rules, String>> = OnceLock::new();
         let compiled = match language {
             Language::Go => &GO,
             Language::Python => &PYTHON,
             Language::Rust => &RUST,
+            Language::JavaScript => &JAVASCRIPT,
+            Language::TypeScript => &TYPESCRIPT,
+            Language::Tsx => &TSX,
         };
         compiled.get_or_init(|| Rules::compile(language.grammar())).as_ref().map_err(|detail| {
             IndexError::Grammar { language: language.as_str(), detail: detail.clone() }
@@ -349,11 +355,35 @@ pub(crate) fn capped(text: &str, max_bytes: usize) -> String {
 fn signature(candidate: &Candidate<'_>, body_field: &str, source: &[u8]) -> String {
     let node = candidate.node;
     let end = match candidate.body {
-        Some(body) => body.start_byte(),
+        Some(body) => end_before(node, body),
         None => declaration_end(node, body_field),
     };
     let declaration = source.get(node.start_byte()..end).unwrap_or_default();
     decoded(declaration, Spaces::Collapse, MAX_SIGNATURE_BYTES)
+}
+
+/// Where the declaration ends when its body is `body`, a node inside it: at its last token
+/// before `body`, so a comment between the two is left out. Only the path from `node` down
+/// to `body` is walked, because asking a node for its parent costs its depth.
+fn end_before(node: Node<'_>, body: Node<'_>) -> usize {
+    let mut cursor = node.walk();
+    let mut end = node.start_byte();
+    let mut more = cursor.goto_first_child();
+    while more {
+        let child = cursor.node();
+        if child.id() == body.id() {
+            return end;
+        }
+        if child.start_byte() <= body.start_byte() && body.end_byte() <= child.end_byte() {
+            more = cursor.goto_first_child();
+            continue;
+        }
+        if !child.is_extra() {
+            end = child.end_byte();
+        }
+        more = cursor.goto_next_sibling();
+    }
+    body.start_byte()
 }
 
 /// Where the declaration ends: at its last token before the body, so a comment between the

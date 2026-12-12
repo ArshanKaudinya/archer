@@ -5,6 +5,7 @@
 
 mod extract;
 mod go;
+mod javascript;
 mod language;
 mod python;
 mod query;

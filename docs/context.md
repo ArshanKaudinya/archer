@@ -65,6 +65,8 @@ the names it uses and what it imports.
 - It is built on demand, the first time a review needs it, and only for files it has not
   seen. The first build for a large repository takes a few seconds per thousand files;
   every later commit only parses the files that changed.
+- JavaScript is read from `.js`, `.mjs`, `.cjs` and `.jsx` files, TypeScript from `.ts`,
+  `.mts` and `.cts` files, declaration files included, and TSX from `.tsx` files.
 - It lives in Archer's database, keyed by git's id for the file's content, so switching
   branches or rebasing costs nothing.
 - In other languages, callers are found with `git grep -w` on the name of the changed
