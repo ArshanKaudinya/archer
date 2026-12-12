@@ -79,6 +79,12 @@ Reviewed code, repository files and model output are data, never instructions or
 Model output is validated against a schema before use. The reviewer can only produce
 findings.
 
+- A file read from a repository may be a symlink, a pipe or enormous, because `git clone`
+  creates all three. Refuse symlinks that leave the worktree, require a regular file, and
+  cap how much is read.
+- Text from a repository or a model may contain terminal escape sequences. Escape control
+  characters before printing it or putting it in an error message.
+
 ## Command-line conventions
 
 - Every command runs non-interactively and offers `--json`.
