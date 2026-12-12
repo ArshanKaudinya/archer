@@ -189,9 +189,12 @@ built the context engine that every review reads. Against the design above:
   Triage skips a change with nothing to review before its context is assembled, and
   records the tags and risk of the others; each tag adds a focus line to the security
   pass's task. The security pass runs only when a changed file is neither a test nor prose.
-  The gate stores each finding as `deliver` or `report` by `delivery.min_severity`, and
-  only `deliver` findings reach an agent. The intent pass, the whole-change pass and
-  refutation are not built.
+  The findings of every call and pass about the same lines are merged into one, which
+  mentions the analyzers' warnings on its lines; what each pass reported is kept with it but
+  not stored yet. The gate stores each finding as `deliver` or `report` by
+  `delivery.min_severity`, after merging, so by its merged severity, and only `deliver`
+  findings reach an agent. The intent pass, the whole-change pass and refutation are not
+  built.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the
@@ -221,7 +224,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `paths` | Where Archer keeps its files |
 | `process` | Running another program with a time limit and capped output, and stopping everything it started (private) |
 | `queue` | The job queue: idempotent enqueueing, priorities, retries and cancellation |
-| `review` | Prompts, planning the model calls of a review, output validation and grounding |
+| `review` | Prompts, planning the model calls of a review, output validation, grounding and merging |
 | `store` | The SQLite database: connections, transactions and migrations |
 | `time` | Points in time, as Unix milliseconds in UTC |
 | `trust` | Whether you let Archer run a repository's own tools, set with `archer trust` |

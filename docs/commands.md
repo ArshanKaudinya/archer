@@ -297,7 +297,8 @@ changed `files` reviewed and `skipped`, the model `calls`, of which the
 [call cache](review.md#the-call-cache) answered `cached`, the reads and writes of that cache
 that failed as `cache_errors` (the review goes on without it), the findings `inserted`,
 `updated`, `suppressed` as rejected before, `report_only` of those inserted or updated
-because their severity is below `delivery.min_severity`, so no agent is sent them, and
+because their severity is below `delivery.min_severity`, so no agent is sent them, `merged`
+into another of the review about the same lines (see [review.md](review.md#merge)), and
 `dropped` because their evidence was not in the diff of their call; the calls `truncated`, not reviewed because the model server may have
 cut their prompt even when asked again smaller (see
 [context.md](context.md#fitting-it-into-the-context-window)); the `passes_not_reviewed`,
@@ -306,7 +307,7 @@ answered invalidly twice (see [review.md](review.md#passes)); the `context` the 
 read; and its `triage`:
 
 ```json
-{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "dropped": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
+{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and

@@ -167,6 +167,21 @@ closed_set! {
     }
 }
 
+impl Category {
+    /// Every category, the one a merged finding takes first: of the categories its reports
+    /// gave, the earliest here.
+    pub(crate) const PRECEDENCE: [Category; Category::ALL.len()] = [
+        Category::Security,
+        Category::Intent,
+        Category::ErrorHandling,
+        Category::ResourceLeak,
+        Category::Contract,
+        Category::Logic,
+        Category::TestGap,
+        Category::Rule,
+    ];
+}
+
 closed_set! {
     /// The review pass that produced a finding.
     Pass as "pass" {
@@ -354,13 +369,14 @@ pub fn fingerprint(path: &str, evidence: &str) -> Fingerprint {
     hasher.update(b"archer-finding-v2\0");
     hasher.update(path.as_bytes());
     hasher.update(b"\0");
-    for (i, word) in evidence.split_whitespace().enumerate() {
-        if i > 0 {
-            hasher.update(b" ");
-        }
-        hasher.update(word.as_bytes());
-    }
+    hasher.update(normalize_evidence(evidence).as_bytes());
     Fingerprint(hasher.finalize().to_hex().to_string())
+}
+
+/// `evidence` with every run of whitespace, line breaks included, as one space, and none at
+/// either end: the form in which two quotes of the same code are equal.
+pub(crate) fn normalize_evidence(evidence: &str) -> String {
+    evidence.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A finding produced by a review pass, before it is stored.
@@ -1304,6 +1320,13 @@ mod tests {
         assert!(Severity::Low < Severity::Medium);
         assert!(Severity::Medium < Severity::High);
         assert!(Severity::High < Severity::Critical);
+    }
+
+    #[test]
+    fn the_category_precedence_ranks_every_category_once() {
+        let ranked: HashSet<Category> = Category::PRECEDENCE.into_iter().collect();
+        let every: HashSet<Category> = Category::ALL.into_iter().collect();
+        assert_eq!(ranked, every);
     }
 
     #[test]

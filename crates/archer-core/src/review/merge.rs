@@ -1,0 +1,583 @@
+//! Merging the findings of every pass and call that are about the same defect, and attaching
+//! the analyzers' warnings on their lines.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use super::Found;
+use super::grounding::MIN_EVIDENCE_CHARS;
+use crate::context::analyzers::{Analyzer, Hint};
+use crate::escape;
+use crate::finding::{Category, NewFinding, Pass, Severity, normalize_evidence};
+
+/// How much a warning of the finding's own kind on its lines raises its confidence.
+const CORROBORATION: f64 = 0.1;
+
+/// What one pass reported about a finding, before it was merged with the reports of others.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    /// The pass.
+    pub pass: Pass,
+    /// The category it gave.
+    pub category: Category,
+    /// The severity it gave.
+    pub severity: Severity,
+    /// The confidence it gave.
+    pub confidence: f64,
+    /// Its title.
+    pub title: String,
+    /// The prompt version of the pass.
+    pub prompt_version: u32,
+}
+
+/// Which rules of an analyzer a row of [`KINDS`] covers.
+enum Rules {
+    /// Every rule id.
+    Every,
+    /// Rule ids that start with this text.
+    Prefix(&'static str),
+    /// Codes of exactly these letters then digits, as ruff and rustc write them, so that
+    /// `B` covers `B018` but not `BLE001`.
+    Code(&'static str),
+}
+
+impl Rules {
+    fn cover(&self, rule: &str) -> bool {
+        match self {
+            Rules::Every => true,
+            Rules::Prefix(prefix) => rule.starts_with(prefix),
+            Rules::Code(letters) => rule.strip_prefix(letters).is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }),
+        }
+    }
+}
+
+/// The kind of defect a warning points at, by analyzer and rule; the first row that covers
+/// it decides. A warning no row covers, such as one about style or formatting, has no kind.
+/// clippy's ids do not name a lint's group, so its correctness lints cannot be told apart.
+const KINDS: [(Analyzer, Rules, Category); 10] = [
+    (Analyzer::Gitleaks, Rules::Every, Category::Security),
+    (Analyzer::Semgrep, Rules::Every, Category::Security),
+    (Analyzer::Ruff, Rules::Code("S"), Category::Security),
+    (Analyzer::Ruff, Rules::Code("B"), Category::Logic),
+    (Analyzer::Ruff, Rules::Code("F"), Category::Logic),
+    (Analyzer::Ruff, Rules::Code("BLE"), Category::ErrorHandling),
+    (Analyzer::Eslint, Rules::Prefix("security/"), Category::Security),
+    (Analyzer::Tsc, Rules::Every, Category::Logic),
+    (Analyzer::Clippy, Rules::Code("E"), Category::Logic),
+    (Analyzer::Clippy, Rules::Prefix("unused_must_use"), Category::ErrorHandling),
+];
+
+fn kind(hint: &Hint) -> Option<Category> {
+    KINDS
+        .iter()
+        .find(|(analyzer, rules, _)| *analyzer == hint.analyzer && rules.cover(&hint.rule))
+        .map(|&(_, _, category)| category)
+}
+
+/// Merges the findings about the same defect into one, and attaches to each finding the
+/// `warnings` on its lines that point at a kind of defect. The result does not depend on the
+/// order of `findings`.
+///
+/// Two findings are about the same defect when they are in the same file, their lines
+/// overlap, and they have the same category or overlapping evidence; a finding joins every
+/// group it is about the same defect as. A merged finding takes the union of the lines, the
+/// highest severity and confidence, the category earliest in [`Category::PRECEDENCE`], every
+/// report, and the wording, pass and prompt version of the finding ranked first by [`rank`].
+pub(super) fn merge(mut findings: Vec<Found>, warnings: &[Hint]) -> Vec<Found> {
+    findings.sort_by(|a, b| {
+        a.finding.path.cmp(&b.finding.path).then_with(|| rank(&a.finding, &b.finding))
+    });
+    let mut leaders: Vec<usize> = (0..findings.len()).collect();
+    for later in 0..findings.len() {
+        for earlier in 0..later {
+            if same_defect(&findings[earlier].finding, &findings[later].finding) {
+                let (a, b) = (leader(&leaders, earlier), leader(&leaders, later));
+                leaders[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<Found>> = BTreeMap::new();
+    for (index, found) in findings.into_iter().enumerate() {
+        groups.entry(leader(&leaders, index)).or_default().push(found);
+    }
+    let mut merged: Vec<Found> = groups
+        .into_values()
+        .filter_map(|group| {
+            let mut members = group.into_iter();
+            let first = members.next()?;
+            Some(members.fold(first, absorb))
+        })
+        .collect();
+    for found in &mut merged {
+        attach(&mut found.finding, warnings);
+    }
+    merged.sort_by(|a, b| {
+        let (a, b) = (&a.finding, &b.finding);
+        (&a.path, a.line_start, a.line_end)
+            .cmp(&(&b.path, b.line_start, b.line_end))
+            .then_with(|| rank(a, b))
+    });
+    merged
+}
+
+/// The finding that leads the group of `index`. A group's leader is its earliest member, so
+/// the first by [`rank`].
+fn leader(leaders: &[usize], index: usize) -> usize {
+    let mut current = index;
+    while leaders[current] != current {
+        current = leaders[current];
+    }
+    current
+}
+
+/// A total order of the findings of one file, whose first has the wording a merge keeps: the
+/// highest severity, then confidence, then the earliest pass, then the earliest lines.
+fn rank(a: &NewFinding, b: &NewFinding) -> Ordering {
+    let pass = |finding: &NewFinding| Pass::ALL.iter().position(|&pass| pass == finding.pass);
+    b.severity
+        .cmp(&a.severity)
+        .then_with(|| b.confidence.total_cmp(&a.confidence))
+        .then_with(|| pass(a).cmp(&pass(b)))
+        .then_with(|| (a.line_start, a.line_end).cmp(&(b.line_start, b.line_end)))
+        .then_with(|| precedence(a.category).cmp(&precedence(b.category)))
+        .then_with(|| (&a.title, &a.body, &a.evidence).cmp(&(&b.title, &b.body, &b.evidence)))
+}
+
+fn precedence(category: Category) -> Option<usize> {
+    Category::PRECEDENCE.iter().position(|&ranked| ranked == category)
+}
+
+fn same_defect(a: &NewFinding, b: &NewFinding) -> bool {
+    a.path == b.path
+        && a.line_start <= b.line_end
+        && b.line_start <= a.line_end
+        && (a.category == b.category || evidence_overlaps(&a.evidence, &b.evidence))
+}
+
+/// Whether one quote contains the other, or both quote a whole line long enough to mean
+/// something, whitespace runs counted as one space.
+fn evidence_overlaps(a: &str, b: &str) -> bool {
+    let (whole_a, whole_b) = (normalize_evidence(a), normalize_evidence(b));
+    if whole_a.contains(&whole_b) || whole_b.contains(&whole_a) {
+        return true;
+    }
+    let meaningful_lines = |evidence: &str| -> Vec<String> {
+        evidence
+            .lines()
+            .map(normalize_evidence)
+            .filter(|line| {
+                line.chars().filter(|c| !c.is_whitespace()).count() >= MIN_EVIDENCE_CHARS
+            })
+            .collect()
+    };
+    let lines_of_b = meaningful_lines(b);
+    meaningful_lines(a).iter().any(|line| lines_of_b.contains(line))
+}
+
+/// `merged`, which ranks before `other`, with `other` merged into it.
+fn absorb(mut merged: Found, other: Found) -> Found {
+    let (finding, other_finding) = (&mut merged.finding, &other.finding);
+    finding.line_start = finding.line_start.min(other_finding.line_start);
+    finding.line_end = finding.line_end.max(other_finding.line_end);
+    finding.severity = finding.severity.max(other_finding.severity);
+    finding.confidence = finding.confidence.max(other_finding.confidence);
+    if precedence(other_finding.category) < precedence(finding.category) {
+        finding.category = other_finding.category;
+    }
+    merged.reports.extend(other.reports);
+    merged
+}
+
+/// Mentions at the end of the body each analyzer and rule that warned on the finding's lines
+/// about a kind of defect, once, and raises the confidence once if one of them is its kind.
+fn attach(finding: &mut NewFinding, warnings: &[Hint]) {
+    let mut flagged: Vec<(Analyzer, &str)> = Vec::new();
+    let mut corroborated = false;
+    let lines = finding.line_start..=finding.line_end;
+    for hint in
+        warnings.iter().filter(|hint| hint.path == finding.path && lines.contains(&hint.line))
+    {
+        let Some(kind) = kind(hint) else { continue };
+        corroborated |= kind == finding.category;
+        if !flagged.contains(&(hint.analyzer, hint.rule.as_str())) {
+            flagged.push((hint.analyzer, &hint.rule));
+        }
+    }
+    if flagged.is_empty() {
+        return;
+    }
+    let mentions: Vec<String> = flagged
+        .iter()
+        .map(|(analyzer, rule)| {
+            format!("Also flagged by {analyzer} {}.", escape::for_display(rule))
+        })
+        .collect();
+    finding.body.push_str("\n\n");
+    finding.body.push_str(&mentions.join(" "));
+    if corroborated {
+        finding.confidence = (finding.confidence + CORROBORATION).min(1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATH: &str = "payments/refund.py";
+
+    struct Reported {
+        pass: Pass,
+        category: Category,
+        severity: Severity,
+        confidence: f64,
+        lines: (u32, u32),
+        title: &'static str,
+        evidence: &'static str,
+    }
+
+    fn correctness(lines: (u32, u32), evidence: &'static str) -> Reported {
+        Reported {
+            pass: Pass::Correctness,
+            category: Category::Logic,
+            severity: Severity::High,
+            confidence: 0.8,
+            lines,
+            title: "Refund can exceed the captured amount",
+            evidence,
+        }
+    }
+
+    fn security(lines: (u32, u32), evidence: &'static str) -> Reported {
+        Reported {
+            pass: Pass::Security,
+            category: Category::Security,
+            severity: Severity::Critical,
+            confidence: 0.75,
+            lines,
+            title: "Any user can refund any order",
+            evidence,
+        }
+    }
+
+    fn found(reported: &Reported) -> Found {
+        let prompt_version = match reported.pass {
+            Pass::Correctness => 3,
+            _ => 1,
+        };
+        Found {
+            finding: NewFinding {
+                path: PATH.to_owned(),
+                line_start: reported.lines.0,
+                line_end: reported.lines.1,
+                pass: reported.pass,
+                category: reported.category,
+                severity: reported.severity,
+                confidence: reported.confidence,
+                title: reported.title.to_owned(),
+                body: format!("The body of: {}", reported.title),
+                evidence: reported.evidence.to_owned(),
+            },
+            prompt_version,
+            reports: vec![Report {
+                pass: reported.pass,
+                category: reported.category,
+                severity: reported.severity,
+                confidence: reported.confidence,
+                title: reported.title.to_owned(),
+                prompt_version,
+            }],
+        }
+    }
+
+    fn merged(reported: &[Reported]) -> Vec<Found> {
+        merge(reported.iter().map(found).collect(), &[])
+    }
+
+    fn hint(analyzer: Analyzer, line: u32, rule: &str) -> Hint {
+        Hint {
+            analyzer,
+            path: PATH.to_owned(),
+            line,
+            rule: rule.to_owned(),
+            message: "a warning".to_owned(),
+        }
+    }
+
+    fn with_warnings(reported: &Reported, warnings: &[Hint]) -> NewFinding {
+        let [found] = merge(vec![found(reported)], warnings).try_into().unwrap();
+        found.finding
+    }
+
+    #[test]
+    fn two_passes_findings_with_the_same_category_on_overlapping_lines_merge() {
+        let first = correctness((43, 44), "if amount <= order.total:");
+        let second = Reported {
+            pass: Pass::Security,
+            title: "The refund is checked against the wrong amount",
+            ..correctness((44, 46), "return gateway.refund(order.id, amount)")
+        };
+
+        let [merged] = merged(&[first, second]).try_into().unwrap();
+
+        assert_eq!((merged.finding.line_start, merged.finding.line_end), (43, 46));
+        let passes: Vec<Pass> = merged.reports.iter().map(|report| report.pass).collect();
+        assert_eq!(passes, [Pass::Correctness, Pass::Security]);
+    }
+
+    #[test]
+    fn two_calls_findings_with_the_same_category_on_overlapping_lines_merge() {
+        let first = correctness((43, 43), "if amount <= order.total:");
+        let second = Reported { confidence: 0.85, ..correctness((42, 43), "if amount <= order") };
+
+        let [merged] = merged(&[first, second]).try_into().unwrap();
+
+        assert!((merged.finding.confidence - 0.85).abs() < 1e-9, "{}", merged.finding.confidence);
+        assert_eq!(merged.finding.evidence, "if amount <= order", "the more confident wording");
+        assert_eq!(merged.reports.len(), 2);
+    }
+
+    #[test]
+    fn findings_with_different_categories_merge_when_one_quote_contains_the_other() {
+        let first = correctness((43, 43), "if amount <= order.total:");
+        let second = security((43, 43), "amount   <=\n order.total");
+
+        let [merged] = merged(&[first, second]).try_into().unwrap();
+
+        assert_eq!(merged.finding.category, Category::Security);
+    }
+
+    #[test]
+    fn findings_with_different_categories_merge_when_they_quote_the_same_whole_line() {
+        let first =
+            correctness((42, 43), "def refund(order, amount):\n    if amount <= order.total:");
+        let second = security((43, 44), "if amount <= order.total:\n    log.info(amount)");
+
+        assert_eq!(merged(&[first, second]).len(), 1);
+    }
+
+    #[test]
+    fn findings_with_different_categories_and_unrelated_evidence_stay_apart() {
+        let first = correctness((43, 44), "if amount <= order.total:");
+        let second = security((44, 45), "return gateway.refund(order.id, amount)");
+
+        assert_eq!(merged(&[first, second]).len(), 2);
+    }
+
+    #[test]
+    fn a_short_shared_line_is_not_overlapping_evidence() {
+        let first = correctness((43, 44), "if amount <= order.total:\n}");
+        let second = security((44, 45), "}\nreturn gateway.refund(order.id, amount)");
+
+        assert_eq!(merged(&[first, second]).len(), 2);
+    }
+
+    #[test]
+    fn adjacent_findings_with_the_same_category_stay_apart() {
+        let first = correctness((40, 42), "def refund(order, amount):");
+        let second = correctness((43, 45), "if amount <= order.total:");
+
+        assert_eq!(merged(&[first, second]).len(), 2);
+    }
+
+    #[test]
+    fn a_finding_overlapping_two_others_merges_all_three() {
+        let first = correctness((40, 42), "def refund(order, amount):");
+        let bridge = Reported { title: "Bridge", ..correctness((42, 43), "order.total") };
+        let last = correctness((43, 45), "if amount <= order.total:");
+
+        let [merged] = merged(&[first, last, bridge]).try_into().unwrap();
+
+        assert_eq!((merged.finding.line_start, merged.finding.line_end), (40, 45));
+        assert_eq!(merged.reports.len(), 3);
+    }
+
+    #[test]
+    fn a_merged_finding_takes_the_highest_severity_and_confidence_and_the_strongest_wording() {
+        let logic = Reported { confidence: 0.95, ..correctness((43, 43), "amount <= order.total") };
+        let leak = Reported {
+            category: Category::ResourceLeak,
+            severity: Severity::High,
+            confidence: 0.9,
+            title: "The gateway connection is never closed",
+            ..correctness((43, 44), "if amount <= order.total:")
+        };
+        let vulnerability = security((44, 44), "if amount <= order.total:");
+
+        let [merged] = merged(&[logic, leak, vulnerability]).try_into().unwrap();
+
+        let finding = &merged.finding;
+        assert_eq!((finding.severity, finding.confidence), (Severity::Critical, 0.95));
+        assert_eq!(finding.category, Category::Security);
+        assert_eq!(
+            (finding.title.as_str(), finding.pass, merged.prompt_version),
+            ("Any user can refund any order", Pass::Security, 1),
+            "the wording of the most severe"
+        );
+        assert_eq!(finding.evidence, "if amount <= order.total:");
+        assert_eq!((finding.line_start, finding.line_end), (43, 44));
+        let raw: Vec<(Category, Severity, f64)> = merged
+            .reports
+            .iter()
+            .map(|report| (report.category, report.severity, report.confidence))
+            .collect();
+        assert_eq!(
+            raw,
+            [
+                (Category::Security, Severity::Critical, 0.75),
+                (Category::Logic, Severity::High, 0.95),
+                (Category::ResourceLeak, Severity::High, 0.9),
+            ],
+            "each report keeps its own values"
+        );
+    }
+
+    #[test]
+    fn of_equally_severe_and_confident_findings_the_earlier_pass_then_line_words_it() {
+        let later_pass = Reported {
+            pass: Pass::Intent,
+            title: "From the intent pass",
+            ..correctness((43, 43), "if amount <= order.total:")
+        };
+        let later_line = Reported {
+            title: "From the later line",
+            ..correctness((43, 44), "if amount <= order.total:")
+        };
+        let earliest = correctness((42, 43), "if amount <= order.total:");
+
+        let [merged] = merged(&[later_pass, later_line, earliest]).try_into().unwrap();
+
+        assert_eq!(merged.finding.title, "Refund can exceed the captured amount");
+    }
+
+    #[test]
+    fn the_result_does_not_depend_on_the_order_of_the_findings() {
+        let reported = || {
+            [
+                correctness((43, 43), "if amount <= order.total:"),
+                security((43, 44), "if amount <= order.total:"),
+                Reported { confidence: 0.9, ..correctness((43, 45), "log.info(amount)") },
+                correctness((50, 51), "raise RefundTooLarge(amount)"),
+                security((51, 51), "raise RefundTooLarge(amount)"),
+            ]
+        };
+        let expected = merged(&reported());
+        assert_eq!(expected.len(), 2);
+
+        let mut order = [0, 1, 2, 3, 4];
+        for rotation in 0..order.len() {
+            order.rotate_left(1);
+            let findings = reported();
+            let forward: Vec<Found> = order.iter().map(|&index| found(&findings[index])).collect();
+            let mut backward = forward.clone();
+            backward.reverse();
+            assert_eq!(merge(forward, &[]), expected, "rotation {rotation}");
+            assert_eq!(merge(backward, &[]), expected, "rotation {rotation}, reversed");
+        }
+    }
+
+    #[test]
+    fn a_security_warning_on_a_security_findings_lines_is_mentioned_and_raises_its_confidence() {
+        let warnings = [hint(Analyzer::Semgrep, 44, "rules.sql-injection")];
+
+        let finding = with_warnings(&security((43, 44), "if amount <= order.total:"), &warnings);
+
+        assert!(finding.body.ends_with("\n\nAlso flagged by semgrep rules.sql-injection."));
+        assert!((finding.confidence - 0.85).abs() < 1e-9, "{}", finding.confidence);
+    }
+
+    #[test]
+    fn a_warning_of_another_kind_is_mentioned_without_raising_the_confidence() {
+        let warnings = [hint(Analyzer::Ruff, 43, "B018")];
+
+        let finding = with_warnings(&security((43, 43), "if amount <= order.total:"), &warnings);
+
+        assert!(finding.body.ends_with("\n\nAlso flagged by ruff B018."), "{}", finding.body);
+        assert!((finding.confidence - 0.75).abs() < 1e-9, "{}", finding.confidence);
+    }
+
+    #[test]
+    fn several_warnings_of_the_findings_kind_raise_its_confidence_once_and_each_is_mentioned() {
+        let warnings = [
+            hint(Analyzer::Ruff, 43, "S608"),
+            hint(Analyzer::Semgrep, 43, "rules.sql-injection"),
+            hint(Analyzer::Ruff, 44, "S608"),
+        ];
+
+        let finding = with_warnings(&security((43, 44), "if amount <= order.total:"), &warnings);
+
+        assert!(
+            finding.body.ends_with(
+                "Also flagged by ruff S608. Also flagged by semgrep rules.sql-injection."
+            ),
+            "{}",
+            finding.body
+        );
+        assert!((finding.confidence - 0.85).abs() < 1e-9, "{}", finding.confidence);
+    }
+
+    #[test]
+    fn a_style_warning_is_neither_mentioned_nor_raises_the_confidence() {
+        let warnings = [
+            hint(Analyzer::Ruff, 43, "E501"),
+            hint(Analyzer::Ruff, 43, "BLE"),
+            hint(Analyzer::Ruff, 43, "SIM102"),
+            hint(Analyzer::Eslint, 43, "no-var"),
+            hint(Analyzer::Clippy, 43, "clippy::needless_return"),
+        ];
+        let reported = correctness((43, 43), "if amount <= order.total:");
+        let body = found(&reported).finding.body;
+
+        let finding = with_warnings(&reported, &warnings);
+
+        assert_eq!((finding.body, finding.confidence), (body, 0.8));
+    }
+
+    #[test]
+    fn a_warning_off_the_findings_lines_or_in_another_file_is_not_attached() {
+        let mut elsewhere = hint(Analyzer::Gitleaks, 43, "generic-api-key");
+        elsewhere.path = "payments/other.py".to_owned();
+        let warnings = [hint(Analyzer::Gitleaks, 45, "generic-api-key"), elsewhere];
+
+        let finding = with_warnings(&security((43, 44), "if amount <= order.total:"), &warnings);
+
+        assert!((finding.confidence - 0.75).abs() < 1e-9, "{}", finding.confidence);
+        assert!(!finding.body.contains("Also flagged"), "{}", finding.body);
+    }
+
+    #[test]
+    fn corroboration_never_raises_the_confidence_past_1_and_the_rule_is_escaped() {
+        let warnings = [hint(Analyzer::Gitleaks, 43, "key\x1b[2J")];
+        let reported = Reported { confidence: 0.95, ..security((43, 43), "if amount <= order:") };
+
+        let finding = with_warnings(&reported, &warnings);
+
+        assert!(finding.confidence <= 1.0, "{}", finding.confidence);
+        assert!((finding.confidence - 1.0).abs() < 1e-9, "{}", finding.confidence);
+        assert!(
+            finding.body.ends_with("Also flagged by gitleaks key\\u{001B}[2J."),
+            "{}",
+            finding.body
+        );
+    }
+
+    #[test]
+    fn rules_match_by_analyzer_prefix_and_code() {
+        let cases = [
+            (Analyzer::Ruff, "S608", Some(Category::Security)),
+            (Analyzer::Ruff, "F401", Some(Category::Logic)),
+            (Analyzer::Ruff, "BLE001", Some(Category::ErrorHandling)),
+            (Analyzer::Ruff, "FBT001", None),
+            (Analyzer::Ruff, "syntax-error", None),
+            (Analyzer::Eslint, "security/detect-eval-with-expression", Some(Category::Security)),
+            (Analyzer::Tsc, "TS2322", Some(Category::Logic)),
+            (Analyzer::Clippy, "E0308", Some(Category::Logic)),
+            (Analyzer::Clippy, "unused_must_use", Some(Category::ErrorHandling)),
+            (Analyzer::Clippy, "rustc", None),
+        ];
+        for (analyzer, rule, expected) in cases {
+            assert_eq!(kind(&hint(analyzer, 1, rule)), expected, "{analyzer} {rule}");
+        }
+    }
+}

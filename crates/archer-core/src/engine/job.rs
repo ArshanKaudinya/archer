@@ -94,6 +94,9 @@ pub struct ReviewSummary {
     /// Findings stored, new or updated, whose severity is below `delivery.min_severity`, so
     /// this review sends none of them to an agent.
     pub report_only: usize,
+    /// Findings merged into another one of the review about the same lines, from another pass
+    /// or another call.
+    pub merged: usize,
     /// Findings left out because their evidence was not in the diff of their call.
     pub dropped: usize,
     /// Calls, or parts of one, not reviewed because the model server may have cut their
@@ -283,6 +286,7 @@ fn review_and_store(
         calls: review.calls,
         cached: review.cached_calls,
         cache_errors,
+        merged: review.findings.iter().map(|found| found.reports.len().saturating_sub(1)).sum(),
         dropped: review
             .dropped
             .iter()
@@ -1558,6 +1562,45 @@ mod tests {
     }
 
     #[test]
+    fn findings_about_the_same_lines_are_stored_as_one_with_the_analyzers_warning_on_them() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let ruff = setting.bin.path().join("ruff");
+        let warning = r#"[{"code": "B018", "message": "Useless expression", "location": {"row": 2}, "end_location": {"row": 2}}]"#;
+        let script =
+            format!("#!/bin/sh\nwhile read -r line; do :; done\nprintf '%s' '{warning}'\n");
+        fs::write(&ruff, script).unwrap();
+        fs::set_permissions(&ruff, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let twice = json!({"findings": [
+            {"path": "calc.py", "evidence": EVIDENCE, "line_start": 2, "line_end": 2,
+             "title": "The total leaves out the last item", "body": "One is subtracted.",
+             "category": "logic", "severity": "high", "confidence": 0.85},
+            {"path": "calc.py", "evidence": "sum(items) - 1", "line_start": 2, "line_end": 2,
+             "title": "Off by one", "body": "b", "category": "logic", "severity": "medium",
+             "confidence": 0.7},
+        ]})
+        .to_string();
+        let backend = answering(&context, |_| twice.clone());
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.merged), (1, 1));
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(
+            (stored.title.as_str(), stored.severity),
+            ("The total leaves out the last item", finding::Severity::High)
+        );
+        assert_eq!(stored.body, "One is subtracted.\n\nAlso flagged by ruff B018.");
+        assert!((stored.confidence - 0.95).abs() < 1e-9, "{}", stored.confidence);
+    }
+
+    #[test]
     fn a_job_whose_analyzer_times_out_still_reviews() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
@@ -1735,6 +1778,82 @@ mod tests {
             (stored.pass, stored.category, stored.prompt_version),
             (Pass::Security, Category::Security, 1)
         );
+    }
+
+    #[test]
+    fn a_correctness_and_a_security_finding_on_the_same_line_are_stored_as_one() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Security => json!({"findings": [{
+                "path": "calc.py",
+                "evidence": "sum(items) - 1",
+                "line_start": 2,
+                "line_end": 2,
+                "title": "The total can be forged",
+                "body": "A caller controls the total.",
+                "category": "security",
+                "severity": "medium",
+                "confidence": 0.95,
+            }]})
+            .to_string(),
+            _ => answer_with_finding(),
+        });
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.calls, summary.inserted, summary.merged), (2, 1, 1));
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(
+            (stored.category, stored.severity, stored.confidence),
+            (Category::Security, finding::Severity::High, 0.95)
+        );
+        assert_eq!(
+            (stored.pass, stored.prompt_version, stored.title.as_str(), stored.evidence.as_str()),
+            (Pass::Correctness, 3, "The total leaves out the last item", EVIDENCE),
+            "the wording of the more severe correctness finding"
+        );
+    }
+
+    #[test]
+    fn a_merged_finding_is_gated_by_its_merged_severity() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.delivery.min_severity = finding::Severity::High;
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let report = |category: &str, severity: &str| {
+            json!({"findings": [{
+                "path": "calc.py",
+                "evidence": EVIDENCE,
+                "line_start": 2,
+                "line_end": 2,
+                "title": format!("A {severity} {category} finding"),
+                "body": "b",
+                "category": category,
+                "severity": severity,
+                "confidence": 0.8,
+            }]})
+            .to_string()
+        };
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Security => report("security", "high"),
+            _ => report("logic", "medium"),
+        });
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.merged, summary.report_only), (1, 1, 0));
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.severity, stored.gate), (finding::Severity::High, Gate::Deliver));
     }
 
     #[test]

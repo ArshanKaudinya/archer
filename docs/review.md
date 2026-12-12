@@ -178,20 +178,46 @@ goes on.
 
 ## Merge
 
-Merging runs after grounding, on corrected line numbers. Two findings merge when they are in
-the same file, their line ranges overlap, and they have the same category or overlapping
-evidence. The merged finding:
+Merging is built. It runs once, after grounding of every call and pass, on corrected line
+numbers, and before anything is stored. Two findings merge when they are in the same file, their line
+ranges overlap, and they have the same category or overlapping evidence: one quote contains
+the other, or both quote the same whole line of at least 8 characters, with whitespace runs
+counted as one space, as the [fingerprint](data-model.md#fingerprint) counts them. Ranges
+that only touch, such as lines 40 to 42 and 43 to 45, do not overlap. A finding that merges
+with two others joins them into one group. The merged finding:
 
-- takes the highest severity, then the highest confidence;
-- uses the wording of the finding with the highest severity, then confidence;
+- covers the union of the line ranges;
+- takes the highest severity, and the highest confidence;
+- uses the title, body and evidence, and the pass and prompt version, of the finding with
+  the highest severity, then confidence, then the earliest pass (`correctness`,
+  `security`, `intent`, `whole_change`), then the earliest lines;
 - takes its category by a fixed precedence: `security` > `intent` > `error_handling` >
-  `resource_leak` > `logic` > `rule`.
+  `resource_leak` > `contract` > `logic` > `test_gap` > `rule`.
 
-Each pass's own report is kept (see [Data](#data)).
+The result never depends on the order the findings came in. The merged finding keeps each
+pass's own report, for `finding_reports` (see [Data](#data)), and the job's summary counts
+the findings `merged` away.
 
-A static-analysis warning on the finding's lines is attached as evidence. It raises the
-confidence by 0.1 only when the warning's kind matches the finding's category, for example
-a security rule on a security finding; a style warning never raises it.
+**Analyzer warnings.** A static-analysis warning on a line the merged finding covers is
+attached when one row of a table in `review/merge.rs` gives its kind:
+
+| Analyzer | Rules | Kind |
+| --- | --- | --- |
+| gitleaks, semgrep | every rule | `security` |
+| ruff | `S` (bandit) | `security` |
+| ruff | `B` (bugbear), `F` (pyflakes) | `logic` |
+| ruff | `BLE` (blind except) | `error_handling` |
+| eslint | `security/…` | `security` |
+| tsc | every diagnostic | `logic` |
+| clippy | rustc's error codes, `E…` | `logic` |
+| clippy | `unused_must_use` | `error_handling` |
+
+The body ends with `Also flagged by <analyzer> <rule>.` for each such rule, once, and the
+confidence rises by 0.1, at most to 1, once, when a warning's kind is the finding's
+category, for example a security rule on a security finding. A warning no row covers, such
+as a style or formatting rule, is neither mentioned nor raises the confidence. clippy's
+lint ids do not name their group, so its correctness lints cannot be told from its style
+lints, and none is attached.
 
 **Fingerprints** no longer include the category. A defect reported as `logic` by one pass
 and `security` by another is the same defect, so rejecting it once must suppress both. The

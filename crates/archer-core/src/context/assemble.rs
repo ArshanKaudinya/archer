@@ -161,6 +161,10 @@ pub struct Context {
     /// The passes each call runs, with their tasks, as the triage chose them.
     #[serde(skip)]
     pub(crate) tasks: Vec<Task>,
+    /// The analyzers' warnings on the changed lines, which a finding on the same line
+    /// gathers when the review merges its findings.
+    #[serde(skip)]
+    pub(crate) warnings: Vec<Hint>,
 }
 
 impl Context {
@@ -384,6 +388,7 @@ fn assemble_within(
         top_level: TopLevel::new(),
         triage: Triage::default(),
         tasks: Vec::new(),
+        warnings: Vec::new(),
     };
     let changed: Vec<&str> =
         files.iter().filter(|file| !file.hunks.is_empty()).map(FileDiff::path).collect();
@@ -418,7 +423,7 @@ fn assemble_within(
     let mut model_outage = sources.rules(store, &mut items, &mut missing);
     progress(Step::Analyzers);
     let trusted = is_trusted(store, repo_id, repo, &mut missing);
-    sources.analyzers(trusted, &mut items, &mut missing);
+    let warnings = sources.analyzers(trusted, &mut items, &mut missing);
     progress(Step::NoteSearch);
     let searched = NoteSearch { all: &loaded.notes, found: &found, intent: &intent_text };
     if model_outage.is_none() {
@@ -443,6 +448,7 @@ fn assemble_within(
     context.top_level = top_level;
     context.triage = triage;
     context.tasks = tasks;
+    context.warnings = warnings;
     (context.unavailable, context.left_out) = missing.sorted();
     Ok(context)
 }
@@ -968,7 +974,9 @@ impl Sources<'_> {
         outage
     }
 
-    fn analyzers(&self, trusted: bool, items: &mut Vec<Item>, missing: &mut Missing) {
+    /// Adds an item of the analyzers' warnings for each changed file that has some, and
+    /// returns every warning.
+    fn analyzers(&self, trusted: bool, items: &mut Vec<Item>, missing: &mut Missing) -> Vec<Hint> {
         let repo = self.request.repo;
         let config = &self.request.config.analyzers;
         let changed = match self.head_files {
@@ -978,11 +986,11 @@ impl Sources<'_> {
                     Source::StaticAnalysis,
                     format_args!("the changed files could not be listed: {error}"),
                 );
-                return;
+                return Vec::new();
             }
         };
         if changed.is_empty() {
-            return;
+            return Vec::new();
         }
         let disabled: Vec<Analyzer> = config.disabled.iter().copied().collect();
         let request = analyzers::Request {
@@ -1002,7 +1010,7 @@ impl Sources<'_> {
                     Source::StaticAnalysis,
                     format_args!("the analyzers could not run: {error}"),
                 );
-                return;
+                return Vec::new();
             }
         };
         for cut in &report.cut {
@@ -1017,6 +1025,7 @@ impl Sources<'_> {
                 items.push(hints_item(path, &hints));
             }
         }
+        report.hints
     }
 
     /// Adds up to [`SEARCH_LIMIT`] notes found by meaning, among those not found already,

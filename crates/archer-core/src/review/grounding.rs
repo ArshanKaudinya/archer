@@ -7,7 +7,7 @@ use crate::diff::{Change, FileDiff, Hunk, Line, escape_for_prompt, escape_path};
 /// Lines of slack on each side of the claimed range, to absorb small miscounts.
 const SLACK_LINES: u32 = 3;
 /// Shorter evidence matches too much code by accident to prove anything.
-const MIN_EVIDENCE_CHARS: usize = 8;
+pub(super) const MIN_EVIDENCE_CHARS: usize = 8;
 
 /// Where a finding's evidence is.
 #[derive(Debug, PartialEq, Eq)]

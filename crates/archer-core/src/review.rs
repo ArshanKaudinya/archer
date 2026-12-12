@@ -1,11 +1,13 @@
-//! Reviewing a change: prompts, model calls, output validation and grounding.
+//! Reviewing a change: prompts, model calls, output validation, grounding and merging.
 
 mod chunking;
 mod grounding;
+mod merge;
 pub(crate) mod passes;
 pub(crate) mod triage;
 
 pub(crate) use chunking::TopLevel;
+pub use merge::Report;
 pub use triage::{NothingToReview, Risk, Tag, Triage};
 
 use std::borrow::Cow;
@@ -43,7 +45,8 @@ pub struct Budget {
 /// What a review found, what it read and what it cost.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Review {
-    /// Findings whose evidence was found in the diff the model was shown.
+    /// Findings whose evidence was found in the diff the model was shown, those about the
+    /// same defect merged into one.
     pub findings: Vec<Found>,
     /// Findings left out, and why.
     pub dropped: Vec<Dropped>,
@@ -74,8 +77,10 @@ pub struct Review {
 pub struct Found {
     /// The finding.
     pub finding: NewFinding,
-    /// The prompt version of the pass that found it.
+    /// The prompt version of the pass whose wording it uses.
     pub prompt_version: u32,
+    /// What each pass and call that found it reported, the one whose wording it uses first.
+    pub reports: Vec<Report>,
 }
 
 /// A pass one call did not run.
@@ -195,8 +200,11 @@ pub enum ReviewError {
 /// Reviews the change in `context`: for each of its calls, one model call per pass that
 /// applies to it, in the order of [`PASSES`], with exactly the messages
 /// [`Context::messages`] gives, keeping only the findings whose evidence is in the diff that
-/// call shows. The passes and their tasks are the context's, chosen by its triage. A call whose prompt the model server may have cut is reported as
-/// [`Dropped::Truncated`] and asked again smaller, once, with every pass.
+/// call shows. The passes and their tasks are the context's, chosen by its triage. A call
+/// whose prompt the model server may have cut is reported as [`Dropped::Truncated`] and asked
+/// again smaller, once, with every pass. Then the findings of every call and pass about the
+/// same defect are merged into one, and each finding gathers the context's analyzer warnings
+/// on its lines.
 ///
 /// # Errors
 ///
@@ -214,6 +222,7 @@ pub fn review(backend: &dyn Backend, context: &Context) -> Result<Review, Review
         };
         review_call(backend, &planned, &context.tasks, &budget, &mut review)?;
     }
+    review.findings = merge::merge(std::mem::take(&mut review.findings), &context.warnings);
     Ok(review)
 }
 
@@ -827,7 +836,15 @@ impl Claim {
             body: self.body,
             evidence: grounded.evidence,
         };
-        Found { finding, prompt_version: definition.prompt_version }
+        let report = Report {
+            pass: definition.pass,
+            category: finding.category,
+            severity: finding.severity,
+            confidence: finding.confidence,
+            title: finding.title.clone(),
+            prompt_version: definition.prompt_version,
+        };
+        Found { finding, prompt_version: definition.prompt_version, reports: vec![report] }
     }
 }
 
@@ -1039,6 +1056,14 @@ index 1111111..2222222 100644
                     evidence: "if amount <= order.total:".to_owned(),
                 },
                 prompt_version: CORRECTNESS.prompt_version,
+                reports: vec![Report {
+                    pass: Pass::Correctness,
+                    category: Category::Logic,
+                    severity: Severity::High,
+                    confidence: 0.9,
+                    title: TITLE.to_owned(),
+                    prompt_version: CORRECTNESS.prompt_version,
+                }],
             }]
         );
         assert!(review.dropped.is_empty() && review.skipped.is_empty());
@@ -1369,6 +1394,36 @@ index 1111111..2222222 100644
             .map(|found| (found.finding.pass, found.prompt_version))
             .collect();
         assert_eq!(passes, [(Pass::Correctness, 3), (Pass::Security, 7)]);
+    }
+
+    #[test]
+    fn the_grounded_findings_of_two_passes_about_the_same_lines_merge_into_one() {
+        const INSECURE: &str = r#"{"findings": [{"path": "payments/refund.py", "evidence": "amount <= order.total", "line_start": 43, "line_end": 44, "title": "Refunds bypass the captured check", "body": "b", "category": "security", "severity": "critical", "confidence": 0.8}]}"#;
+        let files = parse(REFUND_DIFF).unwrap();
+        let model = Passes::new(|task| if task.starts_with("security") { INSECURE } else { FOUND });
+        let review = review_on(&model, &files, &[], &PASSES).unwrap();
+
+        let [merged] = merge::merge(review.findings, &[]).try_into().unwrap();
+
+        let finding = &merged.finding;
+        assert_eq!((finding.line_start, finding.line_end), (43, 43), "grounded lines");
+        assert_eq!((finding.category, finding.severity), (Category::Security, Severity::Critical));
+        assert_eq!(
+            (finding.title.as_str(), finding.confidence),
+            ("Refunds bypass the captured check", 0.9)
+        );
+        let reports: Vec<(Pass, Category, u32)> = merged
+            .reports
+            .iter()
+            .map(|report| (report.pass, report.category, report.prompt_version))
+            .collect();
+        assert_eq!(
+            reports,
+            [
+                (Pass::Security, Category::Security, SECURITY.prompt_version),
+                (Pass::Correctness, Category::Logic, CORRECTNESS.prompt_version)
+            ]
+        );
     }
 
     #[test]
