@@ -13,8 +13,8 @@ right now are design feedback and small, focused changes.
 
 ## Development setup
 
-You need a stable Rust toolchain. [`rust-toolchain.toml`](rust-toolchain.toml) selects it and
-installs `rustfmt` and `clippy` automatically when you use `rustup`.
+You need `rustup`. [`rust-toolchain.toml`](rust-toolchain.toml) pins the Rust version and
+installs it, with `rustfmt` and `clippy`, the first time you build.
 
 ```sh
 git clone https://github.com/ArshanKaudinya/archer.git

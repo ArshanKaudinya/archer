@@ -5,9 +5,12 @@ parts fit together, see [architecture.md](architecture.md).
 
 ## Toolchain
 
-- Rust stable, edition 2024. The minimum supported version is 1.89; CI checks it.
-- [`rust-toolchain.toml`](../rust-toolchain.toml) selects the toolchain and installs
-  `rustfmt` and `clippy` when you use `rustup`.
+- Rust, edition 2024. The minimum supported version is 1.89; CI checks it.
+- [`rust-toolchain.toml`](../rust-toolchain.toml) pins the toolchain that formats, lints and
+  tests the code, and installs `rustfmt` and `clippy` when you use `rustup`. It is pinned so
+  that a new clippy lint in a later Rust never fails a build that passed yesterday.
+- Moving to a newer Rust means changing `rust-toolchain.toml` and the toolchain in CI together,
+  and fixing what the new clippy reports in the same commit.
 - Raising the minimum version means changing `rust-version` in the root `Cargo.toml` and the
   `msrv` job in CI together.
 
