@@ -42,6 +42,25 @@ pub(crate) enum Failure {
     Io(io::Error),
 }
 
+/// Takes a program's output as it arrives.
+pub(crate) trait Sink: Send + 'static {
+    fn take(&mut self, bytes: &[u8]);
+}
+
+/// What [`stream`] got from a program.
+#[derive(Debug)]
+pub(crate) struct Streamed<S> {
+    /// How the program exited, or `None` when it was killed at the time limit; the sink
+    /// then holds what it printed until then.
+    pub(crate) status: Option<ExitStatus>,
+    pub(crate) stdout: S,
+    pub(crate) stderr: Captured,
+}
+
+/// How long the threads reading a killed program's pipes are waited for, so that what it
+/// printed before the time limit is kept.
+const GRACE_AFTER_KILL: Duration = Duration::from_millis(200);
+
 /// Runs `command`, feeding it `input` on stdin when given, and kills it once it has run for
 /// `limits.time`. Threads drain both output pipes, reading and discarding past each limit,
 /// so the program never stalls on a full pipe. A process the program left behind that keeps
@@ -51,11 +70,28 @@ pub(crate) fn run(
     input: Option<&[u8]>,
     limits: Limits,
 ) -> Result<Finished, Failure> {
+    let stdout =
+        Capped { captured: Captured { bytes: Vec::new(), cut: false }, limit: limits.stdout_bytes };
+    let streamed = stream(command, input, limits.time, stdout, limits.stderr_bytes)?;
+    let Some(status) = streamed.status else { return Err(Failure::TimedOut) };
+    Ok(Finished { status, stdout: streamed.stdout.captured, stderr: streamed.stderr })
+}
+
+/// Like [`run`], but hands stdout to `stdout` as it arrives, and keeps what it took when
+/// the program is killed at `time`. Fails with [`Failure::TimedOut`] only when a process
+/// the program left behind holds a pipe open.
+pub(crate) fn stream<S: Sink>(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    time: Duration,
+    stdout: S,
+    stderr_bytes: usize,
+) -> Result<Streamed<S>, Failure> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let deadline = Instant::now().checked_add(limits.time);
+    let deadline = Instant::now().checked_add(time);
     let mut child = command.spawn().map_err(Failure::Spawn)?;
     let written = match (child.stdin.take(), input) {
         (Some(mut stdin), Some(input)) => {
@@ -64,24 +100,43 @@ pub(crate) fn run(
         }
         _ => None,
     };
-    let stdout = child.stdout.take();
-    let stdout = in_background(move || read_capped(stdout, limits.stdout_bytes));
-    let stderr = child.stderr.take();
-    let stderr = in_background(move || read_capped(stderr, limits.stderr_bytes));
+    let stdout_pipe = child.stdout.take();
+    let stdout = in_background(move || drain(stdout_pipe, stdout));
+    let stderr_pipe = child.stderr.take();
+    let stderr =
+        Capped { captured: Captured { bytes: Vec::new(), cut: false }, limit: stderr_bytes };
+    let stderr = in_background(move || drain(stderr_pipe, stderr));
 
-    let Some(status) = wait_until(&mut child, deadline).map_err(Failure::Io)? else {
-        return Err(Failure::TimedOut);
+    let status = wait_until(&mut child, deadline).map_err(Failure::Io)?;
+    let readers_deadline = match status {
+        Some(_) => deadline,
+        None => Instant::now().checked_add(GRACE_AFTER_KILL),
     };
-    let stdout = finish(&stdout, deadline)?.map_err(Failure::Io)?;
-    let stderr = finish(&stderr, deadline)?.map_err(Failure::Io)?;
-    if let Some(written) = written {
+    let stdout = finish(&stdout, readers_deadline)?.map_err(Failure::Io)?;
+    let stderr = finish(&stderr, readers_deadline)?.map_err(Failure::Io)?.captured;
+    if let (Some(written), Some(status)) = (written, status) {
         let written = finish(&written, deadline)?;
         // A program that stops early breaks the pipe; its exit status then says why.
         if status.success() {
             written.map_err(Failure::Io)?;
         }
     }
-    Ok(Finished { status, stdout, stderr })
+    Ok(Streamed { status, stdout, stderr })
+}
+
+/// Keeps the first `limit` bytes, and notes whether there were more.
+struct Capped {
+    captured: Captured,
+    limit: usize,
+}
+
+impl Sink for Capped {
+    fn take(&mut self, bytes: &[u8]) {
+        let room = self.limit.saturating_sub(self.captured.bytes.len());
+        let kept = bytes.len().min(room);
+        self.captured.bytes.extend_from_slice(&bytes[..kept]);
+        self.captured.cut |= kept < bytes.len();
+    }
 }
 
 fn in_background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
@@ -135,15 +190,17 @@ fn wait_until(child: &mut Child, deadline: Option<Instant>) -> io::Result<Option
     }
 }
 
-fn read_capped(pipe: Option<impl Read>, limit: usize) -> io::Result<Captured> {
-    let mut bytes = Vec::new();
-    let Some(mut pipe) = pipe else {
-        return Ok(Captured { bytes, cut: false });
-    };
-    let limit = u64::try_from(limit).unwrap_or(u64::MAX);
-    (&mut pipe).take(limit).read_to_end(&mut bytes)?;
-    let discarded = io::copy(&mut pipe, &mut io::sink())?;
-    Ok(Captured { bytes, cut: discarded > 0 })
+fn drain<S: Sink>(pipe: Option<impl Read>, mut sink: S) -> io::Result<S> {
+    let Some(mut pipe) = pipe else { return Ok(sink) };
+    let mut buffer = vec![0; 64 << 10];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(sink),
+            Ok(read) => sink.take(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +290,32 @@ mod tests {
         let failure = run(&mut sh("sleep 5 & exit 0"), None, limits).unwrap_err();
 
         assert!(matches!(failure, Failure::TimedOut), "{failure:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    struct Collected(Vec<u8>);
+
+    impl Sink for Collected {
+        fn take(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    #[test]
+    fn a_streamed_program_killed_at_its_time_limit_keeps_what_it_printed() {
+        let started = Instant::now();
+
+        let streamed = stream(
+            &mut sh("printf partial; exec sleep 30"),
+            None,
+            Duration::from_millis(300),
+            Collected(Vec::new()),
+            1024,
+        )
+        .expect("streams");
+
+        assert!(streamed.status.is_none());
+        assert_eq!(streamed.stdout.0, b"partial");
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 

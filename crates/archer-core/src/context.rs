@@ -2,6 +2,7 @@
 
 pub mod analyzers;
 pub mod budget;
+pub mod code;
 pub mod instructions;
 pub mod intent;
 pub mod item;

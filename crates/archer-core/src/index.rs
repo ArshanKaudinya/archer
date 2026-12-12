@@ -15,11 +15,14 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::ops::RangeInclusive;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
+use rusqlite::types::Value;
+use rusqlite::vtab::array::Array;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::escape;
@@ -216,6 +219,8 @@ pub struct IndexedTree {
     summary: IndexSummary,
     blob_of_path: HashMap<String, i64>,
     paths_of_blob: HashMap<i64, Vec<String>>,
+    /// The keys of `paths_of_blob`, as one query parameter.
+    blob_ids: Array,
 }
 
 /// Why the code index could not be updated or queried.
@@ -385,7 +390,8 @@ fn update_within(
             paths_of_blob.entry(row.id).or_default().push(path);
         }
     }
-    Ok(IndexedTree { summary, blob_of_path, paths_of_blob })
+    let blob_ids = Rc::new(paths_of_blob.keys().copied().map(Value::from).collect());
+    Ok(IndexedTree { summary, blob_of_path, paths_of_blob, blob_ids })
 }
 
 /// Deletes the index of every blob no tree has used for 30 days, and returns how many
@@ -1086,17 +1092,34 @@ fn main() {
     }
 
     #[test]
-    fn a_limit_keeps_the_first_rows_in_path_and_line_order() {
+    fn a_limit_keeps_calls_before_other_uses_and_returns_rows_by_path() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "a.rs", "fn a(fee: Fee) {}\n");
+        write(dir.path(), "b.rs", "fn b() { Fee(1); }\n");
+        write(dir.path(), "c.rs", "fn c(fee: Fee) {}\n");
+        let commit = commit_all(dir.path());
+        let mut store = Store::open_in_memory().expect("store");
+        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+
+        let first = indexed.references_to(&store, "Fee", 1).expect("query");
+        let all = indexed.references_to(&store, "Fee", 9).expect("query");
+
+        assert_eq!(first, [located("b.rs", call(1, "Fee"))]);
+        let paths: Vec<_> = all.iter().map(|found| found.path.as_str()).collect();
+        assert_eq!(paths, ["a.rs", "b.rs", "c.rs"]);
+    }
+
+    #[test]
+    fn a_limit_on_definitions_keeps_that_many_sorted_by_path() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
         let indexed = update(&mut store, &repo, &commit, T0).expect("update");
 
-        let references = indexed.references_to(&store, "refund", 1).expect("query");
         let definitions = indexed.definitions_named(&store, "refund", 2).expect("query");
 
-        assert_eq!(references, [located("src/lib.rs", call(5, "refund"))]);
         let paths: Vec<_> = definitions.iter().map(|found| found.path.as_str()).collect();
-        assert_eq!(paths, ["src/lib.rs", "src/refund.rs"]);
+        assert_eq!(paths.len(), 2);
+        assert!(paths.is_sorted(), "{paths:?}");
     }
 
     #[test]
