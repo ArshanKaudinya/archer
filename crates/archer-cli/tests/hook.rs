@@ -5,7 +5,7 @@ use std::fs::{self, DirBuilder};
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 const SESSION: &str = "5f1c2b3a-0d4e-4f6a-8b9c-0123456789ab";
 const OTHER_COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+const TRANSCRIPT: &str = "/home/ana/.claude/projects/shop/5f1c.jsonl";
 
 /// A git repository where Archer is installed, a home and XDG directories of its own,
 /// removed when dropped.
@@ -187,6 +188,7 @@ fn seed(
         priority: Priority::UserCommit,
         agent: None,
         session: None,
+        transcript: None,
         requested: Request::Event,
     };
     let (Enqueued::New(job)
@@ -253,7 +255,7 @@ fn state_of(store: &Store, id: FindingId) -> State {
 fn common(sandbox: &Sandbox, event: &str) -> Value {
     json!({
         "session_id": SESSION,
-        "transcript_path": "/home/ana/.claude/projects/shop/5f1c.jsonl",
+        "transcript_path": TRANSCRIPT,
         "cwd": sandbox.repo(),
         "permission_mode": "default",
         "hook_event_name": event,
@@ -362,6 +364,7 @@ fn stop_reports_the_turn_end_for_the_session() {
     assert_eq!(events[0].repo(), sandbox.repo());
     assert_eq!(events[0].agent(), Some(Agent::Claude));
     assert_eq!(events[0].session(), Some(SESSION));
+    assert_eq!(events[0].transcript(), Some(Path::new(TRANSCRIPT)));
 }
 
 #[test]
@@ -438,7 +441,63 @@ fn a_commit_with_no_engine_running_is_tagged_and_the_hook_returns_at_once() {
     assert!(matches!(events[0].kind(), EventKind::Commit(id) if id.as_str() == head));
     assert_eq!(events[0].agent(), Some(Agent::Claude));
     assert_eq!(events[0].session(), Some(SESSION));
+    assert_eq!(events[0].transcript(), Some(Path::new(TRANSCRIPT)));
     assert_eq!(sandbox.log(), "");
+}
+
+/// The commit and turn-end events the hooks send for `transcript_path`, which is left out
+/// when `None`.
+fn events_sent_with_transcript(sandbox: &Sandbox, transcript_path: Option<&str>) -> Vec<Event> {
+    sandbox.commit("Fix the refund");
+    let with_transcript = |input: String| {
+        let mut input: Value = serde_json::from_str(&input).unwrap();
+        match transcript_path {
+            Some(path) => input["transcript_path"] = json!(path),
+            None => {
+                input.as_object_mut().unwrap().remove("transcript_path");
+            }
+        }
+        input.to_string()
+    };
+    let commit = with_transcript(bash_input(sandbox, "git commit -m 'Fix the refund'"));
+    assert_silent_success(&sandbox.hook("post-tool-use", &commit));
+    assert_silent_success(&sandbox.hook("stop", &with_transcript(stop_input(sandbox, false))));
+    let events = sandbox.spooled();
+    let kinds: Vec<_> = events.iter().map(Event::kind).collect();
+    assert!(
+        matches!(kinds[..], [EventKind::Commit(_), EventKind::TurnEnd]),
+        "every event is sent: {events:?}"
+    );
+    events
+}
+
+#[test]
+fn without_a_transcript_path_the_events_are_sent_without_one() {
+    let sandbox = Sandbox::new();
+
+    let events = events_sent_with_transcript(&sandbox, None);
+
+    assert!(events.iter().all(|event| event.transcript().is_none()), "{events:?}");
+    assert!(events.iter().all(|event| event.session() == Some(SESSION)), "{events:?}");
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn an_invalid_transcript_path_is_logged_and_left_out_of_the_events() {
+    let sandbox = Sandbox::new();
+
+    let events = events_sent_with_transcript(&sandbox, Some("projects/5f1c.jsonl"));
+
+    assert!(events.iter().all(|event| event.transcript().is_none()), "{events:?}");
+    assert!(events.iter().all(|event| event.session() == Some(SESSION)), "{events:?}");
+    let log = sandbox.log();
+    assert_eq!(log.lines().count(), 2, "{log}");
+    assert!(
+        log.lines().all(|line| line.ends_with(
+            "invalid event: `transcript` must be an absolute path, not `projects/5f1c.jsonl`"
+        )),
+        "{log}"
+    );
 }
 
 #[test]

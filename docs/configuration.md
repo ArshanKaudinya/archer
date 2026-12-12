@@ -24,6 +24,16 @@ context_tokens = 16384
 [delivery]
 max_findings_per_commit = 5
 wait_secs = 540
+
+[context]
+github_issues = false
+
+[notes]
+dir = ".archer/notes"
+embed_model = "nomic-embed-text"
+
+[instructions]
+extra = []
 ```
 
 ## Precedence
@@ -48,6 +58,13 @@ below.
 | `model.context_tokens` | `16384` | 2048 to 1048576 | Context window requested from the model (`num_ctx`) |
 | `delivery.max_findings_per_commit` | `5` | 1 to 50 | Most findings delivered for one commit |
 | `delivery.wait_secs` | `540` | 10 to 570 | How long an agent's commit hook waits for the commit's review. At most 570, so it ends before Claude Code stops the hook at its installed `timeout` of 600 (see [agents.md](agents.md#claude-code)) |
+| `context.github_issues` | `false` | `true` or `false` | Fetch the issue a commit links to with `gh`. Only from the global file |
+| `notes.dir` | `".archer/notes"` | A non-empty path relative to the repository, with no leading `/` and no `..` component | Where notes live in the repository |
+| `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed. Only from the global file |
+| `instructions.extra` | `[]` | At most 32 patterns in `.gitignore` syntax | More instruction files for the reviewer to read |
+
+How the reviewer uses the `context`, `notes` and `instructions` settings is described in
+[context.md](context.md).
 
 Parsing is strict:
 
@@ -71,18 +88,21 @@ validation instead of being ignored.
 
 A repository file arrives with `git clone`, so Archer treats it as data from a stranger:
 
-- **The `[model]` table is ignored.** Each key in it produces a warning. A repository can
-  therefore never choose the model or redirect your code to another server. Set `[model]`
-  in your global file or the environment.
+- **Some keys are ignored.** Each one it sets produces a warning, and you set them in your
+  global file instead:
+  - the `[model]` table, because it chooses a model, so a repository can never choose the
+    model or redirect your code to another server (the environment variables work too);
+  - the `[context]` table, because `context.github_issues` turns on the network;
+  - `notes.embed_model`, because it chooses a model.
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
-  It can only adjust the `[delivery]` settings above.
+  It can only adjust the `[delivery]` settings, `notes.dir` and `instructions.extra`.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   stops with an error instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your
   dotfiles.
 - **Size is capped.** Anything other than a regular file, or a file larger than 64 KiB, is
   refused. Archer never reads more than 64 KiB of it.
-- An unknown table, or an unknown key in `[delivery]`, is still an error, as in the global
-  file.
+- An unknown table, or an unknown key in `[delivery]`, `[notes]` or `[instructions]`, is
+  still an error, as in the global file.
 - Text from the file is shown in errors and warnings with control characters escaped, so it
   cannot send escape sequences to your terminal.

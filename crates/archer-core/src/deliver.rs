@@ -98,6 +98,7 @@ mod tests {
             priority: Priority::UserCommit,
             agent: None,
             session: None,
+            transcript: None,
             requested: Request::Event,
         };
         let (Enqueued::New(id)

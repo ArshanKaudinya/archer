@@ -362,8 +362,10 @@ already-reviewed commits to be reviewed again.
 Enqueueing a job that already exists merges into the existing row instead of failing:
 
 - `priority` becomes the lower (more urgent) of the two values.
-- `agent` and `session` are filled in if they are still empty. A git hook and an agent
-  adapter often report the same commit, and the agent's report must win.
+- `agent`, `session` and `transcript` are filled in if they are still empty. A git hook and
+  an agent adapter often report the same commit, and the agent's report must win. A session
+  and a transcript are taken only from the job's own agent, and a transcript only from its
+  own session, so a job never pairs one session with another's transcript.
 - A `review` event, which comes from you, puts a `failed` or `cancelled` job back to
   `queued`. A `done` job stays done unless the command was given `--force`.
 - A `tree` job, whatever its source, puts a `cancelled` job with the same target back to

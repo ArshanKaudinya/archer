@@ -44,6 +44,9 @@ Linux best-effort, and Claude Code as the only agent.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and
   the `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file
   cannot choose the model or the model server.
+- Settings for what the reviewer reads: `context.github_issues`, `notes.dir`,
+  `notes.embed_model` and `instructions.extra`. A repository's file cannot turn on the
+  network or choose the embedding model.
 - `--json` output for every command.
 - A README with a quickstart, and reference docs for the commands, the agent integration,
   the configuration and the data model.

@@ -62,8 +62,12 @@ pub(crate) struct Args {
 /// The fields of Claude Code's hook input that every event uses.
 #[derive(Debug, Deserialize)]
 struct Session {
-    session_id: String,
+    #[serde(rename = "session_id")]
+    id: String,
     cwd: PathBuf,
+    /// Read leniently, because a review without the session's requests beats no review.
+    #[serde(default)]
+    transcript_path: Value,
 }
 
 /// A finished tool call, whether it succeeded or failed.
@@ -152,7 +156,7 @@ fn handle(hook: &Hook<'_>, event: ClaudeEvent, out: &mut Output) -> Result<Outco
     let input = read_stdin()?;
     match event {
         ClaudeEvent::PostToolUse | ClaudeEvent::PostToolUseFailure => {
-            tool_use(hook.paths, &serde_json::from_slice(&input)?)
+            tool_use(hook, &serde_json::from_slice(&input)?)
         }
         ClaudeEvent::Stop => stop(hook, &serde_json::from_slice(&input)?, out),
         ClaudeEvent::UserPromptSubmit | ClaudeEvent::SessionStart => {
@@ -160,7 +164,7 @@ fn handle(hook: &Hook<'_>, event: ClaudeEvent, out: &mut Output) -> Result<Outco
             let Some(repo) = worktree_of(&session.cwd)? else {
                 return Ok(Outcome::Done);
             };
-            deliver_unseen(hook.paths, &repo, &session.session_id, |text| {
+            deliver_unseen(hook.paths, &repo, &session.id, |text| {
                 out.json(&json!({
                     "hookSpecificOutput": {
                         "hookEventName": event.hook_event_name(),
@@ -176,7 +180,8 @@ fn handle(hook: &Hook<'_>, event: ClaudeEvent, out: &mut Output) -> Result<Outco
 /// After a Bash command that ran `git commit`, whether it then succeeded or failed: tags
 /// the new commit as Claude's, waits for its review while the engine runs, and wakes
 /// Claude with what the review found.
-fn tool_use(paths: &Paths, input: &ToolUse) -> Result<Outcome, Failure> {
+fn tool_use(hook: &Hook<'_>, input: &ToolUse) -> Result<Outcome, Failure> {
+    let paths = hook.paths;
     let command = input.tool_input.get("command").and_then(Value::as_str);
     if input.tool_name != "Bash" || !command.is_some_and(deliver::runs_git_commit) {
         return Ok(Outcome::Done);
@@ -191,9 +196,8 @@ fn tool_use(paths: &Paths, input: &ToolUse) -> Result<Outcome, Failure> {
         return Ok(Outcome::Done);
     }
 
-    let event = Event::new(repo.worktree().to_owned(), EventKind::Commit(head.clone()), now)?
-        .with_agent(Agent::Claude)
-        .with_session(session.session_id.clone())?;
+    let event = Event::new(repo.worktree().to_owned(), EventKind::Commit(head.clone()), now)?;
+    let event = claude_event(hook, event, session)?;
     let wake = ipc::send(paths, &event, SEND_DEADLINE)?;
     if !engine_runs(wake, &paths.socket()) {
         return Ok(Outcome::Done);
@@ -215,13 +219,8 @@ fn tool_use(paths: &Paths, input: &ToolUse) -> Result<Outcome, Failure> {
         Agent::Claude,
         Encoding::Plain,
     );
-    let claimed = deliver::claim(
-        &mut store,
-        selected,
-        Agent::Claude,
-        Some(&session.session_id),
-        Timestamp::now(),
-    )?;
+    let claimed =
+        deliver::claim(&mut store, selected, Agent::Claude, Some(&session.id), Timestamp::now())?;
     let Some(text) = deliver::message(&claimed, findings.len(), batch, Agent::Claude) else {
         return Ok(Outcome::Done);
     };
@@ -315,23 +314,38 @@ fn stop(hook: &Hook<'_>, input: &Stop, out: &mut Output) -> Result<Outcome, Fail
     let Some(repo) = worktree_of(&session.cwd)? else {
         return Ok(Outcome::Done);
     };
-    if let Err(failure) = report_turn_end(hook.paths, &repo, &session.session_id) {
+    if let Err(failure) = report_turn_end(hook, &repo, session) {
         hook.log(failure.as_ref());
     }
     if !input.stop_hook_active {
-        deliver_unseen(hook.paths, &repo, &session.session_id, |text| {
+        deliver_unseen(hook.paths, &repo, &session.id, |text| {
             out.json(&json!({ "decision": "block", "reason": text }))
         })?;
     }
     Ok(Outcome::Done)
 }
 
-fn report_turn_end(paths: &Paths, repo: &Repo, session_id: &str) -> Result<(), Failure> {
-    let event = Event::new(repo.worktree().to_owned(), EventKind::TurnEnd, Timestamp::now())?
-        .with_agent(Agent::Claude)
-        .with_session(session_id.to_owned())?;
-    ipc::send(paths, &event, SEND_DEADLINE)?;
+fn report_turn_end(hook: &Hook<'_>, repo: &Repo, session: &Session) -> Result<(), Failure> {
+    let event = Event::new(repo.worktree().to_owned(), EventKind::TurnEnd, Timestamp::now())?;
+    ipc::send(hook.paths, &claude_event(hook, event, session)?, SEND_DEADLINE)?;
     Ok(())
+}
+
+/// `event`, from Claude's `session`, with the session's transcript when Claude Code reported
+/// a valid one. An invalid transcript is logged and left out rather than losing the event.
+/// Only the path is read, never the file, so the hook stays within its budget.
+fn claude_event(hook: &Hook<'_>, event: Event, session: &Session) -> Result<Event, Failure> {
+    let event = event.with_agent(Agent::Claude).with_session(session.id.clone())?;
+    let Some(transcript) = session.transcript_path.as_str() else {
+        return Ok(event);
+    };
+    match event.clone().with_transcript(PathBuf::from(transcript)) {
+        Ok(with_transcript) => Ok(with_transcript),
+        Err(error) => {
+            hook.log(&error);
+            Ok(event)
+        }
+    }
 }
 
 /// Claims the findings of `repo`'s worktree that the session has not seen, and sends them
@@ -472,10 +486,15 @@ mod tests {
         )
         .unwrap();
         let stop: Stop = serde_json::from_str(r#"{"session_id":"s1","cwd":"/src"}"#).unwrap();
+        let odd_transcript: Stop =
+            serde_json::from_str(r#"{"session_id":"s1","cwd":"/src","transcript_path":7}"#)
+                .unwrap();
 
         assert_eq!(tool_use.tool_name, "Edit");
         assert_eq!(tool_use.tool_input["command"], serde_json::Value::Null);
         assert!(!stop.stop_hook_active);
+        assert_eq!(stop.session.transcript_path.as_str(), None);
+        assert_eq!(odd_transcript.session.transcript_path.as_str(), None);
     }
 
     #[test]

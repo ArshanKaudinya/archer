@@ -456,6 +456,7 @@ mod tests {
             priority: Priority::UserCommit,
             agent: None,
             session: None,
+            transcript: None,
             requested: Request::Review { force: true },
         };
         queue::enqueue(store, &job, T0).unwrap();

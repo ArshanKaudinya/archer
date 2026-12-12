@@ -17,7 +17,7 @@ pub const MAX_REWRITES: usize = 256;
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
 const VERSION: u64 = 1;
-const MAX_REPO_BYTES: usize = 4096;
+const MAX_PATH_BYTES: usize = 4096;
 const MAX_SESSION_BYTES: usize = 256;
 const MAX_QUOTED_CHARS: usize = 200;
 
@@ -30,6 +30,7 @@ pub struct Event {
     repo: PathBuf,
     agent: Option<Agent>,
     session: Option<String>,
+    transcript: Option<PathBuf>,
     at: Timestamp,
     kind: EventKind,
 }
@@ -105,7 +106,7 @@ pub enum EventError {
 }
 
 impl Event {
-    /// An event with no agent and no session.
+    /// An event with no agent, session or transcript.
     ///
     /// # Errors
     ///
@@ -114,9 +115,9 @@ impl Event {
     /// [`MAX_REWRITES`], when a review range is empty, or when the event's commit ids mix
     /// SHA-1 and SHA-256.
     pub fn new(repo: PathBuf, kind: EventKind, at: Timestamp) -> Result<Self, EventError> {
-        check_repo(&repo)?;
+        check_path("repo", &repo)?;
         check_kind(&kind)?;
-        Ok(Self { repo, agent: None, session: None, at, kind })
+        Ok(Self { repo, agent: None, session: None, transcript: None, at, kind })
     }
 
     /// This event, caused by `agent`.
@@ -138,6 +139,28 @@ impl Event {
         Ok(self)
     }
 
+    /// This event, with the transcript file of the agent's session at `transcript`.
+    ///
+    /// # Errors
+    ///
+    /// [`EventError::Invalid`] when the event has no agent or is a rewrite, or when
+    /// `transcript` is not an absolute UTF-8 path of at most 4096 bytes without control
+    /// characters.
+    pub fn with_transcript(mut self, transcript: PathBuf) -> Result<Self, EventError> {
+        if self.agent.is_none() {
+            return Err(invalid(
+                "`transcript` is only sent with `agent`, the agent whose session it records"
+                    .to_owned(),
+            ));
+        }
+        if matches!(self.kind, EventKind::Rewrite(_)) {
+            return Err(invalid("a `rewrite` event takes no `transcript`".to_owned()));
+        }
+        check_path("transcript", &transcript)?;
+        self.transcript = Some(transcript);
+        Ok(self)
+    }
+
     /// Absolute path of the worktree the event came from.
     #[must_use]
     pub fn repo(&self) -> &Path {
@@ -154,6 +177,12 @@ impl Event {
     #[must_use]
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
+    }
+
+    /// Absolute path of the transcript file of the agent's session.
+    #[must_use]
+    pub fn transcript(&self) -> Option<&Path> {
+        self.transcript.as_deref()
     }
 
     /// When it happened.
@@ -204,7 +233,8 @@ impl Event {
 }
 
 /// Splits a rewrite into events of at most [`MAX_REWRITES`] pairs, each copying `base`'s
-/// repository, agent, session and time. `base`'s kind is ignored. No pairs gives no events.
+/// repository, agent, session and time. `base`'s kind and transcript are ignored, because a
+/// rewrite carries no transcript. No pairs gives no events.
 ///
 /// # Errors
 ///
@@ -227,24 +257,24 @@ pub fn rewrite_events(
     }
 }
 
-fn check_repo(repo: &Path) -> Result<(), EventError> {
-    let Some(text) = repo.to_str() else {
+fn check_path(field: &str, path: &Path) -> Result<(), EventError> {
+    let Some(text) = path.to_str() else {
         return Err(invalid(format!(
-            "`repo` {} is not valid UTF-8; Archer needs UTF-8 paths",
-            quote(&repo.to_string_lossy())
+            "`{field}` {} is not valid UTF-8; Archer needs UTF-8 paths",
+            quote(&path.to_string_lossy())
         )));
     };
-    if text.len() > MAX_REPO_BYTES {
+    if text.len() > MAX_PATH_BYTES {
         return Err(invalid(format!(
-            "`repo` is {} bytes, over the {MAX_REPO_BYTES}-byte limit",
+            "`{field}` is {} bytes, over the {MAX_PATH_BYTES}-byte limit",
             text.len()
         )));
     }
     if text.chars().any(char::is_control) {
-        return Err(invalid(format!("`repo` {} contains a control character", quote(text))));
+        return Err(invalid(format!("`{field}` {} contains a control character", quote(text))));
     }
-    if !repo.is_absolute() {
-        return Err(invalid(format!("`repo` must be an absolute path, not {}", quote(text))));
+    if !path.is_absolute() {
+        return Err(invalid(format!("`{field}` must be an absolute path, not {}", quote(text))));
     }
     Ok(())
 }
@@ -315,6 +345,8 @@ struct WireEvent {
     agent: Option<Agent>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     session: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    transcript: Option<String>,
     at: i64,
 }
 
@@ -369,13 +401,14 @@ impl WireEvent {
         Self {
             v: VERSION,
             kind,
-            // Lossless: `check_repo` admits only UTF-8 paths.
+            // Lossless: `check_path` admits only UTF-8 paths.
             repo: event.repo.to_string_lossy().into_owned(),
             target,
             force,
             rewrites,
             agent: event.agent,
             session: event.session.clone(),
+            transcript: event.transcript.as_ref().map(|path| path.to_string_lossy().into_owned()),
             at: event.at.as_millis(),
         }
     }
@@ -404,6 +437,9 @@ impl WireEvent {
         }
         if let Some(session) = self.session {
             event = event.with_session(session)?;
+        }
+        if let Some(transcript) = self.transcript {
+            event = event.with_transcript(PathBuf::from(transcript))?;
         }
         Ok(event)
     }
@@ -472,6 +508,7 @@ mod tests {
 
     const SPEC_LINE: &str = r#"{"v":1,"kind":"commit","repo":"/home/ana/src/shop","target":{"commit":"9fceb02d0ae598e95dc970b74767f19372d61af8"},"agent":"claude","session":"5f1c…","at":1765532400000}"#;
     const REPO: &str = "/home/ana/src/shop";
+    const TRANSCRIPT: &str = "/home/ana/.claude/projects/shop/5f1c.jsonl";
     const AT: i64 = 1_765_532_400_000;
     const SHA_A: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
     const SHA_B: &str = "e83c5163316f89bfbde7d9ab23ca2e25604af290";
@@ -540,6 +577,10 @@ mod tests {
         );
     }
 
+    fn assert_invalid_because(value: &Value, detail: &str) {
+        assert_eq!(decode(value), Err(EventError::Invalid { detail: detail.to_owned() }));
+    }
+
     fn assert_rejected(result: Result<Event, EventError>) {
         match result {
             Err(EventError::Invalid { .. }) => {}
@@ -568,7 +609,7 @@ mod tests {
 
     #[test]
     fn every_constructed_event_round_trips() {
-        let longest_repo = format!("/{}", "\"".repeat(MAX_REPO_BYTES - 1));
+        let longest_repo = format!("/{}", "\"".repeat(MAX_PATH_BYTES - 1));
         let repos: [&str; 8] = [
             REPO,
             "/",
@@ -577,7 +618,7 @@ mod tests {
             "relative",
             "/a\0b",
             "/a\nb",
-            &format!("/{}", "a".repeat(MAX_REPO_BYTES)),
+            &format!("/{}", "a".repeat(MAX_PATH_BYTES)),
         ];
         let mut kinds = vec![
             EventKind::Commit(id(SHA_A)),
@@ -609,6 +650,13 @@ mod tests {
             &"x".repeat(MAX_SESSION_BYTES + 1),
             "a\nb",
         ];
+        let transcripts: [&str; 5] = [
+            TRANSCRIPT,
+            &longest_repo,
+            "relative.jsonl",
+            "/a\nb",
+            &format!("/{}", "a".repeat(MAX_PATH_BYTES)),
+        ];
 
         let mut accepted = 0;
         let mut rejected = 0;
@@ -633,6 +681,12 @@ mod tests {
                 }
             }
         }
+        for transcript in transcripts {
+            for kind in &kinds {
+                let base = new(REPO, kind.clone()).map(|event| event.with_agent(Agent::Claude));
+                check(base.and_then(|event| event.with_transcript(transcript.into())));
+            }
+        }
         assert!(accepted > 0 && rejected > 0, "{accepted} accepted, {rejected} rejected");
     }
 
@@ -642,8 +696,8 @@ mod tests {
         assert_rejected(new("", EventKind::TurnEnd));
         assert_rejected(new("/a\0b", EventKind::TurnEnd));
         assert_rejected(new("/a\u{1b}[31m", EventKind::TurnEnd));
-        assert_rejected(new(&format!("/{}", "a".repeat(MAX_REPO_BYTES)), EventKind::TurnEnd));
-        assert!(new(&format!("/{}", "a".repeat(MAX_REPO_BYTES - 1)), EventKind::TurnEnd).is_ok());
+        assert_rejected(new(&format!("/{}", "a".repeat(MAX_PATH_BYTES)), EventKind::TurnEnd));
+        assert!(new(&format!("/{}", "a".repeat(MAX_PATH_BYTES - 1)), EventKind::TurnEnd).is_ok());
 
         assert_rejected(new(REPO, EventKind::Rewrite(Vec::new())));
         assert_rejected(new(REPO, EventKind::Rewrite(pairs(MAX_REWRITES + 1))));
@@ -656,7 +710,16 @@ mod tests {
 
         let base = new(REPO, EventKind::TurnEnd).unwrap();
         assert_rejected(base.clone().with_session("x".repeat(MAX_SESSION_BYTES + 1)));
-        assert_rejected(base.with_session("a\nb".to_owned()));
+        assert_rejected(base.clone().with_session("a\nb".to_owned()));
+
+        assert_rejected(base.clone().with_transcript(TRANSCRIPT.into()));
+        let claude = base.with_agent(Agent::Claude);
+        assert!(claude.clone().with_transcript(TRANSCRIPT.into()).is_ok());
+        assert_rejected(claude.clone().with_transcript("5f1c.jsonl".into()));
+        assert_rejected(claude.clone().with_transcript("/a\nb".into()));
+        assert_rejected(claude.with_transcript(format!("/{}", "a".repeat(MAX_PATH_BYTES)).into()));
+        let rewrite = new(REPO, EventKind::Rewrite(pairs(1))).unwrap().with_agent(Agent::Claude);
+        assert_rejected(rewrite.with_transcript(TRANSCRIPT.into()));
     }
 
     #[cfg(unix)]
@@ -666,7 +729,15 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let repo = PathBuf::from(OsStr::from_bytes(b"/home/\xff"));
-        assert_rejected(Event::new(repo, EventKind::TurnEnd, Timestamp::from_millis(AT)));
+        assert_rejected(Event::new(repo.clone(), EventKind::TurnEnd, Timestamp::from_millis(AT)));
+        assert_eq!(
+            event(EventKind::TurnEnd).with_transcript(repo),
+            Err(EventError::Invalid {
+                detail:
+                    "`transcript` `/home/\u{FFFD}` is not valid UTF-8; Archer needs UTF-8 paths"
+                        .to_owned()
+            })
+        );
     }
 
     #[test]
@@ -722,19 +793,27 @@ mod tests {
     #[test]
     fn the_longest_valid_event_fits_in_one_line() {
         // With control characters refused, `"` and `\` are the only characters JSON
-        // escapes, each to 2 bytes, so this is the longest line a valid event encodes to.
-        let longest = Event::new(
-            PathBuf::from(format!("/{}", "\"".repeat(MAX_REPO_BYTES - 1))),
-            EventKind::Rewrite(sha256_pairs(MAX_REWRITES)),
-            Timestamp::from_millis(i64::MIN),
-        )
-        .unwrap()
-        .with_agent(Agent::Claude)
-        .with_session("\\".repeat(MAX_SESSION_BYTES))
-        .unwrap();
-        let line = longest.to_line();
-        assert!(line.len() <= MAX_LINE_BYTES, "{} bytes", line.len());
-        assert_eq!(Event::from_line(&line), Ok(longest));
+        // escapes, each to 2 bytes. A rewrite carries the most commit ids and every other
+        // kind the longest target, but only the others may carry a transcript, so the
+        // longest line a valid event encodes to is one of these two.
+        let longest_path = || PathBuf::from(format!("/{}", "\"".repeat(MAX_PATH_BYTES - 1)));
+        let longest = |kind| {
+            Event::new(longest_path(), kind, Timestamp::from_millis(i64::MIN))
+                .unwrap()
+                .with_agent(Agent::Claude)
+                .with_session("\\".repeat(MAX_SESSION_BYTES))
+                .unwrap()
+        };
+        let rewrite = longest(EventKind::Rewrite(sha256_pairs(MAX_REWRITES)));
+        let with_transcript =
+            longest(EventKind::Review { target: range(SHA_256_A, SHA_256_B), force: true })
+                .with_transcript(longest_path())
+                .unwrap();
+        for event in [rewrite, with_transcript] {
+            let line = event.to_line();
+            assert!(line.len() <= MAX_LINE_BYTES, "{} bytes", line.len());
+            assert_eq!(Event::from_line(&line), Ok(event));
+        }
     }
 
     #[test]
@@ -759,7 +838,7 @@ mod tests {
         assert_json_error(&with(commit_json(), "repo", json!(7)));
         assert_json_error(&without(commit_json(), "repo"));
         assert_json_error(&without(commit_json(), "at"));
-        for field in ["target", "agent", "session", "force", "rewrites"] {
+        for field in ["target", "agent", "session", "transcript", "force", "rewrites"] {
             assert_json_error(&with(commit_json(), field, Value::Null));
         }
     }
@@ -793,7 +872,7 @@ mod tests {
         assert_invalid(&with(
             commit_json(),
             "repo",
-            json!(format!("/{}", "a".repeat(MAX_REPO_BYTES))),
+            json!(format!("/{}", "a".repeat(MAX_PATH_BYTES))),
         ));
     }
 
@@ -849,6 +928,68 @@ mod tests {
         for control in ["a\nb", "a\rb", "\u{1b}[31m", "\u{7f}", "\u{85}"] {
             assert_invalid(&with(commit_json(), "session", json!(control)));
         }
+    }
+
+    #[test]
+    fn a_transcript_round_trips_after_the_session() {
+        let line = r#"{"v":1,"kind":"turn_end","repo":"/home/ana/src/shop","target":{"worktree":null},"agent":"claude","session":"5f1c…","transcript":"/home/ana/.claude/projects/shop/5f1c.jsonl","at":1765532400000}"#;
+        let expected = event(EventKind::TurnEnd).with_transcript(TRANSCRIPT.into()).unwrap();
+
+        let decoded = Event::from_line(line).unwrap();
+
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.transcript(), Some(Path::new(TRANSCRIPT)));
+        assert_eq!(decoded.to_line(), line);
+        assert_eq!(event(EventKind::TurnEnd).transcript(), None);
+    }
+
+    #[test]
+    fn a_transcript_must_be_absolute() {
+        assert_invalid_because(
+            &with(commit_json(), "transcript", json!("projects/5f1c.jsonl")),
+            "`transcript` must be an absolute path, not `projects/5f1c.jsonl`",
+        );
+    }
+
+    #[test]
+    fn a_transcript_is_at_most_4096_bytes() {
+        let longest = format!("/{}", "é".repeat((MAX_PATH_BYTES - 2) / 2));
+        assert_eq!(longest.len(), MAX_PATH_BYTES - 1);
+        assert!(decode(&with(commit_json(), "transcript", json!(format!("{longest}x")))).is_ok());
+        assert_invalid_because(
+            &with(commit_json(), "transcript", json!(format!("{longest}xy"))),
+            "`transcript` is 4097 bytes, over the 4096-byte limit",
+        );
+    }
+
+    #[test]
+    fn a_transcript_has_no_control_characters() {
+        assert_invalid_because(
+            &with(commit_json(), "transcript", json!("/a\nb\u{1b}[31m")),
+            r"`transcript` `/a\nb\u{001B}[31m` contains a control character",
+        );
+    }
+
+    #[test]
+    fn a_transcript_is_only_sent_with_an_agent() {
+        assert_invalid_because(
+            &with(without(commit_json(), "agent"), "transcript", json!(TRANSCRIPT)),
+            "`transcript` is only sent with `agent`, the agent whose session it records",
+        );
+    }
+
+    #[test]
+    fn a_rewrite_never_carries_a_transcript() {
+        let rewrite = with(
+            without(with(commit_json(), "kind", json!("rewrite")), "target"),
+            "rewrites",
+            json!([[SHA_A, SHA_B]]),
+        );
+        assert!(decode(&rewrite).is_ok());
+        assert_invalid_because(
+            &with(rewrite, "transcript", json!(TRANSCRIPT)),
+            "a `rewrite` event takes no `transcript`",
+        );
     }
 
     #[test]
@@ -928,6 +1069,7 @@ mod tests {
             decode(&with(commit_json(), "target", json!({"commit": hostile}))),
             decode(&with(commit_json(), "repo", json!(hostile))),
             decode(&with(commit_json(), "session", json!(hostile))),
+            decode(&with(commit_json(), "transcript", json!(hostile))),
             decode(&with(commit_json(), "v", json!(hostile))),
         ];
         for error in errors {
@@ -942,7 +1084,7 @@ mod tests {
         let errors = [
             decode(&with(commit_json(), &long, json!(1))),
             decode(&with(commit_json(), "target", json!({"commit": long}))),
-            decode(&with(commit_json(), "repo", json!(&long[..MAX_REPO_BYTES]))),
+            decode(&with(commit_json(), "repo", json!(&long[..MAX_PATH_BYTES]))),
             decode(&with(commit_json(), "v", json!(long))),
         ];
         for error in errors {

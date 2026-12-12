@@ -95,6 +95,7 @@ fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<Find
         priority: Priority::UserCommit,
         agent: None,
         session: None,
+        transcript: None,
         requested: Request::Event,
     };
     let (Enqueued::New(job)

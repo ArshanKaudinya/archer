@@ -1,5 +1,7 @@
 //! Turning one event into changes to the job queue.
 
+use std::path::Path;
+
 use rusqlite::ErrorCode;
 
 use super::job::one_line;
@@ -81,6 +83,7 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
         priority,
         agent: event.agent(),
         session: event.session().map(str::to_owned),
+        transcript: event.transcript().map(Path::to_path_buf),
         requested,
     };
     let commit_priority =
@@ -369,12 +372,14 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_from_an_agent_is_queued_first_with_its_agent_and_session() {
+    fn a_commit_from_an_agent_is_queued_first_with_its_agent_session_and_transcript() {
         let (dir, _, head) = repo_with_two_commits();
         let mut store = Store::open_in_memory().unwrap();
         let commit = event(dir.path(), EventKind::Commit(head.clone()))
             .with_agent(Agent::Claude)
             .with_session("s1".to_owned())
+            .unwrap()
+            .with_transcript(PathBuf::from("/home/ana/.claude/s1.jsonl"))
             .unwrap();
 
         let accepted = accept_ok(&mut store, &commit);
@@ -386,6 +391,7 @@ mod tests {
         assert_eq!(job.target, Target::Commit(head));
         assert_eq!(job.priority, Priority::AgentCommit);
         assert_eq!((job.agent, job.session.as_deref()), (Some(Agent::Claude), Some("s1")));
+        assert_eq!(job.transcript, Some(PathBuf::from("/home/ana/.claude/s1.jsonl")));
         assert_eq!(job.state, JobState::Queued);
     }
 
@@ -656,6 +662,7 @@ mod tests {
                     priority: Priority::UserCommit,
                     agent: None,
                     session: None,
+                    transcript: None,
                     requested: Request::Event,
                 };
                 let (Enqueued::New(id)

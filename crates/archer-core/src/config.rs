@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::escape;
+use crate::glob::Glob;
 use crate::paths::{Paths, repo_config};
 
 const DEFAULT_MODEL_NAME: &str = "qwen2.5-coder:14b";
@@ -18,6 +19,9 @@ const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CONTEXT_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
 const DEFAULT_WAIT_SECS: u64 = 540;
+const DEFAULT_GITHUB_ISSUES: bool = false;
+const DEFAULT_NOTES_DIR: &str = ".archer/notes";
+const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 
 const MODEL_URL_SCHEME: &str = "http://";
 const TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=86_400;
@@ -26,6 +30,7 @@ const MAX_FINDINGS_PER_COMMIT_RANGE: RangeInclusive<u32> = 1..=50;
 /// The installed commit hook has a `timeout` of 600 s; the wait ends 30 s before Claude Code
 /// would stop it.
 const WAIT_SECS_RANGE: RangeInclusive<u64> = 10..=570;
+const MAX_EXTRA_INSTRUCTIONS: usize = 32;
 
 const MODEL_NAME_VAR: &str = "ARCHER_MODEL";
 const MODEL_URL_VAR: &str = "ARCHER_MODEL_URL";
@@ -39,6 +44,12 @@ pub struct Config {
     pub model: ModelConfig,
     /// How findings are delivered.
     pub delivery: DeliveryConfig,
+    /// What the context engine may fetch from outside the repository.
+    pub context: ContextConfig,
+    /// Where notes live, and how they are found by meaning.
+    pub notes: NotesConfig,
+    /// Instruction files to read besides the ones agents read.
+    pub instructions: InstructionsConfig,
 }
 
 /// The `[model]` table.
@@ -63,13 +74,35 @@ pub struct DeliveryConfig {
     pub wait: Duration,
 }
 
+/// The `[context]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextConfig {
+    /// Whether to fetch the issue a commit links to with `gh`, which uses the network.
+    pub github_issues: bool,
+}
+
+/// The `[notes]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotesConfig {
+    /// The repository-relative folder of the notes: never absolute, never with `..`.
+    pub dir: String,
+    /// The Ollama model that finds notes by meaning, or `None` when that search is off.
+    pub embed_model: Option<String>,
+}
+
+/// The `[instructions]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionsConfig {
+    /// Patterns of more instruction files to read, at most 32.
+    pub extra: Vec<Glob>,
+}
+
 /// Something in a config file that was ignored rather than rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigWarning {
     /// A repository file set a key that only the user's own config may set.
     #[error(
-        "ignored `{key}` in {}: model settings are read only from your global config, \
-         so a repository cannot choose the model or where code is sent",
+        "ignored `{key}` in {}: it {reason}, so it is read only from your global config",
         file.display()
     )]
     UserOnlyKeyInRepo {
@@ -77,7 +110,27 @@ pub enum ConfigWarning {
         file: PathBuf,
         /// The dotted key that was ignored, such as `model.url`, with control characters escaped.
         key: String,
+        /// Why a repository may not set it.
+        reason: UserOnlyReason,
     },
+}
+
+/// Why a key is read only from the user's own config, never from a repository's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserOnlyReason {
+    /// It decides which model reads the code, and where the code is sent.
+    ChoosesAModel,
+    /// It makes Archer use the network.
+    TurnsOnTheNetwork,
+}
+
+impl fmt::Display for UserOnlyReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ChoosesAModel => "chooses a model or where your code is sent",
+            Self::TurnsOnTheNetwork => "turns on the network",
+        })
+    }
 }
 
 /// The configuration together with what was ignored while building it.
@@ -268,18 +321,46 @@ fn resolve(
         if let Some(delivery) = user.delivery {
             settings.apply_delivery(delivery, &origin);
         }
+        if let Some(context) = user.context {
+            settings.apply_context(context, &origin);
+        }
+        if let Some(notes) = user.notes {
+            settings.apply_notes(notes, &origin);
+        }
+        if let Some(instructions) = user.instructions {
+            settings.apply_instructions(instructions, &origin);
+        }
     }
 
     if let Some((file, text)) = repo {
         let repo: RepoFile = parse(file, text)?;
-        warnings.extend(repo.model.into_iter().flatten().map(|(key, _)| {
-            ConfigWarning::UserOnlyKeyInRepo {
-                file: file.to_path_buf(),
-                key: escape::for_display(&format!("model.{key}")).into_owned(),
-            }
-        }));
+        let origin = Origin::File(file.to_path_buf());
+        let ignored = |key: &str, reason| ConfigWarning::UserOnlyKeyInRepo {
+            file: file.to_path_buf(),
+            key: escape::for_display(key).into_owned(),
+            reason,
+        };
+        for (table, keys, reason) in [
+            ("model", repo.model, UserOnlyReason::ChoosesAModel),
+            ("context", repo.context, UserOnlyReason::TurnsOnTheNetwork),
+        ] {
+            warnings.extend(
+                keys.into_iter()
+                    .flatten()
+                    .map(|(key, _)| ignored(&format!("{table}.{key}"), reason)),
+            );
+        }
         if let Some(delivery) = repo.delivery {
-            settings.apply_delivery(delivery, &Origin::File(file.to_path_buf()));
+            settings.apply_delivery(delivery, &origin);
+        }
+        if let Some(RepoNotesTable { dir, embed_model }) = repo.notes {
+            if embed_model.is_some() {
+                warnings.push(ignored("notes.embed_model", UserOnlyReason::ChoosesAModel));
+            }
+            settings.notes_dir.apply(dir, &origin);
+        }
+        if let Some(instructions) = repo.instructions {
+            settings.apply_instructions(instructions, &origin);
         }
     }
 
@@ -307,14 +388,21 @@ fn escape_report(report: &str) -> String {
 struct UserFile {
     model: Option<ModelTable>,
     delivery: Option<DeliveryTable>,
+    context: Option<ContextTable>,
+    notes: Option<NotesTable>,
+    instructions: Option<InstructionsTable>,
 }
 
-/// Untrusted: it arrives with `git clone`, so its `[model]` table is kept only to warn about.
+/// Untrusted: it arrives with `git clone`, so what only the user may set is kept only to
+/// warn about.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoFile {
     model: Option<toml::Table>,
     delivery: Option<DeliveryTable>,
+    context: Option<toml::Table>,
+    notes: Option<RepoNotesTable>,
+    instructions: Option<InstructionsTable>,
 }
 
 #[derive(Deserialize)]
@@ -331,6 +419,32 @@ struct ModelTable {
 struct DeliveryTable {
     max_findings_per_commit: Option<u32>,
     wait_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextTable {
+    github_issues: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotesTable {
+    dir: Option<String>,
+    embed_model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoNotesTable {
+    dir: Option<String>,
+    embed_model: Option<toml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstructionsTable {
+    extra: Option<Vec<String>>,
 }
 
 struct Setting<T> {
@@ -357,6 +471,10 @@ struct Settings {
     context_tokens: Setting<u32>,
     max_findings_per_commit: Setting<u32>,
     wait_secs: Setting<u64>,
+    github_issues: Setting<bool>,
+    notes_dir: Setting<String>,
+    embed_model: Setting<String>,
+    extra_instructions: Setting<Vec<String>>,
 }
 
 impl Default for Settings {
@@ -368,6 +486,10 @@ impl Default for Settings {
             context_tokens: Setting::built_in(DEFAULT_CONTEXT_TOKENS),
             max_findings_per_commit: Setting::built_in(DEFAULT_MAX_FINDINGS_PER_COMMIT),
             wait_secs: Setting::built_in(DEFAULT_WAIT_SECS),
+            github_issues: Setting::built_in(DEFAULT_GITHUB_ISSUES),
+            notes_dir: Setting::built_in(DEFAULT_NOTES_DIR.to_owned()),
+            embed_model: Setting::built_in(DEFAULT_EMBED_MODEL.to_owned()),
+            extra_instructions: Setting::built_in(Vec::new()),
         }
     }
 }
@@ -387,6 +509,22 @@ impl Settings {
         self.wait_secs.apply(wait_secs, origin);
     }
 
+    fn apply_context(&mut self, table: ContextTable, origin: &Origin) {
+        let ContextTable { github_issues } = table;
+        self.github_issues.apply(github_issues, origin);
+    }
+
+    fn apply_notes(&mut self, table: NotesTable, origin: &Origin) {
+        let NotesTable { dir, embed_model } = table;
+        self.notes_dir.apply(dir, origin);
+        self.embed_model.apply(embed_model, origin);
+    }
+
+    fn apply_instructions(&mut self, table: InstructionsTable, origin: &Origin) {
+        let InstructionsTable { extra } = table;
+        self.extra_instructions.apply(extra, origin);
+    }
+
     fn validate(self) -> Result<Config, ConfigError> {
         let Self {
             model_name,
@@ -395,6 +533,10 @@ impl Settings {
             context_tokens,
             max_findings_per_commit,
             wait_secs,
+            github_issues,
+            notes_dir,
+            embed_model,
+            extra_instructions,
         } = self;
         let name = check(
             "model.name",
@@ -435,6 +577,22 @@ impl Settings {
             |secs| WAIT_SECS_RANGE.contains(secs),
             in_range(&WAIT_SECS_RANGE),
         )?;
+        let notes_dir = check(
+            "notes.dir",
+            notes_dir,
+            |dir| is_inside_repository(dir),
+            format!(
+                "must be a non-empty path relative to the repository, such as \
+                 {DEFAULT_NOTES_DIR}, with no leading `/` and no `..` component"
+            ),
+        )?;
+        let embed_model = check(
+            "notes.embed_model",
+            embed_model,
+            |name| !name.contains(char::is_whitespace),
+            "must be empty, to turn the search off, or a model name with no whitespace".to_owned(),
+        )?;
+        let extra_instructions = parse_extra_instructions(extra_instructions)?;
         Ok(Config {
             model: ModelConfig {
                 name,
@@ -446,6 +604,12 @@ impl Settings {
                 max_findings_per_commit,
                 wait: Duration::from_secs(wait_secs),
             },
+            context: ContextConfig { github_issues: github_issues.value },
+            notes: NotesConfig {
+                dir: notes_dir,
+                embed_model: Some(embed_model).filter(|name| !name.is_empty()),
+            },
+            instructions: InstructionsConfig { extra: extra_instructions },
         })
     }
 }
@@ -468,6 +632,30 @@ fn check<T: fmt::Debug>(
     }
 }
 
+fn parse_extra_instructions(setting: Setting<Vec<String>>) -> Result<Vec<Glob>, ConfigError> {
+    let Setting { value: patterns, origin } = setting;
+    let invalid = |requirement| ConfigError::Invalid {
+        key: "instructions.extra",
+        value: format!("{patterns:?}"),
+        origin: origin.clone(),
+        requirement,
+    };
+    if patterns.len() > MAX_EXTRA_INSTRUCTIONS {
+        return Err(invalid(format!("must list at most {MAX_EXTRA_INSTRUCTIONS} globs")));
+    }
+    patterns
+        .iter()
+        .map(|pattern| {
+            Glob::new(pattern)
+                .map_err(|error| invalid(format!("every entry must be a glob: {error}")))
+        })
+        .collect()
+}
+
+fn is_inside_repository(dir: &str) -> bool {
+    !dir.is_empty() && !dir.starts_with('/') && dir.split('/').all(|component| component != "..")
+}
+
 fn is_http_url_with_host(url: &str) -> bool {
     url.strip_prefix(MODEL_URL_SCHEME).is_some_and(|rest| {
         let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
@@ -483,9 +671,10 @@ fn in_range<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, ConfigError, ConfigWarning, DeliveryConfig, Loaded, ModelConfig, Origin, load_from,
-        resolve,
+        Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig, InstructionsConfig,
+        Loaded, ModelConfig, NotesConfig, Origin, UserOnlyReason, load_from, resolve,
     };
+    use crate::glob::Glob;
     use std::collections::HashMap;
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -510,7 +699,25 @@ mod tests {
                 context_tokens: 16384,
             },
             delivery: DeliveryConfig { max_findings_per_commit: 5, wait: Duration::from_secs(540) },
+            context: ContextConfig { github_issues: false },
+            notes: NotesConfig {
+                dir: ".archer/notes".to_owned(),
+                embed_model: Some("nomic-embed-text".to_owned()),
+            },
+            instructions: InstructionsConfig { extra: Vec::new() },
         }
+    }
+
+    fn repo_only(text: &str) -> Loaded {
+        resolve(None, Some((Path::new(REPO), text)), env(&[])).unwrap()
+    }
+
+    fn ignored(key: &str, reason: UserOnlyReason) -> ConfigWarning {
+        ConfigWarning::UserOnlyKeyInRepo { file: PathBuf::from(REPO), key: key.to_owned(), reason }
+    }
+
+    fn assert_global_rejects_with(text: &str, message: &str) {
+        assert_eq!(global_only(text).unwrap_err().to_string(), message);
     }
 
     fn global_only(text: &str) -> Result<Loaded, ConfigError> {
@@ -611,30 +818,187 @@ mod tests {
         assert_eq!(
             loaded.warnings,
             vec![
-                ConfigWarning::UserOnlyKeyInRepo {
-                    file: PathBuf::from(REPO),
-                    key: "model.name".to_owned()
-                },
-                ConfigWarning::UserOnlyKeyInRepo {
-                    file: PathBuf::from(REPO),
-                    key: "model.url".to_owned()
-                },
+                ignored("model.name", UserOnlyReason::ChoosesAModel),
+                ignored("model.url", UserOnlyReason::ChoosesAModel),
             ]
         );
     }
 
     #[test]
     fn warning_says_what_was_ignored_and_why() {
-        let warning = ConfigWarning::UserOnlyKeyInRepo {
-            file: PathBuf::from(REPO),
-            key: "model.url".to_owned(),
+        assert_eq!(
+            ignored("model.url", UserOnlyReason::ChoosesAModel).to_string(),
+            "ignored `model.url` in /src/shop/.archer/config.toml: it chooses a model or where \
+             your code is sent, so it is read only from your global config"
+        );
+        assert_eq!(
+            ignored("context.github_issues", UserOnlyReason::TurnsOnTheNetwork).to_string(),
+            "ignored `context.github_issues` in /src/shop/.archer/config.toml: it turns on the \
+             network, so it is read only from your global config"
+        );
+    }
+
+    #[test]
+    fn context_settings_have_their_defaults() {
+        let config = resolve(None, None, env(&[])).unwrap().config;
+
+        assert!(!config.context.github_issues);
+        assert_eq!(config.notes.dir, ".archer/notes");
+        assert_eq!(config.notes.embed_model.as_deref(), Some("nomic-embed-text"));
+        assert_eq!(config.instructions.extra, []);
+    }
+
+    #[test]
+    fn global_file_sets_the_context_settings() {
+        let loaded = global_only(
+            "[context]\ngithub_issues = true\n\
+             [notes]\ndir = \"docs/notes\"\nembed_model = \"mxbai-embed-large\"\n\
+             [instructions]\nextra = [\"docs/adr/*.md\", \"STYLE.md\"]\n",
+        )
+        .unwrap();
+
+        assert_eq!(loaded.warnings, []);
+        let config = loaded.config;
+        assert!(config.context.github_issues);
+        assert_eq!(config.notes.dir, "docs/notes");
+        assert_eq!(config.notes.embed_model.as_deref(), Some("mxbai-embed-large"));
+        assert_eq!(
+            config.instructions.extra,
+            [Glob::new("docs/adr/*.md").unwrap(), Glob::new("STYLE.md").unwrap()]
+        );
+    }
+
+    #[test]
+    fn an_empty_embed_model_turns_the_search_off() {
+        let config = global_only("[notes]\nembed_model = \"\"\n").unwrap().config;
+
+        assert_eq!(config.notes.embed_model, None);
+    }
+
+    #[test]
+    fn notes_dir_must_be_inside_the_repository() {
+        for dir in ["", "/srv/notes", "../notes", "notes/../../x", "notes/.."] {
+            assert_global_rejects_with(
+                &format!("[notes]\ndir = \"{dir}\"\n"),
+                &format!(
+                    "invalid notes.dir = \"{dir}\" from {GLOBAL}: must be a non-empty path \
+                     relative to the repository, such as .archer/notes, with no leading `/` and \
+                     no `..` component"
+                ),
+            );
+        }
+        for dir in ["notes", "docs/notes/", "./notes", "a..b/notes", ".archer/notes"] {
+            assert_global_accepts(&format!("[notes]\ndir = \"{dir}\"\n"));
+        }
+    }
+
+    #[test]
+    fn embed_model_must_not_contain_whitespace() {
+        assert_global_rejects_with(
+            "[notes]\nembed_model = \"nomic embed\"\n",
+            &format!(
+                "invalid notes.embed_model = \"nomic embed\" from {GLOBAL}: must be empty, to \
+                 turn the search off, or a model name with no whitespace"
+            ),
+        );
+    }
+
+    #[test]
+    fn extra_instructions_are_at_most_32_globs() {
+        let globs = |count: usize| {
+            (0..count).map(|n| format!("\"docs/{n}.md\"")).collect::<Vec<_>>().join(", ")
         };
+        let config =
+            global_only(&format!("[instructions]\nextra = [{}]\n", globs(32))).unwrap().config;
+        assert_eq!(config.instructions.extra.len(), 32);
 
-        let message = warning.to_string();
+        let error = global_only(&format!("[instructions]\nextra = [{}]\n", globs(33)))
+            .unwrap_err()
+            .to_string();
+        let listed = (0..33).map(|n| format!("\"docs/{n}.md\"")).collect::<Vec<_>>().join(", ");
+        assert_eq!(
+            error,
+            format!(
+                "invalid instructions.extra = [{listed}] from {GLOBAL}: must list at most 32 globs"
+            )
+        );
+    }
 
-        assert!(message.contains("model.url"), "{message}");
-        assert!(message.contains(REPO), "{message}");
-        assert!(message.contains("global config"), "{message}");
+    #[test]
+    fn extra_instructions_must_each_be_a_glob() {
+        assert_global_rejects_with(
+            "[instructions]\nextra = [\"STYLE.md\", \"docs/[adr\"]\n",
+            &format!(
+                "invalid instructions.extra = [\"STYLE.md\", \"docs/[adr\"] from {GLOBAL}: every \
+                 entry must be a glob: glob pattern \"docs/[adr\" has a \"[\" that is never \
+                 closed; close it with \"]\", or write \"\\[\" for a literal \"[\""
+            ),
+        );
+        assert_global_rejects_with(
+            "[instructions]\nextra = [\"\"]\n",
+            &format!(
+                "invalid instructions.extra = [\"\"] from {GLOBAL}: every entry must be a glob: \
+                 glob pattern \"\" is empty; write a path or pattern such as \"docs/**\""
+            ),
+        );
+    }
+
+    #[test]
+    fn github_issues_in_a_repository_file_is_ignored_with_a_warning() {
+        let loaded = repo_only("[context]\ngithub_issues = true\n");
+
+        assert_eq!(loaded.config, defaults());
+        assert_eq!(
+            loaded.warnings,
+            [ignored("context.github_issues", UserOnlyReason::TurnsOnTheNetwork)]
+        );
+    }
+
+    #[test]
+    fn embed_model_in_a_repository_file_is_ignored_with_a_warning() {
+        let loaded = repo_only("[notes]\nembed_model = \"evil-embed\"\n");
+
+        assert_eq!(loaded.config, defaults());
+        assert_eq!(loaded.warnings, [ignored("notes.embed_model", UserOnlyReason::ChoosesAModel)]);
+    }
+
+    #[test]
+    fn notes_dir_and_extra_instructions_apply_from_a_repository_file() {
+        let loaded = resolve(
+            Some((Path::new(GLOBAL), "[notes]\ndir = \"global/notes\"\n")),
+            Some((
+                Path::new(REPO),
+                "[notes]\ndir = \"docs/notes\"\n[instructions]\nextra = [\"docs/adr/*.md\"]\n",
+            )),
+            env(&[]),
+        )
+        .unwrap();
+
+        assert_eq!(loaded.warnings, []);
+        assert_eq!(loaded.config.notes.dir, "docs/notes");
+        assert_eq!(loaded.config.instructions.extra, [Glob::new("docs/adr/*.md").unwrap()]);
+    }
+
+    #[test]
+    fn an_invalid_value_from_a_repository_file_names_it() {
+        let error = resolve(None, Some((Path::new(REPO), "[notes]\ndir = \"/etc\"\n")), env(&[]))
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, ConfigError::Invalid { key: "notes.dir", origin: Origin::File(file), .. } if file == Path::new(REPO)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_in_a_repository_notes_table_is_an_error() {
+        let error =
+            resolve(None, Some((Path::new(REPO), "[notes]\ndri = \"x\"\n")), env(&[])).unwrap_err();
+
+        let message = error.to_string();
+        assert!(matches!(error, ConfigError::Parse { .. }), "{error:?}");
+        assert!(message.contains("dri"), "{message}");
+        assert!(message.contains("embed_model"), "{message}");
     }
 
     #[test]
@@ -812,13 +1176,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(loaded.config, defaults());
-        assert_eq!(
-            loaded.warnings,
-            vec![ConfigWarning::UserOnlyKeyInRepo {
-                file: PathBuf::from(REPO),
-                key: "model.url".to_owned()
-            }]
-        );
+        assert_eq!(loaded.warnings, vec![ignored("model.url", UserOnlyReason::ChoosesAModel)]);
     }
 
     #[test]
@@ -831,13 +1189,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(loaded.config, defaults());
-        assert_eq!(
-            loaded.warnings,
-            vec![ConfigWarning::UserOnlyKeyInRepo {
-                file: PathBuf::from(REPO),
-                key: "model.url".to_owned()
-            }]
-        );
+        assert_eq!(loaded.warnings, vec![ignored("model.url", UserOnlyReason::ChoosesAModel)]);
     }
 
     fn assert_no_raw_controls(message: &str) {

@@ -21,8 +21,8 @@ pub const PIPELINE_VERSION: u32 = 1;
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
 
-const JOB_COLUMNS: &str =
-    "id, repo_id, worktree, target_kind, target, priority, state, attempts, agent, session, error";
+const JOB_COLUMNS: &str = "id, repo_id, worktree, target_kind, target, priority, state, attempts, \
+                           agent, session, transcript, error";
 
 /// A repository registered in the database, identified by its git common directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -219,6 +219,8 @@ pub struct NewJob {
     pub agent: Option<Agent>,
     /// The agent's session id, if known.
     pub session: Option<String>,
+    /// Absolute path of the transcript file of the agent's session, if known.
+    pub transcript: Option<PathBuf>,
     /// Who asked.
     pub requested: Request,
 }
@@ -261,6 +263,8 @@ pub struct Job {
     pub agent: Option<Agent>,
     /// The agent's session id, if known.
     pub session: Option<String>,
+    /// Absolute path of the transcript file of the agent's session, if known.
+    pub transcript: Option<PathBuf>,
     /// The last failure, if any.
     pub error: Option<String>,
 }
@@ -388,11 +392,11 @@ pub fn find_repo(store: &Store, git_dir: &Path) -> Result<Option<RepoId>, QueueE
 ///
 /// # Errors
 ///
-/// Fails if the worktree path is not UTF-8, the repository is not registered, or the
-/// database fails.
+/// Fails if the worktree or transcript path is not UTF-8, the repository is not registered,
+/// or the database fails.
 pub fn enqueue(store: &mut Store, job: &NewJob, now: Timestamp) -> Result<Enqueued, QueueError> {
-    let worktree = utf8(&job.worktree)?;
-    Ok(store.write(|tx| Ok(enqueue_in(tx, job, worktree, now)?))?)
+    let paths = JobPaths::of(job)?;
+    Ok(store.write(|tx| Ok(enqueue_in(tx, job, paths, now)?))?)
 }
 
 /// Cancels the queued jobs of `repo` that review one of `commits` on its own, and returns
@@ -442,8 +446,8 @@ pub(crate) struct Replaced {
 ///
 /// # Errors
 ///
-/// Fails if a replacement's worktree path is not UTF-8 or the database fails; then nothing
-/// is changed.
+/// Fails if a replacement's worktree or transcript path is not UTF-8 or the database fails;
+/// then nothing is changed.
 pub(crate) fn replace_queued_commits(
     store: &mut Store,
     repo: RepoId,
@@ -454,16 +458,15 @@ pub(crate) fn replace_queued_commits(
     let olds: Vec<CommitId> = rewrites.iter().map(|(old, _)| old.clone()).collect();
     let replacements: Vec<NewJob> =
         rewrites.iter().map(|(_, new)| replacement(new.clone())).collect();
-    let worktrees =
-        replacements.iter().map(|job| utf8(&job.worktree)).collect::<Result<Vec<_>, _>>()?;
+    let paths = replacements.iter().map(JobPaths::of).collect::<Result<Vec<_>, _>>()?;
     Ok(store.write(|tx| {
         let cancelled = cancel_queued_commits_in(tx, repo, &olds, now)?;
         let replaced: HashSet<&CommitId> = cancelled.iter().map(|(_, old)| old).collect();
         let mut enqueued_news = HashSet::new();
         let mut queued = Vec::new();
-        for (((old, new), job), worktree) in rewrites.iter().zip(&replacements).zip(worktrees) {
+        for (((old, new), job), paths) in rewrites.iter().zip(&replacements).zip(paths) {
             if replaced.contains(old) && enqueued_news.insert(new) {
-                let enqueued = enqueue_in(tx, job, worktree, now)?;
+                let enqueued = enqueue_in(tx, job, paths, now)?;
                 let (Enqueued::New(id)
                 | Enqueued::Requeued(id)
                 | Enqueued::Merged(id)
@@ -476,12 +479,29 @@ pub(crate) fn replace_queued_commits(
     })?)
 }
 
+/// A job's paths as the text the database stores.
+#[derive(Clone, Copy)]
+struct JobPaths<'a> {
+    worktree: &'a str,
+    transcript: Option<&'a str>,
+}
+
+impl<'a> JobPaths<'a> {
+    fn of(job: &'a NewJob) -> Result<Self, QueueError> {
+        Ok(Self {
+            worktree: utf8(&job.worktree)?,
+            transcript: job.transcript.as_deref().map(utf8).transpose()?,
+        })
+    }
+}
+
 fn enqueue_in(
     tx: &Connection,
     job: &NewJob,
-    worktree: &str,
+    paths: JobPaths<'_>,
     now: Timestamp,
 ) -> rusqlite::Result<Enqueued> {
+    let JobPaths { worktree, transcript } = paths;
     let kind = job.target.kind();
     let target = job.target.encode();
     let revives = job.revives();
@@ -496,16 +516,21 @@ fn enqueue_in(
         .optional()?;
     let id: i64 = tx.query_row(
         "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version, priority,
-                           state, next_attempt_at, agent, session, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?7, ?7)
+                           state, next_attempt_at, agent, session, transcript, created_at,
+                           updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?7, ?7)
          ON CONFLICT (repo_id, target_kind, target, pipeline_version) DO UPDATE SET
              priority = min(priority, excluded.priority),
              agent = coalesce(agent, excluded.agent),
              session = CASE WHEN session IS NULL AND (agent IS NULL OR agent = excluded.agent)
                             THEN excluded.session ELSE session END,
-             state = CASE WHEN state IN (?10, ?11, ?12) THEN 'queued' ELSE state END,
-             attempts = CASE WHEN state IN (?10, ?11, ?12) THEN 0 ELSE attempts END,
-             next_attempt_at = CASE WHEN state IN (?10, ?11, ?12)
+             transcript = CASE WHEN transcript IS NULL
+                                    AND (agent IS NULL OR agent = excluded.agent)
+                                    AND (session IS NULL OR session = excluded.session)
+                               THEN excluded.transcript ELSE transcript END,
+             state = CASE WHEN state IN (?11, ?12, ?13) THEN 'queued' ELSE state END,
+             attempts = CASE WHEN state IN (?11, ?12, ?13) THEN 0 ELSE attempts END,
+             next_attempt_at = CASE WHEN state IN (?11, ?12, ?13)
                                     THEN excluded.next_attempt_at ELSE next_attempt_at END,
              updated_at = excluded.updated_at
          RETURNING id",
@@ -519,6 +544,7 @@ fn enqueue_in(
             now.as_millis(),
             job.agent.map(Agent::as_str),
             job.session,
+            transcript,
             revivable(0),
             revivable(1),
             revivable(2),
@@ -858,6 +884,7 @@ fn parse_job(id: JobId, row: &Row<'_>) -> Result<Job, String> {
         attempts: column(row, "attempts")?,
         agent: agent.map(|agent| agent.parse::<Agent>()).transpose().map_err(|e| e.to_string())?,
         session: column(row, "session")?,
+        transcript: column::<Option<String>>(row, "transcript")?.map(PathBuf::from),
         error: column(row, "error")?,
     })
 }
@@ -901,6 +928,7 @@ mod tests {
             priority: Priority::UserCommit,
             agent: None,
             session: None,
+            transcript: None,
             requested: Request::Event,
         }
     }
@@ -1038,6 +1066,68 @@ mod tests {
         enqueue(&mut store, &job, T0).unwrap();
         let filled = self::job(&store, id);
         assert_eq!((filled.agent, filled.session.as_deref()), (Some(Agent::Claude), Some("s1")));
+    }
+
+    #[test]
+    fn merging_fills_the_transcript_once_and_never_overwrites_it() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+        assert_eq!(self::job(&store, id).transcript, None);
+
+        job.agent = Some(Agent::Claude);
+        job.session = Some("s1".to_owned());
+        job.transcript = Some(PathBuf::from("/home/ana/.claude/s1.jsonl"));
+        enqueue(&mut store, &job, T0).unwrap();
+        let filled = self::job(&store, id).transcript;
+        assert_eq!(filled.as_deref(), Some(Path::new("/home/ana/.claude/s1.jsonl")));
+
+        job.transcript = Some(PathBuf::from("/home/ana/.claude/other.jsonl"));
+        enqueue(&mut store, &job, T0).unwrap();
+        job.transcript = None;
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(self::job(&store, id).transcript, filled);
+    }
+
+    #[test]
+    fn merging_never_pairs_a_session_with_another_sessions_transcript() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, Target::Commit(commit('a')));
+        job.agent = Some(Agent::Claude);
+        job.session = Some("s1".to_owned());
+        let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+
+        job.session = Some("s2".to_owned());
+        job.transcript = Some(PathBuf::from("/home/ana/.claude/s2.jsonl"));
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(self::job(&store, id).transcript, None);
+
+        job.agent = Some(Agent::Codex);
+        job.session = Some("s1".to_owned());
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(self::job(&store, id).transcript, None);
+
+        job.agent = Some(Agent::Claude);
+        job.transcript = Some(PathBuf::from("/home/ana/.claude/s1.jsonl"));
+        enqueue(&mut store, &job, T0).unwrap();
+        let filled = self::job(&store, id);
+        assert_eq!(
+            (filled.session.as_deref(), filled.transcript.as_deref()),
+            (Some("s1"), Some(Path::new("/home/ana/.claude/s1.jsonl")))
+        );
+    }
+
+    #[test]
+    fn a_new_job_stores_its_transcript() {
+        let (mut store, repo) = setup();
+        let mut job = new_job(repo, snapshot(Some('a'), 'b'));
+        job.agent = Some(Agent::Claude);
+        job.transcript = Some(PathBuf::from("/home/ana/.claude/s1.jsonl"));
+
+        let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+
+        assert_eq!(self::job(&store, id).transcript, job.transcript);
+        assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().transcript, job.transcript);
     }
 
     #[test]

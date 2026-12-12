@@ -96,6 +96,7 @@ impl Sandbox {
             priority: Priority::UserCommit,
             agent: None,
             session: None,
+            transcript: None,
             requested: Request::Event,
         };
 
