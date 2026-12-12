@@ -14,3 +14,5 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `archer review` asks for a review of a commit, a range or your uncommitted changes.
 - `archer findings`, `show`, `resolve` and `snooze`: list this repository's findings, read
   one in full, record your verdict on it, or hide it for a while.
+- `archer` runs the engine and prints what it reviews and finds.
+- `archer status` shows whether the engine, the model and the queue are working.

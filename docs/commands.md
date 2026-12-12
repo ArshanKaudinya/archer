@@ -22,6 +22,89 @@ The event and target shapes are specified in [data-model.md](data-model.md#event
 A finding is named by its number: `43`. `#43` works too, but quote it (`'#43'`), because the
 shell reads an unquoted `#` as the start of a comment. Ids are shared by all repositories, so
 `show`, `resolve` and `snooze` work from any directory.
+## `archer`
+
+```text
+archer [--json]
+```
+
+Runs the engine: it takes events from the git hooks and `archer review`, reviews one job at
+a time, and prints what it does. It runs from any directory, because there is one engine
+per user; inside a repository it also reads that repository's config. It never fails on
+the model server being down: jobs wait until it answers.
+
+```text
+archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
+09:14:54Z listen   on /home/ana/.local/state/archer/archer.sock
+09:14:54Z model    qwen2.5-coder:14b@sha256:… is ready
+09:15:02Z commit   shop: 1 queued
+09:15:02Z review   9fceb02  shop
+09:15:31Z found    2 new  in 9fceb02 (1 call)
+```
+
+Each line starts with the time in UTC, marked `Z`, because the standard library cannot
+read the local time zone. Config warnings are printed first, as `warning: …` on stderr.
+
+If the engine is already running, it prints `` Archer is already running. See `archer status`. ``
+and exits 0.
+
+Ctrl-C stops it, and that is safe at any moment: the operating system releases the engine
+lock, the next start replaces the socket, and a review that was cut off runs again.
+
+**Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
+error it cannot wait out, such as an unusable database.
+
+**JSON:** no header; one object per line, each with `"v": 1`, a `kind` and the time
+`at` in Unix milliseconds:
+
+```json
+{"v": 1, "kind": "listening", "socket": "/home/ana/.local/state/archer/archer.sock", "at": 1765532094000}
+```
+
+A config warning is `{"v": 1, "kind": "warning", "message": "…"}`, and a running engine is
+`{"v": 1, "kind": "already_running"}`.
+
+## `archer status`
+
+```text
+archer status [--json]
+```
+
+Says whether Archer is working and, if not, what to do:
+
+```text
+engine    running
+model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready
+queue     1 running, 2 queued, 0 failed
+findings  3 open in this repository
+```
+
+| Line | Shows |
+| --- | --- |
+| `engine` | `running`, or `` not running · start it with `archer` `` |
+| `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
+| `queue` | Jobs running, queued and failed in every repository, or `empty` |
+| `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
+| `findings` | Findings open, delivered or snoozed in this repository; `none yet` before the first review; or `not in a repository` |
+
+Until Archer can look up a repository by its git directory, `findings` counts the findings
+made in the current worktree, leaving out those from other worktrees of the same clone.
+
+It starts nothing, pulls no model, and creates no database or lock file.
+
+**Exit status:** 0 whatever it finds. 1 only when it cannot look, for example when `HOME`
+is not set or the database cannot be read.
+
+**JSON:**
+
+```json
+{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 2, "running": 1, "failed": 0}, "findings": {"open": 3}}
+```
+
+- `model.detail` is the error's message when `ready` is `false`.
+- `queue.last_failure` is `{"target": …, "error": …}` when a job has failed, with the
+  target as the database stores it.
+- `findings` is `null` outside a repository.
 
 ## `archer review`
 

@@ -733,6 +733,22 @@ pub fn counts(store: &Store) -> Result<JobCounts, QueueError> {
     })?)
 }
 
+/// The job that failed most recently, if any job is failed now.
+///
+/// # Errors
+///
+/// Fails if the database fails or the job's row is malformed.
+pub fn last_failed(store: &Store) -> Result<Option<Job>, QueueError> {
+    let found = store.read(|conn| {
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'failed'
+             ORDER BY updated_at DESC, id DESC LIMIT 1"
+        );
+        Ok(conn.query_row(&sql, [], read_job).optional()?)
+    })?;
+    found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
+}
+
 fn interrupted_delay(attempts: u32) -> Duration {
     match attempts {
         0 | 1 => Duration::ZERO,
@@ -1467,6 +1483,25 @@ mod tests {
         assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, good);
         assert_eq!(requeue_interrupted(&mut store, T0).unwrap(), 1);
         assert_eq!(claim_next(&mut store, at(5_000)).unwrap().unwrap().id, good);
+    }
+
+    #[test]
+    fn last_failed_is_the_job_that_failed_most_recently() {
+        let (mut store, repo) = setup();
+        assert!(last_failed(&store).unwrap().is_none());
+        run_to_done(&mut store, &new_job(repo, Target::Commit(commit('a'))));
+        assert!(last_failed(&store).unwrap().is_none());
+
+        for (c, failed_at) in [('b', at(2_000)), ('c', at(1_000))] {
+            let id =
+                id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit(c))), T0).unwrap());
+            claim_next(&mut store, T0).unwrap().unwrap();
+            fail(&mut store, id, &format!("{c} is gone"), failed_at).unwrap();
+        }
+
+        let last = last_failed(&store).unwrap().unwrap();
+        assert_eq!(last.target, Target::Commit(commit('b')));
+        assert_eq!(last.error.as_deref(), Some("b is gone"));
     }
 
     #[test]
