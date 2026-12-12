@@ -9,6 +9,7 @@
 //! cargo test --release -p archer-cli --test loop -- --ignored --nocapture
 //! ```
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -627,7 +628,13 @@ fn commits_queued_behind_a_review_are_reviewed_as_one_range_whose_findings_reach
     engine.wait_for("end of the range's review with 1 new finding", |line| {
         is_finished_with_one_new_finding(line, &range)
     });
-    assert_eq!(model.reviews().len(), 1, "one review for three commits");
+    let reviews = model.reviews();
+    let changes_read: BTreeSet<&str> = reviews
+        .iter()
+        .filter_map(|chat| chat["messages"][1]["content"].as_str())
+        .filter_map(|user| user.split("\n<task pass=").next())
+        .collect();
+    assert_eq!(changes_read.len(), 1, "one review, of all three commits: {changes_read:?}");
     let findings = sandbox.findings();
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0]["state"], "delivered");
