@@ -76,3 +76,8 @@ Linux best-effort, and Claude Code as the only agent.
 - Files whose names git quotes, such as `say "hi".rs`, are reviewed instead of failing the review.
 - The code index no longer grows forever: the engine deletes the index of files no review has read for 30 days, when it starts and once a day.
 - `archer context` sizes calls with the model's measured bytes per token even while the model server is down.
+- Trust belongs to the repository you trusted. A repository made again at the same path, or a folder whose `.git` file borrows a trusted git directory, is not trusted, and `archer status` says why.
+- git is found on `PATH` as the analyzers are, so a `git` committed to a repository never runs through a relative entry such as `.`.
+- git never fetches: in a partial clone, what a review cannot read is left out instead of downloaded.
+- A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`, never raise it.
+- ruff and gitleaks do not run when their configuration in the repository extends a file outside it.

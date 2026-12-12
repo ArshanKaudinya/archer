@@ -419,7 +419,9 @@ fn resolve(
         }
         if let Some(AnalyzersTable { disabled, timeout_secs }) = repo.analyzers {
             settings.repo_disabled_analyzers.apply(disabled, &origin);
-            settings.analyzer_timeout_secs.apply(timeout_secs, &origin);
+            // A clone may hold up your reviews no longer than you allow.
+            let lowered = timeout_secs.filter(|&secs| secs < settings.analyzer_timeout_secs.value);
+            settings.analyzer_timeout_secs.apply(lowered, &origin);
         }
     }
 
@@ -1150,6 +1152,26 @@ mod tests {
             added.config.analyzers.disabled,
             BTreeSet::from([Analyzer::Semgrep, Analyzer::Eslint])
         );
+    }
+
+    #[test]
+    fn a_repository_file_may_only_lower_the_analyzer_time_limit() {
+        let timeout = |global: &str, repo: &str| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[analyzers]\ntimeout_secs = {global}\n"))),
+                Some((Path::new(REPO), &format!("[analyzers]\ntimeout_secs = {repo}\n"))),
+                env(&[]),
+            )
+            .unwrap()
+            .config
+            .analyzers
+            .timeout
+        };
+
+        assert_eq!(timeout("10", "600"), Duration::from_secs(10));
+        assert_eq!(timeout("120", "30"), Duration::from_secs(30));
+        let alone = repo_only("[analyzers]\ntimeout_secs = 600\n");
+        assert_eq!(alone.config.analyzers.timeout, Duration::from_secs(120));
     }
 
     #[test]

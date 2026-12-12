@@ -242,6 +242,9 @@ choice; nothing in it comes from a repository's files unchecked.
 
 ```sql
 ALTER TABLE repos ADD COLUMN trusted_at INTEGER;  -- `archer trust`; null = not trusted
+ALTER TABLE repos ADD COLUMN trusted_device INTEGER;  -- git_dir's device then, as signed
+ALTER TABLE repos ADD COLUMN trusted_inode INTEGER;   -- git_dir's inode then, as signed
+ALTER TABLE repos ADD COLUMN trusted_roots TEXT;      -- HEAD's root commits then, space-separated
 ALTER TABLE jobs  ADD COLUMN transcript TEXT;     -- from the event; filled if empty on merge
 
 CREATE TABLE indexed_blobs (
@@ -334,6 +337,12 @@ CREATE TABLE note_embeddings (
 
 A repository is identified by its git common directory, so every worktree of one clone
 shares its findings and suppressions. A job records which worktree it came from.
+
+Trust given with `archer trust` is kept with the repository, together with what made it
+that repository: its git directory's device and inode, and up to 16 root commits of
+`HEAD`. Trust applies only while the git directory has the same device and inode and still
+holds those commits, and only in a worktree the repository knows as its own: the main one,
+one listed by `git worktree list`, or the one its `core.worktree` names.
 
 ## Jobs
 

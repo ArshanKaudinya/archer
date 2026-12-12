@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -68,9 +69,13 @@ impl Sandbox {
     }
 
     fn git(&self, args: &[&str]) -> String {
+        self.git_in(&self.repo(), args)
+    }
+
+    fn git_in(&self, dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(args)
-            .current_dir(self.repo())
+            .current_dir(dir)
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -91,7 +96,12 @@ impl Sandbox {
     }
 
     fn context_in(&self, dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_archer"))
+        self.context_command(dir, args).output().unwrap()
+    }
+
+    fn context_command(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_archer"));
+        command
             .arg("context")
             .args(args)
             .current_dir(dir)
@@ -107,9 +117,8 @@ impl Sandbox {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("ARCHER_MODEL")
             .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .output()
-            .unwrap()
+            .env_remove("GIT_WORK_TREE");
+        command
     }
 
     fn context(&self, args: &[&str]) -> Output {
@@ -326,6 +335,68 @@ fn uncommitted_changes_are_read_from_the_worktree() {
     assert_eq!(json["target"], json!({ "worktree": null }));
     assert_eq!(json["items"][0]["title"], "src/pay.rs");
     assert!(json["items"][0]["text"].as_str().unwrap().contains("-\t    amount.min(100)\n"));
+}
+
+#[test]
+fn a_git_the_repository_holds_is_never_run_through_a_relative_path_entry() {
+    let sandbox = Sandbox::new();
+    let marker = sandbox.root.join("planted-git-ran");
+    let planted = format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", marker.display());
+    sandbox.write("git", &planted);
+    fs::set_permissions(sandbox.repo().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    sandbox.with_two_commits();
+    let path = std::env::join_paths([Path::new("."), &sandbox.root.join("bin")]).unwrap();
+
+    let output = sandbox
+        .context_command(&sandbox.repo(), &["HEAD", "--json"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+
+    let json: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(json["items"][0]["title"], "src/pay.rs");
+    assert!(!marker.exists(), "the repository's own git ran");
+}
+
+/// The number of objects the clone at `dir` lacks and would fetch on demand.
+fn missing_objects(sandbox: &Sandbox, dir: &Path) -> usize {
+    let listing = sandbox.git_in(dir, &["rev-list", "--objects", "--all", "--missing=print"]);
+    listing.lines().filter(|line| line.starts_with('?')).count()
+}
+
+#[test]
+fn a_partial_clone_fetches_nothing_and_what_it_lacks_is_left_out() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+    sandbox.write("src/pay.rs", &PAY_AFTER.replace("100", "50"));
+    sandbox.commit("Lower the cap");
+    let origin = sandbox.root.join("origin.git");
+    let clone = sandbox.root.join("clone");
+    sandbox.git(&["clone", "-q", "--bare", ".", origin.to_str().unwrap()]);
+    sandbox.git_in(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.display());
+    sandbox.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "clone",
+        "-q",
+        "--filter=blob:none",
+        &url,
+        clone.to_str().unwrap(),
+    ]);
+    sandbox.git_in(&clone, &["config", "protocol.file.allow", "always"]);
+    fs::write(clone.join("src/pay.rs"), PAY_AFTER.replace("100", "10")).unwrap();
+    sandbox.git_in(&clone, &["commit", "-q", "-am", "Lower the cap again"]);
+    let missing = missing_objects(&sandbox, &clone);
+    assert!(missing > 0, "the clone lacks the older versions of src/pay.rs");
+
+    let json: Value =
+        serde_json::from_str(&stdout(&sandbox.context_in(&clone, &["HEAD", "--json"]))).unwrap();
+
+    assert_eq!(missing_objects(&sandbox, &clone), missing);
+    assert_eq!(json["items"][0]["title"], "src/pay.rs");
+    let reported = format!("{}{}", json["unavailable"], json["left_out"]);
+    assert!(reported.contains("line_history"), "{json}");
 }
 
 #[test]

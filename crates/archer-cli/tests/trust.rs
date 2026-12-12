@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use archer_core::git::Repo;
 use archer_core::queue;
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -96,9 +97,9 @@ impl Sandbox {
     fn trust_since(&self, at: Timestamp) {
         fs::create_dir_all(self.database().parent().unwrap()).unwrap();
         let mut store = Store::open(&self.database()).unwrap();
-        let git_dir = fs::canonicalize(self.repo().join(".git")).unwrap();
-        let repo = queue::register_repo(&mut store, &git_dir, at).unwrap();
-        trust::grant(&mut store, repo, at).unwrap();
+        let repo = Repo::discover(&self.repo()).unwrap();
+        let id = queue::register_repo(&mut store, repo.common_dir(), at).unwrap();
+        trust::grant(&mut store, id, &repo, at).unwrap();
     }
 }
 
@@ -235,4 +236,23 @@ fn trust_outside_a_repository_fails_and_says_why() {
         "{error}"
     );
     assert_eq!(fs::read_dir(sandbox.root.join("d")).unwrap().count(), 0);
+}
+
+#[test]
+fn trust_in_a_folder_that_borrows_another_repositorys_git_directory_fails_and_says_why() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["commit", "-q", "--allow-empty", "-m", "First"]);
+    sandbox.trust(&[]);
+    let borrower = sandbox.root.join("borrower");
+    fs::create_dir(&borrower).unwrap();
+    let gitdir = format!("gitdir: {}\n", sandbox.repo().join(".git").display());
+    fs::write(borrower.join(".git"), gitdir).unwrap();
+
+    let output = sandbox.archer_in(&borrower, &["trust"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("is not a worktree of the repository"), "{stderr}");
+    let from_repo = sandbox.trust(&[]);
+    assert!(from_repo.starts_with("This repository is already trusted, since "), "{from_repo}");
 }

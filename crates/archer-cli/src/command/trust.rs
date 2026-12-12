@@ -75,7 +75,7 @@ fn grant(repo: &Repo, now: Timestamp) -> Result<Outcome, Failure> {
     paths.create_data_dir()?;
     let mut store = Store::open(&paths.database())?;
     let id = queue::register_repo(&mut store, repo.common_dir(), now)?;
-    Ok(match trust::grant(&mut store, id, now)? {
+    Ok(match trust::grant(&mut store, id, repo, now)? {
         Some(since) => Outcome::AlreadyTrusted(since),
         None => Outcome::Granted(now),
     })

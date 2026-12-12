@@ -313,7 +313,7 @@ trust     not trusted · see `archer trust`
 | `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty` |
 | `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
 | `findings` | Findings in this repository that are open, delivered, or snoozed with the snooze ended, as `archer findings` lists them; `none yet` before the first review; or `not in a repository` |
-| `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC, or `` not trusted · see `archer trust` `` |
+| `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC; `` not trusted · see `archer trust` ``; `` not trusted · trusted before, but this is a different repository at the same path; run `archer trust` again `` when the repository there was made again after you trusted it; or `` not trusted · this folder's `.git` file names the git directory of a trusted repository, but it is not one of that repository's worktrees `` |
 
 It starts nothing, pulls no model, and creates no database or lock file.
 
@@ -328,7 +328,9 @@ It starts nothing, pulls no model, and creates no database or lock file.
   target as the database stores it.
 - `findings` is `null` outside a repository, and `{"open": 0}` before the first review.
 - `trust` is `null` outside a repository. `since` is when the repository was trusted, in
-  Unix milliseconds, or `null` when it is not.
+  Unix milliseconds, or `null` when it is not. A trust that no longer applies, for a
+  different repository at the same path or a folder that is not the repository's
+  worktree, is `{"trusted": false, "since": null}`; the text says why.
 
 **Exit status:** 0 whatever it finds. 1 only when it cannot look, for example when `HOME`
 is not set or the database cannot be read.
@@ -577,7 +579,9 @@ archer trust [--revoke] [--json]
 Lets Archer run this repository's own tools when it builds the context for a review:
 eslint, tsc and clippy. They run code from the repository, so Archer leaves them out until
 you trust it ([context.md](context.md#analyzers) says why). The choice is stored in
-Archer's database, never in the repository, and covers every worktree of the clone.
+Archer's database, never in the repository, and covers every worktree of the clone: the
+main one and those `git worktree add` made. A repository made again at the same path is
+not trusted until you run `archer trust` in it again.
 
 ```text
 Archer will run this repository's own tools (eslint, tsc, clippy) when it builds review context. They run code from the repository. Undo with `archer trust --revoke`.
@@ -597,8 +601,15 @@ when it is not:
 {"v": 1, "repo": "/Users/ana/src/shop", "trusted": true, "since": 1765532400000, "changed": true}
 ```
 
-**Exit status:** 1 when the directory is not in a git worktree or the database cannot be
-used.
+In a folder whose `.git` file names another repository's git directory without being one
+of its worktrees, it trusts nothing and fails:
+
+```text
+archer: /Users/ana/src/copy is not a worktree of the repository whose git directory, /Users/ana/src/shop/.git, its `.git` file names, so Archer cannot trust it; run `archer trust` in a worktree that `git worktree list` shows
+```
+
+**Exit status:** 1 when the directory is not in a git worktree, is not one of its
+repository's worktrees, or the database cannot be used.
 
 ## `archer uninstall`
 

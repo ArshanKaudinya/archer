@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::json;
 
-use super::{open_existing_store, repository_code_analyzers, trusted_since};
+use super::{open_existing_store, repository_code_analyzers, trust_of};
 use crate::output::{Failure, Message, Output};
 
 /// Arguments of `archer init`.
@@ -120,7 +120,7 @@ fn untrusted_tools(repo: &Repo) -> Result<Vec<Analyzer>, Failure> {
         return Ok(set_up);
     }
     let trusted = match open_existing_store()? {
-        Some(store) => trusted_since(&store, repo)?.is_some(),
+        Some(store) => trust_of(&store, repo)?.since().is_some(),
         None => false,
     };
     Ok(if trusted { Vec::new() } else { set_up })

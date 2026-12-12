@@ -1,4 +1,8 @@
 //! Typed access to git, run through the `git` command.
+//!
+//! git is found once per process on Archer's own `PATH`, in a folder given as an absolute
+//! path, and outside the repository it works on, which could otherwise plant a `git` of its
+//! own there. It never fetches: in a partial clone a missing object stays missing.
 
 mod files;
 mod grep;
@@ -12,12 +16,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 pub use files::{Blob, BlobError, BlobId, BlobReader, TreeFile, TreeFiles};
 pub use grep::{TreeLine, WordMatches, WordSearch};
 pub use history::{LineHistoryError, PastCommit};
+
+use crate::process;
 
 const STDERR_LIMIT: usize = 2048;
 const TEMPORARY_INDEX_PREFIX: &str = "archer-temporary-index";
@@ -59,8 +66,12 @@ pub enum GitError {
         /// Why git cannot use it.
         reason: NotARepositoryReason,
     },
-    /// The `git` executable could not be found.
-    #[error("could not run git: install git and make sure it is on PATH")]
+    /// No `git` executable is in a folder of `PATH` given as an absolute path and outside
+    /// the repository.
+    #[error(
+        "could not find git: install it, and put its folder on PATH as an absolute path \
+         outside the repository"
+    )]
     GitNotFound,
     /// Git ran but reported a failure.
     #[error("`{command}` failed with {status}: {stderr}")]
@@ -302,7 +313,8 @@ impl Repo {
     /// [`GitError::NotARepository`] when `path` is not a directory inside a git worktree,
     /// or another [`GitError`] when git cannot be run.
     pub fn discover(path: &Path) -> Result<Self, GitError> {
-        let mut command = git(path, &["rev-parse", "--show-toplevel", "--git-common-dir"]);
+        let mut command =
+            discovery_git(path, &["rev-parse", "--show-toplevel", "--git-common-dir"])?;
         let output = discovery_output(path, &mut command)?;
         if !output.status.success() {
             return Err(command_failed(&command, &output));
@@ -325,7 +337,7 @@ impl Repo {
     /// errors of [`Repo::discover`].
     pub fn discover_with_head(path: &Path) -> Result<(Self, CommitId), GitError> {
         let head = "HEAD^{commit}";
-        let mut command = git(
+        let mut command = discovery_git(
             path,
             &[
                 "rev-parse",
@@ -336,7 +348,7 @@ impl Repo {
                 "--end-of-options",
                 head,
             ],
-        );
+        )?;
         let output = discovery_output(path, &mut command)?;
         match output.status.code() {
             Some(0) => {}
@@ -395,7 +407,7 @@ impl Repo {
     pub fn tree_of(&self, commit: &CommitId) -> Result<TreeId, GitError> {
         let peeled = format!("{commit}^{{tree}}");
         let mut command =
-            self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &peeled]);
+            self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &peeled])?;
         let output = output(&mut command)?;
         match output.status.code() {
             Some(0) => {
@@ -422,7 +434,7 @@ impl Repo {
             input.push_str(id.as_str());
             input.push('\n');
         }
-        let mut command = self.git(&["cat-file", "--batch-check=%(objecttype)"]);
+        let mut command = self.git(&["cat-file", "--batch-check=%(objecttype)"])?;
         let output = output_with_input(&mut command, input.as_bytes())?;
         if !output.status.success() {
             return Err(command_failed(&command, &output));
@@ -454,7 +466,7 @@ impl Repo {
             "--encoding=UTF-8",
             "--format=%P%x00%an%x00%at%x00%ct%x00%s%x00%b",
             id.as_str(),
-        ]);
+        ])?;
         let bytes = stdout_naming(&mut command, &[id.as_str()])?;
         let stdout = String::from_utf8_lossy(&bytes);
         let mut fields = stdout.splitn(6, '\0');
@@ -506,7 +518,7 @@ impl Repo {
     ) -> Result<Vec<CommitId>, GitError> {
         let exclude_base = format!("^{base}");
         let mut command =
-            self.git(&["rev-list", "--topo-order", "--reverse", &exclude_base, head.as_str()]);
+            self.git(&["rev-list", "--topo-order", "--reverse", &exclude_base, head.as_str()])?;
         let bytes = stdout_naming(&mut command, &[base.as_str(), head.as_str()])?;
         let stdout = utf8(&command, bytes)?;
         parse_ids(&command, stdout.lines())
@@ -558,16 +570,16 @@ impl Repo {
             let read_tree =
                 [&no_split_index[..], &["read-tree", "--end-of-options", base_tree.as_str()]]
                     .concat();
-            let mut read_tree = self.git(&read_tree);
+            let mut read_tree = self.git(&read_tree)?;
             read_tree.env("GIT_INDEX_FILE", &temporary.path);
             stdout(&mut read_tree)?;
         }
 
-        let mut add = self.git(&[&no_split_index[..], &["add", "-A", "--sparse"]].concat());
+        let mut add = self.git(&[&no_split_index[..], &["add", "-A", "--sparse"]].concat())?;
         add.env("GIT_INDEX_FILE", &temporary.path);
         stdout(&mut add)?;
 
-        let mut write_tree = self.git(&[&no_split_index[..], &["write-tree"]].concat());
+        let mut write_tree = self.git(&[&no_split_index[..], &["write-tree"]].concat())?;
         write_tree.env("GIT_INDEX_FILE", &temporary.path);
         let stdout = stdout_text(&mut write_tree)?;
         let tree = parse_id(&write_tree, stdout.trim_end())?;
@@ -613,7 +625,7 @@ impl Repo {
             }
         }
         args.extend(&objects);
-        let mut command = self.git(&args);
+        let mut command = self.git(&args)?;
         Ok(String::from_utf8_lossy(&stdout_naming(&mut command, &objects)?).into_owned())
     }
 
@@ -633,7 +645,7 @@ impl Repo {
         let index = TemporaryIndex::beside(&self.index_path()?)?;
         // A split index would leave a new sharedindex file in the git dir on every call.
         let mut read_tree =
-            self.git(&["-c", "core.splitIndex=false", "read-tree", "--end-of-options", tree]);
+            self.git(&["-c", "core.splitIndex=false", "read-tree", "--end-of-options", tree])?;
         read_tree.env("GIT_INDEX_FILE", &index.path);
         stdout_naming(&mut read_tree, &[tree])?;
 
@@ -643,7 +655,7 @@ impl Repo {
             input.push(0);
         }
         let mut command =
-            self.git(&["check-attr", "--cached", "-z", "--stdin", GENERATED_ATTRIBUTE]);
+            self.git(&["check-attr", "--cached", "-z", "--stdin", GENERATED_ATTRIBUTE])?;
         command.env("GIT_INDEX_FILE", &index.path);
         let output = output_with_input(&mut command, &input)?;
         if !output.status.success() {
@@ -682,7 +694,7 @@ impl Repo {
         base: &CommitId,
         head: &CommitId,
     ) -> Result<CommitId, GitError> {
-        let mut command = self.git(&["merge-base", base.as_str(), head.as_str()]);
+        let mut command = self.git(&["merge-base", base.as_str(), head.as_str()])?;
         let output = output(&mut command)?;
         match output.status.code() {
             Some(0) => {
@@ -700,7 +712,7 @@ impl Repo {
     fn try_resolve_commit(&self, rev: &str) -> Result<Option<CommitId>, GitError> {
         let peeled = format!("{rev}^{{commit}}");
         let mut command =
-            self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &peeled]);
+            self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &peeled])?;
         let output = output(&mut command)?;
         match output.status.code() {
             Some(0) => {
@@ -715,7 +727,7 @@ impl Repo {
     /// The id of the tree with no files in this repository's object format: what an unborn
     /// `HEAD` is compared against.
     pub(crate) fn empty_tree(&self) -> Result<TreeId, GitError> {
-        let mut command = self.git(&["hash-object", "-t", "tree", "--stdin"]);
+        let mut command = self.git(&["hash-object", "-t", "tree", "--stdin"])?;
         let stdout = stdout_text(&mut command)?;
         parse_id(&command, stdout.trim_end())
     }
@@ -744,7 +756,7 @@ impl Repo {
         let relative =
             relative.to_str().ok_or_else(|| GitError::NonUtf8Path { path: path.to_owned() })?;
         let pathspec = format!(":(literal){}", if relative.is_empty() { "." } else { relative });
-        let mut command = self.git(&["ls-files", "-z", "--", &pathspec]);
+        let mut command = self.git(&["ls-files", "-z", "--", &pathspec])?;
         Ok(!stdout(&mut command)?.is_empty())
     }
 
@@ -755,13 +767,72 @@ impl Repo {
     ///
     /// A [`GitError`] when git cannot be run or prints no path.
     pub fn git_dir(&self) -> Result<PathBuf, GitError> {
-        let mut command = self.git(&["rev-parse", "--absolute-git-dir"]);
+        let mut command = self.git(&["rev-parse", "--absolute-git-dir"])?;
         let stdout = utf8_path(stdout(&mut command)?)?;
         let path = stdout.strip_suffix('\n').unwrap_or(&stdout);
         if path.is_empty() {
             return Err(unexpected(&command, "empty git directory"));
         }
         canonicalize(Path::new(path))
+    }
+
+    /// Whether this worktree is one its repository knows as its own: the main worktree, or
+    /// one `git worktree add` made. A folder whose `.git` file names another repository's
+    /// git directory works with that repository, but is not one of its worktrees.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be run.
+    pub fn is_own_worktree(&self) -> Result<bool, GitError> {
+        let mut command = self.git(&["worktree", "list", "--porcelain"])?;
+        let listing = stdout(&mut command)?;
+        let listed = String::from_utf8_lossy(&listing);
+        let mut worktrees = listed.lines().filter_map(|line| line.strip_prefix("worktree "));
+        if worktrees.any(|worktree| self.is_at(Path::new(worktree))) {
+            return Ok(true);
+        }
+        // `worktree list` takes the main worktree to be the folder holding the git directory,
+        // so one that `core.worktree` puts elsewhere, as for a submodule, only git run in the
+        // git directory itself can name.
+        let program = git_program(&[&self.worktree, &self.common_dir])?;
+        let mut command = git(program, &self.common_dir, &["rev-parse", "--show-toplevel"]);
+        let configured = output(&mut command)?;
+        Ok(configured.status.success()
+            && utf8_path(configured.stdout)
+                .is_ok_and(|toplevel| self.is_at(Path::new(toplevel.trim_end_matches('\n')))))
+    }
+
+    fn is_at(&self, path: &Path) -> bool {
+        fs::canonicalize(path).is_ok_and(|path| path == self.worktree)
+    }
+
+    /// The commits with no parent that `HEAD` descends from, at most `limit` of them, or none
+    /// while `HEAD` is unborn.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be run.
+    pub fn root_commits(&self, limit: usize) -> Result<Vec<CommitId>, GitError> {
+        let Some(head) = self.try_resolve_commit("HEAD")? else {
+            return Ok(Vec::new());
+        };
+        let max_count = format!("--max-count={limit}");
+        let mut command = self.git(&["rev-list", "--max-parents=0", &max_count, head.as_str()])?;
+        let stdout = stdout_text(&mut command)?;
+        parse_ids(&command, stdout.lines())
+    }
+
+    /// Whether every one of `ids` names a commit in this repository.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be run.
+    pub fn has_commits(&self, ids: &[CommitId]) -> Result<bool, GitError> {
+        match self.check_commits_exist(ids) {
+            Ok(()) => Ok(true),
+            Err(GitError::UnknownRevision { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether git ignores `path`, which need not exist, through any of its ignore files. A
@@ -777,7 +848,7 @@ impl Repo {
         };
         let relative =
             relative.to_str().ok_or_else(|| GitError::NonUtf8Path { path: path.to_owned() })?;
-        let mut command = self.git(&["check-ignore", "-q", "--", relative]);
+        let mut command = self.git(&["check-ignore", "-q", "--", relative])?;
         let output = output(&mut command)?;
         match output.status.code() {
             Some(0) => Ok(true),
@@ -792,7 +863,7 @@ impl Repo {
 
     /// Where git keeps `name`, which `rev-parse` prints relative to the worktree or absolute.
     fn git_path(&self, name: &str) -> Result<PathBuf, GitError> {
-        let mut command = self.git(&["rev-parse", "--git-path", name]);
+        let mut command = self.git(&["rev-parse", "--git-path", name])?;
         let stdout = utf8_path(stdout(&mut command)?)?;
         let path = stdout.strip_suffix('\n').unwrap_or(&stdout);
         if path.is_empty() {
@@ -801,8 +872,8 @@ impl Repo {
         Ok(self.worktree.join(path))
     }
 
-    fn git(&self, args: &[&str]) -> Command {
-        git(&self.worktree, args)
+    fn git(&self, args: &[&str]) -> Result<Command, GitError> {
+        Ok(git(git_program(&[&self.worktree, &self.common_dir])?, &self.worktree, args))
     }
 }
 
@@ -920,11 +991,49 @@ fn discovery_output(path: &Path, command: &mut Command) -> Result<Output, GitErr
     Ok(output)
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
+/// git run from `path` to find out which repository holds it. Until git says, the
+/// repository is taken to be the nearest folder holding a `.git`, from `path` up, which is
+/// where git itself looks first.
+fn discovery_git(path: &Path, args: &[&str]) -> Result<Command, GitError> {
+    let repository = fs::canonicalize(path).ok().and_then(|path| {
+        path.ancestors()
+            .find(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())
+            .map(Path::to_owned)
+    });
+    Ok(git(git_program(repository.as_slice())?, path, args))
+}
+
+/// The first `git` on Archer's `PATH` that is outside all of `repository`, the canonical
+/// folders of the repository it is to work on.
+fn git_program(repository: &[impl AsRef<Path>]) -> Result<&'static Path, GitError> {
+    static INSTALLED: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    let installed = INSTALLED.get_or_init(|| {
+        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        installed_gits(&search_path)
+    });
+    installed
+        .iter()
+        .find(|program| !repository.iter().any(|folder| program.starts_with(folder.as_ref())))
+        .map(PathBuf::as_path)
+        .ok_or(GitError::GitNotFound)
+}
+
+/// Every executable `git` in the folders of `search_path` a program may come from, in order.
+fn installed_gits(search_path: &OsStr) -> Vec<PathBuf> {
+    process::search_folders(search_path, &[])
+        .into_iter()
+        .map(|folder| folder.join("git"))
+        .filter(|program| process::is_executable_file(program))
+        .collect()
+}
+
+fn git(program: &Path, cwd: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
     command
         .args(args)
         .current_dir(cwd)
+        // In a partial clone git would otherwise download each missing object from the remote.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
@@ -1058,8 +1167,9 @@ fn unexpected(command: &Command, detail: &str) -> GitError {
     GitError::UnexpectedOutput { command: describe(command), detail: detail.to_owned() }
 }
 
+/// The command line, with git by its name rather than the path it was found at.
 fn describe(command: &Command) -> String {
-    std::iter::once(command.get_program())
+    std::iter::once(OsStr::new("git"))
         .chain(command.get_args())
         .map(OsStr::to_string_lossy)
         .collect::<Vec<_>>()
@@ -1123,6 +1233,11 @@ mod tests {
     fn commit_all(dir: &Path, message: &str) -> CommitId {
         run_git(dir, &["add", "-A"]);
         run_git(dir, &["commit", "-q", "-m", message]);
+        run_git(dir, &["rev-parse", "HEAD"]).parse().expect("commit id")
+    }
+
+    fn commit_all_empty(dir: &Path) -> CommitId {
+        run_git(dir, &["commit", "-q", "--allow-empty", "-m", "Empty"]);
         run_git(dir, &["rev-parse", "HEAD"]).parse().expect("commit id")
     }
 
@@ -1193,6 +1308,61 @@ mod tests {
 
         assert_eq!(other.common_dir(), main.common_dir());
         assert_eq!(other.worktree(), fs::canonicalize(&linked).expect("canonical"));
+    }
+
+    #[test]
+    fn the_main_and_a_linked_worktree_are_the_repositorys_own() {
+        let dir = new_repo();
+        commit_all_empty(dir.path());
+        let linked_parent = TempDir::new().expect("temp dir");
+        let linked = linked_parent.path().join("linked");
+        run_git(dir.path(), &["worktree", "add", "-q", linked.to_str().expect("utf-8 path")]);
+
+        assert!(Repo::discover(dir.path()).unwrap().is_own_worktree().unwrap());
+        assert!(Repo::discover(&linked).unwrap().is_own_worktree().unwrap());
+    }
+
+    #[test]
+    fn a_folder_whose_git_file_borrows_a_git_directory_is_not_its_worktree() {
+        let dir = new_repo();
+        commit_all_empty(dir.path());
+        let borrower = TempDir::new().expect("temp dir");
+        let git_dir = fs::canonicalize(dir.path().join(".git")).unwrap();
+        write(borrower.path(), ".git", &format!("gitdir: {}\n", git_dir.display()));
+
+        let repo = Repo::discover(borrower.path()).unwrap();
+
+        assert_eq!(repo.common_dir(), git_dir);
+        assert!(!repo.is_own_worktree().unwrap());
+    }
+
+    #[test]
+    fn a_worktree_its_git_directory_names_in_core_worktree_is_its_own() {
+        let dir = new_repo();
+        let elsewhere = TempDir::new().expect("temp dir");
+        let separate = elsewhere.path().join("separate.git");
+        fs::rename(dir.path().join(".git"), &separate).unwrap();
+        write(dir.path(), ".git", &format!("gitdir: {}\n", separate.display()));
+
+        assert!(!Repo::discover(dir.path()).unwrap().is_own_worktree().unwrap());
+        let worktree = fs::canonicalize(dir.path()).unwrap();
+        run_git(dir.path(), &["config", "core.worktree", worktree.to_str().unwrap()]);
+        assert!(Repo::discover(dir.path()).unwrap().is_own_worktree().unwrap());
+    }
+
+    #[test]
+    fn root_commits_are_those_head_descends_from_and_none_while_it_is_unborn() {
+        let dir = new_repo();
+        let repo = Repo::discover(dir.path()).unwrap();
+        assert_eq!(repo.root_commits(16).unwrap(), []);
+
+        let root = commit_all_empty(dir.path());
+        commit_all_empty(dir.path());
+
+        assert_eq!(repo.root_commits(16).unwrap(), std::slice::from_ref(&root));
+        assert!(repo.has_commits(&[root]).unwrap());
+        let unknown: CommitId = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+        assert!(!repo.has_commits(&[unknown]).unwrap());
     }
 
     #[test]

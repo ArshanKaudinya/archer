@@ -166,6 +166,13 @@ every project. Run `init` in each worktree where you use Claude Code.
   readable and keep working after an upgrade moves the binary. If `archer` is not on
   `PATH` when you run `init`, it installs the hooks anyway and says that Claude Code won't
   find Archer until it is.
+- **No relative folders on `PATH`.** The git hooks run `archer` from the path `init`
+  installed it from, and fall back to `command -v archer`, as the hook lines `init` prints
+  for husky, pre-commit and lefthook do, and Claude Code's hooks name `archer` without a
+  path. All of these search `PATH` as your shell does, so a relative entry such as `.`
+  would run a program named `archer` that a repository commits. Archer itself never runs
+  git or an analyzer from such an entry (see [context.md](context.md#analyzers)), but it
+  cannot change how the hooks are started: keep relative entries out of `PATH`.
 - **Only where Archer is installed.** A hook does nothing unless the repository Claude is
   working in has an install manifest with something in it, so a session that moves into
   another repository does not enrol it.

@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::analyzers::find_program;
 use super::intent::cut;
 use crate::diff::escape_for_prompt;
 use crate::escape;
@@ -185,7 +184,8 @@ pub(super) fn fetch(
     search_path: &OsStr,
     time_limit: Duration,
 ) -> Result<Issue, IssueError> {
-    let Some(gh) = find_program("gh", search_path, repo) else {
+    let Some(gh) = process::find_program("gh", search_path, &[repo.worktree(), repo.common_dir()])
+    else {
         return Err(IssueError::NotInstalled { number });
     };
     let mut command = Command::new(gh);

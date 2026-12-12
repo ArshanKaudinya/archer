@@ -2,13 +2,12 @@
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 
 use super::{
-    GitError, InvalidObjectId, ObjectId, Repo, git, parse_id, spawn_failed, stdout_naming,
-    unexpected,
+    GitError, InvalidObjectId, ObjectId, Repo, parse_id, spawn_failed, stdout_naming, unexpected,
 };
 
 /// Longer than any header `git cat-file --batch` prints: a SHA-256 id, a type and a size.
@@ -102,7 +101,7 @@ impl Repo {
     pub fn files(&self, tree: &str) -> Result<TreeFiles, GitError> {
         let peeled = format!("{tree}^{{tree}}");
         let mut command =
-            self.git(&["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", &peeled]);
+            self.git(&["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", &peeled])?;
         let stdout = stdout_naming(&mut command, &[tree])?;
         parse_ls_tree(&command, &stdout)
     }
@@ -118,7 +117,7 @@ impl Repo {
     pub fn blob_at(&self, tree: &str, path: &str) -> Result<Option<BlobId>, GitError> {
         let peeled = format!("{tree}^{{tree}}");
         let mut command =
-            self.git(&["ls-tree", "-z", "--full-tree", "--end-of-options", &peeled, "--", path]);
+            self.git(&["ls-tree", "-z", "--full-tree", "--end-of-options", &peeled, "--", path])?;
         command.env("GIT_LITERAL_PATHSPECS", "1");
         let stdout = stdout_naming(&mut command, &[tree])?;
         for entry in stdout.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
@@ -152,8 +151,8 @@ impl Repo {
     ///
     /// A [`GitError`] when git cannot be started.
     pub fn blobs(&self) -> Result<BlobReader, GitError> {
-        let process = CatFile::spawn(&self.worktree)?;
-        Ok(BlobReader { worktree: self.worktree.clone(), process: Some(process) })
+        let process = CatFile::spawn(self)?;
+        Ok(BlobReader { repo: self.clone(), process: Some(process) })
     }
 }
 
@@ -201,7 +200,7 @@ fn parse_ls_tree(command: &Command, stdout: &[u8]) -> Result<TreeFiles, GitError
 /// Reads blobs through one long-lived `git cat-file --batch` process, so reading thousands of
 /// files starts git once. Dropping it ends the process.
 pub struct BlobReader {
-    worktree: PathBuf,
+    repo: Repo,
     /// `None` after a failure left git's output out of step with the requests; the next read
     /// starts a new process.
     process: Option<CatFile>,
@@ -217,7 +216,7 @@ impl BlobReader {
     pub fn read(&mut self, oid: &BlobId, max_bytes: u64) -> Result<Blob, BlobError> {
         let process = match &mut self.process {
             Some(process) => process,
-            None => self.process.insert(CatFile::spawn(&self.worktree)?),
+            None => self.process.insert(CatFile::spawn(&self.repo)?),
         };
         match process.exchange(oid, max_bytes) {
             Ok(Answer::Found(blob)) => Ok(blob),
@@ -254,10 +253,9 @@ struct CatFile {
 }
 
 impl CatFile {
-    fn spawn(worktree: &Path) -> Result<Self, GitError> {
-        let mut command = git(worktree, &["cat-file", "--batch"]);
-        // In a partial clone git would otherwise download each missing blob from the remote.
-        command.env("GIT_NO_LAZY_FETCH", "1");
+    fn spawn(repo: &Repo) -> Result<Self, GitError> {
+        let worktree = repo.worktree();
+        let mut command = repo.git(&["cat-file", "--batch"])?;
         // Nothing reads stderr while blobs stream, so a pipe there could fill and stall git.
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = command.spawn().map_err(|source| spawn_failed(&command, source))?;
@@ -374,6 +372,7 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
     use std::process::Command;
 
     use tempfile::TempDir;

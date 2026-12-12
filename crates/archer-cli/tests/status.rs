@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use archer_core::finding::{self, Category, NewFinding, Origin, Pass, Severity, Stored};
+use archer_core::git::Repo;
 use archer_core::queue::{self, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -32,15 +33,23 @@ impl Sandbox {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let sandbox = Self { root: fs::canonicalize(root).unwrap(), model_url: closed_port_url() };
-        let init = Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(sandbox.repo())
+        sandbox.git(&["init", "-q", "-b", "main"]);
+        sandbox
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(self.repo())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada Author")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada Author")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
             .output()
             .unwrap();
-        assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
-        sandbox
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 
     fn repo(&self) -> PathBuf {
@@ -251,10 +260,10 @@ fn a_trusted_repository_says_since_when() {
     let sandbox = Sandbox::new();
     fs::create_dir_all(sandbox.database().parent().unwrap()).unwrap();
     let mut store = Store::open(&sandbox.database()).unwrap();
-    let git_dir = fs::canonicalize(sandbox.repo().join(".git")).unwrap();
     let monday = Timestamp::from_millis(1_765_532_400_000);
-    let repo = queue::register_repo(&mut store, &git_dir, monday).unwrap();
-    trust::grant(&mut store, repo, monday).unwrap();
+    let repo = Repo::discover(&sandbox.repo()).unwrap();
+    let id = queue::register_repo(&mut store, repo.common_dir(), monday).unwrap();
+    trust::grant(&mut store, id, &repo, monday).unwrap();
 
     let text = sandbox.status();
     let json = sandbox.status_json();
@@ -264,4 +273,31 @@ fn a_trusted_repository_says_since_when() {
         json["trust"],
         serde_json::json!({ "trusted": true, "since": 1_765_532_400_000_i64 })
     );
+}
+
+#[test]
+fn a_repository_made_again_at_a_trusted_path_says_to_trust_it_again() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["commit", "-q", "--allow-empty", "-m", "Trusted"]);
+    fs::create_dir_all(sandbox.database().parent().unwrap()).unwrap();
+    let mut store = Store::open(&sandbox.database()).unwrap();
+    let monday = Timestamp::from_millis(1_765_532_400_000);
+    let repo = Repo::discover(&sandbox.repo()).unwrap();
+    let id = queue::register_repo(&mut store, repo.common_dir(), monday).unwrap();
+    trust::grant(&mut store, id, &repo, monday).unwrap();
+    fs::remove_dir_all(sandbox.repo()).unwrap();
+    fs::create_dir(sandbox.repo()).unwrap();
+    sandbox.git(&["init", "-q", "-b", "main"]);
+
+    let text = sandbox.status();
+    let json = sandbox.status_json();
+
+    assert_eq!(
+        text.lines().last(),
+        Some(
+            "trust     not trusted · trusted before, but this is a different repository at the \
+             same path; run `archer trust` again"
+        )
+    );
+    assert_eq!(json["trust"], serde_json::json!({ "trusted": false, "since": null }));
 }

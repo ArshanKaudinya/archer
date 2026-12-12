@@ -128,7 +128,7 @@ impl Repo {
             &max_count,
             rev.as_str(),
             "--",
-        ]);
+        ])?;
         let output = output_within(&mut command, time_limit)?;
         if output.status.success() {
             return Ok(parse_past_commits(&command, &output.stdout)?);
@@ -154,7 +154,7 @@ impl Repo {
     ///
     /// [`GitError::UnknownRevision`] when `commit` does not exist, or another [`GitError`].
     pub fn branch_containing(&self, commit: &CommitId) -> Result<Option<String>, GitError> {
-        let mut symbolic_ref = self.git(&["symbolic-ref", "-q", "HEAD"]);
+        let mut symbolic_ref = self.git(&["symbolic-ref", "-q", "HEAD"])?;
         let found = output(&mut symbolic_ref)?;
         match found.status.code() {
             Some(0) => {}
@@ -171,7 +171,7 @@ impl Repo {
         };
 
         let mut is_ancestor =
-            self.git(&["merge-base", "--is-ancestor", commit.as_str(), tip.as_str()]);
+            self.git(&["merge-base", "--is-ancestor", commit.as_str(), tip.as_str()])?;
         let answer = output(&mut is_ancestor)?;
         match answer.status.code() {
             Some(0) => Ok(Some(branch.to_owned())),

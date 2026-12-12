@@ -393,7 +393,7 @@ fn assemble_within(
     progress(Step::Rules);
     let mut model_outage = sources.rules(store, &mut items, &mut missing);
     progress(Step::Analyzers);
-    let trusted = is_trusted(store, repo_id, &mut missing);
+    let trusted = is_trusted(store, repo_id, repo, &mut missing);
     sources.analyzers(trusted, &mut items, &mut missing);
     progress(Step::NoteSearch);
     let searched = NoteSearch { all: &loaded.notes, found: &found, intent: &intent_text };
@@ -1004,10 +1004,15 @@ fn is_outage(error: &ModelError) -> bool {
     )
 }
 
-/// Whether the user trusts the repository, Archer knows as `repo_id`, to run its code.
-fn is_trusted(store: &Store, repo_id: Option<queue::RepoId>, missing: &mut Missing) -> bool {
+/// Whether the user trusts `repo`, which Archer knows as `repo_id`, to run its code.
+fn is_trusted(
+    store: &Store,
+    repo_id: Option<queue::RepoId>,
+    repo: &Repo,
+    missing: &mut Missing,
+) -> bool {
     let Some(repo_id) = repo_id else { return false };
-    trust::trusted_since(store, repo_id).map_or_else(
+    trust::check(store, repo_id, repo).map_or_else(
         |error| {
             missing.unavailable(
                 Source::StaticAnalysis,
@@ -1018,7 +1023,7 @@ fn is_trusted(store: &Store, repo_id: Option<queue::RepoId>, missing: &mut Missi
             );
             false
         },
-        |since| since.is_some(),
+        |trust| trust.since().is_some(),
     )
 }
 

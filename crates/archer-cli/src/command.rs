@@ -29,6 +29,7 @@ use archer_core::paths::Paths;
 use archer_core::queue;
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
+use archer_core::trust::Trust;
 
 use crate::output::{self, Failure, Message};
 
@@ -73,11 +74,11 @@ fn open_existing_store() -> Result<Option<Store>, Failure> {
     Ok(Some(Store::open(&database)?))
 }
 
-/// Since when `repo` has been trusted to run its own tools, or `None` if it is not.
-fn trusted_since(store: &Store, repo: &Repo) -> Result<Option<Timestamp>, Failure> {
+/// Whether `repo`'s worktree may run its repository's own tools.
+fn trust_of(store: &Store, repo: &Repo) -> Result<Trust, Failure> {
     match queue::find_repo(store, repo.common_dir())? {
-        Some(id) => Ok(archer_core::trust::trusted_since(store, id)?),
-        None => Ok(None),
+        Some(id) => Ok(archer_core::trust::check(store, id, repo)?),
+        None => Ok(Trust::NotTrusted),
     }
 }
 

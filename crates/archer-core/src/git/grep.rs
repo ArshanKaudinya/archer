@@ -92,7 +92,7 @@ impl Repo {
             args.extend(["-e", word]);
         }
         args.extend(["--end-of-options", tree, "--"]);
-        let mut command = self.git(&args);
+        let mut command = self.git(&args)?;
         let sink = Matches::new(tree, &words, max_lines_per_word);
         let streamed = match process::stream(&mut command, None, time_limit, sink, MAX_STDERR_BYTES)
         {

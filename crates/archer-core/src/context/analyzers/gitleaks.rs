@@ -5,11 +5,16 @@
 
 use serde::Deserialize;
 
-use super::{Job, Reason, Severity, Target, Warning, unparsable};
+use super::{ExtendBase, Job, Reason, Severity, Target, Warning, check_extends, unparsable};
+
+/// The repository's own configuration, which gitleaks reads from the folder it runs in.
+const CONFIG: &str = ".gitleaks.toml";
 
 /// Runs `gitleaks stdin` once per file, in the worktree so that gitleaks finds the
-/// repository's `.gitleaks.toml` and `.gitleaksignore`. Flags as in gitleaks 8.30.
+/// repository's `.gitleaks.toml` and `.gitleaksignore`, unless that configuration extends
+/// a file outside the repository. Flags as in gitleaks 8.30.
 pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning>, Reason> {
+    check_extends(job.worktree, CONFIG, ExtendBase::Worktree, extended)?;
     let mut warnings = Vec::new();
     for target in targets {
         let mut command = job.command()?;
@@ -31,6 +36,12 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
         warnings.extend(parse(&stdout, target.path)?);
     }
     Ok(warnings)
+}
+
+/// The file `[extend] path` names, which gitleaks reads from the folder it runs in. Its other
+/// way to extend, `useDefault`, adds only gitleaks' own rules.
+fn extended<'t>(_: &str, config: &'t toml::Table) -> Option<&'t toml::Value> {
+    config.get("extend")?.get("path")
 }
 
 /// The fields of a gitleaks finding that Archer reads. Leaving out the rest means the secret

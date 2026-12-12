@@ -1,4 +1,7 @@
 ALTER TABLE repos ADD COLUMN trusted_at INTEGER;  -- `archer trust`; null = not trusted
+ALTER TABLE repos ADD COLUMN trusted_device INTEGER;  -- git_dir's device then, as signed
+ALTER TABLE repos ADD COLUMN trusted_inode INTEGER;   -- git_dir's inode then, as signed
+ALTER TABLE repos ADD COLUMN trusted_roots TEXT;      -- HEAD's root commits then, space-separated
 ALTER TABLE jobs  ADD COLUMN transcript TEXT;     -- from the event; filled if empty on merge
 
 CREATE TABLE indexed_blobs (

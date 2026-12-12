@@ -70,7 +70,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed | No: it chooses a model |
 | `instructions.extra` | `[]` | At most 32 patterns in `.gitignore` syntax | More instruction files for the reviewer to read | Yes, and its list replaces yours: the files are read as data, like every instruction file |
 | `analyzers.disabled` | `[]` | Names of analyzers: `ruff`, `gitleaks`, `semgrep`, `eslint`, `tsc` or `clippy` | Analyzers never to run | Only to add to your list, never to take one off it: turning an analyzer off only makes Archer run less |
-| `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks | Yes: it only changes how long an analyzer may run |
+| `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks | Only to lower yours: the lower of the two applies, so a repository cannot keep its tools running longer than you allow |
 
 How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
 described in [context.md](context.md). Whether eslint, tsc and clippy may run in a
@@ -111,9 +111,10 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
   - the `[context]` table, because `context.github_issues` turns on the network;
   - `notes.embed_model`, because it chooses a model.
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
-  It can only adjust the `[delivery]` settings, `notes.dir`, `instructions.extra`, the
-  analyzers' time limit, and turn analyzers off. It cannot turn back on an analyzer your
-  global file turns off, and it cannot trust its own repository.
+  It can only adjust the `[delivery]` settings, `notes.dir` and `instructions.extra`,
+  lower the analyzers' time limit, and turn analyzers off. It cannot raise the time limit
+  above yours or the default, turn back on an analyzer your global file turns off, or
+  trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   ignores the file instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your

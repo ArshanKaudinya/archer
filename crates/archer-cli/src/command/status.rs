@@ -16,9 +16,10 @@ use archer_core::paths::Paths;
 use archer_core::queue::{self, JobCounts, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
+use archer_core::trust::Trust;
 use serde_json::{Value, json};
 
-use super::{ACTIONABLE, current_repo, is_snooze_running, trusted_since, utc_day};
+use super::{ACTIONABLE, current_repo, is_snooze_running, trust_of, utc_day};
 use crate::output::{Failure, Message, Output};
 
 /// Long enough for a local server to answer, short enough not to keep a person waiting.
@@ -41,7 +42,9 @@ struct Status {
     /// `None` until the engine has created the database.
     queue: Option<Queue>,
     findings: Findings,
-    trust: Trust,
+    /// Whether the repository the command runs in lets Archer run its own tools; `None`
+    /// outside a repository.
+    trust: Option<Trust>,
 }
 
 struct Queue {
@@ -59,13 +62,6 @@ enum Findings {
     NotInRepository,
     NoDatabase,
     Open(usize),
-}
-
-/// Whether the repository the command runs in lets Archer run its own tools.
-enum Trust {
-    NotInRepository,
-    NotTrusted,
-    TrustedSince(Timestamp),
 }
 
 pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
@@ -91,11 +87,9 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         (Some(repo), Some(store)) => Findings::Open(open_findings(store, repo)?),
     };
     let trust = match (&repo, &store) {
-        (None, _) => Trust::NotInRepository,
-        (Some(_), None) => Trust::NotTrusted,
-        (Some(repo), Some(store)) => {
-            trusted_since(store, repo)?.map_or(Trust::NotTrusted, Trust::TrustedSince)
-        }
+        (None, _) => None,
+        (Some(_), None) => Some(Trust::NotTrusted),
+        (Some(repo), Some(store)) => Some(trust_of(store, repo)?),
     };
 
     let status = Status { engine_running, model, model_check, queue, findings, trust };
@@ -145,16 +139,26 @@ fn to_lines(status: &Status) -> Vec<String> {
         rows.push(("last failure", failure_text(failure)));
     }
     rows.push(("findings", findings_text(&status.findings)));
-    match status.trust {
-        Trust::NotInRepository => {}
-        Trust::NotTrusted => rows.push(("trust", "not trusted · see `archer trust`".to_owned())),
-        Trust::TrustedSince(since) => {
-            rows.push(("trust", format!("trusted since {}", utc_day(since))));
-        }
+    if let Some(trust) = status.trust {
+        rows.push(("trust", trust_text(trust)));
     }
 
     let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0) + 2;
     rows.into_iter().map(|(label, value)| format!("{label:<width$}{value}")).collect()
+}
+
+fn trust_text(trust: Trust) -> String {
+    match trust {
+        Trust::Trusted(since) => format!("trusted since {}", utc_day(since)),
+        Trust::NotTrusted => "not trusted · see `archer trust`".to_owned(),
+        Trust::DifferentRepository => "not trusted · trusted before, but this is a different \
+                                       repository at the same path; run `archer trust` again"
+            .to_owned(),
+        Trust::NotItsWorktree => "not trusted · this folder's `.git` file names the git \
+                                  directory of a trusted repository, but it is not one of that \
+                                  repository's worktrees"
+            .to_owned(),
+    }
 }
 
 fn engine_text(running: bool) -> String {
@@ -229,11 +233,10 @@ fn to_json(status: &Status) -> Value {
         Findings::Open(count) => json!({ "open": count }),
     };
 
-    let trust = match status.trust {
-        Trust::NotInRepository => Value::Null,
-        Trust::NotTrusted => json!({ "trusted": false, "since": null }),
-        Trust::TrustedSince(since) => json!({ "trusted": true, "since": since }),
-    };
+    let trust = status.trust.map_or(
+        Value::Null,
+        |trust| json!({ "trusted": trust.since().is_some(), "since": trust.since() }),
+    );
 
     json!({
         "v": 1,
@@ -300,7 +303,7 @@ mod tests {
                 last_failure: None,
             }),
             findings: Findings::Open(3),
-            trust: Trust::TrustedSince(Timestamp::from_millis(1_765_532_400_000)),
+            trust: Some(Trust::Trusted(Timestamp::from_millis(1_765_532_400_000))),
         }
     }
 
@@ -311,7 +314,7 @@ mod tests {
             model_check: Err(ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() }),
             queue: None,
             findings: Findings::NoDatabase,
-            trust: Trust::NotTrusted,
+            trust: Some(Trust::NotTrusted),
         }
     }
 
@@ -355,7 +358,7 @@ mod tests {
                 }),
             }),
             findings: Findings::NotInRepository,
-            trust: Trust::NotInRepository,
+            trust: None,
             ..healthy()
         };
 
@@ -398,7 +401,7 @@ mod tests {
     fn json_gives_counts_the_model_detail_and_null_findings_outside_a_repository() {
         let mut status = nothing_set_up();
         status.findings = Findings::NotInRepository;
-        status.trust = Trust::NotInRepository;
+        status.trust = None;
 
         assert_eq!(
             to_json(&status),
@@ -441,6 +444,20 @@ mod tests {
         );
         assert_eq!(json["findings"], json!({ "open": 3 }));
         assert_eq!(json["trust"], json!({ "trusted": true, "since": 1_765_532_400_000_i64 }));
+    }
+
+    #[test]
+    fn a_trust_that_no_longer_applies_says_why() {
+        let different = Status { trust: Some(Trust::DifferentRepository), ..healthy() };
+        let borrowed = Status { trust: Some(Trust::NotItsWorktree), ..healthy() };
+
+        assert_eq!(
+            to_lines(&different)[4],
+            "trust     not trusted · trusted before, but this is a different repository at the \
+             same path; run `archer trust` again"
+        );
+        assert!(to_lines(&borrowed)[4].contains("is not one of that repository's worktrees"));
+        assert_eq!(to_json(&different)["trust"], json!({ "trusted": false, "since": null }));
     }
 
     #[test]

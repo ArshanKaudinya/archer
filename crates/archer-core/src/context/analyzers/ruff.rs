@@ -1,19 +1,41 @@
 //! ruff, the Python linter, run on each changed file's content through stdin.
 
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 
-use super::{Job, Reason, Severity, Target, Warning, unparsable};
+use super::{
+    ExtendBase, Job, Reason, Severity, Target, Warning, check_extends, folders_containing,
+    unparsable,
+};
 
 /// The rule id given to a syntax error, for which ruff reports no code.
 const SYNTAX_ERROR: &str = "syntax-error";
+
+/// The files ruff takes its configuration from, in any folder from a checked file's own up.
+const CONFIGS: [&str; 3] = [".ruff.toml", "ruff.toml", "pyproject.toml"];
 
 pub(super) fn reads(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, extension)| matches!(extension, "py" | "pyi"))
 }
 
 /// Runs `ruff check` once per file, in the worktree so that ruff finds the repository's
-/// configuration, and with the path given so that per-file settings apply.
+/// configuration, and with the path given so that per-file settings apply. It does not run
+/// when a configuration file it could use for one of them extends a file outside the
+/// repository.
 pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning>, Reason> {
+    let configs: BTreeSet<String> = targets
+        .iter()
+        .flat_map(|target| folders_containing(target.path))
+        .flat_map(|folder| {
+            CONFIGS.map(|name| {
+                if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") }
+            })
+        })
+        .collect();
+    for config in &configs {
+        check_extends(job.worktree, config, ExtendBase::ConfigFolder, extended)?;
+    }
     let mut warnings = Vec::new();
     for target in targets {
         let mut command = job.command()?;
@@ -23,6 +45,16 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
         warnings.extend(parse(&stdout, target.path)?);
     }
     Ok(warnings)
+}
+
+/// The file a ruff configuration's `extend` names: under `[tool.ruff]` in a
+/// `pyproject.toml`, and at the top of any other.
+fn extended<'t>(path: &str, config: &'t toml::Table) -> Option<&'t toml::Value> {
+    if path.rsplit('/').next() == Some("pyproject.toml") {
+        config.get("tool")?.get("ruff")?.get("extend")
+    } else {
+        config.get("extend")
+    }
 }
 
 #[derive(Deserialize)]

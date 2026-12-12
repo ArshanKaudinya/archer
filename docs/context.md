@@ -205,8 +205,18 @@ archer trust
 ```
 
 Your choice is stored in Archer's database, never in the repository, so cloning a
-repository can never make Archer run its code. It covers every worktree of the clone. To
-take it back:
+repository can never make Archer run its code. It covers every worktree of the clone: the
+main one, and those `git worktree add` made. It covers nothing else:
+
+- A folder whose `.git` file names a trusted repository's git directory, without being one
+  of its worktrees, is not trusted, and `archer trust` refuses to trust it. A worktree whose
+  git directory lives elsewhere, as `git init --separate-git-dir` makes, counts as the
+  repository's own only once that git directory's `core.worktree` names it.
+- Archer recognises the repository you trusted by its git directory's device and inode and
+  by its root commits. If you delete it and make or clone another at the same path, the new
+  one is not trusted until you run `archer trust` in it, and `archer status` says so.
+
+To take it back:
 
 ```sh
 archer trust --revoke
@@ -232,6 +242,14 @@ commit:
 - **gitleaks** checks each changed file on stdin, with the repository's `.gitleaks.toml` and
   `.gitleaksignore`. It is asked to redact what it finds, and Archer never reads the secret
   from its report: the reviewer gets the rule and its description, never the secret.
+- Before ruff or gitleaks runs, Archer reads the configuration it would use: `.gitleaks.toml`,
+  and for ruff, `.ruff.toml`, `ruff.toml` and `pyproject.toml`'s `[tool.ruff]` in the folder
+  of each changed Python file and every folder above it. If one of them, or a file it
+  extends, extends a file by an absolute path, a path starting with `~`, a path with `$` or
+  `..` in it, or through a link out of the repository, the analyzer does not run, because
+  it would read that file. The same goes for a configuration file that is a symbolic link,
+  is not a regular file, is larger than 1 MiB or is not valid TOML. gitleaks'
+  `[extend] useDefault`, which adds its built-in rules, is fine.
 - **semgrep** runs only with the repository's own rules, in `.semgrep.yml`, `.semgrep.yaml`
   or a `.semgrep/` folder, on copies of the changed files in a private temporary folder.
   It never uses `--config auto` or registry rules, and runs with `--metrics=off`. A rules
@@ -286,20 +304,23 @@ trusted repository's own eslint and tsc: the `node_modules/.bin/eslint` or
 `node_modules/.bin/tsc` nearest to the changed file, from its folder up to the root of the
 worktree, comes before `PATH`, because it is the version you trusted. It must lead to an
 executable file inside the worktree; one that leads out of it is not used. `cargo-clippy`
-always comes from `PATH`.
+always comes from `PATH`. Archer finds `git` the same way, once each time it starts, so a
+repository's own `git` never runs in place of yours either.
 
 Analyzers run with only a few of your environment variables: `HOME`, `USER`, `LOGNAME`,
 `LANG`, `LC_*`, `TMPDIR`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN` and
 `NVM_DIR`, with `PATH` cut down as above and `NO_COLOR=1`. Anything else, such as
 `RUSTC_WRAPPER` or `GIT_DIR`, is not passed on. Each analyzer has a time limit for all the
-files it checks, `analyzers.timeout_secs` (120 seconds by default); at the limit it is
+files it checks, `analyzers.timeout_secs` (120 seconds by default, which a repository's
+configuration can only lower); at the limit it is
 stopped along with every process it started. Archer reads at most 4 MiB of an analyzer's
 output, and 64 MiB of clippy's.
 
 A missing analyzer is never an error. `archer context` lists each analyzer that had changed
 files to check but gave no warnings on them, and why: it is not installed, it is turned off,
 the repository is not trusted, the worktree has moved on, the repository has no semgrep
-rules, it ran out of time, it failed (with the start of its error output), or its output
+rules, its configuration in the repository could make it read files outside it, it ran
+out of time, it failed (with the start of its error output), or its output
 could not be read, for instance because it printed more than Archer reads. An analyzer with
 nothing to check, such as ruff when no Python file changed, is not listed.
 
@@ -493,7 +514,7 @@ static_analysis: clippy was left out, because it ran past its time limit of 120.
 
 The first clippy run in a repository builds its dependencies, which in a large workspace
 can take longer than the limit. Raise `analyzers.timeout_secs`, up to 600, in your global
-configuration. What a run built before it was stopped is kept, so each run gets further.
+configuration; a repository's `.archer/config.toml` can only lower it. What a run built before it was stopped is kept, so each run gets further.
 
 **The worktree has moved on.**
 
@@ -554,3 +575,6 @@ your global configuration alone.
   produce, and the model is told it is not instructions.
 - A repository's configuration can never choose a model, turn on the network or run a
   command.
+- Archer's git never fetches. In a partial clone, an object the clone lacks stays missing:
+  a source that needs it, such as the line history or the search for callers, leaves out
+  what it could not read, and the review goes on.

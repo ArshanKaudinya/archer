@@ -20,9 +20,10 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, DirBuilder};
+use std::io::Read;
 use std::ops::RangeInclusive;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -41,6 +42,10 @@ const MAX_STDOUT_BYTES: usize = 4 << 20;
 const MAX_STDERR_BYTES: usize = 8 << 10;
 /// The most bytes of an analyzer's error output kept to say why it failed.
 const MAX_STDERR_EXCERPT_BYTES: usize = 500;
+/// The most of a configuration file Archer reads to see where it leads.
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// How many files deep Archer follows configuration that extends other configuration.
+const MAX_EXTEND_DEPTH: usize = 8;
 
 /// An analyzer Archer knows how to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -210,6 +215,12 @@ pub enum Reason {
     /// `.semgrep/`. A symbolic link there, or anything but regular files and folders, is not
     /// used.
     NoConfig,
+    /// ruff and gitleaks only: the repository's configuration for it could make it read a
+    /// file outside the repository, such as through an `extend` that leads out of it.
+    UnsafeConfig {
+        /// Which file, and why: untrusted, so escape it to print.
+        detail: String,
+    },
     /// It ran past its time limit and was stopped.
     TimedOut {
         /// The limit it was given.
@@ -243,6 +254,12 @@ impl fmt::Display for Reason {
             Reason::NoConfig => f.write_str(
                 "the repository has no rules of its own for it in .semgrep.yml, .semgrep.yaml \
                  or .semgrep/",
+            ),
+            Reason::UnsafeConfig { detail } => write!(
+                f,
+                "its configuration in the repository could make it read files outside the \
+                 repository: {}",
+                escape::for_display(detail)
             ),
             Reason::TimedOut { limit } => {
                 write!(f, "it ran past its time limit of {:.1} s", limit.as_secs_f64())
@@ -404,7 +421,9 @@ fn admit(
         return Ok(Err(Reason::NotTrusted));
     }
     let on_path = match program {
-        Program::OnPath(name) | Program::NodePackage(name) => find_in(name, search_folders),
+        Program::OnPath(name) | Program::NodePackage(name) => {
+            process::find_in(name, search_folders)
+        }
     };
     let installed = on_path.is_some()
         || matches!(program, Program::NodePackage(name) if files.iter().any(|file| {
@@ -419,28 +438,10 @@ fn admit(
     Ok(Ok(on_path))
 }
 
-/// The first executable file named `name` in [`search_folders`] of `search_path`.
-pub(crate) fn find_program(name: &str, search_path: &OsStr, repo: &Repo) -> Option<PathBuf> {
-    find_in(name, &search_folders(search_path, repo))
-}
-
-/// The absolute folders of `search_path`, resolved, that are outside `repo`'s worktree and
-/// git directory. An activated `.venv/bin` or `node_modules/.bin`, or a direnv setting, can
-/// put the repository's own folders on `PATH`, and a program there is the repository's code.
-/// A folder that cannot be resolved is skipped.
+/// The folders of `search_path` a program may come from: absolute, and outside `repo`'s
+/// worktree and git directory, where a program would be the repository's own code.
 fn search_folders(search_path: &OsStr, repo: &Repo) -> Vec<PathBuf> {
-    let repository = [repo.worktree(), repo.common_dir()]
-        .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned()));
-    std::env::split_paths(search_path)
-        .filter(|folder| folder.is_absolute())
-        .filter_map(|folder| fs::canonicalize(folder).ok())
-        .filter(|folder| !repository.iter().any(|inside| folder.starts_with(inside)))
-        .collect()
-}
-
-/// The first executable file named `name` in `folders`.
-fn find_in(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
-    folders.iter().map(|folder| folder.join(name)).find(|path| is_executable_file(path))
+    process::search_folders(search_path, &[repo.worktree(), repo.common_dir()])
 }
 
 /// `name` in the `node_modules/.bin` nearest to the file at `path`, from its own folder up
@@ -451,13 +452,9 @@ fn find_node_package(name: &str, worktree: &Path, path: &str) -> Option<(PathBuf
     folders_containing(path).find_map(|folder| {
         let holder = worktree.join(folder);
         let program = fs::canonicalize(holder.join("node_modules/.bin").join(name)).ok()?;
-        (program.starts_with(worktree) && is_executable_file(&program)).then_some((program, holder))
+        (program.starts_with(worktree) && process::is_executable_file(&program))
+            .then_some((program, holder))
     })
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 /// The variables an analyzer keeps from Archer's own environment, each for the reason given.
@@ -742,6 +739,96 @@ fn keep(analyzer: Analyzer, warnings: Vec<Warning>, changed: &[ChangedFile], rep
     report.hints.extend(kept.into_iter().map(|(_, hint)| hint));
 }
 
+/// Where an analyzer resolves a relative path its configuration extends.
+#[derive(Debug, Clone, Copy)]
+enum ExtendBase {
+    /// The folder it runs in, the worktree's root.
+    Worktree,
+    /// The folder of the configuration file that names it.
+    ConfigFolder,
+}
+
+/// What a configuration file, given by its path and its content, extends, if anything.
+type ExtendedFn = for<'t> fn(&str, &'t toml::Table) -> Option<&'t toml::Value>;
+
+/// Checks that the configuration file at `config`, relative to `worktree`, and each file it
+/// extends in turn, is a regular file inside the worktree, so that the analyzer reading it
+/// reads nothing from elsewhere. A missing file extends nothing.
+fn check_extends(
+    worktree: &Path,
+    config: &str,
+    base: ExtendBase,
+    extended: ExtendedFn,
+) -> Result<(), Reason> {
+    let mut current = config.to_owned();
+    for _ in 0..=MAX_EXTEND_DEPTH {
+        let Some(table) = read_config(worktree, &current)? else {
+            return Ok(());
+        };
+        let Some(target) = extended(&current, &table) else {
+            return Ok(());
+        };
+        let shown = target.as_str().map_or_else(|| target.to_string(), str::to_owned);
+        let refused = |why: &str| Reason::UnsafeConfig {
+            detail: format!("`{current}` extends `{shown}`, which {why}"),
+        };
+        let Some(target) = target.as_str() else {
+            return Err(refused("is not a path"));
+        };
+        if target.starts_with(['/', '~']) || target.contains('$') {
+            return Err(refused("is not a plain path relative to it"));
+        }
+        let folder = match base {
+            ExtendBase::Worktree => "",
+            ExtendBase::ConfigFolder => parent_folder(&current).unwrap_or(""),
+        };
+        let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+        for component in Path::new(target).components() {
+            match component {
+                Component::Normal(part) => parts.push(part.to_str().unwrap_or_default()),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(refused("climbs out of its folder with `..`"));
+                }
+            }
+        }
+        current = parts.join("/");
+    }
+    Err(Reason::UnsafeConfig {
+        detail: format!("`{config}` extends files more than {MAX_EXTEND_DEPTH} deep"),
+    })
+}
+
+/// The configuration file at `path`, relative to `worktree`, as TOML, or `None` if there is
+/// none. It must be a regular file inside the worktree of at most 1 MiB.
+fn read_config(worktree: &Path, path: &str) -> Result<Option<toml::Table>, Reason> {
+    let refused = |why: &str| Reason::UnsafeConfig { detail: format!("`{path}` {why}") };
+    let file = worktree.join(path);
+    let metadata = match fs::symlink_metadata(&file) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(refused(&format!("cannot be read: {error}"))),
+    };
+    if metadata.is_symlink() {
+        return Err(refused("is a symbolic link"));
+    }
+    if !metadata.is_file() {
+        return Err(refused("is not a regular file"));
+    }
+    if !fs::canonicalize(&file).is_ok_and(|resolved| resolved.starts_with(worktree)) {
+        return Err(refused("is not inside the repository"));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&file)
+        .and_then(|opened| opened.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| refused(&format!("cannot be read: {error}")))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(refused(&format!("is larger than {} MiB", MAX_CONFIG_BYTES >> 20)));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| refused("is not UTF-8"))?;
+    toml::from_str(&text).map(Some).map_err(|_| refused("is not valid TOML"))
+}
+
 /// The repository-relative path of a file a tool reported as `reported`, relative to the
 /// repository's folder `base` or absolute, or `None` if it is outside the worktree.
 fn repository_path(worktree: &Path, base: &str, reported: &str) -> Option<String> {
@@ -806,6 +893,7 @@ fn cut_to(text: &str, max_bytes: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
 
@@ -1225,6 +1313,127 @@ EOF"#
         assert!(!format!("{report:?}").contains(secret));
     }
 
+    /// A fixture whose repository holds `settings.env`, with a gitleaks that finds one leak
+    /// in it, and `.gitleaks.toml` holding `config`.
+    fn gitleaks_with_config(config: &str) -> (Fixture, Vec<ChangedFile>) {
+        let (fixture, changed) = Fixture::new(&[("settings.env", "TOKEN=x\n")]);
+        fixture.install(
+            "gitleaks",
+            r#"cat > /dev/null
+echo '[{"RuleID": "generic-api-key", "Description": "A key", "StartLine": 1, "EndLine": 1}]'"#,
+        );
+        fs::write(fixture.worktree().join(".gitleaks.toml"), config).unwrap();
+        (fixture, changed)
+    }
+
+    fn unsafe_config(report: &Report, analyzer: Analyzer) -> String {
+        match reason(report, analyzer) {
+            Some(Reason::UnsafeConfig { detail }) => detail.clone(),
+            other => panic!("expected an unsafe configuration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gitleaks_whose_configuration_extends_a_file_outside_the_repository_does_not_run() {
+        for (path, why) in [
+            ("/etc/gitleaks.toml", "is not a plain path relative to it"),
+            ("~/gitleaks.toml", "is not a plain path relative to it"),
+            ("../shared/gitleaks.toml", "climbs out of its folder with `..`"),
+            ("rules/../../gitleaks.toml", "climbs out of its folder with `..`"),
+        ] {
+            let (fixture, changed) =
+                gitleaks_with_config(&format!("[extend]\npath = \"{path}\"\n"));
+
+            let report = run(&fixture.request(&changed)).unwrap();
+
+            assert_eq!(
+                unsafe_config(&report, Analyzer::Gitleaks),
+                format!("`.gitleaks.toml` extends `{path}`, which {why}")
+            );
+            assert_eq!(report.hints, []);
+        }
+    }
+
+    #[test]
+    fn gitleaks_whose_configuration_extends_its_defaults_or_a_file_inside_runs() {
+        for config in ["[extend]\nuseDefault = true\n", "[extend]\npath = \"rules/base.toml\"\n"] {
+            let (fixture, changed) = gitleaks_with_config(config);
+            fs::create_dir(fixture.worktree().join("rules")).unwrap();
+            fs::write(fixture.worktree().join("rules/base.toml"), "[extend]\nuseDefault = true\n")
+                .unwrap();
+
+            let report = run(&fixture.request(&changed)).unwrap();
+
+            assert_eq!(reason(&report, Analyzer::Gitleaks), None, "{config}");
+            assert_eq!(report.hints.len(), 1, "{config}");
+        }
+    }
+
+    #[test]
+    fn a_file_inside_that_extends_one_outside_stops_gitleaks_too() {
+        let (fixture, changed) = gitleaks_with_config("[extend]\npath = \"base.toml\"\n");
+        fs::write(fixture.worktree().join("base.toml"), "[extend]\npath = \"/etc/x.toml\"\n")
+            .unwrap();
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        assert!(unsafe_config(&report, Analyzer::Gitleaks).starts_with("`base.toml` extends"));
+    }
+
+    #[test]
+    fn a_gitleaks_configuration_that_is_a_link_is_not_followed() {
+        let (fixture, changed) = gitleaks_with_config("");
+        let config = fixture.worktree().join(".gitleaks.toml");
+        fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", &config).unwrap();
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        assert_eq!(
+            unsafe_config(&report, Analyzer::Gitleaks),
+            "`.gitleaks.toml` is a symbolic link"
+        );
+    }
+
+    fn ruff_with_config(config_path: &str, config: &str) -> (Fixture, Vec<ChangedFile>) {
+        let (fixture, changed) = Fixture::new(&[("pkg/app.py", "x = 1\n")]);
+        fixture.install("ruff", &ruff_printing(&[ruff_diagnostic("F401", 1, 1)]));
+        let path = fixture.worktree().join(config_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, config).unwrap();
+        (fixture, changed)
+    }
+
+    #[test]
+    fn ruff_whose_configuration_extends_a_file_outside_the_repository_does_not_run() {
+        for (config_path, config) in [
+            ("ruff.toml", "extend = \"/home/ana/ruff.toml\"\n"),
+            ("pkg/.ruff.toml", "extend = \"../../ruff.toml\"\n"),
+            ("pyproject.toml", "[tool.ruff]\nextend = \"$HOME/ruff.toml\"\n"),
+        ] {
+            let (fixture, changed) = ruff_with_config(config_path, config);
+
+            let report = run(&fixture.request(&changed)).unwrap();
+
+            let detail = unsafe_config(&report, Analyzer::Ruff);
+            assert!(detail.starts_with(&format!("`{config_path}` extends")), "{detail}");
+            assert_eq!(report.hints, []);
+        }
+    }
+
+    #[test]
+    fn ruff_whose_configuration_extends_a_file_inside_the_repository_runs() {
+        let (fixture, changed) = ruff_with_config("pkg/ruff.toml", "extend = \"./base.toml\"\n");
+        fs::write(fixture.worktree().join("pkg/base.toml"), "line-length = 100\n").unwrap();
+        fs::write(fixture.worktree().join("pyproject.toml"), "[project]\nname = \"shop\"\n")
+            .unwrap();
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Ruff), None);
+        assert_eq!(report.hints.len(), 1);
+    }
+
     #[test]
     fn semgrep_without_the_repositorys_own_rules_does_not_run() {
         let (fixture, changed) = Fixture::new(&[("app.py", "x\n")]);
@@ -1276,26 +1485,6 @@ EOF"#,
     }
 
     #[test]
-    fn relative_search_path_entries_are_skipped() {
-        let (fixture, _) = Fixture::new(&[("app.py", "x\n")]);
-        let bin = TempDir::new().unwrap();
-        let program = bin.path().join("ruff");
-        fs::write(&program, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-        let here = std::env::current_dir().unwrap();
-        let climb: PathBuf = here.components().skip(1).map(|_| "..").collect();
-        let relative = climb.join(bin.path().strip_prefix("/").unwrap());
-        assert!(relative.join("ruff").is_file(), "the relative entry would find it");
-
-        let search_path = std::env::join_paths([relative.as_path(), Path::new(".")]).unwrap();
-
-        assert_eq!(find_program("ruff", &search_path, &fixture.repo), None);
-        let search_path = std::env::join_paths([relative.as_path(), bin.path()]).unwrap();
-        let found = find_program("ruff", &search_path, &fixture.repo);
-        assert_eq!(found, Some(fs::canonicalize(&program).unwrap()));
-    }
-
-    #[test]
     fn a_program_inside_the_repository_is_never_run() {
         let (fixture, changed) = Fixture::new(&[("app.py", "x\n")]);
         let venv = fixture.worktree().join(".venv/bin");
@@ -1319,16 +1508,6 @@ EOF"#,
         assert_eq!(report.hints.len(), 1);
         assert!(!venv.join("ruff.ran").exists());
         assert!(!hooks.join("ruff.ran").exists());
-    }
-
-    #[test]
-    fn a_file_that_is_not_executable_is_not_a_program() {
-        let bin = TempDir::new().unwrap();
-        fs::write(bin.path().join("ruff"), "#!/bin/sh\n").unwrap();
-
-        let (fixture, _) = Fixture::new(&[("app.py", "x\n")]);
-
-        assert_eq!(find_program("ruff", bin.path().as_os_str(), &fixture.repo), None);
     }
 
     #[test]

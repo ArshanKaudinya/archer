@@ -1,6 +1,11 @@
-//! Running a program with a time limit, keeping at most a set amount of its output.
+//! Finding a program on `PATH` where a repository cannot plant one, and running it with a
+//! time limit, keeping at most a set amount of its output.
 
+use std::ffi::OsStr;
+use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -281,9 +286,92 @@ fn drain<S: Sink>(pipe: Option<impl Read>, mut sink: S) -> io::Result<S> {
     }
 }
 
+/// The first executable file named `name` in [`search_folders`] of `search_path`.
+pub(crate) fn find_program(name: &str, search_path: &OsStr, outside: &[&Path]) -> Option<PathBuf> {
+    find_in(name, &search_folders(search_path, outside))
+}
+
+/// The absolute folders of `search_path`, resolved, that are not inside any of `outside`.
+/// A relative entry such as `.` names a folder of whatever repository a program runs in, and
+/// an activated `.venv/bin` or `node_modules/.bin`, or a direnv setting, can put a
+/// repository's own folders on `PATH`: a program there is the repository's code. A folder
+/// that cannot be resolved is skipped.
+pub(crate) fn search_folders(search_path: &OsStr, outside: &[&Path]) -> Vec<PathBuf> {
+    let outside: Vec<PathBuf> = outside
+        .iter()
+        .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf()))
+        .collect();
+    std::env::split_paths(search_path)
+        .filter(|folder| folder.is_absolute())
+        .filter_map(|folder| fs::canonicalize(folder).ok())
+        .filter(|folder| !outside.iter().any(|excluded| folder.starts_with(excluded)))
+        .collect()
+}
+
+/// The first executable file named `name` in `folders`.
+pub(crate) fn find_in(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
+    folders.iter().map(|folder| folder.join(name)).find(|path| is_executable_file(path))
+}
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+
     use super::*;
+
+    fn write_program(folder: &Path, name: &str) -> PathBuf {
+        let program = folder.join(name);
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[test]
+    fn relative_search_path_entries_are_skipped() {
+        let bin = TempDir::new().unwrap();
+        let program = write_program(bin.path(), "ruff");
+        let here = std::env::current_dir().unwrap();
+        let climb: PathBuf = here.components().skip(1).map(|_| "..").collect();
+        let relative = climb.join(bin.path().strip_prefix("/").unwrap());
+        assert!(relative.join("ruff").is_file(), "the relative entry would find it");
+
+        let search_path = std::env::join_paths([relative.as_path(), Path::new(".")]).unwrap();
+
+        assert_eq!(find_program("ruff", &search_path, &[]), None);
+        let search_path = std::env::join_paths([relative.as_path(), bin.path()]).unwrap();
+        let found = find_program("ruff", &search_path, &[]);
+        assert_eq!(found, Some(fs::canonicalize(&program).unwrap()));
+    }
+
+    #[test]
+    fn folders_inside_an_excluded_folder_are_skipped() {
+        let repository = TempDir::new().unwrap();
+        let inside = repository.path().join(".venv/bin");
+        fs::create_dir_all(&inside).unwrap();
+        write_program(&inside, "git");
+        let elsewhere = TempDir::new().unwrap();
+        let program = write_program(elsewhere.path(), "git");
+        let search_path = std::env::join_paths([inside.as_path(), elsewhere.path()]).unwrap();
+
+        let found = find_program("git", &search_path, &[repository.path()]);
+
+        assert_eq!(found, Some(fs::canonicalize(program).unwrap()));
+    }
+
+    #[test]
+    fn a_file_that_is_not_executable_is_not_a_program() {
+        let bin = TempDir::new().unwrap();
+        fs::write(bin.path().join("ruff"), "#!/bin/sh\n").unwrap();
+
+        assert_eq!(find_program("ruff", bin.path().as_os_str(), &[]), None);
+    }
 
     const LONG_ENOUGH: Limits =
         Limits { time: Duration::from_secs(60), stdout_bytes: 1024, stderr_bytes: 1024 };
