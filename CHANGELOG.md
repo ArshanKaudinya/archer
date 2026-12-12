@@ -21,3 +21,6 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prompt, and Claude records its verdicts with `archer resolve --agent claude`.
 - `archer init` installs git hooks that report each commit, running any hook you already
   had, and `archer uninstall` removes exactly what it added.
+- `archer init` also adds Archer's Claude Code hooks to the worktree's
+  `.claude/settings.local.json`, keeping everything else in it, and the hooks now act only
+  in repositories where Archer is installed.

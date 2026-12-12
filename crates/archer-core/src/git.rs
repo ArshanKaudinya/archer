@@ -736,6 +736,44 @@ impl Repo {
         Ok(!stdout(&mut command)?.is_empty())
     }
 
+    /// The git directory of this worktree alone, as a canonical absolute path: the common
+    /// directory for the main worktree, and `<common>/worktrees/<id>` for a linked one.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be run or prints no path.
+    pub fn git_dir(&self) -> Result<PathBuf, GitError> {
+        let mut command = self.git(&["rev-parse", "--absolute-git-dir"]);
+        let stdout = utf8_path(stdout(&mut command)?)?;
+        let path = stdout.strip_suffix('\n').unwrap_or(&stdout);
+        if path.is_empty() {
+            return Err(unexpected(&command, "empty git directory"));
+        }
+        canonicalize(Path::new(path))
+    }
+
+    /// Whether git ignores `path`, which need not exist, through any of its ignore files. A
+    /// path outside the worktree is never ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NonUtf8Path`] when `path` is not valid UTF-8, or another [`GitError`]
+    /// when git cannot be run.
+    pub fn ignores(&self, path: &Path) -> Result<bool, GitError> {
+        let Ok(relative) = path.strip_prefix(&self.worktree) else {
+            return Ok(false);
+        };
+        let relative =
+            relative.to_str().ok_or_else(|| GitError::NonUtf8Path { path: path.to_owned() })?;
+        let mut command = self.git(&["check-ignore", "-q", "--", relative]);
+        let output = output(&mut command)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(command_failed(&command, &output)),
+        }
+    }
+
     fn index_path(&self) -> Result<PathBuf, GitError> {
         self.git_path("index")
     }
@@ -1922,6 +1960,36 @@ mod tests {
             assert!(value.parse::<CommitId>().is_err(), "{value:?}");
             assert!(value.parse::<TreeId>().is_err(), "{value:?}");
         }
+    }
+
+    #[test]
+    fn git_dir_is_the_common_dir_in_the_main_worktree_and_its_own_in_a_linked_one() {
+        let dir = new_repo();
+        run_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "First"]);
+        let linked = TempDir::new().expect("temp dir");
+        let linked_path = linked.path().join("side");
+        run_git(
+            dir.path(),
+            &["worktree", "add", "-q", "-b", "side", linked_path.to_str().expect("utf-8")],
+        );
+        let main = Repo::discover(dir.path()).expect("repo");
+        let side = Repo::discover(&linked_path).expect("repo");
+
+        assert_eq!(main.git_dir().expect("git dir"), main.common_dir());
+        assert_eq!(side.git_dir().expect("git dir"), main.common_dir().join("worktrees/side"));
+    }
+
+    #[test]
+    fn ignores_follows_the_repositorys_ignore_files_for_a_path_that_does_not_exist() {
+        let dir = new_repo();
+        run_git(dir.path(), &["config", "core.excludesFile", "/dev/null"]);
+        write(dir.path(), ".gitignore", "/ignored/\n");
+        let repo = Repo::discover(dir.path()).expect("repo");
+        let worktree = repo.worktree().to_owned();
+
+        assert!(repo.ignores(&worktree.join("ignored/file")).expect("check-ignore"));
+        assert!(!repo.ignores(&worktree.join("kept/file")).expect("check-ignore"));
+        assert!(!repo.ignores(Path::new("/elsewhere/ignored/file")).expect("check-ignore"));
     }
 
     #[test]

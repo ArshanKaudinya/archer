@@ -1,5 +1,7 @@
-//! End-to-end checks of `archer init` and `archer uninstall`, with real git hooks.
+//! End-to-end checks of `archer init` and `archer uninstall`, with real git hooks and
+//! Claude Code settings.
 
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -21,9 +23,10 @@ impl Sandbox {
             format!("archer-i{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&root);
-        for dir in ["repo", "home", "s"] {
+        for dir in ["repo", "home", "s", "bin"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_archer"), root.join("bin/archer")).unwrap();
         let sandbox = Self { root: fs::canonicalize(root).unwrap() };
         sandbox.git(&["init", "-q", "-b", "main"]);
         sandbox
@@ -41,10 +44,26 @@ impl Sandbox {
         fs::read_to_string(self.repo().join(".git/archer/manifest.json")).ok()
     }
 
+    fn settings(&self) -> PathBuf {
+        self.repo().join(".claude/settings.local.json")
+    }
+
+    fn exclude(&self) -> PathBuf {
+        self.repo().join(".git/info/exclude")
+    }
+
+    /// `PATH` with this sandbox's `archer` first, as after installing Archer.
+    fn search_path(&self) -> OsString {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(self.root.join("bin")).chain(std::env::split_paths(&inherited));
+        std::env::join_paths(dirs).unwrap()
+    }
+
     /// Runs `command` with this sandbox's home and state, as git runs hooks.
     fn isolated<'a>(&self, command: &'a mut Command) -> &'a mut Command {
         command
             .current_dir(self.repo())
+            .env("PATH", self.search_path())
             .env("HOME", self.root.join("home"))
             .env("XDG_STATE_HOME", self.root.join("s"))
             .env("GIT_CEILING_DIRECTORIES", &self.root)
@@ -76,6 +95,15 @@ impl Sandbox {
 
     fn archer(&self, args: &[&str]) -> Output {
         self.isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer"))).args(args).output().unwrap()
+    }
+
+    /// Runs `archer` with only `dir` on `PATH`.
+    fn archer_with_path(&self, args: &[&str], dir: &Path) -> Output {
+        self.isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer")))
+            .env("PATH", dir)
+            .args(args)
+            .output()
+            .unwrap()
     }
 
     /// Runs `archer` with `args`, which must succeed, and returns what it printed.
@@ -115,6 +143,8 @@ fn init_installs_both_hooks_and_a_commit_is_recorded_through_them() {
         stdout,
         "Installed the post-commit hook.\n\
          Installed the post-rewrite hook.\n\
+         Added /.claude/settings.local.json to .git/info/exclude.\n\
+         Added Archer's hooks to .claude/settings.local.json.\n\
          Next: run `archer` in a terminal and commit as usual.\n"
     );
     assert_eq!(mode(&sandbox.hooks().join("post-commit")), 0o755);
@@ -154,8 +184,12 @@ fn a_second_init_says_already_installed_and_changes_nothing() {
 
     assert_eq!(
         stdout,
-        "The post-commit hook is already installed.\n\
-         The post-rewrite hook is already installed.\n"
+        format!(
+            "The post-commit hook is already installed.\n\
+             The post-rewrite hook is already installed.\n\
+             Archer's Claude Code hooks are already in {}.\n",
+            sandbox.settings().display()
+        )
     );
     assert_eq!(sandbox.manifest(), manifest);
 }
@@ -181,7 +215,13 @@ fn uninstall_removes_the_hooks_and_then_has_nothing_to_remove() {
     let first = sandbox.archer_ok(&["uninstall"]);
     let second = sandbox.archer_ok(&["uninstall"]);
 
-    assert_eq!(first, "Removed the post-rewrite hook.\nRemoved the post-commit hook.\n");
+    assert_eq!(
+        first,
+        "Removed Archer's hooks from .claude/settings.local.json.\n\
+         Removed /.claude/settings.local.json from .git/info/exclude.\n\
+         Removed the post-rewrite hook.\n\
+         Removed the post-commit hook.\n"
+    );
     assert_eq!(second, "Nothing to remove.\n");
     assert!(!sandbox.hooks().join("post-commit").exists());
     assert_eq!(sandbox.manifest(), None);
@@ -200,7 +240,9 @@ fn an_edited_hook_is_kept_and_reported() {
     assert_eq!(
         stdout,
         format!(
-            "Removed the post-rewrite hook.\nKept {}: it changed after `archer init`. Delete \
+            "Removed Archer's hooks from .claude/settings.local.json.\n\
+             Removed /.claude/settings.local.json from .git/info/exclude.\n\
+             Removed the post-rewrite hook.\nKept {}: it changed after `archer init`. Delete \
              it yourself if you do not need it.\n",
             hook.display()
         )
@@ -209,7 +251,7 @@ fn an_edited_hook_is_kept_and_reported() {
 }
 
 #[test]
-fn a_tracked_hooks_directory_gets_the_line_to_add_and_no_changes() {
+fn a_tracked_hooks_directory_gets_the_line_to_add_and_only_claudes_hooks() {
     let sandbox = Sandbox::new();
     let husky = sandbox.repo().join(".husky");
     fs::create_dir(&husky).unwrap();
@@ -229,9 +271,10 @@ fn a_tracked_hooks_directory_gets_the_line_to_add_and_no_changes() {
         )),
         "{stdout}"
     );
+    assert!(stdout.contains("Added Archer's hooks to .claude/settings.local.json.\n"), "{stdout}");
     assert!(!stdout.contains("Next:"), "{stdout}");
     assert!(!husky.join("post-commit").exists());
-    assert_eq!(sandbox.manifest(), None);
+    assert!(!sandbox.manifest().unwrap().contains("\"hook\""));
 }
 
 #[test]
@@ -269,4 +312,134 @@ fn a_hooks_directory_shared_with_other_repositories_is_refused_with_the_lines_to
     assert!(stderr.contains("then archer notify rewrite \"$1\"; fi"), "{stderr}");
     assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
     assert_eq!(sandbox.manifest(), None);
+}
+
+/// The first JSON block of the Claude Code section of docs/agents.md.
+fn agents_md_settings() -> String {
+    let agents_md =
+        fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/agents.md")).unwrap();
+    let section = &agents_md[agents_md.find("\n## Claude Code\n").unwrap()..];
+    let block = &section[section.find("\n```json\n").unwrap() + "\n```json\n".len()..];
+    block[..block.find("```\n").unwrap()].to_owned()
+}
+
+#[test]
+fn init_installs_the_claude_code_settings_agents_md_shows_and_keeps_them_out_of_git() {
+    let sandbox = Sandbox::new();
+
+    sandbox.archer_ok(&["init"]);
+
+    assert_eq!(fs::read_to_string(sandbox.settings()).unwrap(), agents_md_settings());
+    assert_eq!(sandbox.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+}
+
+#[test]
+fn every_installed_command_is_one_archer_hook_handles() {
+    let sandbox = Sandbox::new();
+    sandbox.archer_ok(&["init"]);
+    let installed: serde_json::Value =
+        serde_json::from_slice(&fs::read(sandbox.settings()).unwrap()).unwrap();
+
+    for groups in installed["hooks"].as_object().unwrap().values() {
+        let command = groups[0]["hooks"][0]["command"].as_str().unwrap();
+        let words: Vec<&str> = command.split(' ').collect();
+        assert_eq!(words[0], "archer");
+        let output = sandbox.archer(&words[1..]);
+        assert_eq!(output.status.code(), Some(0), "{command}");
+        let log = fs::read_to_string(sandbox.root.join("s/archer/archer.log")).unwrap_or_default();
+        assert!(!log.contains("not a Claude Code hook"), "{command}: {log}");
+    }
+}
+
+#[test]
+fn a_second_init_changes_no_byte_of_the_settings_or_exclude_file() {
+    let sandbox = Sandbox::new();
+    sandbox.archer_ok(&["init"]);
+    let settings = fs::read(sandbox.settings()).unwrap();
+    let exclude = fs::read(sandbox.exclude()).unwrap();
+
+    let report: serde_json::Value =
+        serde_json::from_str(&sandbox.archer_ok(&["init", "--json"])).unwrap();
+
+    assert_eq!(report["changes"], serde_json::json!([]));
+    assert_eq!(report["notices"][2]["kind"], "claude_hooks_installed");
+    assert_eq!(fs::read(sandbox.settings()).unwrap(), settings);
+    assert_eq!(fs::read(sandbox.exclude()).unwrap(), exclude);
+}
+
+#[test]
+fn uninstall_gives_back_the_users_settings_byte_for_byte() {
+    let sandbox = Sandbox::new();
+    fs::create_dir(sandbox.repo().join(".claude")).unwrap();
+    let original = "{\n    \"permissions\": {\"allow\": [\"Bash(ls:*)\"]},\n    \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"say done\"}]}]}\n}\n";
+    fs::write(sandbox.settings(), original).unwrap();
+    let exclude = fs::read(sandbox.exclude()).unwrap();
+
+    sandbox.archer_ok(&["init"]);
+    assert_ne!(fs::read_to_string(sandbox.settings()).unwrap(), original);
+    sandbox.archer_ok(&["uninstall"]);
+
+    assert_eq!(fs::read_to_string(sandbox.settings()).unwrap(), original);
+    assert_eq!(fs::read(sandbox.exclude()).unwrap(), exclude);
+}
+
+#[test]
+fn uninstall_removes_the_settings_file_and_directory_archer_created() {
+    let sandbox = Sandbox::new();
+    let exclude = fs::read(sandbox.exclude()).unwrap();
+    sandbox.archer_ok(&["init"]);
+
+    let report: serde_json::Value =
+        serde_json::from_str(&sandbox.archer_ok(&["uninstall", "--json"])).unwrap();
+
+    assert_eq!(report["changes"][0]["kind"], "claude_hooks");
+    assert_eq!(report["changes"][0]["created"], "file_and_directory");
+    assert_eq!(report["changes"][0]["worktree"], "main");
+    assert_eq!(report["changes"][1]["kind"], "excluded");
+    assert_eq!(report["changes"][1]["line"], "/.claude/settings.local.json");
+    assert!(!sandbox.repo().join(".claude").exists());
+    assert_eq!(fs::read(sandbox.exclude()).unwrap(), exclude);
+    assert_eq!(sandbox.manifest(), None);
+}
+
+#[test]
+fn invalid_settings_stop_init_before_anything_changes() {
+    let sandbox = Sandbox::new();
+    fs::create_dir(sandbox.repo().join(".claude")).unwrap();
+    fs::write(sandbox.settings(), "{\"hooks\": [],}").unwrap();
+
+    let output = sandbox.archer(&["init"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains(&sandbox.settings().display().to_string()), "{stderr}");
+    assert!(stderr.contains("it is not valid JSON"), "{stderr}");
+    assert_eq!(fs::read_to_string(sandbox.settings()).unwrap(), "{\"hooks\": [],}");
+    assert!(!sandbox.hooks().join("post-commit").exists());
+    assert_eq!(sandbox.manifest(), None);
+}
+
+#[test]
+fn init_without_archer_on_path_installs_and_says_claude_code_will_not_find_it() {
+    let sandbox = Sandbox::new();
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .find(|dir| dir.join("git").is_file())
+        .unwrap();
+    if git.join("archer").exists() {
+        // An `archer` installed beside git is on every PATH git is on.
+        return;
+    }
+
+    let output = sandbox.archer_with_path(&["init"], &git);
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Added Archer's hooks to .claude/settings.local.json.\n"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "There is no `archer` on your PATH, so Claude Code cannot run Archer's hooks"
+        ),
+        "{stdout}"
+    );
+    assert!(sandbox.settings().is_file());
 }

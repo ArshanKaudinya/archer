@@ -75,6 +75,14 @@ impl Manifest {
         self.save()
     }
 
+    /// Replaces the change at `index` with `change` and saves.
+    pub(super) fn replace(&mut self, index: usize, change: Change) -> Result<(), InstallError> {
+        if let Some(recorded) = self.changes.get_mut(index) {
+            *recorded = change;
+        }
+        self.save()
+    }
+
     /// Records `blake3` as what Archer wrote at `index`, which must be a `wrote` change, and
     /// saves.
     pub(super) fn set_hash(&mut self, index: usize, hash: ContentHash) -> Result<(), InstallError> {
@@ -142,6 +150,16 @@ impl Manifest {
         }
         written
     }
+}
+
+/// Whether the manifest at `path` records any change, read without the lock: it is only
+/// ever replaced whole, so a reader sees one complete version of it.
+///
+/// # Errors
+///
+/// As for [`Manifest::open`], when it cannot be read or used.
+pub(super) fn records_any_change(path: &Path) -> Result<bool, InstallError> {
+    Ok(!load(path)?.is_empty())
 }
 
 /// Takes the exclusive lock on the file at `path`, creating it and its directory. A holder

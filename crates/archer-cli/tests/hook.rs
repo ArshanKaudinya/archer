@@ -24,13 +24,32 @@ use serde_json::{Value, json};
 const SESSION: &str = "5f1c2b3a-0d4e-4f6a-8b9c-0123456789ab";
 const OTHER_COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 
-/// A git repository, a home and XDG directories of its own, removed when dropped.
+/// A git repository where Archer is installed, a home and XDG directories of its own,
+/// removed when dropped.
 struct Sandbox {
     root: PathBuf,
 }
 
 impl Sandbox {
     fn new() -> Self {
+        let sandbox = Self::without_archer();
+        let manifest = sandbox.repo().join(".git/archer/manifest.json");
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        let record = json!({
+            "v": 1,
+            "changes": [{
+                "kind": "claude_hooks",
+                "worktree": "main",
+                "created": "nothing",
+                "added_keys": [],
+            }],
+        });
+        fs::write(manifest, record.to_string()).unwrap();
+        sandbox
+    }
+
+    /// A sandbox whose repository Archer was never installed in.
+    fn without_archer() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let name =
             format!("archer-h{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -643,4 +662,33 @@ fn the_wait_ends_as_soon_as_the_engine_stops() {
     let elapsed = start.elapsed();
     assert!(elapsed < Duration::from_secs(10), "waited {elapsed:?} for a stopped engine");
     assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn in_a_repository_without_archer_every_hook_is_silent_and_sends_nothing() {
+    let sandbox = Sandbox::without_archer();
+    let head = sandbox.commit("Fix");
+    let ids = seed(&mut sandbox.store(), &sandbox, &head, true, &[refund()]);
+    let _engine = sandbox.engine_socket();
+
+    for (event, input) in [
+        ("stop", stop_input(&sandbox, false)),
+        (
+            "user-prompt-submit",
+            with(common(&sandbox, "UserPromptSubmit"), json!({ "prompt": "hi" })),
+        ),
+        ("session-start", with(common(&sandbox, "SessionStart"), json!({ "source": "startup" }))),
+        ("post-tool-use", bash_input(&sandbox, "git commit -m Fix")),
+        (
+            "post-tool-use-failure",
+            timed_bash_input(&sandbox, "PostToolUseFailure", "git commit -m Fix && false", None),
+        ),
+    ] {
+        assert_silent_success(&sandbox.hook(event, &input));
+    }
+
+    assert_eq!(sandbox.spooled(), []);
+    assert_eq!(sandbox.log(), "");
+    assert!(!sandbox.repo().join(".git/archer").exists());
+    assert_eq!(state_of(&sandbox.store(), ids[0]), State::Open);
 }

@@ -4,6 +4,9 @@
 //! exits 0 without output; so does anything that is normal for a session, such as working
 //! outside a git repository. Only a delivery prints, and only a commit's delivery exits 2,
 //! which wakes Claude Code through an `asyncRewake` hook. See docs/agents.md.
+//!
+//! A hook acts only in a repository where Archer is installed, so that a session that
+//! moves into another repository does not enrol it.
 
 use std::error::Error;
 use std::io::{self, Read, Write};
@@ -18,6 +21,7 @@ use archer_core::config::Config;
 use archer_core::deliver::{self, Batch, Encoding};
 use archer_core::event::{Event, EventKind};
 use archer_core::git::{CommitId, GitError, NotARepositoryReason, Repo};
+use archer_core::install::{self, ClaudeEvent};
 use archer_core::ipc::{self, SEND_DEADLINE, Sent};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, Job, JobState, QueueError, Target};
@@ -53,48 +57,6 @@ pub(crate) struct Args {
     /// The agent, then its hook event. The event's input is read as JSON from stdin.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
     args: Vec<String>,
-}
-
-/// A Claude Code hook event Archer handles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClaudeEvent {
-    PostToolUse,
-    PostToolUseFailure,
-    Stop,
-    UserPromptSubmit,
-    SessionStart,
-}
-
-impl ClaudeEvent {
-    const ALL: [ClaudeEvent; 5] = [
-        ClaudeEvent::PostToolUse,
-        ClaudeEvent::PostToolUseFailure,
-        ClaudeEvent::Stop,
-        ClaudeEvent::UserPromptSubmit,
-        ClaudeEvent::SessionStart,
-    ];
-
-    /// The name on Archer's command line.
-    fn argument(self) -> &'static str {
-        match self {
-            ClaudeEvent::PostToolUse => "post-tool-use",
-            ClaudeEvent::PostToolUseFailure => "post-tool-use-failure",
-            ClaudeEvent::Stop => "stop",
-            ClaudeEvent::UserPromptSubmit => "user-prompt-submit",
-            ClaudeEvent::SessionStart => "session-start",
-        }
-    }
-
-    /// The name in Claude Code's settings and hook output.
-    fn hook_event_name(self) -> &'static str {
-        match self {
-            ClaudeEvent::PostToolUse => "PostToolUse",
-            ClaudeEvent::PostToolUseFailure => "PostToolUseFailure",
-            ClaudeEvent::Stop => "Stop",
-            ClaudeEvent::UserPromptSubmit => "UserPromptSubmit",
-            ClaudeEvent::SessionStart => "SessionStart",
-        }
-    }
 }
 
 /// The fields of Claude Code's hook input that every event uses.
@@ -392,23 +354,28 @@ fn deliver_unseen(
     Ok(())
 }
 
-/// The worktree Claude is working in, or `None` when it works outside one, which is normal.
-fn worktree_of(cwd: &Path) -> Result<Option<Repo>, GitError> {
+/// The worktree Claude is working in, or `None` when it works outside one or Archer is not
+/// installed in it, both of which are normal.
+fn worktree_of(cwd: &Path) -> Result<Option<Repo>, Failure> {
     match Repo::discover(cwd) {
-        Ok(repo) => Ok(Some(repo)),
+        Ok(repo) => installed(repo),
         Err(error) if is_outside(&error) => Ok(None),
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     }
 }
 
 /// Like [`worktree_of`], with `HEAD`, or `None` while there is no commit at all.
-fn worktree_and_head(cwd: &Path) -> Result<Option<(Repo, CommitId)>, GitError> {
+fn worktree_and_head(cwd: &Path) -> Result<Option<(Repo, CommitId)>, Failure> {
     match Repo::discover_with_head(cwd) {
-        Ok(found) => Ok(Some(found)),
+        Ok((repo, head)) => Ok(installed(repo)?.map(|repo| (repo, head))),
         Err(GitError::UnknownRevision { .. }) => Ok(None),
         Err(error) if is_outside(&error) => Ok(None),
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     }
+}
+
+fn installed(repo: Repo) -> Result<Option<Repo>, Failure> {
+    Ok(install::is_installed(&repo)?.then_some(repo))
 }
 
 fn is_outside(error: &GitError) -> bool {

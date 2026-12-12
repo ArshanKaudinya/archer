@@ -1,13 +1,16 @@
-//! Installing and removing what `archer init` adds to a repository, recorded in a manifest.
+//! Installing and removing what `archer init` adds to a repository, recorded in a manifest:
+//! the git hooks, and the Claude Code hooks in the worktree's personal settings.
 //!
 //! Both commands hold an exclusive lock beside the manifest from start to end, so runs at
-//! the same time take turns. [`init`] inspects every hook before it changes anything, so a
-//! refusal leaves the repository as it was. Each change is recorded in the manifest before
-//! it is made, and its record removed if it fails: a crash in between leaves a record of a
-//! change that did not happen, which [`uninstall`] skips, never a change it does not know
-//! about. [`uninstall`] undoes only what the manifest records, only while the files are as
-//! Archer left them, and saves the manifest after each change it undoes.
+//! the same time take turns. [`init`] inspects every hook and the Claude Code settings
+//! before it changes anything, so a refusal leaves the repository as it was. Each change is
+//! recorded in the manifest before it is made, and its record removed if it fails: a crash
+//! in between leaves a record of a change that did not happen, which [`uninstall`] skips,
+//! never a change it does not know about. [`uninstall`] undoes only what the manifest
+//! records: a git hook only while it is as Archer left it, and Claude Code hooks told by
+//! their command. It saves the manifest after each change it undoes.
 
+mod claude;
 mod hook;
 mod manifest;
 
@@ -22,6 +25,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::escape;
 use crate::git::{GitError, Repo};
 use crate::paths;
+pub use claude::ClaudeEvent;
 use hook::Plan;
 pub use hook::{Hook, HookManager};
 use manifest::Manifest;
@@ -29,9 +33,9 @@ use manifest::Manifest;
 /// Far larger than any file Archer writes, so a larger one has been changed.
 const MAX_WRITTEN_BYTES: u64 = 1 << 20;
 
-/// One change `archer init` made to a repository, by hook name, so that it still applies
-/// after the repository moves. Both commands act on the hooks directory git uses now. The
-/// manifest records these, and both commands report them.
+/// One change `archer init` made to a repository. Git hooks are recorded by name, so that
+/// the record still applies after the repository moves: both commands act on the hooks
+/// directory git uses now. The manifest records these, and both commands report them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
@@ -48,6 +52,169 @@ pub enum Change {
         /// The hook.
         hook: Hook,
     },
+    /// Archer added its Claude Code hooks to the personal settings of a worktree,
+    /// `.claude/settings.local.json`.
+    ClaudeHooks {
+        /// The worktree, named so that the record still applies after it moves.
+        worktree: WorktreeId,
+        /// What Archer created for them.
+        created: Created,
+        /// The keys Archer added, which go again once nothing is left in them.
+        added_keys: Vec<SettingsKey>,
+    },
+    /// Archer added `line` to the repository's `info/exclude`, so that git ignores the
+    /// settings file it created.
+    Excluded {
+        /// The line.
+        line: ExcludeLine,
+        /// What Archer created for it.
+        created: Created,
+    },
+}
+
+/// A worktree of a repository, named by what moving it does not change. It is written
+/// `main`, or `worktrees/<id>` after the linked worktree's directory in the git directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum WorktreeId {
+    /// The main worktree.
+    Main,
+    /// A linked worktree, by the name of its directory in `<git common dir>/worktrees`.
+    Linked(String),
+}
+
+const LINKED_PREFIX: &str = "worktrees/";
+
+impl WorktreeId {
+    /// The worktree `repo` is.
+    ///
+    /// # Errors
+    ///
+    /// [`InstallError::Git`] when git cannot say, and [`InstallError::UnknownWorktree`] when
+    /// its git directory is not where git keeps a worktree's.
+    pub fn of(repo: &Repo) -> Result<Self, InstallError> {
+        let git_dir = repo.git_dir()?;
+        if git_dir == repo.common_dir() {
+            return Ok(Self::Main);
+        }
+        let id = git_dir.file_name().and_then(|name| name.to_str()).map(str::to_owned);
+        match (git_dir.parent(), id) {
+            (Some(parent), Some(id)) if parent == repo.common_dir().join("worktrees") => {
+                Self::try_from(format!("{LINKED_PREFIX}{id}"))
+                    .map_err(|_| InstallError::UnknownWorktree { git_dir })
+            }
+            _ => Err(InstallError::UnknownWorktree { git_dir }),
+        }
+    }
+}
+
+impl TryFrom<String> for WorktreeId {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if name == "main" {
+            return Ok(Self::Main);
+        }
+        match name.strip_prefix(LINKED_PREFIX) {
+            Some(id)
+                if !id.is_empty()
+                    && id != "."
+                    && id != ".."
+                    && !id.contains('/')
+                    && !id.chars().any(char::is_control) =>
+            {
+                Ok(Self::Linked(id.to_owned()))
+            }
+            _ => Err(format!(
+                "`{}` is not `main` or `worktrees/<id>`",
+                escape::for_display_truncated(&name, 80)
+            )),
+        }
+    }
+}
+
+impl From<WorktreeId> for String {
+    fn from(id: WorktreeId) -> Self {
+        match id {
+            WorktreeId::Main => "main".to_owned(),
+            WorktreeId::Linked(id) => format!("{LINKED_PREFIX}{id}"),
+        }
+    }
+}
+
+impl fmt::Display for WorktreeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Main => f.write_str("the main worktree"),
+            Self::Linked(id) => write!(f, "worktree {}", escape::for_display(id)),
+        }
+    }
+}
+
+/// A key of Claude Code's settings that Archer may add: `hooks`, or an event in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum SettingsKey {
+    /// `hooks`.
+    Hooks,
+    /// An event in `hooks`, such as `Stop`.
+    Event(ClaudeEvent),
+}
+
+impl TryFrom<String> for SettingsKey {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if name == "hooks" {
+            return Ok(Self::Hooks);
+        }
+        ClaudeEvent::ALL
+            .into_iter()
+            .find(|event| event.hook_event_name() == name)
+            .map(Self::Event)
+            .ok_or_else(|| {
+                format!("`{}` is not a key Archer adds", escape::for_display_truncated(&name, 80))
+            })
+    }
+}
+
+impl From<SettingsKey> for String {
+    fn from(key: SettingsKey) -> Self {
+        match key {
+            SettingsKey::Hooks => "hooks".to_owned(),
+            SettingsKey::Event(event) => event.hook_event_name().to_owned(),
+        }
+    }
+}
+
+/// What `archer init` created to hold a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Created {
+    /// Nothing: the file was there.
+    Nothing,
+    /// The file, in a directory that was there.
+    File,
+    /// The file and its directory.
+    FileAndDirectory,
+}
+
+/// A line Archer adds to `info/exclude`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExcludeLine {
+    /// The worktree's personal Claude Code settings.
+    #[serde(rename = "/.claude/settings.local.json")]
+    ClaudeSettings,
+}
+
+impl ExcludeLine {
+    /// The line, as it is in the file.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeSettings => "/.claude/settings.local.json",
+        }
+    }
 }
 
 /// The BLAKE3 hash of a file's content, as 64 lowercase hex characters.
@@ -122,6 +289,48 @@ pub enum Notice {
         /// The file.
         path: PathBuf,
     },
+    /// Archer's Claude Code hooks were already in the settings file at `path`, so `init`
+    /// left it.
+    ClaudeHooksInstalled {
+        /// The settings file.
+        path: PathBuf,
+    },
+    /// The settings file at `path` is tracked by git, so `init` left it: hooks added there
+    /// would reach everyone who clones the repository. The user can add `hooks` to their
+    /// own settings by hand.
+    SettingsTracked {
+        /// The settings file.
+        path: PathBuf,
+        /// The settings that hold Archer's hooks.
+        hooks: String,
+    },
+    /// Replacing the settings file at `path` would lose something about it, so `init` left
+    /// it.
+    SettingsNotReplaceable {
+        /// The settings file.
+        path: PathBuf,
+        /// What would be lost.
+        detail: String,
+    },
+    /// A hook for `event` in the settings file at `path` runs `command`, which looks like
+    /// Archer's but is spelled differently, so `init` added none beside it, and `uninstall`
+    /// leaves it.
+    SimilarClaudeHook {
+        /// The settings file.
+        path: PathBuf,
+        /// The event.
+        event: ClaudeEvent,
+        /// The command.
+        command: String,
+    },
+    /// The settings file at `path` is not one Archer can change safely, so `uninstall` left
+    /// Archer's hooks in it, and its record.
+    ClaudeHooksKept {
+        /// The settings file, or the `.claude` directory when that is the problem.
+        path: PathBuf,
+        /// What is wrong with it.
+        detail: String,
+    },
     /// `uninstall` could not move a file back to `from`, because something else is there.
     /// It stays at `to`, and its record stays too.
     OriginalTaken {
@@ -173,6 +382,43 @@ impl fmt::Display for Notice {
                 "Kept {}: it changed after `archer init`. Delete it yourself if you do not \
                  need it.",
                 shown(path)
+            ),
+            Self::ClaudeHooksInstalled { path } => {
+                write!(f, "Archer's Claude Code hooks are already in {}.", shown(path))
+            }
+            Self::SettingsTracked { path, hooks } => write!(
+                f,
+                "{} is tracked by git, so Archer left it alone: hooks added there would reach \
+                 everyone who clones the repository. To have them yourself, add this to \
+                 ~/.claude/settings.json, where they act only in repositories where Archer \
+                 is installed:\n{}",
+                shown(path),
+                hooks
+                    .trim_end()
+                    .lines()
+                    .map(|line| format!("    {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            Self::SettingsNotReplaceable { path, detail } => write!(
+                f,
+                "Left {} alone: {}. Add Archer's hooks to it by hand, as docs/agents.md shows.",
+                shown(path),
+                escape::for_display(detail)
+            ),
+            Self::SimilarClaudeHook { path, event, command } => write!(
+                f,
+                "{} already runs `{}` for {}, which looks like Archer's hook, so Archer added \
+                 none there; `archer uninstall` leaves that one in place.",
+                shown(path),
+                escape::for_display(command),
+                event.hook_event_name()
+            ),
+            Self::ClaudeHooksKept { path, detail } => write!(
+                f,
+                "Left Archer's hooks in {}: {}. Fix it, then run `archer uninstall` again.",
+                shown(path),
+                escape::for_display(detail)
             ),
             Self::OriginalTaken { from, to } => write!(
                 f,
@@ -304,6 +550,30 @@ pub enum InstallError {
         /// What is wrong with it.
         detail: String,
     },
+    /// The Claude Code settings file, or its directory, is not one Archer can change
+    /// safely.
+    #[error(
+        "Archer cannot add its hooks to {}: {}; fix it, then run `archer init` again",
+        shown(path),
+        escape::for_display(detail)
+    )]
+    BadSettings {
+        /// The settings file, or the `.claude` directory when that is the problem.
+        path: PathBuf,
+        /// What is wrong with it.
+        detail: String,
+    },
+    /// The worktree's git directory is not where git keeps a worktree's, so Archer cannot
+    /// name the worktree in its manifest.
+    #[error(
+        "the git directory {} of this worktree is not where git keeps worktrees, so Archer \
+         cannot record it; run `archer init` from the main worktree or a linked one",
+        shown(git_dir)
+    )]
+    UnknownWorktree {
+        /// The worktree's git directory.
+        git_dir: PathBuf,
+    },
     /// A file operation failed.
     #[error("could not {action} {}", shown(path))]
     Io {
@@ -317,46 +587,67 @@ pub enum InstallError {
     },
 }
 
-/// Installs Archer's git hooks in `repo`, so that they run the `archer` at `archer`, and
-/// records each change in the manifest. A hook already installed is left as it is, unless
-/// it is unchanged but out of date, when it is rewritten.
+/// Installs Archer's git hooks in `repo`, so that they run the `archer` at `archer`, then
+/// its Claude Code hooks in the worktree's personal settings, and records each change in
+/// the manifest. A git hook already installed is left as it is, unless it is unchanged but
+/// out of date, when it is rewritten. A settings file Archer creates is excluded from git
+/// unless git already ignores it, and a settings file git tracks is left alone.
 ///
-/// Nothing is changed for a hook that a hook manager owns, that git does not run, or that
-/// is in a directory git tracks; the report says why, and what to add instead.
+/// Nothing is changed for a git hook that a hook manager owns, that git does not run, or
+/// that is in a directory git tracks; the report says why, and what to add instead.
 ///
 /// # Errors
 ///
-/// [`InstallError::SharedHooksDir`], [`InstallError::ChainedHookTaken`] or
-/// [`InstallError::NoHooksDir`] before anything is changed. [`InstallError::Io`] when a
-/// file cannot be changed, after the changes before it were made and recorded; [`uninstall`]
-/// undoes them.
+/// [`InstallError::SharedHooksDir`], [`InstallError::ChainedHookTaken`],
+/// [`InstallError::NoHooksDir`] or [`InstallError::BadSettings`] before anything is
+/// changed. [`InstallError::Io`] when a file cannot be changed, after the changes before it
+/// were made and recorded; [`uninstall`] undoes them.
 pub fn init(repo: &Repo, archer: &Path) -> Result<Report, InstallError> {
     let hooks_dir = hooks_dir(repo, true)?;
     if !hooks_dir.starts_with(repo.common_dir()) && !hooks_dir.starts_with(repo.worktree()) {
         return Err(InstallError::SharedHooksDir { path: hooks_dir });
     }
-    if repo.tracks(&hooks_dir)? {
-        let mut report = Report::default();
-        for hook in Hook::ALL {
-            report.notice(Notice::HooksDirTracked {
-                path: hook.path(&hooks_dir),
-                line: hook.manual_line().to_owned(),
-            });
-        }
-        return Ok(report);
-    }
+    let tracked = repo.tracks(&hooks_dir)?;
     let mut manifest = Manifest::open(&paths::install_manifest(repo.common_dir()))?;
-    let installed = install_hooks(&mut manifest, &hooks_dir, archer);
+    let installed = install_all(&mut manifest, repo, &hooks_dir, tracked, archer);
     let closed = manifest.close();
     let report = installed?;
     closed?;
     Ok(report)
 }
 
+/// The personal Claude Code settings file of `worktree`, where `init` adds Archer's hooks.
+#[must_use]
+pub fn claude_settings(worktree: &Path) -> PathBuf {
+    claude::settings_path(worktree)
+}
+
+/// The file of `repo` where `init` adds the line that keeps a settings file it created out
+/// of git.
+#[must_use]
+pub fn exclude_file(repo: &Repo) -> PathBuf {
+    claude::exclude_path(repo)
+}
+
+/// Whether `archer init` has changed anything in `repo` that the manifest still records.
+/// It only reads, and takes no lock, so that an agent's hook can afford to ask.
+///
+/// # Errors
+///
+/// [`InstallError::BadManifest`] when the manifest cannot be used, and
+/// [`InstallError::Io`] when it cannot be read.
+pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
+    manifest::records_any_change(&paths::install_manifest(repo.common_dir()))
+}
+
 /// Undoes what the manifest records, newest first, saving the manifest after each change,
 /// and removes the manifest once nothing is left in it. A file that changed since, or that
 /// cannot go back because its place is taken, is kept, reported, and stays in the
-/// manifest. A file that is already gone is dropped from it.
+/// manifest. A file or worktree that is already gone is dropped from it.
+///
+/// Archer's Claude Code hooks, told by their command, are removed from the settings of
+/// every recorded worktree that still exists, and from this worktree's even when it is not
+/// recorded. Nothing else in a settings file changes.
 ///
 /// # Errors
 ///
@@ -371,10 +662,34 @@ pub fn uninstall(repo: &Repo) -> Result<Report, InstallError> {
     }
     let hooks_dir = hooks_dir(repo, false)?;
     let mut manifest = Manifest::open(&manifest_path)?;
-    let undone = undo_all(&mut manifest, &hooks_dir);
+    let undone = undo_all(&mut manifest, &hooks_dir, repo);
     let closed = manifest.close();
     let report = undone?;
     closed?;
+    Ok(report)
+}
+
+fn install_all(
+    manifest: &mut Manifest,
+    repo: &Repo,
+    hooks_dir: &Path,
+    tracked: bool,
+    archer: &Path,
+) -> Result<Report, InstallError> {
+    claude::check(repo)?;
+    let mut report = if tracked {
+        let mut report = Report::default();
+        for hook in Hook::ALL {
+            report.notice(Notice::HooksDirTracked {
+                path: hook.path(hooks_dir),
+                line: hook.manual_line().to_owned(),
+            });
+        }
+        report
+    } else {
+        install_hooks(manifest, hooks_dir, archer)?
+    };
+    claude::install(manifest, repo, &mut report)?;
     Ok(report)
 }
 
@@ -477,11 +792,30 @@ fn make(
     Ok(())
 }
 
-fn undo_all(manifest: &mut Manifest, hooks_dir: &Path) -> Result<Report, InstallError> {
+fn undo_all(
+    manifest: &mut Manifest,
+    hooks_dir: &Path,
+    repo: &Repo,
+) -> Result<Report, InstallError> {
     let mut report = Report::default();
+    let current = match WorktreeId::of(repo) {
+        Ok(id) => Some(id),
+        Err(InstallError::UnknownWorktree { .. }) => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(current) = &current
+        && claude::recorded(manifest.changes(), current).is_none()
+        && claude::uninstall(repo.worktree(), None)? == Undo::Done
+    {
+        report.change(Change::ClaudeHooks {
+            worktree: current.clone(),
+            created: Created::Nothing,
+            added_keys: Vec::new(),
+        });
+    }
     for index in (0..manifest.changes().len()).rev() {
         let change = manifest.changes()[index].clone();
-        match undo(&change, hooks_dir)? {
+        match undo(&change, hooks_dir, repo, current.as_ref())? {
             Undo::Done => {
                 manifest.remove(index)?;
                 report.change(change);
@@ -493,6 +827,7 @@ fn undo_all(manifest: &mut Manifest, hooks_dir: &Path) -> Result<Report, Install
     Ok(report)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Undo {
     Done,
     /// There was nothing left to undo.
@@ -500,8 +835,20 @@ enum Undo {
     Kept(Notice),
 }
 
-fn undo(change: &Change, hooks_dir: &Path) -> Result<Undo, InstallError> {
+fn undo(
+    change: &Change,
+    hooks_dir: &Path,
+    repo: &Repo,
+    current: Option<&WorktreeId>,
+) -> Result<Undo, InstallError> {
     match change {
+        Change::ClaudeHooks { worktree, created, added_keys } => {
+            match claude::locate(repo, worktree, current)? {
+                Some(path) => claude::uninstall(&path, Some((*created, added_keys))),
+                None => Ok(Undo::Gone),
+            }
+        }
+        Change::Excluded { line, created } => claude::unexclude(repo, *line, *created),
         Change::Wrote { hook, blake3 } => {
             let path = &hook.path(hooks_dir);
             let Some(metadata) = metadata_if_exists(path)? else {
@@ -600,7 +947,10 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Change, Hook, InstallError, Notice, Report, init, uninstall};
+    use super::{
+        Change, ClaudeEvent, Created, ExcludeLine, Hook, InstallError, Notice, Report, SettingsKey,
+        WorktreeId, claude_settings, exclude_file, init, is_installed, uninstall,
+    };
     use crate::git::Repo;
     use crate::paths;
 
@@ -614,8 +964,9 @@ mod tests {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
             let fixture = Self { dir };
-            fs::create_dir(fixture.root().join("repo")).unwrap();
-            fs::create_dir(fixture.root().join("home")).unwrap();
+            for dir in ["repo", "home", "bin"] {
+                fs::create_dir(fixture.root().join(dir)).unwrap();
+            }
             let log = fixture.root().join("archer.log");
             write_script(
                 &fixture.archer(),
@@ -626,6 +977,8 @@ mod tests {
                 0o755,
             );
             fixture.git(&["init", "-q", "-b", "main"]);
+            // Archer's own git calls would otherwise read the user's global ignore file.
+            fixture.git(&["config", "core.excludesFile", "/dev/null"]);
             fixture
         }
 
@@ -646,7 +999,28 @@ mod tests {
         }
 
         fn archer(&self) -> PathBuf {
-            self.root().join("fake-archer")
+            self.root().join("bin/archer")
+        }
+
+        fn settings(&self) -> PathBuf {
+            self.worktree().join(".claude/settings.local.json")
+        }
+
+        fn exclude(&self) -> PathBuf {
+            self.worktree().join(".git/info/exclude")
+        }
+
+        /// The kind of each change the manifest records.
+        fn recorded(&self) -> Vec<String> {
+            self.manifest().map_or_else(Vec::new, |manifest| {
+                let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+                manifest["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|change| change["kind"].as_str().unwrap().to_owned())
+                    .collect()
+            })
         }
 
         fn archer_log(&self) -> String {
@@ -709,6 +1083,13 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    fn git_hook_changes(report: &Report) -> Vec<Change> {
+        let changes = report.changes().into_iter();
+        changes
+            .filter(|change| matches!(change, Change::Wrote { .. } | Change::Moved { .. }))
+            .collect()
+    }
+
     fn wrote(hook: Hook) -> impl Fn(&Change) -> bool {
         move |change| matches!(change, Change::Wrote { hook: wrote, .. } if *wrote == hook)
     }
@@ -720,7 +1101,7 @@ mod tests {
         let report = fixture.init();
 
         let hooks = fixture.hooks();
-        assert_eq!(report.changes().len(), 2, "{report:?}");
+        assert_eq!(report.changes().len(), 4, "{report:?}");
         assert!(wrote(Hook::PostCommit)(&report.changes()[0]), "{report:?}");
         assert!(wrote(Hook::PostRewrite)(&report.changes()[1]), "{report:?}");
         assert_eq!(report.notices(), []);
@@ -756,6 +1137,8 @@ mod tests {
         let fixture = Fixture::new();
         fixture.init();
         let manifest = fixture.manifest();
+        let settings = fs::read(fixture.settings()).unwrap();
+        let exclude = fs::read(fixture.exclude()).unwrap();
 
         let report = fixture.init();
 
@@ -765,9 +1148,12 @@ mod tests {
             [
                 Notice::AlreadyInstalled { path: fixture.hooks().join("post-commit") },
                 Notice::AlreadyInstalled { path: fixture.hooks().join("post-rewrite") },
+                Notice::ClaudeHooksInstalled { path: fixture.settings() },
             ]
         );
         assert_eq!(fixture.manifest(), manifest);
+        assert_eq!(fs::read(fixture.settings()).unwrap(), settings);
+        assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
     }
 
     #[test]
@@ -788,7 +1174,7 @@ mod tests {
 
         let report = fixture.uninstall();
 
-        assert_eq!(report.changes().len(), 3, "{report:?}");
+        assert_eq!(report.changes().len(), 5, "{report:?}");
         assert_eq!(report.notices(), []);
         assert_eq!(fs::read_to_string(&hook).unwrap(), original);
         assert_eq!(mode(&hook), 0o750);
@@ -921,7 +1307,7 @@ mod tests {
 
         let report = fixture.init();
 
-        assert_eq!(report.changes(), []);
+        assert_eq!(git_hook_changes(&report), []);
         let Notice::HooksDirTracked { path, line } = &report.notices()[0] else {
             panic!("{report:?}");
         };
@@ -931,7 +1317,7 @@ mod tests {
         let names: Vec<_> =
             fs::read_dir(&husky).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(names, ["pre-commit"]);
-        assert_eq!(fixture.manifest(), None);
+        assert_eq!(fixture.recorded(), ["excluded", "claude_hooks"]);
     }
 
     #[test]
@@ -959,9 +1345,8 @@ mod tests {
 
         let report = fixture.uninstall();
 
-        assert!(
-            matches!(report.changes().as_slice(), [change] if wrote(Hook::PostRewrite)(change))
-        );
+        let hooks = git_hook_changes(&report);
+        assert!(matches!(hooks.as_slice(), [change] if wrote(Hook::PostRewrite)(change)));
         assert_eq!(report.notices(), [Notice::Edited { path: hook.clone() }]);
         assert_eq!(fs::read_to_string(&hook).unwrap(), edited);
         let again = fixture.uninstall();
@@ -1192,11 +1577,11 @@ mod tests {
 
         let report = fixture.init();
 
-        assert_eq!(report.changes(), []);
+        assert_eq!(git_hook_changes(&report), []);
         assert_eq!(fs::read_to_string(underscore.join("post-commit")).unwrap(), stub);
         assert!(!underscore.join("post-rewrite").exists());
         assert!(!underscore.join("post-commit.archer-chained").exists());
-        assert_eq!(fixture.manifest(), None);
+        assert_eq!(fixture.recorded(), ["excluded", "claude_hooks"]);
     }
 
     #[test]
@@ -1262,5 +1647,577 @@ mod tests {
         assert_eq!(report.changes(), []);
         assert!(fs::symlink_metadata(&hook).unwrap().file_type().is_symlink());
         assert!(!fixture.hooks().join("post-commit.archer-chained").exists());
+    }
+
+    fn archers_settings() -> serde_json::Value {
+        let events: serde_json::Map<_, _> = super::ClaudeEvent::ALL
+            .into_iter()
+            .map(|event| (event.hook_event_name().to_owned(), serde_json::json!([event.group()])))
+            .collect();
+        serde_json::json!({ "hooks": events })
+    }
+
+    fn all_keys() -> Vec<SettingsKey> {
+        let mut keys = vec![SettingsKey::Hooks];
+        keys.extend(ClaudeEvent::ALL.map(SettingsKey::Event));
+        keys
+    }
+
+    fn json_at(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_missing_settings_file_is_created_excluded_from_git_and_removed_with_its_directory() {
+        let fixture = Fixture::new();
+        let exclude = fs::read(fixture.exclude()).unwrap();
+
+        let report = fixture.init();
+
+        assert_eq!(claude_settings(&fixture.worktree()), fixture.settings());
+        assert_eq!(exclude_file(&fixture.repo()), fixture.exclude());
+        assert_eq!(json_at(&fixture.settings()), archers_settings());
+        assert_eq!(
+            report.changes()[2..],
+            [
+                Change::Excluded { line: ExcludeLine::ClaudeSettings, created: Created::Nothing },
+                Change::ClaudeHooks {
+                    worktree: WorktreeId::Main,
+                    created: Created::FileAndDirectory,
+                    added_keys: all_keys(),
+                },
+            ]
+        );
+        assert!(
+            fs::read_to_string(fixture.exclude())
+                .unwrap()
+                .ends_with("\n/.claude/settings.local.json\n")
+        );
+        assert_eq!(fixture.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+
+        let removed = fixture.uninstall();
+
+        assert_eq!(removed.changes().len(), 4, "{removed:?}");
+        assert!(!fixture.worktree().join(".claude").exists());
+        assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn existing_settings_keep_every_byte_and_their_mode_through_init_and_uninstall() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        let original = concat!(
+            "{\n",
+            "  \"permissions\": { \"allow\": [\"Bash(cargo test:*)\"] },\n",
+            "  \"hooks\": {\n",
+            "    \"Stop\": [{ \"hooks\": [{ \"type\": \"command\", \"command\": \"say done\" }] }],\n",
+            "    \"PreToolUse\": [{ \"matcher\": \"Edit\", \"hooks\": [{ \"type\": \"command\", \"command\": \"lint\" }] }]\n",
+            "  },\n",
+            "  \"model\": \"opus\"\n",
+            "}"
+        );
+        fs::write(fixture.settings(), original).unwrap();
+        fs::set_permissions(fixture.settings(), fs::Permissions::from_mode(0o640)).unwrap();
+        let exclude = fs::read(fixture.exclude()).unwrap();
+
+        let report = fixture.init();
+
+        let merged = json_at(&fixture.settings());
+        assert_eq!(merged["model"], "opus");
+        assert_eq!(merged["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
+        assert_eq!(merged["hooks"]["Stop"][1], super::ClaudeEvent::Stop.group());
+        assert_eq!(merged["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["hooks"]["SessionStart"], archers_settings()["hooks"]["SessionStart"]);
+        assert_eq!(mode(&fixture.settings()), 0o640);
+        assert_eq!(
+            report.changes()[2..],
+            [Change::ClaudeHooks {
+                worktree: WorktreeId::Main,
+                created: Created::Nothing,
+                added_keys: [
+                    ClaudeEvent::PostToolUse,
+                    ClaudeEvent::PostToolUseFailure,
+                    ClaudeEvent::UserPromptSubmit,
+                    ClaudeEvent::SessionStart,
+                ]
+                .map(SettingsKey::Event)
+                .to_vec(),
+            }]
+        );
+        assert_eq!(
+            fs::read(fixture.exclude()).unwrap(),
+            exclude,
+            "only a file Archer creates is excluded"
+        );
+
+        fixture.uninstall();
+
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), original);
+        assert_eq!(mode(&fixture.settings()), 0o640);
+    }
+
+    #[test]
+    fn an_empty_settings_object_is_kept_and_given_back_as_it_was() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        fs::write(fixture.settings(), "{}\n").unwrap();
+
+        fixture.init();
+        assert_eq!(json_at(&fixture.settings()), archers_settings());
+        fixture.uninstall();
+
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{}\n");
+    }
+
+    #[test]
+    fn settings_archer_cannot_read_are_refused_before_anything_changes() {
+        for (content, expected) in [
+            ("{\"a\": 1,}\n", "it is not valid JSON"),
+            ("{\"hooks\": []}", "`hooks` is not an object"),
+            ("{\"hooks\": {\"Stop\": {}}}", "`hooks.Stop` is not an array"),
+        ] {
+            let fixture = Fixture::new();
+            fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+            fs::write(fixture.settings(), content).unwrap();
+
+            let error = init(&fixture.repo(), &fixture.archer()).unwrap_err();
+
+            assert!(matches!(error, InstallError::BadSettings { .. }), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains(".claude/settings.local.json"), "{message}");
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), content);
+            assert!(!fixture.hooks().join("post-commit").exists());
+            assert_eq!(fixture.manifest(), None);
+        }
+    }
+
+    #[test]
+    fn a_settings_directory_that_is_a_link_is_refused() {
+        let fixture = Fixture::new();
+        let elsewhere = fixture.root().join("home/.claude");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, fixture.worktree().join(".claude")).unwrap();
+
+        let error = init(&fixture.repo(), &fixture.archer()).unwrap_err();
+
+        assert!(error.to_string().contains("it is not a directory"), "{error}");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn uninstall_keeps_what_the_user_added_beside_archers_hooks() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let mut settings = json_at(&fixture.settings());
+        settings["model"] = "opus".into();
+        settings["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "hooks": [{ "type": "command", "command": "say done" }] }));
+        fs::write(fixture.settings(), settings.to_string()).unwrap();
+
+        fixture.uninstall();
+
+        assert_eq!(
+            json_at(&fixture.settings()),
+            serde_json::json!({
+                "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "say done" }] }] },
+                "model": "opus"
+            })
+        );
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn hooks_someone_else_added_are_recorded_so_that_they_act() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.worktree().join(".husky/_")).unwrap();
+        fixture.git(&["config", "core.hooksPath", ".husky/_"]);
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        fs::write(fixture.settings(), archers_settings().to_string()).unwrap();
+        let settings = fs::read(fixture.settings()).unwrap();
+
+        let report = fixture.init();
+
+        assert_eq!(report.changes(), []);
+        assert!(
+            report.notices().contains(&Notice::ClaudeHooksInstalled { path: fixture.settings() })
+        );
+        assert_eq!(fs::read(fixture.settings()).unwrap(), settings);
+        assert!(is_installed(&fixture.repo()).unwrap());
+        assert_eq!(fixture.recorded(), ["claude_hooks"]);
+    }
+
+    #[test]
+    fn a_settings_file_created_in_an_existing_directory_leaves_the_directory() {
+        let fixture = Fixture::new();
+        let dir = fixture.worktree().join(".claude");
+        fs::create_dir(&dir).unwrap();
+
+        let report = fixture.init();
+        fixture.uninstall();
+
+        assert!(report.changes().contains(&Change::ClaudeHooks {
+            worktree: WorktreeId::Main,
+            created: Created::File,
+            added_keys: all_keys(),
+        }));
+        assert!(!fixture.settings().exists());
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn a_settings_file_git_already_ignores_is_not_excluded_again() {
+        let fixture = Fixture::new();
+        fs::write(fixture.worktree().join(".gitignore"), ".claude/\n").unwrap();
+        let exclude = fs::read(fixture.exclude()).unwrap();
+
+        let report = fixture.init();
+
+        assert!(!report.changes().iter().any(|change| matches!(change, Change::Excluded { .. })));
+        assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
+        assert_eq!(fixture.recorded(), ["wrote", "wrote", "claude_hooks"]);
+    }
+
+    #[test]
+    fn the_exclude_line_goes_out_exactly_even_after_a_last_line_without_a_newline() {
+        let fixture = Fixture::new();
+        fs::write(fixture.exclude(), "*.o\n# mine").unwrap();
+
+        fixture.init();
+        assert_eq!(
+            fs::read_to_string(fixture.exclude()).unwrap(),
+            "*.o\n# mine\n/.claude/settings.local.json"
+        );
+        fixture.uninstall();
+
+        assert_eq!(fs::read_to_string(fixture.exclude()).unwrap(), "*.o\n# mine");
+    }
+
+    #[test]
+    fn hooks_installed_from_two_worktrees_are_removed_from_both_by_one_uninstall() {
+        let fixture = Fixture::new();
+        fixture.commit("First");
+        let linked = fixture.root().join("linked");
+        fixture.git(&["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap()]);
+        let gone = fixture.root().join("gone");
+        fixture.git(&["worktree", "add", "-q", "-b", "gone", gone.to_str().unwrap()]);
+        let linked_repo = Repo::discover(&linked).unwrap();
+        fixture.init();
+        init(&linked_repo, &fixture.archer()).unwrap();
+        init(&Repo::discover(&gone).unwrap(), &fixture.archer()).unwrap();
+        fs::remove_dir_all(&gone).unwrap();
+
+        let report = uninstall(&linked_repo).unwrap();
+
+        assert_eq!(report.notices(), []);
+        assert!(!linked.join(".claude").exists());
+        assert!(!fixture.worktree().join(".claude").exists());
+        assert!(!gone.exists());
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn archers_hooks_in_this_worktree_are_removed_even_when_not_recorded() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let settings = fs::read(fixture.settings()).unwrap();
+        fixture.uninstall();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        fs::write(fixture.settings(), &settings).unwrap();
+        fixture.init();
+        let manifest = paths::install_manifest(&fixture.worktree().join(".git"));
+        fs::write(&manifest, r#"{"v":1,"changes":[{"kind":"moved","hook":"post-commit"}]}"#)
+            .unwrap();
+
+        let report = fixture.uninstall();
+
+        assert!(report.changes().contains(&Change::ClaudeHooks {
+            worktree: WorktreeId::Main,
+            created: Created::Nothing,
+            added_keys: Vec::new(),
+        }));
+        let without_record_of_added_keys: serde_json::Map<String, serde_json::Value> =
+            ClaudeEvent::ALL
+                .into_iter()
+                .map(|event| (event.hook_event_name().to_owned(), serde_json::json!([])))
+                .collect();
+        assert_eq!(
+            json_at(&fixture.settings()),
+            serde_json::json!({ "hooks": without_record_of_added_keys })
+        );
+    }
+
+    #[test]
+    fn records_of_changes_a_crash_cut_short_are_dropped_and_change_nothing() {
+        let fixture = Fixture::new();
+        let manifest = paths::install_manifest(&fixture.worktree().join(".git"));
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(
+            &manifest,
+            r#"{"v":1,"changes":[{"kind":"excluded","line":"/.claude/settings.local.json","created":"nothing"},{"kind":"claude_hooks","worktree":"main","created":"file_and_directory","added_keys":["hooks","Stop"]}]}"#,
+        )
+        .unwrap();
+        let exclude = fs::read(fixture.exclude()).unwrap();
+
+        let report = fixture.uninstall();
+
+        assert_eq!(report, Report::default());
+        assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn an_uninstall_cut_short_after_restoring_the_settings_finishes_cleanly() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        fs::write(fixture.settings(), "{\"model\": \"opus\"}").unwrap();
+        fixture.init();
+        // What the interrupted uninstall wrote before it could update the manifest.
+        fs::write(fixture.settings(), "{\"model\": \"opus\"}").unwrap();
+
+        let report = fixture.uninstall();
+
+        assert!(
+            !report.changes().iter().any(|change| matches!(change, Change::ClaudeHooks { .. }))
+        );
+        assert_eq!(report.notices(), []);
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{\"model\": \"opus\"}");
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn a_settings_file_that_became_the_users_own_is_kept_whole() {
+        let fixture = Fixture::new();
+        fixture.init();
+        fs::write(fixture.settings(), "{}").unwrap();
+
+        fixture.uninstall();
+
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{}");
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn uninstall_leaves_settings_it_cannot_read_and_reports_them() {
+        let fixture = Fixture::new();
+        fixture.init();
+        fs::write(fixture.settings(), "{ broken").unwrap();
+
+        let report = fixture.uninstall();
+
+        let notices = report.notices();
+        let [Notice::ClaudeHooksKept { path, detail }] = notices.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(*path, fixture.settings());
+        assert!(detail.starts_with("it is not valid JSON"), "{detail}");
+        assert!(!fixture.hooks().join("post-commit").exists());
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{ broken");
+        assert_eq!(fixture.recorded(), ["claude_hooks"]);
+    }
+
+    #[test]
+    fn a_manifest_record_archer_did_not_write_is_refused() {
+        let fixture = Fixture::new();
+        let manifest = paths::install_manifest(&fixture.worktree().join(".git"));
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        for content in [
+            r#"{"v":1,"changes":[{"kind":"claude_hooks","worktree":"/repo","created":"nothing","added_keys":[]}]}"#,
+            r#"{"v":1,"changes":[{"kind":"claude_hooks","worktree":"worktrees/..","created":"nothing","added_keys":[]}]}"#,
+            r#"{"v":1,"changes":[{"kind":"claude_hooks","worktree":"worktrees/a/b","created":"nothing","added_keys":[]}]}"#,
+            r#"{"v":1,"changes":[{"kind":"claude_hooks","worktree":"main","created":"nothing","added_keys":["model"]}]}"#,
+            r#"{"v":1,"changes":[{"kind":"claude_hooks","worktree":"main","created":"nothing"}]}"#,
+            r#"{"v":1,"changes":[{"kind":"excluded","line":"*","created":"nothing"}]}"#,
+            r#"{"v":1,"changes":[{"kind":"claude_hooks","worktree":"main","created":true,"added_keys":[]}]}"#,
+        ] {
+            fs::write(&manifest, content).unwrap();
+
+            let error = uninstall(&fixture.repo()).unwrap_err();
+
+            assert!(matches!(error, InstallError::BadManifest { .. }), "{content}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn is_installed_reads_the_manifest_and_creates_nothing() {
+        let fixture = Fixture::new();
+
+        assert!(!is_installed(&fixture.repo()).unwrap());
+        assert!(!fixture.worktree().join(".git/archer").exists());
+        fixture.init();
+        assert!(is_installed(&fixture.repo()).unwrap());
+        fixture.uninstall();
+        assert!(!is_installed(&fixture.repo()).unwrap());
+    }
+
+    #[test]
+    fn a_moved_repository_is_restored_whole_by_uninstall() {
+        let fixture = Fixture::new();
+        let exclude = fs::read(fixture.exclude()).unwrap();
+        fixture.init();
+        let moved = fixture.root().join("moved");
+        fs::rename(fixture.worktree(), &moved).unwrap();
+
+        let report = uninstall(&Repo::discover(&moved).unwrap()).unwrap();
+
+        assert_eq!(report.notices(), []);
+        assert!(!moved.join(".claude").exists());
+        assert_eq!(fs::read(moved.join(".git/info/exclude")).unwrap(), exclude);
+        assert!(!moved.join(".git/archer").exists());
+    }
+
+    #[test]
+    fn an_unrecorded_worktrees_settings_archer_cannot_use_are_passed_over_silently() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let manifest = paths::install_manifest(&fixture.worktree().join(".git"));
+        let only_a_hook = r#"{"v":1,"changes":[{"kind":"moved","hook":"post-commit"}]}"#;
+
+        fs::write(&manifest, only_a_hook).unwrap();
+        fs::write(fixture.settings(), "{ broken").unwrap();
+        assert_eq!(fixture.uninstall(), Report::default());
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{ broken");
+
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest, only_a_hook).unwrap();
+        fs::set_permissions(fixture.settings(), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(fixture.settings()).is_ok() {
+            // Permissions do not bind this user, as for root, so the failure cannot happen.
+            return;
+        }
+        assert_eq!(fixture.uninstall(), Report::default());
+    }
+
+    #[test]
+    fn a_settings_file_the_user_recreated_is_theirs_after_init_adds_to_it() {
+        let fixture = Fixture::new();
+        fixture.init();
+        fs::remove_dir_all(fixture.worktree().join(".claude")).unwrap();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        fs::write(fixture.settings(), "{}").unwrap();
+        fixture.init();
+
+        fixture.uninstall();
+
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{}");
+    }
+
+    #[test]
+    fn empty_keys_the_user_had_come_back_byte_for_byte() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        let original = "{\n  \"hooks\": {\n    \"Stop\": []\n  }\n}\n";
+        fs::write(fixture.settings(), original).unwrap();
+
+        fixture.init();
+        fixture.uninstall();
+
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), original);
+    }
+
+    #[test]
+    fn an_exclude_file_archer_created_goes_with_its_directory() {
+        let fixture = Fixture::new();
+        fs::remove_dir_all(fixture.worktree().join(".git/info")).unwrap();
+
+        fixture.init();
+        assert_eq!(
+            fs::read_to_string(fixture.exclude()).unwrap(),
+            "/.claude/settings.local.json\n"
+        );
+        fixture.uninstall();
+
+        assert!(!fixture.worktree().join(".git/info").exists());
+    }
+
+    #[test]
+    fn a_settings_file_git_tracks_is_left_alone_with_the_hooks_to_add_by_hand() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        fs::write(fixture.settings(), "{}\n").unwrap();
+        fixture.git(&["add", ".claude/settings.local.json"]);
+        let exclude = fs::read(fixture.exclude()).unwrap();
+
+        let report = fixture.init();
+
+        let notices = report.notices();
+        let [Notice::SettingsTracked { path, hooks }] = notices.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(*path, fixture.settings());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(hooks).unwrap(), archers_settings());
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{}\n");
+        assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
+        assert!(!fixture.recorded().contains(&"claude_hooks".to_owned()));
+    }
+
+    #[test]
+    fn a_settings_file_a_replacement_would_not_be_faithful_to_is_left_alone() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        fs::write(fixture.settings(), "{}").unwrap();
+        fs::hard_link(fixture.settings(), fixture.root().join("elsewhere.json")).unwrap();
+
+        let report = fixture.init();
+
+        let notices = report.notices();
+        let [Notice::SettingsNotReplaceable { path, detail }] = notices.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(*path, fixture.settings());
+        assert!(detail.contains("hard links"), "{detail}");
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{}");
+        assert!(!fixture.recorded().contains(&"claude_hooks".to_owned()));
+
+        fs::remove_file(fixture.root().join("elsewhere.json")).unwrap();
+        fs::set_permissions(fixture.settings(), fs::Permissions::from_mode(0o444)).unwrap();
+
+        let report = fixture.init();
+
+        let notices = report.notices();
+        let [.., Notice::SettingsNotReplaceable { detail, .. }] = notices.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(detail, "it is read-only");
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_hook_that_looks_like_archers_is_reported_and_never_removed() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.worktree().join(".claude")).unwrap();
+        let original = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/usr/local/bin/archer hook claude stop"}]}]}}"#;
+        fs::write(fixture.settings(), original).unwrap();
+
+        let report = fixture.init();
+
+        assert_eq!(
+            report.notices(),
+            [Notice::SimilarClaudeHook {
+                path: fixture.settings(),
+                event: ClaudeEvent::Stop,
+                command: "/usr/local/bin/archer hook claude stop".to_owned(),
+            }]
+        );
+        assert_eq!(json_at(&fixture.settings())["hooks"]["Stop"].as_array().unwrap().len(), 1);
+
+        fixture.uninstall();
+
+        assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), original);
+    }
+
+    #[test]
+    fn a_temporary_file_a_crash_left_does_not_keep_the_settings_directory() {
+        let fixture = Fixture::new();
+        fixture.init();
+        fs::write(fixture.worktree().join(".claude/settings.local.json.archer-new"), "{").unwrap();
+
+        fixture.uninstall();
+
+        assert!(!fixture.worktree().join(".claude").exists());
     }
 }

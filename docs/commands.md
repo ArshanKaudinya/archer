@@ -34,11 +34,27 @@ when it is set, and otherwise the repository's own hooks directory, shared by al
 worktrees. If the repository's own hooks directory is missing, as after
 `git init --template=`, it is created and left in place, as git itself would.
 
+It then adds Archer's Claude Code hooks to this worktree's `.claude/settings.local.json`,
+so that Claude Code sessions here get findings with no further setup. A file it creates
+is kept out of git with a line in the repository's `info/exclude`.
+[agents.md](agents.md#claude-code) says exactly what is added and how your own settings
+are kept.
+
 ```text
 Installed the post-commit hook.
 Installed the post-rewrite hook (your existing hook still runs after it).
+Added /.claude/settings.local.json to .git/info/exclude.
+Added Archer's hooks to .claude/settings.local.json.
 Next: run `archer` in a terminal and commit as usual.
 ```
+
+The exclude file is shown where it is, relative to the worktree when it is inside it.
+When the settings already have Archer's hooks, it prints
+`Archer's Claude Code hooks are already in <path>.` instead. It leaves the settings file
+alone and says why when git tracks it, printing the settings to add by hand, or when it
+is read-only or has other hard links. When there is no `archer` on `PATH`, where Claude
+Code looks for the command its hooks run, it installs them anyway and says that Claude
+Code cannot run them until there is.
 
 Each hook is a short shell script that starts with
 ``# Installed by `archer init`; remove it with `archer uninstall`.`` It runs the `archer`
@@ -66,10 +82,11 @@ For each hook, `init` finds one of these:
   by its name, so it is left alone, and `init` prints the line to add to the manager's own
   configuration instead.
 
-Two cases change nothing at all:
+Two cases change none of the git hooks:
 
 - **A hooks directory tracked by git:** those files belong to everyone who clones the
-  repository, so `init` prints the line to add to each hook instead, and exits 0:
+  repository, so `init` prints the line to add to each hook instead, still adds the
+  Claude Code hooks, and exits 0:
 
   ```sh
   if command -v archer >/dev/null 2>&1; then archer notify commit; fi
@@ -77,8 +94,8 @@ Two cases change nothing at all:
   ```
 
 - **A hooks directory outside the repository,** such as a global `core.hooksPath`: every
-  repository that uses it would run Archer's hooks, so `init` fails, naming the directory
-  and the lines above to add by hand.
+  repository that uses it would run Archer's hooks, so `init` fails, changing nothing,
+  and names the directory and the lines above to add by hand.
 
 Every check is made before anything changes. Each change is recorded in the install
 manifest, `<git dir>/archer/manifest.json`, before it is made, so `archer uninstall` can
@@ -86,12 +103,14 @@ undo it. While `init` or `uninstall` runs, it holds a lock, `<git dir>/archer/in
 so runs at the same time take turns. Running `init` again changes nothing that is
 already in place.
 
-The manifest records hooks by name, and both commands act on the hooks directory git
-uses now, so the manifest still applies after you move the repository.
+The manifest records hooks by name and worktrees by their name in git, and both commands
+act on the hooks directory git uses now, so the manifest still applies after you move the
+repository.
 
 **Exit status:** 1 when the directory is not in a git worktree, the hooks directory does
-not exist or is outside the repository, a `<hook>.archer-chained` already exists, or a
-file cannot be written.
+not exist or is outside the repository, a `<hook>.archer-chained` already exists, the
+Claude Code settings are not valid JSON or have a key of the wrong type, or a file cannot
+be written. All but the last are found before anything changes.
 
 **JSON:**
 
@@ -99,14 +118,29 @@ file cannot be written.
 {"v": 1, "changes": [{"kind": "moved", "hook": "post-rewrite"}, {"kind": "wrote", "hook": "post-rewrite", "blake3": "13ca…"}], "notices": [{"kind": "already_installed", "path": "/home/ana/src/shop/.git/hooks/post-commit"}]}
 ```
 
-- `changes` are what this run did, in order: `wrote` Archer's `hook` (`post-commit` or
-  `post-rewrite`), whose content has the BLAKE3 hash `blake3`, or `moved` your `hook` to
-  `<hook>.archer-chained`. The manifest, `{"v": 1, "changes": […]}`, records the same
-  objects.
-- `notices` are everything else, each with the hook's `path`: `already_installed`,
-  `updated`, `not_runnable`, `hooks_dir_tracked` with the `line` to add, or
-  `managed_hook` with the `manager` (`husky`, `husky_legacy`, `pre_commit` or
-  `lefthook`) and the `line` to add.
+- `changes` are what this run did, in order. The manifest, `{"v": 1, "changes": […]}`,
+  records the same objects:
+  - `wrote` Archer's `hook` (`post-commit` or `post-rewrite`), whose content has the
+    BLAKE3 hash `blake3`;
+  - `moved` your `hook` to `<hook>.archer-chained`;
+  - `excluded`, with the `line` it added to the repository's `info/exclude`, always
+    `/.claude/settings.local.json`, and what Archer `created` for it: `nothing`, the
+    `file`, or the `file_and_directory` `info/` too:
+    `{"kind": "excluded", "line": "/.claude/settings.local.json", "created": "nothing"}`;
+  - `claude_hooks`, once for each worktree `init` added Claude Code hooks in, with the
+    `worktree`, `main` or `worktrees/<id>` after its directory in the git directory, what
+    Archer `created` for them (`nothing`, the settings `file`, or the
+    `file_and_directory` `.claude/` too), and the `added_keys` Archer added, `hooks` or an
+    event name such as `Stop`:
+    `{"kind": "claude_hooks", "worktree": "main", "created": "nothing", "added_keys": ["SessionStart"]}`.
+- `notices` are everything else: `already_installed`, `updated` and `not_runnable`, each
+  with the hook's `path`; `hooks_dir_tracked` with the hook's `path` and the `line` to
+  add; `managed_hook` with the hook's `path`, the `manager` (`husky`, `husky_legacy`,
+  `pre_commit` or `lefthook`) and the `line` to add; `claude_hooks_installed` with the
+  settings file's `path`; `settings_tracked` with its `path` and the settings `hooks` to
+  add by hand; `settings_not_replaceable` with its `path` and the `detail` of why;
+  `similar_claude_hook` with its `path`, the `event` and the `command` that looks like
+  Archer's; and `archer_not_on_path`.
 
 ## `archer`
 
@@ -374,10 +408,19 @@ uses now, newest first, saving the manifest after each change. It removes the ma
 its lock once nothing is left in it.
 
 ```text
+Removed Archer's hooks from .claude/settings.local.json.
+Removed /.claude/settings.local.json from .git/info/exclude.
 Removed the post-rewrite hook.
 Restored your own post-rewrite hook.
 Removed the post-commit hook.
 ```
+
+It removes Archer's Claude Code hooks, those whose command is exactly what `init` wrote,
+from this worktree's settings and from those of every other worktree `init` ran in that
+still exists, wherever it has moved. It drops a key only if Archer added it and nothing
+else is left in it, and deletes a settings file and a `.claude/` directory, or the
+exclude file and `info/`, only if Archer created them and nothing else is left in them.
+The rest of each file stays as it was.
 
 It never removes anything Archer did not create:
 
@@ -385,7 +428,9 @@ It never removes anything Archer did not create:
   changed it, it is kept and reported, and stays in the manifest.
 - A hook Archer moved aside goes back only if its original place is free; it never
   replaces a file. Otherwise it stays at `<hook>.archer-chained` and is reported.
-- A file that is already gone is dropped from the manifest.
+- A file or worktree that is already gone is dropped from the manifest.
+- A settings file it cannot read as JSON, or that is read-only or has other hard links,
+  is left as it is, reported, and stays in the manifest.
 - If you changed `core.hooksPath` after `init`, the hooks Archer installed in the old
   directory no longer run, and `uninstall` finds whatever has those names in the new one,
   which does not match what Archer wrote, so it keeps those files and reports them.
@@ -396,8 +441,9 @@ With nothing left to undo, it prints `Nothing to remove.`
 used, or a file cannot be removed or moved. Running it again finishes what is left.
 
 **JSON:** the same shape as for `init`. `changes` are what this run undid, and `notices`
-are what it kept: `edited` with the file's `path`, or `original_taken` with `from` and
-`to`.
+are what it kept: `edited` with the file's `path`, `original_taken` with `from` and
+`to`, or `claude_hooks_kept` with the settings file's `path` and the `detail` of what is
+wrong with it.
 
 ## Plumbing
 
@@ -440,5 +486,7 @@ settings.
 
 It never disrupts Claude. Whatever its arguments or input, any failure prints nothing,
 exits 0 and writes one line to `archer.log`, as `notify` does. That includes an unknown
-event and an agent Archer has no hooks for yet. Working outside a git repository is not a
-failure: the hook exits 0 and logs nothing. Arguments after the event are ignored.
+event and an agent Archer has no hooks for yet. Working outside a git repository, or in
+one where Archer is not installed, is not a failure: the hook does nothing, exits 0 and
+logs nothing. Archer counts as installed while the repository's install manifest records
+anything. Arguments after the event are ignored.
