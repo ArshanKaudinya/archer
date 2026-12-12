@@ -41,8 +41,8 @@ tests in `crates/archer-cli/tests/` do the same.
 
 | Path | Contents |
 | --- | --- |
-| `crates/archer-core/` | The engine: queue, review, findings, delivery and install; its modules are listed in [architecture.md](architecture.md#what-is-built) |
-| `crates/archer-core/prompts/` | The review prompt and the JSON schema the model's answer must match |
+| `crates/archer-core/` | The engine: queue, context, code index, review, findings, delivery and install; its modules are listed in [architecture.md](architecture.md#what-is-built) |
+| `crates/archer-core/prompts/` | The review prompt, the prompt that extracts rules from instruction files, and the JSON schema each answer must match |
 | `crates/archer-core/src/store/migrations/` | Numbered SQL migrations of the database |
 | `crates/archer-cli/` | The `archer` binary: one module per command in `src/command/` |
 | `crates/archer-cli/tests/` | End-to-end tests that run the compiled binary |

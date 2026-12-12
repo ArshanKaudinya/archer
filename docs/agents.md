@@ -18,6 +18,10 @@ cannot know, and carry findings back:
   tagged with the agent and its session. The two reports merge into one job, which then
   runs before commits you made yourself.
 - **When a turn ends.** The agent's uncommitted changes are reviewed too.
+- **What the agent was asked.** Both reports carry the path of the session's transcript.
+  The hook passes only the path and never reads the file. The review reads your latest
+  requests to the agent from it as the change's intent (see
+  [context.md](context.md#intent)).
 - **Delivery.** Findings reach the session through the hooks: a commit's findings as soon
   as its review finishes, and any the session has not seen at the end of its turn and with
   your next prompt.

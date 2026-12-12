@@ -54,20 +54,23 @@ below.
 
 ## Keys
 
-| Key | Default | Valid values | Meaning |
-| --- | --- | --- | --- |
-| `model.name` | `"qwen2.5-coder:14b"` | Non-empty, no whitespace | Ollama model tag |
-| `model.url` | `"http://127.0.0.1:11434"` | `http://` and a host, no whitespace | Ollama server |
-| `model.timeout_secs` | `300` | 1 to 86400 | Time limit for one model call |
-| `model.context_tokens` | `16384` | 2048 to 1048576 | Context window requested from the model (`num_ctx`) |
-| `delivery.max_findings_per_commit` | `5` | 1 to 50 | Most findings delivered for one commit |
-| `delivery.wait_secs` | `540` | 10 to 570 | How long an agent's commit hook waits for the commit's review. At most 570, so it ends before Claude Code stops the hook at its installed `timeout` of 600 (see [agents.md](agents.md#claude-code)) |
-| `context.github_issues` | `false` | `true` or `false` | Fetch the issue a commit links to with `gh`. Only from the global file |
-| `notes.dir` | `".archer/notes"` | A non-empty path relative to the repository, with no leading `/` and no `..` component | Where notes live in the repository |
-| `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed. Only from the global file |
-| `instructions.extra` | `[]` | At most 32 patterns in `.gitignore` syntax | More instruction files for the reviewer to read |
-| `analyzers.disabled` | `[]` | Names of analyzers: `ruff`, `gitleaks`, `semgrep`, `eslint`, `tsc` or `clippy` | Analyzers never to run. A repository file adds to this list, and never takes one off it |
-| `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks |
+Each key's default, the values it accepts, and whether a repository's `.archer/config.toml`
+may set it, and why. A key a repository may not set is ignored there, with a warning.
+
+| Key | Default | Valid values | Meaning | Repository file |
+| --- | --- | --- | --- | --- |
+| `model.name` | `"qwen2.5-coder:14b"` | Non-empty, no whitespace | Ollama model tag | No: it chooses the model |
+| `model.url` | `"http://127.0.0.1:11434"` | `http://` and a host, no whitespace | Ollama server | No: it chooses where your code is sent |
+| `model.timeout_secs` | `300` | 1 to 86400 | Time limit for one model call | No: the whole `[model]` table is yours alone |
+| `model.context_tokens` | `16384` | 2048 to 1048576 | Context window requested from the model (`num_ctx`) | No: the whole `[model]` table is yours alone |
+| `delivery.max_findings_per_commit` | `5` | 1 to 50 | Most findings delivered for one commit | Yes: it only changes how many findings arrive at once |
+| `delivery.wait_secs` | `540` | 10 to 570 | How long an agent's commit hook waits for the commit's review. At most 570, so it ends before Claude Code stops the hook at its installed `timeout` of 600 (see [agents.md](agents.md#claude-code)) | Yes: it only changes how long the hook waits |
+| `context.github_issues` | `false` | `true` or `false` | Fetch the issue a commit links to with `gh` | No: it turns on the network |
+| `notes.dir` | `".archer/notes"` | A non-empty path relative to the repository, with no leading `/` and no `..` component | Where notes live in the repository | Yes: the notes belong to the repository |
+| `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed | No: it chooses a model |
+| `instructions.extra` | `[]` | At most 32 patterns in `.gitignore` syntax | More instruction files for the reviewer to read | Yes, and its list replaces yours: the files are read as data, like every instruction file |
+| `analyzers.disabled` | `[]` | Names of analyzers: `ruff`, `gitleaks`, `semgrep`, `eslint`, `tsc` or `clippy` | Analyzers never to run | Only to add to your list, never to take one off it: turning an analyzer off only makes Archer run less |
+| `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks | Yes: it only changes how long an analyzer may run |
 
 How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
 described in [context.md](context.md). Whether eslint, tsc and clippy may run in a

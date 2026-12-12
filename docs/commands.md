@@ -549,7 +549,9 @@ uncommitted changes, git objects: like a review, it reads them through a tempora
 with `git add -A` and `git write-tree`, which leaves unreachable objects in the
 repository's object store until git collects them as garbage. Your index, worktree and
 branches are not touched. When the model server is not running, the instruction files'
-rules are reported unavailable and the rest is shown.
+rules and the search of notes by meaning are reported unavailable, and the rest is shown.
+[context.md](context.md#troubleshooting) says what to do about each source it lists as
+unavailable.
 
 **JSON:** the [Context JSON](data-model.md#context-json). With `--prompt`, the messages of
 each call instead:

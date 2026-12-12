@@ -22,13 +22,13 @@ that read and write it, see [commands.md](commands.md).
 | What              | Path                                                            | Notes                                                    |
 | ----------------- | --------------------------------------------------------------- | -------------------------------------------------------- |
 | Global config     | `$XDG_CONFIG_HOME/archer/config.toml` (`~/.config/archer/`)     | Format in [configuration.md](configuration.md)           |
-| Database          | `$XDG_DATA_HOME/archer/archer.db` (`~/.local/share/archer/`)    | One per user, shared by all repositories                 |
+| Database          | `$XDG_DATA_HOME/archer/archer.db` (`~/.local/share/archer/`)    | One per user, shared by all repositories. Holds your findings and verdicts, and the code index, which grows about 5–26 MiB per 1000 files ([costs](context.md#what-it-costs)) |
 | Engine lock       | `$XDG_STATE_HOME/archer/engine.lock` (`~/.local/state/archer/`) | Held exclusively by the one running engine               |
 | Socket            | `$XDG_STATE_HOME/archer/archer.sock`                            | Mode `0600`; created by the lock holder                  |
 | Spool             | `$XDG_STATE_HOME/archer/spool.jsonl`                            | Events the engine has not taken yet                      |
 | Draining spool    | `$XDG_STATE_HOME/archer/spool.draining`                         | Events a drain took from the spool and has not finished  |
 | Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
-| Analyzer builds   | `$XDG_CACHE_HOME/archer/<hash>/` (`~/.cache/archer/`)           | clippy's and tsc's build folders, one per repository, named by a hash of its git common dir; safe to delete |
+| Analyzer builds   | `$XDG_CACHE_HOME/archer/<hash>/` (`~/.cache/archer/`)           | clippy's and tsc's build folders, one per repository, named by a hash of its git common dir. clippy's is roughly the size of a debug build; safe to delete |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
 | Notes             | `<repo>/.archer/notes/*.md`                                     | See [Notes](#notes); safe to commit                      |
 | Install manifest  | `<git common dir>/archer/manifest.json`                         | See [Install manifest](#install-manifest)                |
@@ -317,12 +317,17 @@ CREATE TABLE note_embeddings (
   parsed and stored. A file over 1 MiB is recorded as `too_large`, so it is not tried
   again. A file that takes more than about a second to parse is not recorded, because that
   depends on how busy the machine is, so a later job tries it again.
-- **Old index rows are pruned.** A job sets `used_at` on the blobs it uses, at most once a
-  day each. The engine deletes blobs unused for 30 days, and the cascade removes their rows.
-  The 30 days are fixed, and much longer than a day, so a blob a running job uses is never
-  deleted under it. A job that finds a blob pruned since it looked it up indexes it again.
+- **Old index rows are to be pruned.** A job sets `used_at` on the blobs it uses, at most
+  once a day each. Blobs unused for 30 days are to be deleted, and the cascade removes their
+  rows. The 30 days are fixed, and much longer than a day, so a blob a running job uses is
+  never deleted under it. A job that finds a blob pruned since it looked it up indexes it
+  again. Not built yet: the engine does not prune, so the index only grows.
+  [context.md](context.md#what-it-costs) says how large it gets and how to clear it.
 - **Token ratios are measured.** After each model call, the prompt's bytes and the
-  token count the server reported are added to the model's row. When `tokens` passes one
+  token count the server reported are added to the row of the model's name and tag, such as
+  `qwen2.5-coder:14b`, never its digest, so a ratio can be read without asking the server
+  for the digest. (The comment on `token_ratios.model` above, kept as the migration wrote
+  it, is out of date.) When `tokens` passes one
   million, both columns are halved, so recent calls count most. See
   [context.md](context.md#fitting-it-into-the-context-window).
 - `language` and `kind` have no `CHECK`, because both sets grow with each language.
@@ -652,7 +657,7 @@ and validated like a review pass's output:
   are more than its items add up to: here about 2,297 tokens of system prompt and
   delimiters, plus 812 and 240.
 - `skipped_files` are changed files that are never reviewed, and why: `lockfile`,
-  `vendored`, `binary`, `generated` or `ignored` (by `.archerignore` or `review.ignore`).
+  `vendored`, `binary`, `generated` or `ignored` (by `.archerignore`).
 - `unavailable` says which sources, or parts of them, could not be built: a tool missing
   or not trusted, a time limit, the model server down, or git or the database failing. A
   missing tool is never silent.

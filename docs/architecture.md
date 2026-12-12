@@ -1,8 +1,9 @@
 # Architecture
 
-This document describes what Archer is meant to become. Phase 1, the core loop, is built:
-[What is built](#what-is-built) says which parts of the design exist and lists the modules,
-and the [roadmap](#roadmap) says what comes next. Back to the [README](../README.md).
+This document describes what Archer is meant to become. Phase 1, the core loop, and
+Phase 2, the context engine, are built: [What is built](#what-is-built) says which parts of
+the design exist and lists the modules, and the [roadmap](#roadmap) says what comes next.
+Back to the [README](../README.md).
 
 ## What Archer is
 
@@ -142,9 +143,12 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
 - **Dependencies for the core loop:** `clap`, `rusqlite` (bundled SQLite), `serde` and
   `serde_json`, `toml`, `ureq` (blocking HTTP to Ollama), `thiserror`, `blake3`
   (fingerprints and content hashes), and `tempfile` for tests only.
-- **Dependencies for the context engine:** `tree-sitter` and `tree-sitter-rust`, to parse
-  code by its structure for the code index. `rusqlite`'s `array` feature lets a query take a
-  tree's blob ids as one parameter.
+- **Dependencies for the context engine:** `tree-sitter` with `tree-sitter-rust`,
+  `tree-sitter-python`, `tree-sitter-go`, `tree-sitter-javascript` and
+  `tree-sitter-typescript`, to parse code by its structure for the code index. `rusqlite`'s
+  `array` feature lets a query take a tree's blob ids as one parameter. `rustix` puts each
+  analyzer in a process group of its own, so a time limit stops everything it started, and
+  checks that Archer's cache folders belong to you.
 
 Events, the database schema, findings, the install manifest and file locations are
 specified in [data-model.md](data-model.md).
@@ -156,8 +160,8 @@ How the code is built and tested is in [development.md](development.md).
 
 ## What is built
 
-Phase 1 built the loop from a commit to a finding in front of Claude Code or you. Against
-the design above:
+Phase 1 built the loop from a commit to a finding in front of Claude Code or you. Phase 2
+built the context engine that every review reads. Against the design above:
 
 - **Triggers and the job queue:** built, with the git hooks, Claude Code's hooks and
   `archer review` as triggers. Merging commits that land close together into one range is
@@ -186,7 +190,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | --- | --- |
 | `agent` | The coding agents Archer knows: `claude`, `codex`, `cursor` and `gemini` |
 | `config` | Defaults, the global and repository config files, and environment overrides |
-| `context` | Gathering what the reviewer reads besides the diff: notes, intent, and the rest of [context.md](context.md) as it is built |
+| `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |
 | `deliver` | Which findings an agent session sees next, the message it reads, and recognising a shell command that commits |
 | `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers |
 | `engine` | Taking events, running one job at a time on a worker thread, and reporting what it does |
@@ -200,8 +204,9 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
 | `model` | The Ollama client, and the replay backend that tests use |
 | `paths` | Where Archer keeps its files |
+| `process` | Running another program with a time limit and capped output, and stopping everything it started (private) |
 | `queue` | The job queue: idempotent enqueueing, priorities, retries and cancellation |
-| `review` | Prompts, model calls, output validation, chunking and grounding |
+| `review` | Prompts, planning the model calls of a review, output validation and grounding |
 | `store` | The SQLite database: connections, transactions and migrations |
 | `time` | Points in time, as Unix milliseconds in UTC |
 | `trust` | Whether you let Archer run a repository's own tools, set with `archer trust` |
@@ -214,7 +219,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | Milestone | Scope | Done when |
 | --- | --- | --- |
 | M1 · Core loop (done) | Engine, queue, git hooks, findings store, Claude Code adapter, `archer init` | A commit is reviewed end to end and no commit is ever blocked |
-| M2 · Context engine | Symbols, callers, tests, analyzers, notes, budgeter | The assembled context for a review can be inspected |
+| M2 · Context engine (done) | Symbols, callers, tests, analyzers, notes, budgeter | The assembled context for a review can be inspected |
 | M3 · Review engine | Triage, specialist passes, refutation, caching | Agents accept at least 40% of delivered findings |
 | M4 · Delivery | MCP, other agent adapters, LSP, live terminal | The loop works in four agents |
 | M5 · Learning | Lifecycle, suppressions, stats, self-tuning, bug memory | Rejected findings never return |

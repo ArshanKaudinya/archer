@@ -8,9 +8,19 @@ printed are in [data-model.md](data-model.md#context), and the settings in
 
 A small model reviews well only when it is shown the right few things: the change, the code
 around it, why it was made, and the rules it must respect. Archer finds code by structure,
-meaning who defines and who calls what, never by similarity search. Everything is read from
-the commit under review, not from your worktree, so a review is the same however far you
-have moved on.
+meaning who defines and who calls what, never by similarity search. The diff, the code, the
+instruction files and `.archerignore` are read from the commit under review, not from your
+worktree, so a review is the same however far you have moved on. Two things come from your
+worktree: [notes](#notes), so a note you have just written applies at once, and the
+[analyzers'](#analyzers) own configuration, along with the whole project that tsc and
+clippy check.
+
+Everything here works without setup. To see what a review reads, run `archer context`
+([Seeing the context](#seeing-the-context)). To teach the reviewer what the code cannot
+show, write [notes](#notes). To let it run eslint, tsc and clippy, run
+[`archer trust`](#analyzers). What it all costs in disk and time is in
+[What it costs](#what-it-costs), and what to do about a missing source in
+[Troubleshooting](#troubleshooting).
 
 ## Sources
 
@@ -20,8 +30,8 @@ left out from the bottom of this order up (see
 
 | Source | What the reviewer gets | Where it comes from |
 | --- | --- | --- |
-| `diff` | The change, with whole surrounding functions and a line number on every line | `git show -W`, without [files left out](#leaving-files-out) |
-| `intent` | What the change was meant to do | Your latest requests to the agent, from its session transcript; the commit message; the branch name; with `context.github_issues`, the linked issue |
+| `diff` | The change, with whole surrounding functions and a line number on every line | `git diff --function-context`, without [files left out](#leaving-files-out) |
+| `intent` | What the change was meant to do | [Intent](#intent): your latest requests to the agent, the commit messages, the branch name and, if you turn it on, the linked issue |
 | `notes` | Notes whose scope covers a changed file | [Notes](#notes) |
 | `changed_symbols` | The functions, methods and types the change touches, and any signature that changed | The code index, before and after the change |
 | `callers` | Up to 5 places that use each changed symbol, with 3 lines either side | The code index; `git grep -w` for other languages |
@@ -31,7 +41,7 @@ left out from the bottom of this order up (see
 | `tests` | The tests that cover the changed files, and whether this change touched them | Test file naming, imports and references in the code index |
 | `related_notes` | Notes linked from the scoped ones, and notes found by search | [Notes](#notes) |
 | `definitions` | Signatures of the functions and types the changed lines call | The code index |
-| `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range |
+| `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range and 8 per file |
 
 ## Leaving files out
 
@@ -54,7 +64,32 @@ generated/
 - A renamed file is left out when its new path matches, and a deleted file when its old
   path does.
 - If a line is not a valid pattern, or the file is over 64 KiB or not UTF-8, it leaves out
-  nothing, and the engine says why on the line that reports the review.
+  nothing, and `archer context` and the engine's line for the review say why (see
+  [Troubleshooting](#troubleshooting)).
+
+## Intent
+
+The reviewer is told what the change was meant to do, so it can tell a bug from a choice:
+
+- **Your latest requests to the coding agent,** up to 3, newest last, each cut to 2 KiB.
+  They come from the agent's session transcript, whose path the agent's hook reports with
+  its commit or the end of its turn (see [agents.md](agents.md)). Only the last 8 MiB of
+  the transcript is read. A review of a commit you made yourself has no transcript, and
+  neither does `archer context`, which does not know the session.
+- **The commit messages,** oldest first, each cut to 2 KiB, and at most 8 KiB together,
+  keeping the newest.
+- **The branch** the newest commit is on, or for uncommitted changes the branch they were
+  made on.
+- **The linked issue,** only if you set `context.github_issues = true` in your global
+  configuration: the issue the newest commit message closes or mentions (`Fixes #12`,
+  `#12`, `GH-12`), or failing that the number in the branch name (`12-refund-limit`). Archer
+  runs `gh issue view` in your worktree, waits at most 10 seconds, and gives the reviewer
+  the issue's title, state and the first 4 KiB of its body. This is the only network use of
+  the context engine, so it is off by default, and a repository's own configuration cannot
+  turn it on.
+
+The intent is never left out for room. It takes at most a quarter of the window and at most
+12 KiB; past that, the oldest requests and then the oldest messages are left out first.
 
 ## The code index
 
@@ -64,12 +99,15 @@ reference rules. The index records, for every version of every file, the symbols
 the names it uses and what it imports.
 
 - It is built on demand, the first time a review needs it, and only for files it has not
-  seen. The first build for a large repository takes a few seconds per thousand files;
-  every later commit only parses the files that changed.
-- JavaScript is read from `.js`, `.mjs`, `.cjs` and `.jsx` files, TypeScript from `.ts`,
-  `.mts` and `.cts` files, declaration files included, and TSX from `.tsx` files.
+  seen. The first build takes about 0.4 to 2 seconds per thousand files, depending on the
+  language; every later commit only parses the files that changed. A file over 1 MiB is not
+  parsed.
+- Python is read from `.py` and `.pyi` files, Go from `.go`, Rust from `.rs`, JavaScript
+  from `.js`, `.mjs`, `.cjs` and `.jsx`, TypeScript from `.ts`, `.mts` and `.cts`,
+  declaration files included, and TSX from `.tsx`.
 - It lives in Archer's database, keyed by git's id for the file's content, so switching
-  branches or rebasing costs nothing.
+  branches or rebasing costs nothing. It takes about 5 to 26 MiB per thousand files; see
+  [What it costs](#what-it-costs).
 - In other languages, callers are found with `git grep -w` on the name of the changed
   function, and the other code sources are left out.
 
@@ -90,7 +128,8 @@ A refund never exceeds the captured amount, even for a partial capture.
 - A note whose `scope` covers a changed file is always given to the reviewer.
 - Notes it links to with `[[name]]` follow, if there is room.
 - With an embedding model installed in Ollama (`nomic-embed-text` by default), up to 3 more
-  notes are found by meaning, using a summary of the change, cut to 8 KiB, as the query. A
+  notes are found by meaning, using the change's intent and the changed paths, cut to
+  8 KiB, as the query. A
   note is found only if its cosine similarity to the query is at least 0.6, a first value
   that will be tuned on real reviews; the closest come first, ties by path.
 - Each note is embedded with its type and tags before its body, and its vector is cached in
@@ -107,6 +146,10 @@ A refund never exceeds the captured amount, even for a partial capture.
   `archer context` says so too, but a review waits and runs again later rather than review
   without the search.
 
+- Notes are read from your worktree, so a note applies as soon as you save it, committed
+  or not. A note must be at most 16 KiB, and at most 2000 notes are read.
+- To keep notes elsewhere in the repository, set `notes.dir`.
+
 The full format is in [data-model.md](data-model.md#notes).
 
 ## Instruction files
@@ -114,15 +157,22 @@ The full format is in [data-model.md](data-model.md#notes).
 The reviewer reads the same instruction files your coding agents read, and checks each
 change against them:
 
-- `CLAUDE.md` and `AGENTS.md`, in the repository root and in any folder;
-- `GEMINI.md`, `.github/copilot-instructions.md`, `.cursor/rules/`;
-- `CONTRIBUTING.md`, the root `README.md`, and architecture and decision documents under
-  `docs/`;
+- `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`, in the repository root and in any folder;
+- GitHub Copilot's `.github/copilot-instructions.md` and `.github/instructions/*.instructions.md`;
+- Cursor's `.cursor/rules/*.mdc` and `.cursorrules`;
+- `CONTRIBUTING.md` at the root, in `.github/` or in `docs/`; the root `README.md` and
+  `ARCHITECTURE.md`; and `docs/architecture*.md`, `docs/adr/` and `docs/decisions/`;
 - your own `~/.claude/CLAUDE.md`;
 - any path listed in `instructions.extra`.
 
-A file in a subfolder applies only to that folder, as it does for the agents. Each file is
-split into separate rules by one model call, which is cached until the file changes. Only
+A `CLAUDE.md`, `AGENTS.md` or `GEMINI.md` in a subfolder applies only to that folder, as it
+does for the agents. A Cursor rule applies to its `globs:`, or to everything with
+`alwaysApply: true`, and a Copilot `.instructions.md` file to its `applyTo:`; one with
+neither is used by those tools only on request, so Archer leaves it out. Every other file
+applies to the whole repository. At most 100 files are read, each up to 64 KiB.
+
+Each file is split into separate rules by one model call, which is cached until the file
+changes, so the first review in a repository takes one extra model call per file. Only
 rules that a diff can show being broken are used. A finding about a broken rule quotes it
 and names its file and line.
 
@@ -206,9 +256,10 @@ commit:
   toolchain the repository names; an older rustup may still download it.
 - clippy and tsc build in folders of Archer's cache kept for each repository, under
   `$XDG_CACHE_HOME/archer/` (`~/.cache/archer/`), never in your own `target` or worktree,
-  so they never wait for or undo your own builds. clippy's folder costs as much disk as a
-  debug build of the workspace, often a few gigabytes. Each folder must belong to you and
-  have mode `0700`, or it is not used. Each repository's folder is named by a hash of its
+  so they never wait for or undo your own builds. clippy's folder holds a build of the
+  workspace: as an estimate, about as much disk as a debug build, often a few gigabytes. Its
+  first run takes about as long as that build, and later runs rebuild only what changed.
+  Each folder must belong to you and have mode `0700`, or it is not used. Each repository's folder is named by a hash of its
   git directory, so a repository you move or delete leaves its old folder behind there;
   any of them is safe to delete.
 - When the files in your worktree no longer match the commit under review, analyzers that
@@ -255,9 +306,9 @@ nothing to check, such as ruff when no Python file changed, is not listed.
 ## Fitting it into the context window
 
 The model's context window (`model.context_tokens`) holds the system prompt, the context
-and the answer. Archer measures how many bytes of prompt make a token for each model, by
-its name and tag, so `archer context` reads the same ratio whether Ollama is running or not,
-starts from 3 bytes per token until it has measured 2,000 tokens. After every review, it
+and the answer. Archer measures how many bytes of prompt make a token for each model, kept
+by the model's name and tag, and assumes 3 bytes per token until it has measured 2,000
+tokens. After every review, it
 divides the bytes of the whole prompt, system message included, by the prompt tokens Ollama
 reported. Ollama counts every token, even those of a prefix it reused from its cache, and
 its count includes the chat template's own tokens, so the estimate errs towards too many
@@ -367,6 +418,133 @@ like a review, it reads them through a temporary index with `git add -A` and
 `git write-tree`, which leaves unreachable objects in the repository's object store until
 git collects them as garbage. Your index, worktree and branches are not touched. Running it
 twice gives the same answer.
+
+## What it costs
+
+| What | Where it lives | Disk | Time |
+| --- | --- | --- | --- |
+| Code index | Archer's database, `~/.local/share/archer/archer.db` (`$XDG_DATA_HOME/archer/`) | About 5 to 26 MiB per thousand files, depending on the language. Every version of a file a review reads is kept, so it grows as the code changes | The first index of a repository takes about 0.4 to 2 seconds per thousand files. Later reviews parse only the files that changed |
+| Rules from instruction files, note vectors, token ratios | The same database | Small: a few KiB per file or note | One model call per instruction file, and one embedding per note, the first time each is read or after it changes |
+| clippy's and tsc's builds | `~/.cache/archer/<hash>/` (`$XDG_CACHE_HOME/archer/`), one folder per repository | clippy's: an estimate of about as much as a debug build of the workspace, often a few gigabytes. tsc's: its build information only | clippy's first run is about as long as a debug build. Each analyzer stops at `analyzers.timeout_secs`, 120 seconds by default |
+| Line history, callers outside the index, the linked issue | Nothing kept | None | At most 5 seconds for the line history, 5 for `git grep`, and 10 for `gh` |
+
+To reclaim the space:
+
+- **The analyzer builds** are only caches. Delete any folder under `~/.cache/archer/`, or
+  the whole folder, while no review is running. Archer makes them again when it next runs
+  clippy or tsc. A repository you move or delete leaves its folder behind, because the
+  folder is named by a hash of the repository's git directory.
+- **The code index** is not yet pruned on its own, so it only grows. It is a cache, kept in
+  the same database as your findings, so do not delete the database. There is no command
+  to clear it yet; with the engine stopped, this deletes only the index and gives its space
+  back, and Archer indexes again when a review next needs it:
+
+  ```sh
+  sqlite3 ~/.local/share/archer/archer.db 'PRAGMA foreign_keys = ON; DELETE FROM indexed_blobs; VACUUM;'
+  ```
+
+Privacy: all of this stays on your machine, in folders only you can read. Nothing is sent
+anywhere except to your model server, and to GitHub through `gh` only if you turn on
+`context.github_issues`.
+
+## Troubleshooting
+
+A source that cannot be built is left out, and the review goes on without it; only a model
+server that is down makes a review wait. `archer context` lists each one under
+"Unavailable", and the engine's line for a review names the first after a `;`. These are
+the messages you are most likely to meet, and what to do about each.
+
+**The model server is down.**
+
+```text
+rules: the rules of 1 instruction file could not be read, because the model could not be asked: cannot connect to the model server at http://127.0.0.1:11434: is Ollama running? Start it with `ollama serve`
+related_notes: notes were not searched by meaning: cannot connect to the model server at http://127.0.0.1:11434: is Ollama running? Start it with `ollama serve`
+```
+
+Start Ollama. Only `archer context` shows these: a review is never made without the rules
+or the note search for this reason. While the server is down, the engine holds reviews and
+tries again, and when it stops answering part way through a review, the review is retried
+later.
+
+**An analyzer is not installed.**
+
+```text
+static_analysis: ruff was left out, because it is not installed, or not on PATH
+static_analysis: semgrep was left out, because it is not installed, or not on PATH
+```
+
+Nothing is wrong: the review goes on without it. To use it, install it so that it is on
+the `PATH` of the terminal you start `archer` in. Folders inside the repository, such as an
+activated `.venv/bin`, do not count (see [Analyzers](#analyzers)). semgrep also needs rules
+of the repository's own, or it says
+`the repository has no rules of its own for it in .semgrep.yml, .semgrep.yaml or .semgrep/`.
+
+**The repository is not trusted.**
+
+```text
+static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust` to allow it
+```
+
+eslint, tsc and clippy run code from the repository. If you would run that code yourself,
+run `archer trust` in the repository. Otherwise leave it: the review goes on without them.
+
+**An analyzer ran out of time.**
+
+```text
+static_analysis: clippy was left out, because it ran past its time limit of 120.0 s
+```
+
+The first clippy run in a repository builds its dependencies, which in a large workspace
+can take longer than the limit. Raise `analyzers.timeout_secs`, up to 600, in your global
+configuration. What a run built before it was stopped is kept, so each run gets further.
+
+**The worktree has moved on.**
+
+```text
+static_analysis: tsc was left out, because it reads the whole project, and the files in the worktree no longer match the code under review
+```
+
+tsc and clippy check the files in your worktree, so they run only while those match the
+commit under review. Review commits soon after you make them, as the hooks do, and they run.
+
+**A note cannot be read.**
+
+```text
+notes: .archer/notes/refunds.md: is larger than 16 KiB, the most a note may be; split it into smaller notes
+notes: .archer/notes/captures.md:2: has the type "rule"; use invariant, decision, convention or gotcha
+```
+
+The message names the note, and the line for a mistake in its frontmatter. Fix the note; the
+other notes are still read.
+
+**`.archerignore` cannot be used.**
+
+```text
+diff: `.archerignore` ignores nothing, because line 2: glob pattern "foo[" has a "[" that is never closed; close it with "]", or write "\[" for a literal "["
+```
+
+Fix the line, or shorten a file over 64 KiB, or save it as UTF-8, and commit it. Until
+then it leaves out nothing. It is read from the commit under review, so the fix applies to
+commits made after it, and at once to your uncommitted changes.
+
+**The embedding model is not installed.**
+
+```text
+related_notes: notes were not searched by meaning, because the embedding model nomic-embed-text is not installed; run `ollama pull nomic-embed-text`
+```
+
+Run `ollama pull nomic-embed-text` to find notes by meaning, or set
+`notes.embed_model = ""` in your global configuration to turn the search off and stop the
+message. Notes whose scope covers a change are given to the reviewer either way.
+
+**The repository's configuration is invalid.**
+
+```text
+rules: `.archer/config.toml` in /Users/ana/src/shop is invalid and is ignored: …
+```
+
+Fix the file; the message says what is wrong. Until then, reviews of that repository use
+your global configuration alone.
 
 ## Privacy and safety
 

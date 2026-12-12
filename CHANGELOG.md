@@ -7,7 +7,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-The first working version of the core loop, built from source. It supports macOS, with
+The first working version, built from source: the core loop, and the context engine that
+gives the reviewer the code, rules and notes around each change. It supports macOS, with
 Linux best-effort, and Claude Code as the only agent.
 
 ### Added
@@ -29,7 +30,6 @@ Linux best-effort, and Claude Code as the only agent.
   installed.
 - `archer uninstall` removes exactly what `archer init` added and keeps anything you have
   changed since.
-- `archer uninstall` now says when it deleted a file or folder that `archer init` created.
 - `archer status` shows whether the engine, the model and the queue are working, and what
   to do when one is not.
 - `archer findings`, `show`, `resolve` and `snooze` list this repository's findings (or
@@ -44,35 +44,33 @@ Linux best-effort, and Claude Code as the only agent.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and
   the `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file
   cannot choose the model or the model server.
-- Settings for what the reviewer reads: `context.github_issues`, `notes.dir`,
-  `notes.embed_model` and `instructions.extra`. A repository's file cannot turn on the
-  network or choose the embedding model.
-- `archer trust` lets Archer run a repository's own eslint, tsc and clippy, which run code
-  from the repository, and `archer trust --revoke` stops it. `archer status` says whether the
-  repository is trusted, and `archer init` names the tools it would run. The
-  `analyzers.disabled` and `analyzers.timeout_secs` settings turn analyzers off and limit
-  how long each runs.
-- `archer context` shows what a review of a commit, a range or your uncommitted changes
-  would read: each model call, its context items and their size in tokens, what was left
-  out for lack of room, any source that could not be built, and what the sources left out
-  to stay within their limits. `--full` prints every item, `--prompt` the exact messages,
-  and `--json` the Context JSON.
-- Reviews now read the surrounding code, notes, rules, analyzers and history: exactly the
-  context `archer context` shows, and the engine's line for each review says how many items
-  it read and the first source it could not build. A review whose rules or note search
-  the model server stopped answering for is retried later instead of done without them.
-- While the global config file cannot be read or is invalid, the engine holds reviews,
-  without failing them, until it is fixed, and says so once. A repository's config that
-  cannot be read or is invalid is ignored with a warning, so no repository can stop
-  Archer. It also shows config warnings, once
-  each per run. Jobs queued by an older version of the review pipeline are reviewed by the
-  current one.
-- A hunk too large for one model call, such as a large new file, is reviewed in runs of
-  lines cut between definitions, each in a call of its own. Only a single line too long
-  for a whole call is not reviewed.
-- Files whose names git quotes, such as `say "hi".rs`, are reviewed like any other.
-- A `.archerignore` file at the root of a repository, in `.gitignore` syntax, lists files
-  Archer never reviews.
 - `--json` output for every command.
-- A README with a quickstart, and reference docs for the commands, the agent integration,
-  the configuration and the data model.
+- Reviews read the code around each change: changed symbols, their callers, definitions and tests, and line history.
+- A code index for Python, JavaScript, TypeScript, TSX, Go and Rust, built on demand and kept in Archer's database.
+- Reviews read why a change was made: your latest requests to Claude, the commit messages and the branch.
+- Reviews check changes against the rules in `CLAUDE.md`, `AGENTS.md`, Cursor, Copilot and contributor files.
+- Notes in `.archer/notes/`: markdown files whose scope puts them in every review of the files they cover.
+- Notes are also found by meaning when `nomic-embed-text` is installed in Ollama.
+- Reviews read past open and rejected findings on the changed files, with the reasons given.
+- Reviews read the warnings of ruff, gitleaks and semgrep on the changed lines, when installed.
+- `archer trust` lets Archer run a repository's own eslint, tsc and clippy; `--revoke` stops it.
+- `archer context` shows exactly what a review would read, and `--prompt` the messages the model gets.
+- A `.archerignore` file, in `.gitignore` syntax, lists files Archer never reviews.
+- The `context.github_issues` setting fetches the issue a commit links to with `gh`; it is off by default.
+- Settings `notes.dir`, `notes.embed_model`, `instructions.extra`, `analyzers.disabled` and `analyzers.timeout_secs`.
+- `archer status` says whether the repository is trusted, and `archer init` names the tools that need trust.
+- A README with a quickstart, and docs for the commands, agents, configuration, context and data model.
+
+### Changed
+
+- The engine's line for a review, and its `job_finished` JSON, say how much context it read and what was missing.
+- A large hunk, such as a new file, is reviewed in parts cut between definitions, each in its own model call.
+- An invalid global config holds reviews until you fix it, instead of failing them.
+- An invalid repository config is ignored with a warning, so no repository can stop Archer.
+- A review the model server stops answering part way through is retried later, not done without its context.
+- Reviews queued before an upgrade run with the current review pipeline.
+
+### Fixed
+
+- `archer uninstall` now says when it deleted a file or folder that `archer init` created.
+- Files whose names git quotes, such as `say "hi".rs`, are reviewed instead of failing the review.
