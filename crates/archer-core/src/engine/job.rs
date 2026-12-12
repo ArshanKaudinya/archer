@@ -96,6 +96,9 @@ pub struct ReviewSummary {
     /// Calls, or parts of one, not reviewed because the model server may have cut their
     /// prompt even when they were asked again smaller.
     pub truncated: usize,
+    /// Passes that did not review a call: skipped because the call left out a source they
+    /// require, or whose answers were invalid twice. Counted once per pass and call.
+    pub passes_not_reviewed: usize,
     /// What the review read besides the diff.
     pub context: ContextSummary,
     /// Whether the change had anything to review, what it touches, and how risky it is.
@@ -281,7 +284,9 @@ fn review_and_store(
         dropped: review
             .dropped
             .iter()
-            .filter(|dropped| !matches!(dropped, Dropped::Truncated { .. }))
+            .filter(|dropped| {
+                matches!(dropped, Dropped::Ungrounded { .. } | Dropped::UnknownPath { .. })
+            })
             .count(),
         truncated: review
             .dropped
@@ -290,6 +295,12 @@ fn review_and_store(
                 matches!(dropped, Dropped::Truncated { recovery: Recovery::NotReviewed, .. })
             })
             .count(),
+        passes_not_reviewed: review.skipped.len()
+            + review
+                .dropped
+                .iter()
+                .filter(|dropped| matches!(dropped, Dropped::InvalidAnswer { .. }))
+                .count(),
         context: review.context,
         triage,
         ..ReviewSummary::default()
@@ -298,14 +309,14 @@ fn review_and_store(
         Target::Commit(id) | Target::Range { head: id, .. } => Some(id.clone()),
         Target::Snapshot(_) => None,
     };
-    let origin = Origin {
-        job: job.id,
-        commit,
-        model: backend.model_id().to_owned(),
-        prompt_version: review::PROMPT_VERSION,
-    };
     for found in &review.findings {
-        match finding::store(store, &origin, found, now)? {
+        let origin = Origin {
+            job: job.id,
+            commit: commit.clone(),
+            model: backend.model_id().to_owned(),
+            prompt_version: found.prompt_version,
+        };
+        match finding::store(store, &origin, &found.finding, now)? {
             Stored::Inserted(_) => summary.inserted += 1,
             Stored::Updated(_) => summary.updated += 1,
             Stored::Suppressed(_) => summary.suppressed += 1,
@@ -728,8 +739,11 @@ mod tests {
         }
     }
 
+    /// The key of the request of the call with `messages`, which only correctness reviews.
     fn key(messages: &Messages, seed: u64) -> String {
-        request_key(&review::request(messages, seed, 8192))
+        let prompts = messages.prompts();
+        let [prompt] = prompts.as_slice() else { panic!("one pass") };
+        request_key(&review::request(prompt, seed, 8192))
     }
 
     /// A model that answers each call of `context` with what `answer` gives for its messages.
@@ -843,10 +857,8 @@ mod tests {
         let expected: Vec<(String, String, u64)> = context
             .calls
             .iter()
-            .map(|call| {
-                let messages = context.messages(call);
-                (messages.system.to_owned(), messages.user, 0)
-            })
+            .flat_map(|call| context.messages(call).prompts())
+            .map(|prompt| (prompt.system.to_owned(), prompt.user, 0))
             .collect();
         let backend =
             Recorded { replay: answering(&context, |_| nothing()), requests: Mutex::default() };
@@ -896,7 +908,7 @@ mod tests {
         assert_eq!(stored.commit, Some(second));
         assert_eq!(stored.model, MODEL);
         assert_eq!(stored.job, job.id);
-        assert_eq!(stored.prompt_version, review::PROMPT_VERSION);
+        assert_eq!(stored.prompt_version, 3, "the correctness pass's prompt version");
         assert_eq!(stored.created_at, FINISHED, "stored when the model had answered");
     }
 
@@ -909,7 +921,7 @@ mod tests {
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
         let messages = context.messages(call);
-        let bytes = messages.system.len() + messages.user.len();
+        let bytes = messages.largest_prompt_bytes();
         // Within one step of the default three bytes per token, so neither review is bounded.
         let tokens = u32::try_from(bytes * 100 / 309).unwrap();
         let measured = ChatResponse { prompt_tokens: tokens, ..response(&nothing()) };
@@ -951,7 +963,7 @@ mod tests {
         let context = setting.context(&mut store, dir.path(), &target);
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
         let messages = context.messages(call);
-        let bytes = messages.system.len() + messages.user.len();
+        let bytes = messages.largest_prompt_bytes();
         let tokens = u32::try_from(bytes / 3).unwrap();
         let answer = ChatResponse { prompt_tokens: tokens, ..response(&answer_with_finding()) };
         let replay = Replay::new(MODEL, [(key(&messages, 0), answer)]);
@@ -1051,11 +1063,11 @@ mod tests {
         let again = claim(&mut store, repo, dir.path(), later);
         let backend = answering(&again_context, |messages| {
             assert!(
-                messages.user.contains("<context source=\"past_findings\"")
-                    && messages.user.contains("- rejected, line 2, logic:")
-                    && messages.user.contains("reason: intended"),
+                messages.user_start.contains("<context source=\"past_findings\"")
+                    && messages.user_start.contains("- rejected, line 2, logic:")
+                    && messages.user_start.contains("reason: intended"),
                 "{}",
-                messages.user
+                messages.user_start
             );
             answer_with_finding()
         });
@@ -1119,7 +1131,7 @@ mod tests {
         let target = Target::Range { base, head: head.clone() };
         let context = setting.context(&mut store, dir.path(), &target);
         let backend = answering(&context, |messages| {
-            assert!(messages.user.contains(": Add total\n"), "{}", messages.user);
+            assert!(messages.user_start.contains(": Add total\n"), "{}", messages.user_start);
             answer_with_finding()
         });
         let job = claim(&mut store, repo, dir.path(), target);
@@ -1423,10 +1435,10 @@ mod tests {
             .map(|numbered| numbered.item.title())
             .collect();
         assert!(parts.len() > 2, "{parts:?}");
-        let second = context.messages(&context.calls[1]).user;
+        let second = context.messages(&context.calls[1]).user_start;
         assert!(second.contains(&format!("\n{planted} +\t    {PLANTED}\n")), "{second}");
         let backend = answering(&context, |messages| {
-            if messages.user.contains(PLANTED) {
+            if messages.user_start.contains(PLANTED) {
                 finding_on("stats.py", planted, PLANTED)
             } else {
                 nothing()

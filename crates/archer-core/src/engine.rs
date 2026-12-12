@@ -493,8 +493,9 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let context = context::assemble(&mut store, &request, &mut |_| {}).unwrap();
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
-        let messages = context.messages(call);
-        let key = request_key(&review::request(&messages, 0, config.model.context_tokens));
+        let prompts = context.messages(call).prompts();
+        let [prompt] = prompts.as_slice() else { panic!("one pass") };
+        let key = request_key(&review::request(prompt, 0, config.model.context_tokens));
         let response = ChatResponse {
             content: answer.to_string(),
             prompt_tokens: 500,

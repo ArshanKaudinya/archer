@@ -177,9 +177,11 @@ built the context engine that every review reads. Against the design above:
   `archer context`. Lockfiles, vendored, binary and generated files, and files matched by
   `.archerignore`, are left out. The budgeter's split and order are in
   [context.md](context.md#fitting-it-into-the-context-window).
-- **Review engine:** one correctness pass. A job loads its repository's config, assembles
-  its target's context exactly as `archer context` does, and makes one model call per
-  planned call, with that call's messages. The model's output is validated strictly, each
+- **Review engine:** one correctness pass, defined as data in a list of passes that later
+  passes join. A job loads its repository's config, assembles its target's context exactly
+  as `archer context` does, and makes one model call per pass for each planned call, with
+  that call's messages: a system message and a start of the user message every pass shares,
+  and the pass's task at the end. The model's output is validated strictly, each
   finding is grounded in the diff of its own call, and the call's prompt bytes and token
   count refine the model's bytes-per-token ratio. Every review call's answer is cached on
   its exact request, so a retried review makes no call twice. A source that fails, such as an analyzer

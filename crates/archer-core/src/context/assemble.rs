@@ -40,6 +40,7 @@ use crate::glob::{Glob, GlobList};
 use crate::index;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Target};
+use crate::review::passes::PASSES;
 use crate::review::{self, Budget, Messages, TopLevel};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -161,17 +162,20 @@ pub struct Context {
 }
 
 impl Context {
-    /// The messages the model receives in `call`.
+    /// The messages the model receives in `call`, for each pass it runs.
     #[must_use]
     pub fn messages(&self, call: &Call) -> Messages {
-        let context: Vec<&Item> = call
-            .items
+        review::call_messages(&call.files, &self.kept(call), &PASSES)
+    }
+
+    /// The items besides the diff that `call` reads, in prompt order.
+    pub(crate) fn kept(&self, call: &Call) -> Vec<&Item> {
+        call.items
             .iter()
             .filter_map(|id| self.items.get(id.checked_sub(1)?))
             .map(|numbered| &numbered.item)
             .filter(|item| item.source() != Source::Diff)
-            .collect();
-        review::call_messages(&call.files, &context)
+            .collect()
     }
 }
 
@@ -218,8 +222,8 @@ impl Serialize for NumberedItem {
 pub struct Call {
     /// The ids of the items it reads, in prompt order: its diff first.
     pub items: Vec<usize>,
-    /// The tokens of exactly the messages [`Context::messages`] gives for it, system message
-    /// included.
+    /// The tokens of its largest prompt: exactly the messages [`Context::messages`] gives for
+    /// it, system message included, with the longest task of its passes.
     pub tokens: u64,
     /// The items that apply to it but were left out.
     pub dropped: Vec<DroppedItem>,
@@ -426,7 +430,7 @@ fn assemble_within(
 
     progress(Step::Packing);
     items.sort_by_key(Item::source);
-    let plan = review::plan_calls(&files, &items, &window, &top_level);
+    let plan = review::plan_calls(&files, &items, &window, &top_level, &PASSES);
     record_unplanned(&plan, &mut missing);
     let (numbered, calls) = numbered(&files, items, plan, window.ratio);
     context.items = numbered;
@@ -1287,7 +1291,7 @@ fn record_unplanned(plan: &review::CallPlan, missing: &mut Missing) {
         missing.stated(
             Source::Diff,
             format_args!(
-                "{} was not reviewed, because the system prompt ({} tokens), the intent ({} \
+                "{} was not reviewed, because the instructions ({} tokens), the intent ({} \
                  tokens) and its scoped notes ({} tokens) leave no room for it in the {} \
                  tokens a prompt may take; raise model.context_tokens to review it",
                 crowded.path,
@@ -1339,10 +1343,10 @@ fn numbered(
                 .iter()
                 .map(|index| &numbered[first_other - 1 + index].item)
                 .collect();
-            let messages = review::call_messages(&call.files, &context);
+            let messages = review::call_messages(&call.files, &context, &PASSES);
             Call {
                 items: ids,
-                tokens: ratio.tokens(messages.system.len() + messages.user.len()),
+                tokens: ratio.tokens(messages.largest_prompt_bytes()),
                 dropped: call
                     .packed
                     .dropped
@@ -1967,19 +1971,19 @@ mod tests {
         let messages = context.messages(&context.calls[0]);
 
         assert!(
-            messages.user.starts_with("<diff>\n=== modified: src/pay.rs\n"),
+            messages.user_start.starts_with("<diff>\n=== modified: src/pay.rs\n"),
             "{}",
-            messages.user
+            messages.user_start
         );
         assert!(
-            messages.user.contains(
+            messages.user_start.contains(
                 "<context source=\"rules\" title=\"Rules from CLAUDE.md\">\n  \
                  - No unwrap outside tests. (line 3)\n</context>\n"
             ),
             "{}",
-            messages.user
+            messages.user_start
         );
-        let expected_bytes = messages.system.len() + messages.user.len();
+        let expected_bytes = messages.largest_prompt_bytes();
         let ratio = TokenRatio::DEFAULT;
         assert!(context.calls[0].tokens >= ratio.tokens(expected_bytes));
     }
@@ -1990,8 +1994,9 @@ mod tests {
         let model = rule_extractor();
         let roomy = fixture.assemble(Ok(&model));
         let ratio = TokenRatio::DEFAULT;
-        let system = roomy.messages(&roomy.calls[0]).system;
-        let fixed = ratio.tokens(system.len() + "<diff>\n</diff>\n".len());
+        let messages = roomy.messages(&roomy.calls[0]);
+        let instructions = messages.largest_prompt_bytes() - messages.user_start.len();
+        let fixed = ratio.tokens(instructions + "<diff>\n</diff>\n".len());
         let all: u64 = fixed + roomy.items.iter().map(|item| item.tokens).sum::<u64>();
         // Room for everything but the line history and the related note, the last two to go.
         let prompt = all - roomy.items[9].tokens - roomy.items[8].tokens;
@@ -2320,8 +2325,7 @@ mod tests {
         assert!(context.calls.len() > 1);
         for call in &context.calls {
             let messages = context.messages(call);
-            let bytes = messages.system.len() + messages.user.len();
-            assert_eq!(call.tokens, TokenRatio::DEFAULT.tokens(bytes));
+            assert_eq!(call.tokens, TokenRatio::DEFAULT.tokens(messages.largest_prompt_bytes()));
             assert!(call.tokens <= 8192 - 410 - 2048, "{}", call.tokens);
         }
     }

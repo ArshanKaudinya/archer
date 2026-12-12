@@ -227,6 +227,8 @@ CREATE TABLE deliveries (
 );
 ```
 
+`prompt_version` is the version of the prompt of the pass that produced the finding.
+
 `pass` and `category` have no `CHECK`. Both sets grow as passes are added, and a new pass
 must not need a migration. Their Rust enums still reject unknown values when a row is read.
 
@@ -577,8 +579,10 @@ migration. The `summary` of a `job_finished` line carries the same object.
 
 ### What a review pass returns
 
-Model output must match this shape exactly. An unknown field, a missing field or a value
-out of range rejects the whole response, and the pass is retried once.
+Model output must match this shape exactly. An unknown field, a missing field, a value
+out of range, more than 5 findings or a category the pass does not report rejects the whole
+response, and the pass is retried once. Each pass has its own schema
+(`prompts/<pass>.schema.json`); `correctness` reports `logic` and `error_handling`.
 
 ```json
 {
@@ -818,10 +822,10 @@ and validated like a review pass's output:
 - An item's `tokens` are those of its text with its delimiters. A diff item's are those of
   its rendered diff.
 - `chunks` are the model calls the review makes: the items each one reads, and the items
-  left out of it and why (`over_budget`). A chunk's `tokens` are those of exactly the
-  messages `archer context --prompt` prints for it, the system prompt included, so they
-  are more than its items add up to: here about 2,297 tokens of system prompt and
-  delimiters, plus 812 and 240.
+  left out of it and why (`over_budget`). A chunk's `tokens` are those of its largest
+  prompt: exactly the messages `archer context --prompt` prints for it, the system prompt
+  included, with the longest task of its passes, so they are more than its items add up
+  to: here about 2,297 tokens of instructions and delimiters, plus 812 and 240.
 - `skipped_files` are changed files that are never reviewed, and why: `lockfile`,
   `vendored`, `binary`, `generated` or `ignored` (by `.archerignore`).
 - `unavailable` says which sources, or parts of them, could not be built: a tool missing

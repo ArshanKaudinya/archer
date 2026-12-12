@@ -353,8 +353,10 @@ and a rejected one stays suppressed.
 
 ## Fitting it into the context window
 
-The model's context window (`model.context_tokens`) holds the system prompt, the context
-and the answer. Archer measures how many bytes of prompt make a token for each model, kept
+The model's context window (`model.context_tokens`) holds the reviewer's instructions,
+the context and the answer. The instructions are the system prompt, shared by every
+[pass](review.md#one-prompt-several-passes), and the pass's own task at the end of the user
+message; each call keeps room for the longest task. Archer measures how many bytes of prompt make a token for each model, kept
 by the model's name and tag, and assumes 3 bytes per token until it has measured 2,000
 tokens. After every review, it
 divides the bytes of the whole prompt, system message included, by the prompt tokens Ollama
@@ -365,14 +367,15 @@ it by at most 5%, and a repository whose text makes unusual tokens cannot pull i
 leaves 5% of the window spare.
 
 Ollama cuts a prompt too long for the window from its start, where the instructions are,
-without saying so. So when a call's prompt reaches into the room kept for the answer, its
-findings are not used and its prompt is not measured: the call is planned again, at the
-bytes per token that prompt showed, and asked once more in smaller calls. If one of those
-is cut too, that part of the change is not reviewed.
+or drops its system message, without saying so. Either way the prompt it reads reaches into
+the room kept for the answer. So when a call's prompt does, its findings are not used and
+its prompt is not measured: the call is planned again, at the bytes per token that prompt
+showed, and asked once more in smaller calls, with every pass. If one of those is cut too,
+that part of the change is not reviewed.
 
 A review is split into model calls, each with its own piece of the diff and the context
 about that piece's files. Several files or hunks share a call while their diff takes at
-most half of the room the system prompt leaves, because a diff's context is usually about
+most half of the room the instructions leave, because a diff's context is usually about
 as long as the diff. A hunk larger than that gets a call of its own, as large as the room
 the items that are never dropped leave it. A hunk larger still, such as a large new file,
 is cut into runs of consecutive lines, each in a call of its own with its real line
@@ -386,7 +389,7 @@ takes at most a quarter of the window, as well as at most 12 KiB, and the scoped
 together take at most a quarter. Past that quarter, the notes with the least specific
 scopes go first, `**` before `src/**` before `src/refund.rs`, and then the largest. They
 can then be left out for room, last of all, and `left_out` names them. A file for which
-the system prompt, the intent and its scoped notes leave no room at all is not reviewed,
+the instructions, the intent and its scoped notes leave no room at all is not reviewed,
 and `left_out` says which took how many tokens.
 
 When a call's context does not fit, items are left out in this order until it does:
@@ -440,8 +443,9 @@ Unavailable:
   static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust` to allow it
 ```
 
-A call's tokens are those of exactly the messages `--prompt` prints for it, the system
-prompt included, which is why they are more than its items add up to. An item's tokens
+A call's tokens are those of its largest prompt: exactly the messages `--prompt` prints for
+it, the system prompt included, with the longest task of its passes, which is why they are
+more than its items add up to. An item's tokens
 include its delimiters.
 
 "Unavailable" lists what could not be built: a tool missing or not trusted, a time limit,
@@ -456,7 +460,8 @@ Left out to stay within limits:
 ```
 
 `--full` also prints every item in full, and `--prompt` prints exactly the messages the
-model would receive in each call.
+model would receive in each call: the system message and the start of the user message,
+which every pass shares, then the task that ends the user message of each pass.
 
 A review uses exactly this context: the engine assembles it the same way, from the same
 sources, settings and caches, and sends each call's messages as `--prompt` prints them.

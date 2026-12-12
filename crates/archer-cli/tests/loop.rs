@@ -361,7 +361,7 @@ impl StubModel {
             .filter(|chat| {
                 chat["messages"][0]["content"]
                     .as_str()
-                    .is_some_and(|system| system.starts_with("You are the correctness reviewer"))
+                    .is_some_and(|system| system.starts_with("You are a reviewer in Archer"))
             })
             .cloned()
             .collect()
@@ -613,12 +613,21 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|call| {
+        .flat_map(|call| {
+            let tasks = call["tasks"].as_array().unwrap();
+            tasks.iter().map(move |task| (call, task))
+        })
+        .map(|(call, task)| {
+            let user = format!(
+                "{}{}",
+                call["user_start"].as_str().unwrap(),
+                task["text"].as_str().unwrap()
+            );
             json!({
                 "model": MODEL,
                 "messages": [
                     { "role": "system", "content": call["system"] },
-                    { "role": "user", "content": call["user"] },
+                    { "role": "user", "content": user },
                 ],
                 "stream": false,
                 "format": schema,

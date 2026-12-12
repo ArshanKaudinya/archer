@@ -1,0 +1,104 @@
+//! The review passes, as data: what each looks for, and how its answer is read.
+
+use std::sync::LazyLock;
+
+use serde_json::Value;
+
+use crate::context::item::Source;
+use crate::finding::{Category, Pass};
+
+/// One review pass. Every pass of a call shares the system message and the start of the user
+/// message; only its instructions, at the end of the user message, and its schema differ.
+#[derive(Debug)]
+pub(crate) struct Definition {
+    pub(crate) pass: Pass,
+    /// What it looks for: the block that ends the user message of each of its calls.
+    pub(crate) instructions: &'static str,
+    /// What its answer must match. The model server applies it while sampling, so a schema
+    /// that differs from another pass's costs no prompt tokens.
+    pub(crate) schema: &'static LazyLock<Value>,
+    /// The categories its findings may have, as its schema lists them.
+    pub(crate) categories: &'static [Category],
+    /// Stored with each of its findings. Raise it whenever its instructions, its schema or
+    /// the shared `reviewer.md` change.
+    pub(crate) prompt_version: u32,
+    /// The context sources it needs besides the diff, which every call has. A call that reads
+    /// no item of one of them does not run it.
+    pub(crate) requires: &'static [Source],
+    /// Whether a review is worth nothing without it, so that its answers about a call being
+    /// invalid twice fail the review, rather than only leave that call unreviewed by it.
+    pub(crate) essential: bool,
+}
+
+impl Definition {
+    /// The first source it requires that none of `read` is from.
+    pub(crate) fn missing(&self, read: &[Source]) -> Option<Source> {
+        self.requires.iter().copied().find(|source| !read.contains(source))
+    }
+}
+
+/// Every pass that exists, in the order each call runs them. A [`Pass`] without an entry is
+/// never run.
+pub(crate) static PASSES: [&Definition; 1] = [&CORRECTNESS];
+
+pub(super) static CORRECTNESS: Definition = Definition {
+    pass: Pass::Correctness,
+    instructions: include_str!("../../prompts/correctness.md"),
+    schema: &CORRECTNESS_SCHEMA,
+    categories: &[Category::Logic, Category::ErrorHandling],
+    prompt_version: 3,
+    requires: &[],
+    essential: true,
+};
+
+pub(super) const CORRECTNESS_SCHEMA_TEXT: &str =
+    include_str!("../../prompts/correctness.schema.json");
+
+/// Falls back to `Null` only if the embedded file is not JSON, which
+/// `schema_requires_exactly_the_specified_fields` rules out for every build.
+pub(super) static CORRECTNESS_SCHEMA: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(CORRECTNESS_SCHEMA_TEXT).unwrap_or_default());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each pass, the version of its prompt, and the hash of that prompt: `reviewer.md`, its
+    /// instructions and its schema.
+    const PINNED: [(Pass, u32, &str); 1] = [(
+        Pass::Correctness,
+        3,
+        "6b9600edb5812f5855c0b74d1734816b0f44c0168182d0289644f4ad7067bf77",
+    )];
+
+    fn prompt_hash(definition: &Definition) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for part in [
+            include_str!("../../prompts/reviewer.md"),
+            definition.instructions,
+            &definition.schema.to_string(),
+        ] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    #[test]
+    fn a_pass_whose_prompt_changes_gets_a_new_prompt_version() {
+        let passes: Vec<Pass> = PASSES.iter().map(|definition| definition.pass).collect();
+        let pinned: Vec<Pass> = PINNED.iter().map(|(pass, _, _)| *pass).collect();
+        assert_eq!(passes, pinned, "pin the prompt of every pass here");
+
+        for (definition, (_, version, hash)) in PASSES.iter().zip(PINNED) {
+            let actual = prompt_hash(definition);
+            assert!(
+                (definition.prompt_version, actual.as_str()) == (version, hash),
+                "the prompt of the {} pass changed: raise its prompt_version in \
+                 review/passes.rs past {version}, then pin the new version here with the hash \
+                 {actual}",
+                definition.pass
+            );
+        }
+    }
+}

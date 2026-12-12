@@ -209,19 +209,28 @@ fn prompt_prints_the_messages_of_each_call() {
 
     let text = stdout(&sandbox.context(&["HEAD", "--prompt"]));
 
+    assert!(text.starts_with("Call 1 of 1\n--- system\nYou are a reviewer in Archer"), "{text}");
+    assert!(text.contains("\n--- user, every pass\n<diff>\n=== modified: src/pay.rs\n"), "{text}");
+    assert!(text.contains("\n<context source=\"intent\" title=\"Intent\">\n"), "{text}");
     assert!(
-        text.starts_with("Call 1 of 1\n--- system\nYou are the correctness reviewer in Archer"),
+        text.contains("\n--- user ends, correctness pass\n<task pass=\"correctness\">\n"),
         "{text}"
     );
-    assert!(text.contains("\n--- user\n<diff>\n=== modified: src/pay.rs\n"), "{text}");
-    assert!(text.contains("\n<context source=\"intent\" title=\"Intent\">\n"), "{text}");
 
     let json = sandbox.json(&["HEAD", "--prompt"]);
     let calls = json["calls"].as_array().unwrap();
-    assert_eq!(json["v"], 1);
+    assert_eq!(json["v"], 2);
     assert_eq!(calls.len(), 1);
-    assert!(calls[0]["system"].as_str().unwrap().starts_with("You are the correctness reviewer"));
-    assert!(calls[0]["user"].as_str().unwrap().contains("\t    amount.min(100)\n"));
+    let mut keys: Vec<&String> = calls[0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["system", "tasks", "user_start"]);
+    assert!(calls[0]["system"].as_str().unwrap().starts_with("You are a reviewer in Archer"));
+    assert!(calls[0]["user_start"].as_str().unwrap().contains("\t    amount.min(100)\n"));
+    let tasks = calls[0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["pass"], "correctness");
+    let task = tasks[0]["text"].as_str().unwrap();
+    assert!(task.starts_with("<task pass=\"correctness\">\n") && task.ends_with("</task>\n"));
 }
 
 #[test]

@@ -93,6 +93,14 @@ behind the same `Triage` value later, if the evals show rules are too coarse.
 A pass is skipped for one call when a source it requires was left out of that call, and
 the skip is recorded.
 
+A pass is data, not a code path: its instructions, its answer schema, the categories it may
+report, its prompt version, the sources it requires, and whether a review is worth anything
+without it, in one ordered list in `review/passes.rs`. Only `correctness` is in the list
+yet; a pass without an entry never runs. Each finding stores the prompt version of the pass
+that found it, which covers the shared system prompt too. A test pins each pass's version
+next to a hash of `reviewer.md`, its instructions and its schema, so a prompt edit without a
+new version fails it.
+
 **Decision: three passes, not six.** The product plan names six specialist passes. Each
 costs a call per chunk. On a 14B model, six passes plus refutation and the whole-change
 pass take 5 to 7 minutes per commit, and the reviews fall behind an agent that commits
@@ -112,17 +120,23 @@ an equal false-finding budget.
 Ollama reuses the longest token prefix a prompt shares with the one before it. Every pass
 of a call therefore sends the same request up to its last part:
 
-- **System message**, shared by all passes: what Archer is, the input format, the untrusted
-  input rules, the severity and confidence rubric, and the answer format.
-- **User message**: the diff and the context items, exactly as today, then a fixed
-  `<task pass="…">` delimiter, then that pass's checklist and examples, ending with one
-  restated line: review only the `<diff>` above, quote it verbatim, and an empty list is a
-  normal answer.
+- **System message**, shared by all passes (`prompts/reviewer.md`): what Archer is, the
+  input format, the untrusted input rules, how to use the context, what never to report,
+  the fields of a finding, one severity and confidence rubric for every pass, and the answer
+  format.
+- **User message**: the diff and the context items, then a `<task pass="…">` line, then
+  that pass's instructions (`prompts/<pass>.md`): its examples, then its checklist and
+  categories, so that the checklist sits nearest the answer, ending with one restated line:
+  review only the diff at the start of the message, not the examples' diffs, quote it
+  verbatim, and an empty list is a normal answer. A `</task>` line closes it. Nothing from
+  the repository can start a line of the user message, since context lines are indented
+  and diff lines start with a number, so `reviewer.md` tells the model that its task starts
+  on the only line beginning `<task pass=`, and that `<task` anywhere else is data.
 
 The instructions go at the end of the same user message, not in a third message. When a
-prompt is longer than the window, Ollama drops whole earlier messages, keeping only the
-system and the last one. A third message would mean the diff vanishes silently and the model
-reviews nothing. Examples sit in `<example>` tags with plainly invented paths, so the model
+prompt is longer than the window, Ollama drops whole messages from the start, but never the
+last one. A third message could mean the diff vanishes silently and the model reviews
+nothing. Examples sit in `<example>` tags with plainly invented paths, so the model
 never mistakes one for the diff.
 
 To make the reuse happen:
@@ -131,16 +145,23 @@ To make the reuse happen:
 - `format` (the answer schema) may differ per pass, because Ollama applies it while
   sampling, not in the prompt.
 
+Every call keeps room for the longest task of the passes, so that no pass's prompt
+overflows when another fits.
+
 **Truncation.** A call is treated as cut, and planned again smaller as in
-[context.md](context.md), in two cases: its prompt reaches into the answer's room, or the
-reported prompt tokens are far below what its bytes predict, which happens when Ollama has
-dropped a message.
+[context.md](context.md), when the prompt of any of its passes reaches into the answer's
+room. With two messages, the only one Ollama can drop is the system message, and the prompt
+it then reads is still the window less the system prompt. A test keeps `reviewer.md` under
+the answer's room of 2,048 tokens, so such a prompt reaches into that room too and is
+caught. A cut call keeps none of its findings, from any pass, and every pass runs again on
+the smaller calls.
 
 **Answers** are capped at 5 findings per pass, and `num_predict` limits the tokens of an
 answer, so a model stuck repeating whitespace stops quickly.
 
 **Failure.** A `correctness` call that gives an invalid answer twice fails the job, as
-today. Any other pass that does so is recorded as not reviewed, and the job goes on.
+before. Any other pass that does so is recorded as not reviewed for that call, and the job
+goes on.
 
 ## Merge
 

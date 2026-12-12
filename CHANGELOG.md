@@ -74,6 +74,7 @@ Linux best-effort, and Claude Code as the only agent.
 - A review the model server stops answering part way through is retried later, not done without its context.
 - Reviews queued before an upgrade run with the current review pipeline.
 - Findings of the same defect from different passes now share a fingerprint, so rejecting one suppresses all.
+- The reviewer's instructions are split into rules shared by every pass and each pass's own instructions, at the end of the user message, so later passes reuse the model's reading of the change. A pass reports at most 5 findings, `archer context --prompt` shows the shared messages and each pass's task (its JSON is now version 2, with `user_start` in place of `user`), the `job_finished` JSON counts `passes_not_reviewed`, and a commit reviewed with the old instructions no longer counts as already reviewed.
 
 ### Fixed
 
