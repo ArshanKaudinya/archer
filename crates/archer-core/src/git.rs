@@ -8,7 +8,7 @@ mod files;
 mod grep;
 mod history;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -202,11 +202,21 @@ impl FromStr for ObjectId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommitId(ObjectId);
 
+/// How many leading characters of a commit id name it on one line, as `git log --oneline`
+/// does in a small repository.
+const SHORT_ID_CHARS: usize = 7;
+
 impl CommitId {
     /// The id as lowercase hex.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0.0
+    }
+
+    /// The first 7 characters of the id, which name it on one line.
+    #[must_use]
+    pub fn short(&self) -> &str {
+        self.as_str().get(..SHORT_ID_CHARS).unwrap_or(self.as_str())
     }
 }
 
@@ -522,6 +532,38 @@ impl Repo {
         let bytes = stdout_naming(&mut command, &[base.as_str(), head.as_str()])?;
         let stdout = utf8(&command, bytes)?;
         parse_ids(&command, stdout.lines())
+    }
+
+    /// The parents of each of `ids`, first parent first, read with one git call.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when a commit does not exist, or another [`GitError`].
+    pub(crate) fn parents(
+        &self,
+        ids: &[CommitId],
+    ) -> Result<HashMap<CommitId, Vec<CommitId>>, GitError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let names: Vec<&str> = ids.iter().map(CommitId::as_str).collect();
+        let mut args = vec!["rev-list", "--no-walk", "--parents"];
+        args.extend(&names);
+        let mut command = self.git(&args)?;
+        let bytes = stdout_naming(&mut command, &names)?;
+        let stdout = utf8(&command, bytes)?;
+        let mut parents = HashMap::with_capacity(ids.len());
+        for line in stdout.lines() {
+            let mut line = parse_ids(&command, line.split_whitespace())?.into_iter();
+            let Some(commit) = line.next() else {
+                return Err(unexpected(&command, "empty line"));
+            };
+            parents.insert(commit, line.collect());
+        }
+        if parents.len() != ids.len() {
+            return Err(unexpected(&command, &format!("expected {} commits", ids.len())));
+        }
+        Ok(parents)
     }
 
     /// Records every file in the worktree as a tree, untracked files included and ignored
@@ -1691,6 +1733,34 @@ mod tests {
         let range = repo.commits_in_range(&commits[0], &commits[3]).expect("range");
 
         assert_eq!(range, commits[1..]);
+    }
+
+    #[test]
+    fn parents_lists_each_commits_parents_first_parent_first() {
+        let dir = new_repo();
+        write(dir.path(), "main.txt", "main\n");
+        let root = commit_all(dir.path(), "Main");
+        run_git(dir.path(), &["checkout", "-q", "-b", "topic"]);
+        write(dir.path(), "topic.txt", "topic\n");
+        let topic = commit_all(dir.path(), "Topic");
+        run_git(dir.path(), &["checkout", "-q", "main"]);
+        write(dir.path(), "main.txt", "main 2\n");
+        let main = commit_all(dir.path(), "Main 2");
+        run_git(dir.path(), &["merge", "-q", "--no-ff", "-m", "Merge topic", "topic"]);
+        let repo = Repo::discover(dir.path()).expect("discover");
+        let merge = repo.resolve_commit("HEAD").expect("merge");
+
+        let parents = repo.parents(&[merge.clone(), topic.clone(), root.clone()]).expect("parents");
+
+        assert_eq!(parents.len(), 3);
+        assert_eq!(parents[&merge], [main, topic.clone()]);
+        assert_eq!(parents[&topic], std::slice::from_ref(&root));
+        assert_eq!(parents[&root], []);
+        let missing: CommitId = "1".repeat(40).parse().unwrap();
+        assert!(matches!(
+            repo.parents(&[root, missing]),
+            Err(GitError::UnknownRevision { rev }) if rev == "1".repeat(40)
+        ));
     }
 
     #[test]

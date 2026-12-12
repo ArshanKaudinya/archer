@@ -440,6 +440,10 @@ CREATE INDEX discarded_by_job ON discarded (job_id);
 
 ALTER TABLE jobs ADD COLUMN triage TEXT;        -- JSON: tags, risk, passes run and skipped, and why
 ALTER TABLE jobs ADD COLUMN token_ratio REAL;   -- the bytes per token the job planned with
+ALTER TABLE jobs ADD COLUMN joined_into INTEGER REFERENCES jobs (id)
+    CHECK (joined_into IS NULL OR state = 'cancelled');  -- the range job that reviews this commit with others
+ALTER TABLE jobs ADD COLUMN requested TEXT NOT NULL DEFAULT 'event'
+    CHECK (requested IN ('event', 'review'));  -- 'review' once you asked for it with `archer review`
 ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate IN ('deliver', 'report'));
 ```
 
@@ -459,6 +463,10 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   cut off at its cap is cut off again when it is replayed. A hit sets `used_at` at most once a
   day, and the engine deletes the answers unused for 30 days with the code index, when it
   starts and then once a day. [review.md](review.md#the-call-cache) says how it is used.
+- `jobs.joined_into` is set only on a `cancelled` commit job whose commit a range job
+  reviews with others; see [Joining queued commits](#joining-queued-commits).
+- `jobs.requested` becomes `review` when you ask for its target with `archer review`, and
+  stays so when a hook reports the same target again.
 - `model_calls.chunk` is null for `whole_change_plan` and `whole_change`, which read the
   whole job, not one chunk. Its token counts are null when the call failed before the
   server answered.
@@ -524,7 +532,9 @@ Enqueueing a job that already exists merges into the existing row instead of fai
   and a transcript are taken only from the job's own agent, and a transcript only from its
   own session, so a job never pairs one session with another's transcript.
 - A `review` event, which comes from you, puts a `failed` or `cancelled` job back to
-  `queued`. A `done` job stays done unless the command was given `--force`.
+  `queued`. A `done` job stays done unless the command was given `--force`. It also sets
+  `requested` to `review`, and a commit joined into a range is answered by its range (see
+  [Joining queued commits](#joining-queued-commits)).
 - A `tree` job, whatever its source, puts a `cancelled` job with the same target back to
   `queued`: the worktree has returned to a state whose review was cancelled, and nothing
   else would review it.
@@ -542,6 +552,51 @@ rejected whole. A pair whose old commit had no queued job enqueues nothing:
 
 - An amend's new commit is already reported by `post-commit`.
 - A commit already reviewed does not need reviewing again because it was rebased.
+
+### Joining queued commits
+
+When the worker claims a `commit` job, it looks for other `commit` jobs it can review in
+the same range:
+
+- queued and due, so a job waiting to retry is left out, and of the current
+  `pipeline_version`;
+- from the same repository and worktree, with the same agent and session, or with none
+  when the claimed job has none;
+- queued by a hook: a job you asked for with `archer review` (`requested` is `review`) is
+  never joined, nor joins others, because you asked for that commit;
+- on the claimed commit's chain, found with one `git rev-list --no-walk --parents` call:
+  each commit is the only parent of the next, and the next is its only child among the
+  queued commits. A merge commit, a root commit and a commit whose parent has no queued
+  job are left alone, and a commit with two queued children ends the chain on both sides,
+  so the chain does not depend on which of its commits was claimed. It grows towards
+  older commits first, then newer ones.
+
+With at least 2 and at most 10 commits, so that the range stays one change to take in at
+once, one transaction cancels every joined job, the claimed one too, and adds the range job
+`base..head` as `running`, where `base` is the parent of the oldest commit and `head` the
+newest. The range job takes the claimed job's worktree, priority, agent, session and
+transcript, and counts as many attempts as the joined commit claimed most often, this
+claim included, so a commit that keeps failing keeps its backoff. Each cancelled job says
+`reviewed as part of the range 4abc2bb..3c697c4` in `error`, and names the range job in
+`joined_into`. The transaction checks every job again; when one has moved on since it was
+read, or a job for the range already exists, nothing is joined and the claimed job runs
+alone. Running and finished jobs are never joined.
+
+A commit's review is its own job, or the range job its `joined_into` names:
+
+- The agent's hook waits for that job. Only the hook of the range's last commit delivers
+  the range's findings; see [agents.md](agents.md#what-each-hook-does).
+- A request for a joined commit that is not forced is answered by its range: `merged`
+  while the range is queued or running, and `already_reviewed` once it is `done`.
+  `archer review` counts the commit as reviewed then. `archer review --force` puts the
+  commit's own job back in the queue and clears `joined_into`, so the commit is reviewed
+  on its own.
+- A range that fails for good puts its commits back in the queue, due at once, with
+  `joined_into` and `error` cleared. Each is then reviewed on its own, because the same
+  range already has a job.
+- A `rewrite` event naming a commit of a range that is still queued, such as one waiting
+  to retry, cancels the range and puts its commits back in the queue, before it cancels
+  the rewritten ones and queues their new commits. A running range is left to finish.
 
 ### States
 

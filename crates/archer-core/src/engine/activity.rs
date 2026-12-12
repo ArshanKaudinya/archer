@@ -9,12 +9,9 @@ use super::job::{Outcome, ReviewSummary};
 use crate::context::Unavailable;
 use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventKind;
-use crate::git::CommitId;
 use crate::number::grouped;
 use crate::queue::{JobId, Target};
 use crate::review::NothingToReview;
-
-const SHORT_ID_CHARS: usize = 7;
 
 /// Error details can quote a whole git or model message; a line shows this much of one.
 const MAX_DETAIL_CHARS: usize = 300;
@@ -81,6 +78,18 @@ pub enum Activity {
     EventRejected {
         /// Why.
         detail: String,
+    },
+    /// Commits queued while earlier reviews ran, one after another on one branch, were
+    /// joined into one range, reviewed by one job instead of one job each.
+    CommitsJoined {
+        /// The range's job.
+        job: JobId,
+        /// The range.
+        target: Target,
+        /// How many commits it reviews: the one just claimed and those that were queued.
+        commits: usize,
+        /// The worktree they came from.
+        worktree: PathBuf,
     },
     /// A review began.
     JobStarted {
@@ -192,33 +201,8 @@ impl fmt::Display for Activity {
                 already_reviewed,
                 cancelled,
             } => {
-                let changes: Vec<String> = [
-                    (*queued > 0).then(|| format!("{queued} queued")),
-                    match requeued {
-                        0 => None,
-                        1 => Some("queued again".to_owned()),
-                        requeued => Some(format!("{requeued} queued again")),
-                    },
-                    match merged {
-                        0 => None,
-                        1 => Some("joined the existing review".to_owned()),
-                        merged => Some(format!("{merged} joined existing reviews")),
-                    },
-                    match already_reviewed {
-                        0 => None,
-                        1 => Some("already reviewed".to_owned()),
-                        already => Some(format!("{already} already reviewed")),
-                    },
-                    (*cancelled > 0).then(|| format!("{cancelled} cancelled")),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                let changes = if changes.is_empty() {
-                    "nothing to queue".to_owned()
-                } else {
-                    changes.join(", ")
-                };
+                let changes =
+                    queue_changes(*queued, *requeued, *merged, *already_reviewed, *cancelled);
                 write!(f, "{:<8} {}: {changes}", event.label(), name(repo))
             }
             Activity::EventsWaiting { detail } => write!(
@@ -228,6 +212,9 @@ impl fmt::Display for Activity {
             ),
             Activity::EventRejected { detail } => {
                 write!(f, "rejected {}", for_display_truncated(detail, MAX_DETAIL_CHARS))
+            }
+            Activity::CommitsJoined { target, commits, worktree, .. } => {
+                write!(f, "joined   {commits} commits into {}  {}", short(target), name(worktree))
             }
             Activity::JobStarted { target, worktree, .. } => {
                 write!(f, "review   {}  {}", short(target), name(worktree))
@@ -258,6 +245,39 @@ impl fmt::Display for Activity {
             ),
         }
     }
+}
+
+/// What an accepted event did to the queue, as `1 queued, already reviewed`.
+fn queue_changes(
+    queued: usize,
+    requeued: usize,
+    merged: usize,
+    already_reviewed: usize,
+    cancelled: usize,
+) -> String {
+    let changes: Vec<String> = [
+        (queued > 0).then(|| format!("{queued} queued")),
+        match requeued {
+            0 => None,
+            1 => Some("queued again".to_owned()),
+            requeued => Some(format!("{requeued} queued again")),
+        },
+        match merged {
+            0 => None,
+            1 => Some("joined the existing review".to_owned()),
+            merged => Some(format!("{merged} joined existing reviews")),
+        },
+        match already_reviewed {
+            0 => None,
+            1 => Some("already reviewed".to_owned()),
+            already => Some(format!("{already} already reviewed")),
+        },
+        (cancelled > 0).then(|| format!("{cancelled} cancelled")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if changes.is_empty() { "nothing to queue".to_owned() } else { changes.join(", ") }
 }
 
 fn finished(
@@ -343,14 +363,11 @@ fn name(path: &Path) -> String {
 }
 
 fn short(target: &Target) -> String {
-    let id = |commit: &CommitId| {
-        commit.as_str().get(..SHORT_ID_CHARS).unwrap_or(commit.as_str()).to_owned()
-    };
     match target {
-        Target::Commit(commit) => id(commit),
-        Target::Range { base, head } => format!("{}..{}", id(base), id(head)),
+        Target::Commit(commit) => commit.short().to_owned(),
+        Target::Range { base, head } => format!("{}..{}", base.short(), head.short()),
         Target::Snapshot(snapshot) => match &snapshot.base {
-            Some(base) => format!("uncommitted changes on {}", id(base)),
+            Some(base) => format!("uncommitted changes on {}", base.short()),
             None => "uncommitted changes".to_owned(),
         },
     }
@@ -381,6 +398,24 @@ mod tests {
         let line = started.to_string();
 
         assert_eq!(line, "review   9fceb02  shop\\u{001B}[31m");
+    }
+
+    #[test]
+    fn joined_commits_name_their_range_and_count() {
+        let joined = Activity::CommitsJoined {
+            job: JobId(12),
+            target: Target::Range { base: SHA_A.parse().unwrap(), head: SHA_B.parse().unwrap() },
+            commits: 3,
+            worktree: PathBuf::from("/src/shop"),
+        };
+
+        assert_eq!(joined.to_string(), "joined   3 commits into 9fceb02..1b2e1d6  shop");
+        assert_eq!(
+            serde_json::to_string(&joined).unwrap(),
+            format!(
+                r#"{{"kind":"commits_joined","job":12,"target":"{SHA_A}..{SHA_B}","commits":3,"worktree":"/src/shop"}}"#
+            )
+        );
     }
 
     #[test]

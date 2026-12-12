@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::activity::Activity;
 use super::job::{self, JobError, Ran, Reviewer};
+use super::join;
 use super::{EngineError, Setup, Stop, is_busy};
 use crate::config::{Config, ConfigError};
 use crate::index;
@@ -143,6 +144,21 @@ impl Worker {
             // claim_next has already failed the malformed job, so the queue moves on.
             Err(QueueError::InvalidRow { .. }) => return Ok(Next::Ran),
             Err(QueueError::Store(error)) if is_busy(&error) => return Ok(Next::Idle),
+            Err(error) => return Err(error.into()),
+        };
+        let job = match join::join_queued_commits(&mut self.store, &job, Timestamp::now()) {
+            Ok(Some(joined)) => {
+                self.report(Activity::CommitsJoined {
+                    job: joined.range.id,
+                    target: joined.range.target.clone(),
+                    commits: joined.commits,
+                    worktree: joined.range.worktree.clone(),
+                });
+                joined.range
+            }
+            Ok(None) => job,
+            // The commit is still claimed, and is reviewed alone.
+            Err(QueueError::Store(error)) if is_busy(&error) => job,
             Err(error) => return Err(error.into()),
         };
         let loaded = match Config::load(&self.paths, Some(&job.worktree)) {

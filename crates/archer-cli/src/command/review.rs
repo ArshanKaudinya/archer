@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use archer_core::event::{Event, EventKind, ReviewTarget};
-use archer_core::git::{CommitId, Repo};
+use archer_core::git::Repo;
 use archer_core::ipc::{self, Wake};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, JobState, Target};
@@ -100,15 +100,16 @@ pub(super) fn resolve(repo: &Repo, target: &str) -> Result<ReviewTarget, Failure
     if base == head {
         return Err(Box::new(Message(format!(
             "`{target}` is an empty range: both ends are commit {}; name two different commits",
-            short(&base)
+            base.short()
         ))));
     }
     Ok(ReviewTarget::Range { base, head })
 }
 
 /// Whether the database records a finished review of the commit or range `target`, which
-/// the engine would not repeat unforced. Without a database nothing was reviewed. Your
-/// uncommitted changes are left to the engine, which snapshots them when it takes the request.
+/// the engine would not repeat unforced. A commit reviewed as part of a range counts.
+/// Without a database nothing was reviewed. Your uncommitted changes are left to the
+/// engine, which snapshots them when it takes the request.
 fn was_reviewed(repo: &Repo, target: &ReviewTarget) -> Result<bool, Failure> {
     let target = match target {
         ReviewTarget::Commit(id) => Target::Commit(id.clone()),
@@ -123,14 +124,14 @@ fn was_reviewed(repo: &Repo, target: &ReviewTarget) -> Result<bool, Failure> {
     let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
         return Ok(false);
     };
-    let job = queue::find_job(&store, repo_id, &target)?;
+    let job = queue::find_review(&store, repo_id, &target)?;
     Ok(job.is_some_and(|job| job.state == JobState::Done))
 }
 
 pub(super) fn describe(target: &ReviewTarget) -> String {
     match target {
-        ReviewTarget::Commit(id) => short(id).to_owned(),
-        ReviewTarget::Range { base, head } => format!("{}..{}", short(base), short(head)),
+        ReviewTarget::Commit(id) => id.short().to_owned(),
+        ReviewTarget::Range { base, head } => format!("{}..{}", base.short(), head.short()),
         ReviewTarget::Worktree => "your uncommitted changes".to_owned(),
     }
 }
@@ -144,8 +145,4 @@ pub(super) fn target_json(target: &ReviewTarget) -> Value {
         }
         ReviewTarget::Worktree => json!({ "worktree": null }),
     }
-}
-
-fn short(id: &CommitId) -> &str {
-    id.as_str().get(..7).unwrap_or(id.as_str())
 }

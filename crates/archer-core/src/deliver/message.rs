@@ -22,13 +22,19 @@ const MAX_EVIDENCE_CHARS: usize = 200;
 /// Lines the model wrote are indented by this, so that only Archer's own start a line.
 const QUOTE_INDENT: &str = "  ";
 
-const SHORT_COMMIT_LEN: usize = 7;
-
 /// Why the findings are being delivered, which decides how the message opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Batch<'a> {
     /// The review of a commit the agent just made.
     Commit(&'a CommitId),
+    /// The review of the commits after `base` up to `head`, which the agent made while
+    /// earlier reviews ran and which were reviewed together.
+    Range {
+        /// The last commit not reviewed.
+        base: &'a CommitId,
+        /// The last commit reviewed.
+        head: &'a CommitId,
+    },
     /// Findings the agent's session has not been sent yet.
     Unseen,
 }
@@ -84,9 +90,18 @@ pub fn message(shown: &[Finding], total: usize, batch: Batch<'_>, agent: Agent) 
     let one = shown.len() == 1;
     let mut text = match batch {
         Batch::Commit(commit) => {
-            let short = commit.as_str().get(..SHORT_COMMIT_LEN).unwrap_or(commit.as_str());
-            format!("Archer reviewed commit {short} and found {}", count(total, "possible bug"))
+            format!(
+                "Archer reviewed commit {} and found {}",
+                commit.short(),
+                count(total, "possible bug")
+            )
         }
+        Batch::Range { base, head } => format!(
+            "Archer reviewed your commits {}..{} together and found {}",
+            base.short(),
+            head.short(),
+            count(total, "possible bug")
+        ),
         Batch::Unseen => {
             format!("Archer has {} you have not seen yet", count(total, "finding"))
         }
@@ -242,6 +257,24 @@ mod tests {
              For each one, with its number as <id>: if it is real, fix it and run `archer \
              resolve <id> fixed --agent claude`. If it is not a bug, run `archer resolve <id> \
              rejected --agent claude --reason \"<why>\"` so it is not raised again."
+        );
+    }
+
+    #[test]
+    fn a_range_review_names_both_ends_of_the_range() {
+        let findings = [finding(7, "Title")];
+        let base: CommitId = "9fceb02d0ae598e95dc970b74767f19372d61af8".parse().unwrap();
+        let head = commit();
+
+        let text = message(&findings, 1, Batch::Range { base: &base, head: &head }, Agent::Claude)
+            .unwrap();
+
+        assert!(
+            text.starts_with(
+                "Archer reviewed your commits 9fceb02..abc1234 together and found 1 possible \
+                 bug. It comes from a local model"
+            ),
+            "{text}"
         );
     }
 

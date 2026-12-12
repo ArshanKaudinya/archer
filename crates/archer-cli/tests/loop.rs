@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use archer_core::agent::Agent;
+use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
+use archer_core::store::Store;
+use archer_core::time::Timestamp;
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -524,6 +528,101 @@ fn an_agent_commit_is_reviewed_and_its_finding_reaches_claude() {
     assert_eq!(resolve.status.code(), Some(0), "{}", stderr(&resolve));
     assert_eq!(stdout(&resolve), format!("Rejected #{id}.\n"));
     assert_eq!(sandbox.findings(), Vec::<Value>::new());
+    assert_eq!(sandbox.log(), "");
+}
+
+/// Queues a review of each of `commits` as Claude's, in this order, the way the engine
+/// would have queued them had they arrived while it was busy reviewing.
+fn queue_as_claudes(sandbox: &Sandbox, commits: &[&str]) {
+    let data = sandbox.root.join("d/archer");
+    fs::create_dir_all(&data).unwrap();
+    let mut store = Store::open(&data.join("archer.db")).unwrap();
+    let now = Timestamp::now();
+    let repo = queue::register_repo(&mut store, &sandbox.repo().join(".git"), now).unwrap();
+    for commit in commits {
+        let job = NewJob {
+            repo,
+            worktree: sandbox.repo(),
+            target: Target::Commit(commit.parse().unwrap()),
+            priority: Priority::AgentCommit,
+            agent: Some(Agent::Claude),
+            session: Some(SESSION.to_owned()),
+            transcript: None,
+            requested: Request::Event,
+        };
+        assert!(matches!(queue::enqueue(&mut store, &job, now).unwrap(), Enqueued::New(_)));
+    }
+}
+
+#[test]
+fn commits_queued_behind_a_review_are_reviewed_as_one_range_whose_findings_reach_claude() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let base = sandbox.git(&["rev-parse", "HEAD"]);
+    let mut commits = Vec::new();
+    for note in ["one", "two"] {
+        fs::write(sandbox.repo().join("notes.txt"), format!("{note}\n")).unwrap();
+        sandbox.git(&["add", "notes.txt"]);
+        sandbox.git(&["commit", "-q", "-m", &format!("Note {note}")]);
+        commits.push(sandbox.git(&["rev-parse", "HEAD"]));
+    }
+    let (head, _) = sandbox.commit_bug();
+    commits.push(head.clone());
+    queue_as_claudes(&sandbox, &commits.iter().map(String::as_str).collect::<Vec<_>>());
+    let range = format!("{base}..{head}");
+
+    let mut engine = sandbox.start_engine();
+    sandbox.git(&["checkout", "-q", &commits[1]]);
+    let earlier_hook =
+        sandbox.claude_hook("post-tool-use", &sandbox.tool_use_input("git commit -m 'Note two'"));
+    sandbox.git(&["checkout", "-q", "main"]);
+    let hook = sandbox.claude_hook(
+        "post-tool-use",
+        &sandbox.tool_use_input("git commit -m 'Skip the header row'"),
+    );
+
+    assert_eq!(earlier_hook.status.code(), Some(0), "{}", stderr(&earlier_hook));
+    assert_eq!(
+        (stdout(&earlier_hook), stderr(&earlier_hook)),
+        (String::new(), String::new()),
+        "only the hook of the range's last commit delivers its findings"
+    );
+    assert_eq!(
+        hook.status.code(),
+        Some(2),
+        "the post-tool-use hook did not wake Claude; stderr: {}\nlog: {}\nengine:\n{}",
+        stderr(&hook),
+        sandbox.log(),
+        engine.output()
+    );
+    let message = stderr(&hook);
+    assert!(
+        message.starts_with(&format!(
+            "Archer reviewed your commits {}..{} together and found 1 possible bug.",
+            &base[..7],
+            &head[..7]
+        )),
+        "{message}"
+    );
+    assert!(message.contains(TITLE), "{message}");
+    engine.wait_for("the queued commits joined into one range", |line| {
+        line["kind"] == "commits_joined" && line["target"] == range && line["commits"] == 3
+    });
+    engine.wait_for("end of the range's review with 1 new finding", |line| {
+        is_finished_with_one_new_finding(line, &range)
+    });
+    assert_eq!(model.reviews().len(), 1, "one review for three commits");
+    let findings = sandbox.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["state"], "delivered");
+
+    let review = sandbox.archer(&["review", &commits[0]], "");
+    assert_eq!(review.status.code(), Some(0), "{}", stderr(&review));
+    assert_eq!(
+        stdout(&review),
+        format!("{} was already reviewed. Add --force to review it again.\n", &commits[0][..7])
+    );
     assert_eq!(sandbox.log(), "");
 }
 

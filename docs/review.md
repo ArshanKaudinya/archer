@@ -386,5 +386,7 @@ What keeps it there:
 - refutation is limited to at most 5 findings that could be delivered;
 - the whole-change pass runs only for risky or cross-file changes.
 
-When an agent commits faster than reviews finish, queued commits on one branch are merged
-into one range job, so the reviews do not fall behind.
+When an agent commits faster than reviews finish, the commits it made while a review ran
+are reviewed together as one range, so the reviews do not fall behind: one review of a
+change seen whole, instead of one review per commit. See
+[data-model.md](data-model.md#joining-queued-commits) for which commits are joined.

@@ -207,10 +207,13 @@ fn tool_use(hook: &Hook<'_>, input: &ToolUse) -> Result<Outcome, Failure> {
     let Some((mut store, job)) = wait_for_review(paths, &repo, &head, delivery.wait)? else {
         return Ok(Outcome::Done);
     };
-    if job.state != JobState::Done {
+    if job.state != JobState::Done || !delivered_by(&job, &head) {
         return Ok(Outcome::Done);
     }
-    let batch = Batch::Commit(&head);
+    let batch = match &job.target {
+        Target::Range { base, head } => Batch::Range { base, head },
+        Target::Commit(_) | Target::Snapshot(_) => Batch::Commit(&head),
+    };
     let findings = deliver::pending_from_job(&store, &job)?;
     let selected = deliver::select(
         &findings,
@@ -249,9 +252,11 @@ fn engine_listening(socket: &Path) -> bool {
     UnixStream::connect(socket).is_ok()
 }
 
-/// Polls, without writing, until the review of `head` has finished, the engine has stopped,
-/// or `wait` has passed. A commit event never puts a finished commit job back in the queue,
-/// so a finished job is the review's result.
+/// Polls, without writing, until the review of `head` has finished or is a range another
+/// commit's hook delivers, the engine has stopped, or `wait` has passed. A commit event
+/// never puts a finished commit job back in the queue, so a finished job is the review's
+/// result. When `head` was joined into a range with other commits, its review is the
+/// range's.
 fn wait_for_review(
     paths: &Paths,
     repo: &Repo,
@@ -259,10 +264,9 @@ fn wait_for_review(
     wait: Duration,
 ) -> Result<Option<(Store, Job)>, Failure> {
     let deadline = Instant::now() + wait;
-    let target = Target::Commit(head.clone());
     let mut store = None;
     loop {
-        match finished_job(&mut store, repo, &target) {
+        match settled_review(&mut store, repo, head) {
             Ok(Some(job)) => return Ok(store.map(|store| (store, job))),
             Ok(None) => {}
             Err(failure) if is_busy(failure.as_ref()) => {}
@@ -276,12 +280,13 @@ fn wait_for_review(
     }
 }
 
-/// The job that reviews `target`, once it has finished. Opens the database the first time
-/// it exists.
-fn finished_job(
+/// The job that reviews `head`, once this hook has nothing more to wait for: the job has
+/// finished, or it is a range whose findings another commit's hook delivers. Opens the
+/// database the first time it exists.
+fn settled_review(
     store: &mut Option<Store>,
     repo: &Repo,
-    target: &Target,
+    head: &CommitId,
 ) -> Result<Option<Job>, Failure> {
     if store.is_none() {
         *store = open_existing_store()?;
@@ -292,9 +297,21 @@ fn finished_job(
     let Some(repo_id) = queue::find_repo(opened, repo.common_dir())? else {
         return Ok(None);
     };
-    let job = queue::find_job(opened, repo_id, target)?;
-    Ok(job
-        .filter(|job| matches!(job.state, JobState::Done | JobState::Failed | JobState::Cancelled)))
+    let job = queue::find_review(opened, repo_id, &Target::Commit(head.clone()))?;
+    Ok(job.filter(|job| {
+        matches!(job.state, JobState::Done | JobState::Failed | JobState::Cancelled)
+            || !delivered_by(job, head)
+    }))
+}
+
+/// Whether the hook of the commit `head` delivers the findings of `job`, its review. Only
+/// the hook of a range's last commit delivers the range's, so Claude is woken once for
+/// them; what it does not show reaches the session as findings it has not seen.
+fn delivered_by(job: &Job, head: &CommitId) -> bool {
+    match &job.target {
+        Target::Range { head: last, .. } => last == head,
+        Target::Commit(_) | Target::Snapshot(_) => true,
+    }
 }
 
 /// Whether `failure` is another process holding the database for longer than the busy

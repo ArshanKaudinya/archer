@@ -47,8 +47,9 @@ git hooks / agent hooks / CLI
 - The queue is stored in SQLite and survives restarts. A job is identified by repository,
   commit (or a hash of uncommitted changes) and pipeline version, so running one twice is a
   no-op.
-- Commits that land close together are to be reviewed as one range (not built yet). A job
-  for a commit that was amended or rebased away is cancelled.
+- Commits that queue up while a review runs are joined into one range when the worker
+  takes the first of them, so reviews keep up with an agent that commits faster than they
+  finish. A job for a commit that was amended or rebased away is cancelled.
 - One worker thread runs one job at a time, so one model call runs at a time. While the
   model server is unreachable, or the global config cannot be read or is invalid, jobs
   wait in the queue without spending an attempt: the worker puts the job back unrun, says
@@ -170,8 +171,7 @@ Phase 1 built the loop from a commit to a finding in front of Claude Code or you
 built the context engine that every review reads. Against the design above:
 
 - **Triggers and the job queue:** built, with the git hooks, Claude Code's hooks and
-  `archer review` as triggers. Merging commits that land close together into one range is
-  not.
+  `archer review` as triggers, and queued commits joined into one range.
 - **Context engine:** every source in the table above, read from the code under review and
   packed into the model calls of the review by `context::assemble`, and shown by
   `archer context`. Lockfiles, vendored, binary and generated files, and files matched by

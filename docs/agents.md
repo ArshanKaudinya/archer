@@ -201,6 +201,17 @@ settings file `uninstall` cannot change safely is left as it is and reported.
   them on stderr and exits 2, which `asyncRewake` turns into a message that wakes Claude
   even when it is idle. Otherwise it exits 0 silently. If the engine is not running, the
   hook returns at once and the commit is reviewed when Archer next starts.
+- **Commits reviewed together.** When Claude commits faster than reviews finish, the
+  commits that queued up are reviewed as one range (see
+  [data-model.md](data-model.md#joining-queued-commits)). Only the hook of the range's
+  last commit delivers its findings, so Claude is woken once for the range, with a
+  message that opens `Archer reviewed your commits 4abc2bb..3c697c4 together`. It
+  delivers all of the range's findings, not only those in the last commit's files,
+  because every commit in the range is this session's own recent work. The hooks of the
+  range's other commits exit 0 silently as soon as they see that their commit was joined.
+  If the last commit's hook has stopped waiting, or a finding did not fit in its message,
+  the session gets it as a finding it has not seen yet, at the end of its turn or with
+  your next prompt.
 - **The timeout.** Claude Code stops an `asyncRewake` hook at its `timeout`. The installed
   `timeout` is 600 seconds, and `delivery.wait_secs` is at most 570, so the hook always
   finishes first.

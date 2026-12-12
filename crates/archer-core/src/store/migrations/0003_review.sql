@@ -76,4 +76,8 @@ CREATE INDEX discarded_by_job ON discarded (job_id);
 
 ALTER TABLE jobs ADD COLUMN triage TEXT;        -- JSON: tags, risk, passes run and skipped, and why
 ALTER TABLE jobs ADD COLUMN token_ratio REAL;   -- the bytes per token the job planned with
+ALTER TABLE jobs ADD COLUMN joined_into INTEGER REFERENCES jobs (id)
+    CHECK (joined_into IS NULL OR state = 'cancelled');  -- the range job that reviews this commit with others
+ALTER TABLE jobs ADD COLUMN requested TEXT NOT NULL DEFAULT 'event'
+    CHECK (requested IN ('event', 'review'));  -- 'review' once you asked for it with `archer review`
 ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate IN ('deliver', 'report'));

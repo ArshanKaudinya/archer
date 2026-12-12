@@ -63,6 +63,7 @@ Linux best-effort, and Claude Code as the only agent.
 - `archer status` says whether the repository is trusted, and `archer init` names the tools that need trust.
 - A README with a quickstart, and docs for the commands, agents, configuration, context and data model.
 - A review that is retried, or run again on an unchanged commit, reuses the model's earlier answers. The `review.cache` setting turns this off, and the engine's line for a review, and its `job_finished` JSON, say how many calls the cache answered.
+- Commits that queue up while a review runs are reviewed together as one range, so reviews keep up with a fast agent. The engine says `joined   3 commits into 4abc2bb..3c697c4`, the hook of the range's last commit wakes Claude with the range's findings, and `archer review` counts each commit as reviewed.
 
 ### Changed
 

@@ -260,8 +260,8 @@ lock, the next start replaces the socket, and a review that was cut off runs aga
 ```
 
 The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
-`config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `job_started`,
-`job_finished`, `snoozes_reopened`, `index_pruned`, `index_prune_failed` and
+`config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `commits_joined`,
+`job_started`, `job_finished`, `snoozes_reopened`, `index_pruned`, `index_prune_failed` and
 `call_cache_prune_failed`. `config_invalid`, `config_warning`, `index_prune_failed` and
 `call_cache_prune_failed` carry the message as `detail`,
 and `index_pruned` counts the file versions it deleted as `files`. An `event_accepted`
@@ -276,6 +276,19 @@ same target, targets `already_reviewed` and not reviewed again, and queued jobs
 
 In text these read `1 queued`, `queued again`, `joined the existing review`,
 `already reviewed` and `1 cancelled`, joined with commas, or `nothing to queue`.
+
+Commits that queued up while a review ran are reviewed together as one range (see
+[data-model.md](data-model.md#joining-queued-commits)), and the engine says so before the
+range's review starts:
+
+```text
+10:41:20Z joined   3 commits into 4abc2bb..3c697c4  shop
+10:41:20Z review   4abc2bb..3c697c4  shop
+```
+
+```json
+{"v": 1, "kind": "commits_joined", "job": 14, "target": "4abc2bb1c0ffee5e4d1b5b0e3b9e1a2c3d4e5f60..3c697c4b19ecc7206f4cb0844a344912f78fba25", "commits": 3, "worktree": "/Users/ana/src/shop", "at": 1765532480000}
+```
 
 A `job_finished` line has the job's `outcome`, and for a finished review a `summary`: the
 changed `files` reviewed and `skipped`, the model `calls`, of which the
@@ -508,7 +521,8 @@ Asks the engine to review:
 
 Revisions are resolved before anything is sent, so a name git does not know fails at once.
 A finished review is not repeated unless you pass `--force`: when Archer's database records
-a finished review of the commit or range, it prints
+a finished review of the commit or range, or of a range the commit was
+[reviewed in with others](data-model.md#joining-queued-commits), it prints
 `3c697c4 was already reviewed. Add --force to review it again.` and sends nothing.
 
 The request is saved first. If the engine is running, it is woken to take the request at

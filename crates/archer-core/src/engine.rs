@@ -8,6 +8,7 @@
 mod accept;
 mod activity;
 mod job;
+mod join;
 mod worker;
 
 use std::collections::HashSet;
