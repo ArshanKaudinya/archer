@@ -1,0 +1,362 @@
+# Data model
+
+The shapes Archer stores and exchanges: events, the database schema, findings and where
+everything lives on disk. A change to anything here is a migration or a protocol version
+bump, so this document changes before the code does. For how the parts use this data, see
+[architecture.md](architecture.md).
+
+## Conventions
+
+- Times are Unix milliseconds in UTC, stored as `INTEGER`.
+- Paths inside a repository are relative to its root, use `/` and are never absolute.
+- A value from a closed set is stored as lowercase `snake_case` text. The Rust enum is the
+  single source of truth, and a `CHECK` constraint mirrors it wherever the set is fixed.
+- Every JSON document Archer writes for another program carries `"v": 1`. A reader rejects
+  a version it does not know rather than guessing.
+- Locks are advisory file locks (`std::fs::File::lock`), released by the operating system
+  when their process exits, even after a crash.
+
+## Where data lives
+
+| What              | Path                                                            | Notes                                                    |
+| ----------------- | --------------------------------------------------------------- | -------------------------------------------------------- |
+| Global config     | `$XDG_CONFIG_HOME/archer/config.toml` (`~/.config/archer/`)     | Format arrives with the config module                    |
+| Database          | `$XDG_DATA_HOME/archer/archer.db` (`~/.local/share/archer/`)    | One per user, shared by all repositories                 |
+| Engine lock       | `$XDG_STATE_HOME/archer/engine.lock` (`~/.local/state/archer/`) | Held exclusively by the one running engine               |
+| Socket            | `$XDG_STATE_HOME/archer/archer.sock`                            | Mode `0600`; created by the lock holder                  |
+| Spool             | `$XDG_STATE_HOME/archer/spool.jsonl`                            | Events the engine has not taken yet                      |
+| Logs              | `$XDG_STATE_HOME/archer/archer.log`                             |                                                          |
+| Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
+| Install manifest  | `<git dir>/archer/manifest.json`                                | Every file `archer init` changed, for `archer uninstall` |
+
+The same paths are used on macOS and Linux. Only the `paths` module resolves them.
+
+## Events
+
+A hook, an agent adapter or a command reports that something happened by sending one event:
+a single line of JSON, at most 64 KiB.
+
+```json
+{"v":1,"kind":"commit","repo":"/home/ana/src/shop","target":{"commit":"9fceb02d0ae598e95dc970b74767f19372d61af8"},"agent":"claude","session":"5f1c…","at":1765532400000}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `v` | integer | Protocol version, currently `1` |
+| `kind` | `commit` · `rewrite` · `turn_end` · `review` | What happened |
+| `repo` | string | Absolute path of the worktree the event came from |
+| `target` | object | What to review; see below. Absent for `rewrite` |
+| `rewrites` | array of `[old, new]` commit pairs | Only for `rewrite`, from git's `post-rewrite` input. At most 512 pairs; a longer rewrite is sent as several events |
+| `agent` | `claude` · `codex` · `cursor` · `gemini`, optional | The agent that caused it, when an adapter knows |
+| `session` | string, optional | The agent's session id |
+| `at` | integer | When it happened |
+
+`target` is exactly one of:
+
+- `{"commit": "<sha>"}`: one commit.
+- `{"range": {"base": "<sha>", "head": "<sha>"}}`: the commits after `base`, up to and
+  including `head`.
+- `{"worktree": null}`: the uncommitted changes in `repo`. The hook snapshots nothing, so
+  it stays within its budget. The engine takes the snapshot (see [Jobs](#jobs)).
+
+### Getting an event to the engine
+
+Two rules make this safe: every event is idempotent, and the spool is the fallback for
+every failure.
+
+1. `archer notify` connects to the socket, writes the line and waits for the engine's
+   one-line acknowledgement. The engine sends that only after the job is committed to the
+   database.
+2. If any step fails, or has not finished within 40 ms, `notify` appends the line to the
+   spool. Recording an event twice is harmless.
+3. `notify` exits 0 in every case, within 50 ms.
+
+The spool is shared by many writers and one reader:
+
+- A writer opens `spool.jsonl` with `O_APPEND | O_CREAT`, takes a shared lock, writes one
+  whole line, then closes the file.
+- The engine drains the spool when it starts and every 5 seconds after that. To drain, it
+  takes an exclusive lock, reads every line, enqueues the events, truncates the file to
+  zero, and then releases the lock.
+- The file is never renamed or deleted. A writer that was waiting for the lock therefore
+  appends to the same file after the truncation, and nothing is lost.
+- A line that fails to parse is logged and skipped. It never stops a drain.
+
+### One engine per user
+
+An engine first takes an exclusive, non-blocking lock on `engine.lock`, and holds it for
+its whole life. Only the holder may remove a stale socket file and bind a new one.
+A second `archer` that cannot take the lock attaches to the running engine instead.
+
+## Database
+
+SQLite, one file per user. Each connection sets `journal_mode=WAL`, `foreign_keys=ON` and
+`busy_timeout=5000`. The engine and the CLI open it at the same time.
+
+- Every write transaction starts with `BEGIN IMMEDIATE`, so concurrent writers queue on
+  `busy_timeout` instead of failing on a stale snapshot.
+- A state change is a conditional `UPDATE … WHERE state IN (<states it may leave>)`. It
+  succeeds only if it changed a row, so two writers can never both apply a transition.
+
+The schema version is `PRAGMA user_version`.
+
+- Migration *n* moves the schema from version *n − 1* to *n*.
+- Migrations run inside one `BEGIN IMMEDIATE` transaction, and `user_version` is read
+  inside it.
+- A database with a version newer than the running code knows is refused, with a message
+  to upgrade Archer.
+- Migrations are numbered files and are never edited after release.
+
+### Schema version 1
+
+```sql
+CREATE TABLE repos (
+    id         INTEGER PRIMARY KEY,
+    git_dir    TEXT    NOT NULL UNIQUE,  -- canonical `git rev-parse --git-common-dir`
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE jobs (
+    id               INTEGER PRIMARY KEY,
+    repo_id          INTEGER NOT NULL REFERENCES repos (id),
+    worktree         TEXT    NOT NULL,   -- absolute path of the worktree it came from
+    target_kind      TEXT    NOT NULL CHECK (target_kind IN ('commit', 'range', 'tree')),
+    target           TEXT    NOT NULL,   -- commit sha · "base..head" · tree sha
+    pipeline_version INTEGER NOT NULL,
+    priority         INTEGER NOT NULL,   -- lower runs first
+    state            TEXT    NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at  INTEGER NOT NULL,
+    agent            TEXT,
+    session          TEXT,
+    error            TEXT,               -- last failure, for `archer status`
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    UNIQUE (repo_id, target_kind, target, pipeline_version)
+);
+CREATE INDEX jobs_ready ON jobs (state, priority, next_attempt_at);
+
+CREATE TABLE findings (
+    id             INTEGER PRIMARY KEY,
+    repo_id        INTEGER NOT NULL REFERENCES repos (id),
+    fingerprint    TEXT    NOT NULL,
+    job_id         INTEGER NOT NULL REFERENCES jobs (id),
+    commit_sha     TEXT,                 -- null for uncommitted changes
+    path           TEXT    NOT NULL,
+    line_start     INTEGER NOT NULL CHECK (line_start >= 1),
+    line_end       INTEGER NOT NULL CHECK (line_end >= line_start),
+    pass           TEXT    NOT NULL,
+    category       TEXT    NOT NULL,
+    severity       TEXT    NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    confidence     REAL    NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    title          TEXT    NOT NULL,
+    body           TEXT    NOT NULL,
+    evidence       TEXT    NOT NULL,
+    model          TEXT    NOT NULL,     -- exact model digest that produced it
+    prompt_version INTEGER NOT NULL,
+    state          TEXT    NOT NULL CHECK (state IN ('open', 'delivered', 'accepted', 'fixed', 'rejected', 'snoozed', 'stale')),
+    snoozed_until  INTEGER,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX findings_live_fingerprint
+    ON findings (repo_id, fingerprint) WHERE state NOT IN ('fixed', 'stale');
+CREATE INDEX findings_by_state ON findings (repo_id, state);
+
+CREATE TABLE verdicts (
+    id         INTEGER PRIMARY KEY,
+    finding_id INTEGER NOT NULL REFERENCES findings (id),
+    verdict    TEXT    NOT NULL CHECK (verdict IN ('accepted', 'rejected', 'fixed')),
+    reason     TEXT    NOT NULL,
+    actor      TEXT    NOT NULL,         -- 'user', 'archer' or an agent name
+    session    TEXT,
+    at         INTEGER NOT NULL
+);
+
+CREATE TABLE deliveries (
+    finding_id INTEGER NOT NULL REFERENCES findings (id),
+    agent      TEXT    NOT NULL,
+    session    TEXT    NOT NULL,         -- '' when the agent gives no session id
+    at         INTEGER NOT NULL,
+    PRIMARY KEY (finding_id, agent, session)
+);
+```
+
+`pass` and `category` have no `CHECK`. Both sets grow as passes are added, and a new pass
+must not need a migration. Their Rust enums still reject unknown values when a row is read.
+
+Columns that later milestones need, such as a report-only flag set by the delivery gate,
+are added with `ALTER TABLE … ADD COLUMN` when that milestone lands. That is a cheap
+migration. Changing a `CHECK` constraint is not, because SQLite has to rebuild the whole
+table, so the closed sets above are complete from the start.
+
+## Repositories
+
+A repository is identified by its git common directory, so every worktree of one clone
+shares its findings and suppressions. A job records which worktree it came from.
+
+## Jobs
+
+### Targets
+
+- A `commit` or `range` job reviews exactly those commits.
+- A `tree` job reviews uncommitted changes. When the engine takes a `turn_end` event, it
+  snapshots the worktree into a git tree without touching the user's index: it copies the
+  index to a temporary `GIT_INDEX_FILE`, runs `git add -A` against it, then runs
+  `git write-tree`. The job reviews that tree against `HEAD`, so the code reviewed is the
+  code hashed, even if the worktree changes before the job runs. The snapshot leaves
+  unreferenced objects in the repository, which `git gc` removes as usual.
+- A newer `tree` job from the same worktree cancels any older one still queued.
+
+### Enqueueing
+
+A job is unique on repository, target and `pipeline_version`. `pipeline_version` is a
+constant in the code, raised when a change to the review pipeline should cause
+already-reviewed commits to be reviewed again.
+
+Enqueueing a job that already exists merges into the existing row instead of failing:
+
+- `priority` becomes the lower (more urgent) of the two values.
+- `agent` and `session` are filled in if they are still empty. A git hook and an agent
+  adapter often report the same commit, and the agent's report must win.
+- A `review` event, which comes from you, puts a `failed` or `cancelled` job back to
+  `queued`. A `done` job stays done unless the command was given `--force`.
+
+| Priority | Value | Source |
+| --- | --- | --- |
+| Agent commit | 0 | A commit event with an `agent` |
+| Your commit | 1 | A commit event without one, and `archer review` |
+| Uncommitted changes | 2 | `turn_end` |
+
+### States
+
+Job states move `queued → running → done | failed | cancelled`.
+
+- A failed attempt goes back to `queued`, with `next_attempt_at` pushed back
+  exponentially (5 s doubling, up to 10 minutes).
+- A job ends as `failed` only when its error cannot be retried, such as a commit that no
+  longer exists.
+- When the engine starts, jobs still marked `running` are a crash leftover. They are set
+  back to `queued`.
+
+## Findings
+
+### What a review pass returns
+
+Model output must match this shape exactly. An unknown field, a missing field or a value
+out of range rejects the whole response, and the pass is retried once.
+
+```json
+{
+  "findings": [
+    {
+      "path": "payments/refund.py",
+      "line_start": 88,
+      "line_end": 91,
+      "category": "logic",
+      "severity": "high",
+      "confidence": 0.82,
+      "title": "Refund can exceed the captured amount",
+      "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
+      "evidence": "if amount <= order.total:"
+    }
+  ]
+}
+```
+
+Categories in version 1: `logic`, `error_handling`, `resource_leak`, `contract`,
+`security`, `intent`, `test_gap`, `rule`.
+
+### Grounding
+
+Before a finding is stored, its `evidence` must be found in the source code the model was
+shown, not in the prompt text.
+
+- Line-number columns and diff `+`, `-` and space markers are stripped first.
+- Whitespace runs are ignored when matching.
+- The match must lie within `line_start..=line_end`, widened by 3 lines on each side to
+  absorb small miscounts.
+- The stored line range is corrected to where the evidence actually is.
+- A finding whose evidence is not found is dropped.
+
+### Fingerprint
+
+```text
+fingerprint = hex(blake3("archer-finding-v1\0" + path + "\0" + category + "\0" + normalize(evidence)))
+normalize(s) = s with every run of whitespace replaced by one space, then trimmed
+```
+
+- The repository is not hashed in, because fingerprints are compared only within one
+  repository.
+- Line numbers are left out because they shift.
+- JSON carries all 64 hex characters. Human-readable output shows the first 12.
+- Following renames, so that a moved file keeps its fingerprints, arrives with the
+  learning milestone.
+
+### Storing a finding
+
+A fingerprint has at most one *live* row: one whose state is anything but `fixed` or
+`stale`. The partial unique index enforces this.
+
+- **No live row:** insert a new row as `open`. If earlier rows exist, they are all `fixed`
+  or `stale`. This is a regression, and the new row keeps the old ones as history.
+- **Live row that is open, delivered, accepted or snoozed:** keep it. Update its location
+  and `job_id` to the latest review.
+- **Live row that is rejected:** drop the new finding. A rejected finding never comes back.
+
+### Lifecycle
+
+| From | To | When |
+| --- | --- | --- |
+| `open` | `delivered` | Sent to an agent session |
+| `open`, `delivered`, `snoozed` | `accepted` | Marked as real |
+| `rejected` | `accepted` | **Only by you.** Overrides an agent's rejection |
+| `open`, `delivered`, `snoozed`, `accepted` | `rejected` | Marked as not a bug, with a reason |
+| `open`, `delivered`, `snoozed`, `accepted` | `fixed` | Someone resolves it as fixed, or a later commit removes its `evidence` from the file |
+| `open`, `delivered` | `snoozed` | `archer snooze`; `snoozed_until` is set |
+| `snoozed` | `open` | The engine's periodic tick finds `snoozed_until` has passed |
+| `open`, `delivered`, `snoozed`, `accepted` | `stale` | The file was deleted, or 30 days pass with no action |
+
+Rules for transitions:
+
+- **Final states.** `fixed` and `stale` are final. `rejected` is final except for your
+  override.
+- **What "fixed" means.** A finding is never marked `fixed` just because a later review
+  did not repeat it: model output varies, and that review may not have looked at the
+  file. Archer marks it `fixed`, with actor `archer`, only when its `evidence` text no
+  longer exists in the file.
+- **Verdict history.** Every move to `accepted`, `rejected` or `fixed` appends a row to
+  `verdicts`. The finding's `state` is the current value, and `verdicts` is the history.
+- **Repeats are no-ops.** Resolving a finding to the state it is already in changes
+  nothing and adds no verdict.
+- **Delivery.** A finding is delivered to an agent session at most once, which the
+  `deliveries` primary key enforces. Viewing a finding yourself does not change its state.
+
+### Finding JSON for other programs
+
+`--json` output, the MCP server and the agent adapters all use the same object:
+
+```json
+{
+  "id": 43,
+  "fingerprint": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+  "repo": "/home/ana/src/shop",
+  "commit": "9fceb02d0ae598e95dc970b74767f19372d61af8",
+  "path": "payments/refund.py",
+  "line_start": 88,
+  "line_end": 91,
+  "pass": "correctness",
+  "category": "logic",
+  "severity": "high",
+  "confidence": 0.82,
+  "state": "open",
+  "title": "Refund can exceed the captured amount",
+  "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
+  "evidence": "if amount <= order.total:",
+  "model": "qwen2.5-coder:14b@sha256:…",
+  "created_at": 1765532461000
+}
+```
+
+A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
+object lets later versions add fields without breaking readers.

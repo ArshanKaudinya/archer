@@ -114,6 +114,24 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
 
 More crates will be split out of `archer-core` when a boundary becomes clear, not before.
 
+## Runtime
+
+- **Synchronous, with threads and channels.** One user, one model queue and a few sockets
+  do not need an async runtime. Leaving one out keeps the binary small and its start-up fast
+  enough for the 50 ms hook budget.
+- **Git through the `git` command.** This respects the user's own git configuration and
+  needs no C library.
+- **One trait for model backends,** with two implementations from the start: Ollama, and a
+  replay backend that serves recorded responses to tests.
+- **Model output is checked by deserializing it** into strict types: unknown fields are
+  rejected and values are range-checked. Each pass also sends its JSON schema to the model.
+- **Dependencies for the core loop:** `clap`, `rusqlite` (bundled SQLite), `serde` and
+  `serde_json`, `toml`, `ureq` (blocking HTTP to Ollama), `thiserror`, `blake3`
+  (fingerprints and content hashes), and `tempfile` for tests only.
+
+Events, the database schema, findings and file locations are specified in
+[data-model.md](data-model.md).
+
 ## Roadmap
 
 | Milestone | Scope | Done when |
