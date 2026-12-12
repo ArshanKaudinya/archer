@@ -250,7 +250,7 @@ struct InstalledModel {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
 
@@ -368,9 +368,12 @@ mod tests {
 
     #[test]
     fn connect_reports_a_refused_connection() {
+        // A connected client's own port stays bound for the whole test, so no other test can
+        // listen on it, and nothing here listens on it either.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address: SocketAddr = listener.local_addr().unwrap();
-        drop(listener);
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let address: SocketAddr = client.local_addr().unwrap();
         let url = format!("http://{address}");
         let error = connect(&url, "qwen2.5-coder:14b").unwrap_err();
         assert!(matches!(&error, ModelError::Unreachable { url: reported } if *reported == url));
