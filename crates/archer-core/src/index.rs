@@ -26,10 +26,10 @@ use rusqlite::types::Value;
 use rusqlite::vtab::array::Array;
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use crate::escape;
 use crate::git::{Blob, BlobError, BlobId, BlobReader, GitError, Repo, TreeFiles};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
+use crate::{escape, number};
 
 pub(crate) use extract::TIME_LIMIT;
 use extract::{Deadline, Extraction, Extractor, MAX_FILE_BYTES};
@@ -37,9 +37,9 @@ use language::Language;
 
 const MAX_THREADS: usize = 8;
 
-/// One update parses for at most this long, and the next goes on from there, so a tree of
-/// many slow files holds up each review by this much at most.
-const UPDATE_TIME: Duration = Duration::from_secs(30);
+/// One review parses for at most this long, over every tree it indexes, and the next goes on
+/// from there, so a tree of many slow files holds up each review by this much at most.
+pub(crate) const REVIEW_TIME: Duration = Duration::from_secs(30);
 
 /// A file with more definitions, references and imports than this is recorded as too
 /// large. Of 25,839 files measured in Go's own source, Python's standard library, 93 crates
@@ -47,10 +47,17 @@ const UPDATE_TIME: Duration = Duration::from_secs(30);
 /// files reached about 12,500.
 const MAX_ROWS_PER_FILE: usize = 25_000;
 
-/// One update stores at most this many rows, and the next goes on from there, so a tree of
-/// many dense files cannot fill the disk in one review. Go's own source, 7,702 files, has
-/// 1.4 million.
-const MAX_ROWS_PER_UPDATE: usize = 2_000_000;
+/// One review stores at most this many rows, over every tree it indexes, and the next goes
+/// on from there, so a tree of many dense files cannot fill the disk in one review. Go's own
+/// source, 7,702 files, has 1.4 million.
+const MAX_ROWS_PER_REVIEW: usize = 2_000_000;
+
+/// Once the whole index holds this many rows, an update stores nothing new until pruning
+/// frees some, so reviews of many repositories cannot fill the disk. A row takes about 61
+/// bytes on disk, indexes included, in Go's source, Python's standard library and npm
+/// packages, and 90 in 93 crates, so this is about 470 to 690 MiB: room for about five
+/// trees the size of Go's, with 30 days of their changes.
+const MAX_ROWS_IN_INDEX: usize = 8_000_000;
 
 /// A write transaction ends after this many blobs or rows, whichever comes first, so
 /// another process waiting for the database is kept well under a second, and well under its
@@ -227,8 +234,9 @@ pub struct IndexSummary {
     /// that had not passed it before is tried again by the next update; one that had is
     /// recorded as too slow.
     pub timed_out: usize,
-    /// Blobs the repository does not have, as in a partial clone. They are left out.
-    pub missing: usize,
+    /// The supported files whose blob the repository does not have, as in a partial clone,
+    /// by path, in the order of the tree. They are left out.
+    pub missing: Vec<String>,
     /// Whether the update stopped at a limit before parsing every blob it needed to.
     pub unfinished: Option<Unfinished>,
     /// How long the update took.
@@ -245,40 +253,85 @@ pub struct Unfinished {
     pub left: usize,
 }
 
-/// A limit on one [`update`].
+/// A limit an [`update`] stopped at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateLimit {
-    /// The time it may take.
+    /// The time one review may parse for.
     Time,
-    /// The rows it may store.
+    /// The rows one review may store.
     Rows,
+    /// The rows the whole index may hold.
+    IndexFull,
 }
 
 impl fmt::Display for Unfinished {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let left = self.left;
+        if self.left == 1 {
+            write!(f, "1 file was not parsed, because ")?;
+        } else {
+            write!(f, "{} files were not parsed, because ", self.left)?;
+        }
         match self.limit {
             UpdateLimit::Time => write!(
                 f,
-                "{left} files were not parsed, because indexing stops after {} seconds",
-                UPDATE_TIME.as_secs()
+                "a review indexes for at most {} seconds; the next review goes on with them",
+                REVIEW_TIME.as_secs()
             ),
             UpdateLimit::Rows => write!(
                 f,
-                "{left} files were not parsed, because indexing stops after storing \
-                 {MAX_ROWS_PER_UPDATE} rows"
+                "a review stores at most {} rows; the next review goes on with them",
+                number::grouped(MAX_ROWS_PER_REVIEW as u64)
+            ),
+            UpdateLimit::IndexFull => write!(
+                f,
+                "the code index is full, at {} rows; the engine prunes files no review has read \
+                 for 30 days when it starts and once a day, and \"What it costs\" in \
+                 docs/context.md says how to clear the index",
+                number::grouped(MAX_ROWS_IN_INDEX as u64)
             ),
         }
     }
 }
 
-/// How much one update may do.
+/// How much one file may take, and how many rows the whole index may hold.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     file_time: Duration,
-    update_time: Duration,
     file_rows: usize,
-    update_rows: usize,
+    index_rows: usize,
+}
+
+/// What the updates of one review may still spend: the time they may parse for and the rows
+/// they may store. Each update spends from it, so a later update of the review gets what
+/// the earlier ones left, and the first limit they stop at is kept to be reported once.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    time: Duration,
+    rows: usize,
+    unfinished: Option<Unfinished>,
+}
+
+impl Budget {
+    /// What one review may spend: 30 seconds and 2 million rows.
+    pub(crate) fn for_review() -> Budget {
+        Budget::lasting(REVIEW_TIME)
+    }
+
+    /// What one review may spend, parsing for at most `time`.
+    pub(crate) fn lasting(time: Duration) -> Budget {
+        Budget { time, rows: MAX_ROWS_PER_REVIEW, unfinished: None }
+    }
+
+    /// The first update of the review that stopped at a limit, and where.
+    pub(crate) fn unfinished(&self) -> Option<Unfinished> {
+        self.unfinished
+    }
+
+    fn spend(&mut self, time: Duration, rows: usize, unfinished: Option<Unfinished>) {
+        self.time = self.time.saturating_sub(time);
+        self.rows = self.rows.saturating_sub(rows);
+        self.unfinished = self.unfinished.or(unfinished);
+    }
 }
 
 /// One tree, indexed: answers questions about the code in it.
@@ -381,9 +434,9 @@ struct Stored {
 /// Makes sure every supported file in `tree` is indexed, and returns the tree's index.
 /// `tree` is any revision that names a tree, such as a commit id or a tree id.
 ///
-/// Only blobs not indexed yet, or indexed by older rules, are read and parsed. Another
-/// process may index the same tree at the same time; both succeed and each blob is stored
-/// once.
+/// Only blobs not indexed yet, or indexed by older rules, are read and parsed, within the
+/// time and rows of one review, and only while the whole index has room. Another process
+/// may index the same tree at the same time; both succeed and each blob is stored once.
 ///
 /// # Errors
 ///
@@ -395,18 +448,20 @@ pub fn update(
     tree: &str,
     now: Timestamp,
 ) -> Result<IndexedTree, IndexError> {
-    update_within(store, repo, tree, now, TIME_LIMIT)
+    update_within(store, repo, tree, now, TIME_LIMIT, &mut Budget::for_review())
 }
 
-/// [`update`], giving up on a file once parsing and querying it has taken `time_limit`.
+/// [`update`], giving up on a file once parsing and querying it has taken `time_limit`, and
+/// spending from `budget`.
 pub(crate) fn update_within(
     store: &mut Store,
     repo: &Repo,
     tree: &str,
     now: Timestamp,
     time_limit: Duration,
+    budget: &mut Budget,
 ) -> Result<IndexedTree, IndexError> {
-    update_listed(store, repo, &repo.files(tree)?, now, time_limit)
+    update_listed(store, repo, &repo.files(tree)?, now, time_limit, budget)
 }
 
 /// [`update_within`], for a tree already listed.
@@ -416,14 +471,14 @@ pub(crate) fn update_listed(
     listing: &TreeFiles,
     now: Timestamp,
     time_limit: Duration,
+    budget: &mut Budget,
 ) -> Result<IndexedTree, IndexError> {
     let limits = Limits {
         file_time: time_limit,
-        update_time: UPDATE_TIME,
         file_rows: MAX_ROWS_PER_FILE,
-        update_rows: MAX_ROWS_PER_UPDATE,
+        index_rows: MAX_ROWS_IN_INDEX,
     };
-    update_limited(store, repo, listing, now, limits)
+    update_limited(store, repo, listing, now, limits, budget)
 }
 
 /// [`update_listed`], within `limits`.
@@ -433,6 +488,7 @@ fn update_limited(
     listing: &TreeFiles,
     now: Timestamp,
     limits: Limits,
+    budget: &mut Budget,
 ) -> Result<IndexedTree, IndexError> {
     let started = Instant::now();
     let files_in_tree = listing.files.len();
@@ -472,7 +528,7 @@ fn update_limited(
     stored.extend(refreshed.still_indexed);
     needed.extend(refreshed.vanished);
     let reused = stored.len();
-    let parsed = parse_and_store(store, repo, &needed, now, limits)?;
+    let parsed = parse_and_store(store, repo, &needed, now, limits, budget)?;
     stored.extend(parsed.stored);
 
     let recorded = |outcome| stored.values().filter(|row| row.outcome == outcome).count();
@@ -484,7 +540,11 @@ fn update_limited(
         too_large: recorded(Outcome::TooLarge),
         too_slow: recorded(Outcome::TooSlow),
         timed_out: parsed.timed_out,
-        missing: parsed.missing,
+        missing: files
+            .iter()
+            .filter(|(_, key)| parsed.missing.contains(key))
+            .map(|(path, _)| path.clone())
+            .collect(),
         unfinished: parsed.unfinished,
         elapsed: started.elapsed(),
     };
@@ -602,81 +662,114 @@ struct Progress {
     stored: HashMap<BlobKey, Stored>,
     parsed: usize,
     timed_out: usize,
-    missing: usize,
+    /// Read and found missing from the repository.
+    missing: HashSet<BlobKey>,
     unfinished: Option<Unfinished>,
 }
 
-/// Reads `needed` on one thread, parses on a few, and writes from this one, until
-/// `limits.update_time` passes or `limits.update_rows` are stored.
+/// Reads `needed` on one thread, parses on a few, and writes from this one, until the time
+/// in `budget` passes, or its rows or the room left in the index are stored, and spends
+/// what it used from `budget`.
 fn parse_and_store(
     store: &mut Store,
     repo: &Repo,
     needed: &[BlobKey],
     now: Timestamp,
     limits: Limits,
+    budget: &mut Budget,
 ) -> Result<Progress, IndexError> {
     if needed.is_empty() {
         return Ok(Progress::default());
     }
-    let budget = Deadline::after(limits.update_time);
+    let started = Instant::now();
+    let room = limits.index_rows.saturating_sub(rows_in_index(store)?);
+    let (max_rows, out_of_rows) = if room <= budget.rows {
+        (room, UpdateLimit::IndexFull)
+    } else {
+        (budget.rows, UpdateLimit::Rows)
+    };
+    let nothing_left = if max_rows == 0 {
+        Some(out_of_rows)
+    } else {
+        budget.time.is_zero().then_some(UpdateLimit::Time)
+    };
+    if let Some(limit) = nothing_left {
+        let unfinished = Some(Unfinished { limit, left: needed.len() });
+        budget.spend(started.elapsed(), 0, unfinished);
+        return Ok(Progress { unfinished, ..Progress::default() });
+    }
+    let deadline = Deadline::after(budget.time);
     let reader = repo.blobs()?;
     let threads =
         thread::available_parallelism().map_or(1, NonZero::get).min(MAX_THREADS).min(needed.len());
-    thread::scope(|scope| {
+    let (written, missing) = thread::scope(|scope| {
         let (blobs_tx, blobs_rx) = mpsc::sync_channel(threads * 2);
         let (results_tx, results_rx) = mpsc::sync_channel(threads * 2);
         // Shared so that it closes, and stops the reader, when the last parser stops.
         let blobs_rx = Arc::new(Mutex::new(blobs_rx));
-        let reading = scope.spawn(move || read_blobs(reader, needed, &blobs_tx, budget));
+        let reading = scope.spawn(move || read_blobs(reader, needed, &blobs_tx, deadline));
         let parsing: Vec<_> = (0..threads)
             .map(|_| {
                 let blobs = Arc::clone(&blobs_rx);
                 let results = results_tx.clone();
-                scope.spawn(move || parse_blobs(&blobs, &results, limits, budget))
+                scope.spawn(move || parse_blobs(&blobs, &results, limits, deadline))
             })
             .collect();
         drop((blobs_rx, results_tx));
 
-        let written = store_results(store, &results_rx, now, limits.update_rows);
+        let written = store_results(store, &results_rx, now, max_rows);
         drop(results_rx);
         let missing = joined(reading);
         let parsed: Result<Vec<()>, _> = parsing.into_iter().map(joined).collect();
         let written = written?;
         parsed?;
-        let missing = missing?;
-        let left = needed.len().saturating_sub(missing + written.parsed + written.timed_out);
-        let limit = if written.out_of_rows { UpdateLimit::Rows } else { UpdateLimit::Time };
-        Ok(Progress {
-            stored: written.stored,
-            parsed: written.parsed,
-            timed_out: written.timed_out,
-            missing,
-            unfinished: (left > 0).then_some(Unfinished { limit, left }),
-        })
+        Ok::<_, IndexError>((written, missing?))
+    })?;
+    let left = needed.len().saturating_sub(missing.len() + written.parsed + written.timed_out);
+    let limit = if written.out_of_rows { out_of_rows } else { UpdateLimit::Time };
+    let unfinished = (left > 0).then_some(Unfinished { limit, left });
+    budget.spend(started.elapsed(), written.symbol_rows, unfinished);
+    Ok(Progress {
+        stored: written.stored,
+        parsed: written.parsed,
+        timed_out: written.timed_out,
+        missing,
+        unfinished,
     })
+}
+
+/// The definitions, references and imports the whole index holds, summed over its blobs
+/// through `indexed_blobs_by_row_count` instead of counted.
+fn rows_in_index(store: &Store) -> Result<usize, IndexError> {
+    let rows: i64 = store.read(|conn| {
+        Ok(conn.query_row("SELECT coalesce(sum(row_count), 0) FROM indexed_blobs", [], |row| {
+            row.get(0)
+        })?)
+    })?;
+    Ok(usize::try_from(rows).unwrap_or(usize::MAX))
 }
 
 fn joined<T>(handle: ScopedJoinHandle<'_, Result<T, IndexError>>) -> Result<T, IndexError> {
     handle.join().map_err(|_| IndexError::ThreadPanicked)?
 }
 
-/// Reads the blobs of `needed` in turn until `budget` passes, and returns how many the
+/// Reads the blobs of `needed` in turn until `deadline` passes, and returns those the
 /// repository does not have.
 fn read_blobs(
     mut reader: BlobReader,
     needed: &[BlobKey],
     blobs: &SyncSender<(BlobKey, Blob)>,
-    budget: Deadline,
-) -> Result<usize, IndexError> {
-    let mut missing = 0;
+    deadline: Deadline,
+) -> Result<HashSet<BlobKey>, IndexError> {
+    let mut missing = HashSet::new();
     for key in needed {
-        if budget.passed() {
+        if deadline.passed() {
             break;
         }
         let blob = match reader.read(&key.oid, MAX_FILE_BYTES) {
             Ok(blob) => blob,
             Err(BlobError::NotFound { .. }) => {
-                missing += 1;
+                missing.insert(key.clone());
                 continue;
             }
             Err(BlobError::Git(error)) => return Err(error.into()),
@@ -688,20 +781,20 @@ fn read_blobs(
     Ok(missing)
 }
 
-/// Parses blobs as they come, and passes on what each holds. Once `budget` has passed, the
+/// Parses blobs as they come, and passes on what each holds. Once `deadline` has passed, the
 /// blobs still coming are left for the next update.
 fn parse_blobs(
     blobs: &Mutex<Receiver<(BlobKey, Blob)>>,
     results: &SyncSender<(BlobKey, Extraction)>,
     limits: Limits,
-    budget: Deadline,
+    deadline: Deadline,
 ) -> Result<(), IndexError> {
     let mut extractor = Extractor::new();
     loop {
         // A poisoned lock means another parser panicked; joining it reports that.
         let Ok(next) = blobs.lock().map(|blobs| blobs.recv()) else { return Ok(()) };
         let Ok((key, blob)) = next else { return Ok(()) };
-        if budget.passed() {
+        if deadline.passed() {
             continue;
         }
         let extraction = match blob {
@@ -729,8 +822,9 @@ struct Written {
     parsed: usize,
     /// Results recorded that ran out of time.
     timed_out: usize,
-    /// Whether it stopped before storing a blob whose rows would pass the most one update
-    /// stores.
+    /// Definitions, references and imports of the blobs recorded.
+    symbol_rows: usize,
+    /// Whether it stopped before storing a blob whose rows would pass the most it may store.
     out_of_rows: bool,
 }
 
@@ -745,11 +839,10 @@ fn store_results(
     let mut written = Written::default();
     let mut batch = Vec::with_capacity(BLOBS_PER_TRANSACTION);
     let mut batch_rows = 0;
-    let mut symbol_rows = 0;
     loop {
         let mut next = results.recv().ok();
         if let Some((_, Extraction::Indexed(symbols))) = &next
-            && symbol_rows + symbols.rows() > max_rows
+            && written.symbol_rows + symbols.rows() > max_rows
         {
             written.out_of_rows = true;
             next = None;
@@ -758,7 +851,7 @@ fn store_results(
         if let Some((key, extraction)) = next {
             match &extraction {
                 Extraction::Indexed(symbols) => {
-                    symbol_rows += symbols.rows();
+                    written.symbol_rows += symbols.rows();
                     batch_rows += symbols.rows() + 1;
                     written.parsed += 1;
                 }
@@ -846,15 +939,16 @@ fn store_blob(
          WHERE oid = ?1 AND language = ?2 AND indexer_version = ?3 AND outcome = ?4",
     )?
     .execute(params![oid, language, indexer_version, Outcome::TimedOut.as_str()])?;
+    let row_count = symbols.map_or(0, |symbols| i64::try_from(symbols.rows()).unwrap_or(i64::MAX));
     let inserted = tx
         .prepare_cached(
-            "INSERT INTO indexed_blobs (oid, language, indexer_version, outcome, used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO indexed_blobs (oid, language, indexer_version, outcome, used_at, row_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (oid, language) DO NOTHING
              RETURNING id",
         )?
         .query_row(
-            params![oid, language, indexer_version, outcome.as_str(), now.as_millis()],
+            params![oid, language, indexer_version, outcome.as_str(), now.as_millis(), row_count],
             |row| row.get(0),
         )
         .optional()?;
@@ -1029,7 +1123,9 @@ fn main() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
 
-        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update");
 
         let summary = indexed.summary();
         assert_eq!(
@@ -1042,7 +1138,7 @@ fn main() {
                 too_large: 0,
                 too_slow: 0,
                 timed_out: 0,
-                missing: 0,
+                missing: Vec::new(),
                 unfinished: None,
                 elapsed: summary.elapsed,
             }
@@ -1054,11 +1150,13 @@ fn main() {
     fn an_unchanged_tree_parses_nothing_the_second_time() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
         let definitions = count(&store, "definitions");
 
         let indexed =
-            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
         assert_eq!(count(&store, "definitions"), definitions);
@@ -1068,12 +1166,14 @@ fn main() {
     fn a_commit_changing_one_file_parses_only_that_file() {
         let (dir, repo, first) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
         write(dir.path(), "src/main.rs", "fn main() {}\n");
         let second = commit_all(dir.path());
 
         let indexed =
-            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH).expect("second update");
+            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (1, 2));
         assert_eq!(indexed.references_to(&store, "pay", LIMIT).expect("query"), []);
@@ -1083,12 +1183,14 @@ fn main() {
     fn a_renamed_but_unchanged_file_parses_nothing() {
         let (dir, repo, first) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
         run_git(dir.path(), &["mv", "src/main.rs", "src/bin.rs"]);
         let second = commit_all(dir.path());
 
         let indexed =
-            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH).expect("second update");
+            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
         assert_eq!(
@@ -1101,7 +1203,8 @@ fn main() {
     fn blobs_indexed_by_older_rules_are_replaced_with_new_rows_and_then_reused() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
         let (definitions, references, imports) = (
             count(&store, "definitions"),
             count(&store, "symbol_references"),
@@ -1111,10 +1214,12 @@ fn main() {
             .write(|tx| Ok(tx.execute_batch("UPDATE indexed_blobs SET indexer_version = 0;")?))
             .expect("age the rows");
 
-        let upgraded = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH)
-            .expect("update after the upgrade");
+        let upgraded =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update after the upgrade");
         let after =
-            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update after that");
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update after that");
 
         assert_eq!((upgraded.summary().parsed, upgraded.summary().reused), (3, 0));
         assert_eq!((after.summary().parsed, after.summary().reused), (0, 3));
@@ -1134,13 +1239,15 @@ fn main() {
     fn blobs_indexed_by_newer_rules_are_kept() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
         store
             .write(|tx| Ok(tx.execute("UPDATE indexed_blobs SET indexer_version = 1000", [])?))
             .expect("raise the rows");
 
         let indexed =
-            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
     }
@@ -1152,12 +1259,27 @@ fn main() {
         let an_hour_later = Timestamp::from_millis(T0.as_millis() + HOUR_MS);
         let a_day_later = Timestamp::from_millis(T0.as_millis() + 25 * HOUR_MS);
 
-        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
-        update_within(&mut store, &repo, &commit, an_hour_later, LONG_ENOUGH)
-            .expect("update an hour later");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
+        update_within(
+            &mut store,
+            &repo,
+            &commit,
+            an_hour_later,
+            LONG_ENOUGH,
+            &mut Budget::for_review(),
+        )
+        .expect("update an hour later");
         let after_an_hour = used_at(&store);
-        update_within(&mut store, &repo, &commit, a_day_later, LONG_ENOUGH)
-            .expect("update a day later");
+        update_within(
+            &mut store,
+            &repo,
+            &commit,
+            a_day_later,
+            LONG_ENOUGH,
+            &mut Budget::for_review(),
+        )
+        .expect("update a day later");
         let after_a_day = used_at(&store);
 
         assert_eq!(after_an_hour, [T0.as_millis(); 3]);
@@ -1168,13 +1290,21 @@ fn main() {
     fn prune_deletes_blobs_unused_for_30_days_with_their_rows() {
         let (dir, repo, first) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &first, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
         write(dir.path(), "src/main.rs", "fn main() { other(); }\n");
         let second = commit_all(dir.path());
         let day_29 = Timestamp::from_millis(T0.as_millis() + 29 * DAY_MS);
         let day_31 = Timestamp::from_millis(T0.as_millis() + 31 * DAY_MS);
-        let indexed =
-            update_within(&mut store, &repo, &second, day_29, LONG_ENOUGH).expect("second update");
+        let indexed = update_within(
+            &mut store,
+            &repo,
+            &second,
+            day_29,
+            LONG_ENOUGH,
+            &mut Budget::for_review(),
+        )
+        .expect("second update");
 
         let on_day_29 = prune(&mut store, day_29).expect("prune");
         let on_day_31 = prune(&mut store, day_31).expect("prune");
@@ -1192,7 +1322,8 @@ fn main() {
     fn a_blob_pruned_after_it_was_looked_up_is_indexed_again_even_if_its_id_was_reused() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
         let newest: String = store
             .read(|conn| {
                 let query = "SELECT oid FROM indexed_blobs ORDER BY id DESC LIMIT 1";
@@ -1225,12 +1356,20 @@ fn main() {
     fn a_tree_last_used_long_ago_is_indexed_again_when_its_blobs_were_pruned() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
+        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+            .expect("first update");
         let day_31 = Timestamp::from_millis(T0.as_millis() + 31 * DAY_MS);
         prune(&mut store, day_31).expect("prune");
 
-        let indexed =
-            update_within(&mut store, &repo, &commit, day_31, LONG_ENOUGH).expect("second update");
+        let indexed = update_within(
+            &mut store,
+            &repo,
+            &commit,
+            day_31,
+            LONG_ENOUGH,
+            &mut Budget::for_review(),
+        )
+        .expect("second update");
 
         assert_eq!((indexed.summary().parsed, indexed.summary().reused), (3, 0));
         assert_eq!(
@@ -1244,11 +1383,19 @@ fn main() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
 
-        let rushed =
-            update_within(&mut store, &repo, &commit, T0, Duration::ZERO).expect("first update");
+        let rushed = update_within(
+            &mut store,
+            &repo,
+            &commit,
+            T0,
+            Duration::ZERO,
+            &mut Budget::for_review(),
+        )
+        .expect("first update");
         let recorded = count(&store, "indexed_blobs WHERE outcome = 'timed_out'");
         let unhurried =
-            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("second update");
 
         assert_eq!((rushed.summary().parsed, rushed.summary().timed_out), (0, 3));
         assert_eq!(recorded, 3);
@@ -1262,21 +1409,22 @@ fn main() {
     }
 
     /// No limit any test here reaches unless it sets it.
-    const ROOMY: Limits = Limits {
-        file_time: LONG_ENOUGH,
-        update_time: LONG_ENOUGH,
-        file_rows: usize::MAX,
-        update_rows: usize::MAX,
-    };
+    const ROOMY: Limits =
+        Limits { file_time: LONG_ENOUGH, file_rows: usize::MAX, index_rows: usize::MAX };
+
+    fn roomy_budget() -> Budget {
+        Budget { time: LONG_ENOUGH, rows: usize::MAX, unfinished: None }
+    }
 
     fn update_limited_to(
         store: &mut Store,
         repo: &Repo,
         tree: &str,
         limits: Limits,
+        budget: &mut Budget,
     ) -> IndexedTree {
         let listing = repo.files(tree).expect("list the tree");
-        update_limited(store, repo, &listing, T0, limits).expect("update")
+        update_limited(store, repo, &listing, T0, limits, budget).expect("update")
     }
 
     /// `a.rs`, `b.rs` and `c.rs`, each defining one function, and nothing else.
@@ -1289,15 +1437,30 @@ fn main() {
         (dir, repo, commit)
     }
 
+    /// A commit of `a.rs` and `b.rs`, then one that adds `c.rs` and `d.rs`; each file
+    /// defines one function, so stores one row.
+    fn two_trees() -> (TempDir, Repo, String, String) {
+        let (dir, repo) = new_repo();
+        for name in ["a", "b"] {
+            write(dir.path(), &format!("{name}.rs"), format!("fn {name}() {{}}\n"));
+        }
+        let first = commit_all(dir.path());
+        for name in ["c", "d"] {
+            write(dir.path(), &format!("{name}.rs"), format!("fn {name}() {{}}\n"));
+        }
+        let second = commit_all(dir.path());
+        (dir, repo, first, second)
+    }
+
     #[test]
     fn a_blob_that_runs_out_of_time_twice_is_too_slow_and_not_parsed_again() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
         let rushed = Limits { file_time: Duration::ZERO, ..ROOMY };
 
-        let first = update_limited_to(&mut store, &repo, &commit, rushed);
-        let second = update_limited_to(&mut store, &repo, &commit, rushed);
-        let third = update_limited_to(&mut store, &repo, &commit, ROOMY);
+        let first = update_limited_to(&mut store, &repo, &commit, rushed, &mut roomy_budget());
+        let second = update_limited_to(&mut store, &repo, &commit, rushed, &mut roomy_budget());
+        let third = update_limited_to(&mut store, &repo, &commit, ROOMY, &mut roomy_budget());
 
         let counts = |indexed: &IndexedTree| {
             let summary = indexed.summary();
@@ -1319,8 +1482,8 @@ fn main() {
         let mut store = Store::open_in_memory().expect("store");
         let limits = Limits { file_rows: 2, ..ROOMY };
 
-        let first = update_limited_to(&mut store, &repo, &commit, limits);
-        let second = update_limited_to(&mut store, &repo, &commit, limits);
+        let first = update_limited_to(&mut store, &repo, &commit, limits, &mut roomy_budget());
+        let second = update_limited_to(&mut store, &repo, &commit, limits, &mut roomy_budget());
 
         assert_eq!((first.summary().parsed, first.summary().too_large), (2, 1));
         assert_eq!((second.summary().parsed, second.summary().too_large), (0, 1));
@@ -1330,14 +1493,14 @@ fn main() {
     }
 
     #[test]
-    fn an_update_stops_before_passing_the_rows_it_may_store_and_the_next_goes_on() {
+    fn a_review_stops_before_passing_the_rows_it_may_store_and_the_next_goes_on() {
         let (_dir, repo, commit) = three_functions();
         let mut store = Store::open_in_memory().expect("store");
-        let limits = Limits { update_rows: 2, ..ROOMY };
+        let two_rows = || Budget { rows: 2, ..roomy_budget() };
 
-        let first = update_limited_to(&mut store, &repo, &commit, limits);
+        let first = update_limited_to(&mut store, &repo, &commit, ROOMY, &mut two_rows());
         let rows_after_first = count(&store, "definitions");
-        let second = update_limited_to(&mut store, &repo, &commit, limits);
+        let second = update_limited_to(&mut store, &repo, &commit, ROOMY, &mut two_rows());
 
         assert_eq!(first.summary().parsed, 2);
         assert_eq!(
@@ -1350,18 +1513,92 @@ fn main() {
     }
 
     #[test]
+    fn two_updates_sharing_a_budget_store_at_most_its_rows_between_them() {
+        let (_dir, repo, first, second) = two_trees();
+        let mut store = Store::open_in_memory().expect("store");
+        let mut budget = Budget { rows: 3, ..roomy_budget() };
+
+        let before = update_limited_to(&mut store, &repo, &first, ROOMY, &mut budget);
+        let after = update_limited_to(&mut store, &repo, &second, ROOMY, &mut budget);
+
+        assert_eq!(count(&store, "definitions"), 3);
+        assert_eq!((before.summary().parsed, before.summary().unfinished), (2, None));
+        assert_eq!((after.summary().parsed, after.summary().reused), (1, 2));
+        assert_eq!(
+            after.summary().unfinished,
+            Some(Unfinished { limit: UpdateLimit::Rows, left: 1 })
+        );
+        assert_eq!(budget.unfinished(), after.summary().unfinished);
+    }
+
+    #[test]
+    fn an_update_after_the_budget_is_spent_stores_nothing_but_uses_what_is_indexed() {
+        let (_dir, repo, first, second) = two_trees();
+        let mut store = Store::open_in_memory().expect("store");
+        let mut budget = Budget { rows: 2, ..roomy_budget() };
+
+        let before = update_limited_to(&mut store, &repo, &first, ROOMY, &mut budget);
+        let after = update_limited_to(&mut store, &repo, &second, ROOMY, &mut budget);
+
+        assert_eq!((before.summary().parsed, before.summary().unfinished), (2, None));
+        assert_eq!(count(&store, "definitions"), 2);
+        assert_eq!((after.summary().parsed, after.summary().reused), (0, 2));
+        assert_eq!(
+            after.summary().unfinished,
+            Some(Unfinished { limit: UpdateLimit::Rows, left: 2 })
+        );
+        assert!(after.indexes(&store, "a.rs").expect("query"));
+        assert!(!after.indexes(&store, "c.rs").expect("query"));
+        assert_eq!(budget.unfinished(), after.summary().unfinished);
+    }
+
+    #[test]
+    fn two_updates_sharing_a_budget_parse_for_at_most_its_time_between_them() {
+        let (_dir, repo, first, second) = two_trees();
+        let mut store = Store::open_in_memory().expect("store");
+        let mut budget = Budget { time: Duration::from_nanos(1), ..roomy_budget() };
+
+        let before = update_limited_to(&mut store, &repo, &first, ROOMY, &mut budget);
+        let after = update_limited_to(&mut store, &repo, &second, ROOMY, &mut budget);
+
+        assert_eq!(budget.time, Duration::ZERO);
+        assert_eq!(count(&store, "indexed_blobs"), 0);
+        assert_eq!(
+            before.summary().unfinished,
+            Some(Unfinished { limit: UpdateLimit::Time, left: 2 })
+        );
+        assert_eq!(
+            after.summary().unfinished,
+            Some(Unfinished { limit: UpdateLimit::Time, left: 4 })
+        );
+        assert_eq!(budget.unfinished(), before.summary().unfinished);
+    }
+
+    #[test]
+    fn an_update_spends_the_time_it_parsed_for_and_leaves_the_rest_to_the_next() {
+        let (_dir, repo, first, second) = two_trees();
+        let mut store = Store::open_in_memory().expect("store");
+        let mut budget = roomy_budget();
+
+        let before = update_limited_to(&mut store, &repo, &first, ROOMY, &mut budget);
+        let left_after_before = budget.time;
+        let after = update_limited_to(&mut store, &repo, &second, ROOMY, &mut budget);
+
+        assert!(left_after_before < LONG_ENOUGH);
+        assert!(budget.time < left_after_before);
+        assert_eq!((before.summary().parsed, after.summary().parsed), (2, 2));
+        assert_eq!(budget.unfinished(), None);
+    }
+
+    #[test]
     fn an_update_out_of_time_leaves_the_rest_unrecorded_for_the_next() {
         let (_dir, repo, commit) = three_functions();
         let mut store = Store::open_in_memory().expect("store");
+        let mut no_time = Budget { time: Duration::ZERO, ..roomy_budget() };
 
-        let rushed = update_limited_to(
-            &mut store,
-            &repo,
-            &commit,
-            Limits { update_time: Duration::ZERO, ..ROOMY },
-        );
+        let rushed = update_limited_to(&mut store, &repo, &commit, ROOMY, &mut no_time);
         let recorded = count(&store, "indexed_blobs");
-        let unhurried = update_limited_to(&mut store, &repo, &commit, ROOMY);
+        let unhurried = update_limited_to(&mut store, &repo, &commit, ROOMY, &mut roomy_budget());
 
         assert_eq!(rushed.summary().parsed, 0);
         assert_eq!(
@@ -1373,14 +1610,69 @@ fn main() {
     }
 
     #[test]
+    fn a_full_index_stores_nothing_new_until_pruning_frees_rows() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "a.rs", "fn a() {}\n");
+        write(dir.path(), "b.rs", "fn b() {}\n");
+        let first = commit_all(dir.path());
+        run_git(dir.path(), &["rm", "-q", "a.rs", "b.rs"]);
+        write(dir.path(), "c.rs", "fn c() {}\n");
+        let second = commit_all(dir.path());
+        let mut store = Store::open_in_memory().expect("store");
+        let two_rows = Limits { index_rows: 2, ..ROOMY };
+        let day_31 = Timestamp::from_millis(T0.as_millis() + 31 * DAY_MS);
+
+        update_limited_to(&mut store, &repo, &first, two_rows, &mut roomy_budget());
+        let full = update_limited_to(&mut store, &repo, &second, two_rows, &mut roomy_budget());
+        let rows_when_full = count(&store, "definitions");
+        prune(&mut store, day_31).expect("prune");
+        let listing = repo.files(&second).expect("list the tree");
+        let pruned =
+            update_limited(&mut store, &repo, &listing, day_31, two_rows, &mut roomy_budget())
+                .expect("update");
+
+        assert_eq!(rows_when_full, 2);
+        assert_eq!(full.summary().parsed, 0);
+        assert_eq!(
+            full.summary().unfinished,
+            Some(Unfinished { limit: UpdateLimit::IndexFull, left: 1 })
+        );
+        assert_eq!((pruned.summary().parsed, pruned.summary().unfinished), (1, None));
+        assert!(pruned.indexes(&store, "c.rs").expect("query"));
+    }
+
+    #[test]
+    fn an_update_stops_where_the_index_fills_up() {
+        let (_dir, repo, commit) = three_functions();
+        let mut store = Store::open_in_memory().expect("store");
+
+        let indexed = update_limited_to(
+            &mut store,
+            &repo,
+            &commit,
+            Limits { index_rows: 2, ..ROOMY },
+            &mut roomy_budget(),
+        );
+
+        assert_eq!(count(&store, "definitions"), 2);
+        assert_eq!(
+            indexed.summary().unfinished,
+            Some(Unfinished { limit: UpdateLimit::IndexFull, left: 1 })
+        );
+    }
+
+    #[test]
     fn queries_answer_for_the_tree_they_were_built_for() {
         let (dir, repo, first) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let old = update_within(&mut store, &repo, &first, T0, LONG_ENOUGH).expect("first update");
+        let old =
+            update_within(&mut store, &repo, &first, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("first update");
         write(dir.path(), "src/refund.rs", "pub fn refund_all() {}\n");
         let second = commit_all(dir.path());
         let new =
-            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH).expect("second update");
+            update_within(&mut store, &repo, &second, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("second update");
 
         let in_old = old.definitions_named(&store, "refund", LIMIT).expect("query");
         let in_new = new.definitions_named(&store, "refund", LIMIT).expect("query");
@@ -1407,7 +1699,9 @@ fn main() {
     fn definitions_in_a_line_range_are_those_that_overlap_it() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update");
 
         let overlapping = indexed.definitions_in(&store, "src/lib.rs", 5..=9).expect("query");
         let none = indexed.definitions_in(&store, "src/lib.rs", 2..=3).expect("query");
@@ -1424,7 +1718,9 @@ fn main() {
     fn references_to_a_name_are_listed_by_path_then_line() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update");
 
         let found = indexed.references_to(&store, "refund", LIMIT).expect("query");
 
@@ -1442,7 +1738,9 @@ fn main() {
         write(dir.path(), "c.rs", "fn c(fee: Fee) {}\n");
         let commit = commit_all(dir.path());
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update");
 
         let first = indexed.references_to(&store, "Fee", 1).expect("query");
         let all = indexed.references_to(&store, "Fee", 9).expect("query");
@@ -1456,7 +1754,9 @@ fn main() {
     fn a_limit_on_definitions_keeps_that_many_sorted_by_path() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update");
 
         let definitions = indexed.definitions_named(&store, "refund", 2).expect("query");
 
@@ -1469,7 +1769,9 @@ fn main() {
     fn imports_of_a_file_are_listed_by_line() {
         let (_dir, repo, commit) = shop();
         let mut store = Store::open_in_memory().expect("store");
-        let indexed = update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("update");
+        let indexed =
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update");
 
         let found = indexed.imports_of(&store, "src/lib.rs").expect("query");
 
@@ -1491,9 +1793,11 @@ fn main() {
         let mut store = Store::open_in_memory().expect("store");
 
         let first =
-            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("first update");
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("first update");
         let second =
-            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH).expect("second update");
+            update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("second update");
 
         assert_eq!((first.summary().parsed, first.summary().too_large), (2, 1));
         assert_eq!((second.summary().parsed, second.summary().too_large), (0, 1));
@@ -1512,9 +1816,12 @@ fn main() {
         let tree = mktree_missing(dir.path(), &listing);
         let mut store = Store::open_in_memory().expect("store");
 
-        let indexed = update_within(&mut store, &repo, &tree, T0, LONG_ENOUGH).expect("update");
+        let indexed =
+            update_within(&mut store, &repo, &tree, T0, LONG_ENOUGH, &mut Budget::for_review())
+                .expect("update");
 
-        assert_eq!((indexed.summary().parsed, indexed.summary().missing), (1, 1));
+        assert_eq!(indexed.summary().parsed, 1);
+        assert_eq!(indexed.summary().missing, ["absent.rs"]);
         assert_eq!(indexed.definitions_in(&store, "absent.rs", 1..=1).expect("query"), []);
     }
 
@@ -1551,10 +1858,17 @@ fn main() {
                 .map(|_| {
                     scope.spawn(|| {
                         let mut store = Store::open(&database).expect("store");
-                        update_within(&mut store, &repo, &commit, T0, LONG_ENOUGH)
-                            .expect("update")
-                            .summary()
-                            .clone()
+                        update_within(
+                            &mut store,
+                            &repo,
+                            &commit,
+                            T0,
+                            LONG_ENOUGH,
+                            &mut Budget::for_review(),
+                        )
+                        .expect("update")
+                        .summary()
+                        .clone()
                     })
                 })
                 .collect();

@@ -254,8 +254,10 @@ CREATE TABLE indexed_blobs (
     indexer_version INTEGER NOT NULL,   -- that language's extraction rules
     outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large', 'timed_out', 'too_slow')),
     used_at         INTEGER NOT NULL,
+    row_count       INTEGER NOT NULL DEFAULT 0 CHECK (row_count >= 0),  -- definitions, references and imports
     UNIQUE (oid, language)
 );
+CREATE INDEX indexed_blobs_by_row_count ON indexed_blobs (row_count);  -- sums them without reading the table
 
 CREATE TABLE definitions (
     blob_id    INTEGER NOT NULL REFERENCES indexed_blobs (id) ON DELETE CASCADE,
@@ -324,9 +326,15 @@ CREATE TABLE note_embeddings (
   out of time again it is recorded as `too_slow`, and is not tried again until its
   language's `indexer_version` changes.
 - **Indexing is bounded.** One job parses for at most 30 seconds and stores at most 2
-  million rows; the files left are not recorded, and the next job goes on from there,
-  because it reuses the blobs this one indexed. Go's own source, 7,702 files, has 1.4
-  million rows.
+  million rows, over the trees after and before the change together: indexing the second
+  tree spends what the first left. The files left are not recorded, and the next job goes
+  on from there, because it reuses the blobs this one indexed. Go's own source, 7,702
+  files, has 1.4 million rows.
+- **The index has a cap.** `row_count` is the definitions, references and imports a blob
+  stored, so their sum, read from `indexed_blobs_by_row_count` without reading the rows, is
+  the size of the whole index, and stays right as blobs are replaced or pruned. Once it
+  reaches 8 million rows, a job stores nothing new and uses what is indexed, until pruning
+  frees rows. [context.md](context.md#what-it-costs) says how the cap was chosen.
 - **Old index rows are pruned.** A job sets `used_at` on the blobs it uses, at most once a
   day each. Between reviews, when it starts and then once a day, the engine deletes the
   blobs unused for 30 days, and the cascade removes their rows. The 30 days are fixed, and
@@ -796,7 +804,9 @@ and validated like a review pass's output:
   missing tool is never silent.
 - `left_out` says what the sources built but capped to stay within their limits, one entry
   per source, summed over the change. A line too long for any call is here, under `diff`,
-  and so are scoped notes past their quarter of the window, under `notes`.
+  and so are scoped notes past their quarter of the window, under `notes`. Under
+  `changed_symbols` are an incomplete code index, said once per review, and the files a
+  partial clone lacks, counted once whichever tree or source met them.
 
 ## Install manifest
 

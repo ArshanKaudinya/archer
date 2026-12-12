@@ -296,6 +296,8 @@ const MAX_FOLLOWED_LINKS: usize = 200;
 struct TimeLimits {
     /// Parsing and querying one file for the code index of the tree after the change.
     index_file: Duration,
+    /// Parsing for the code index of the trees after and before the change, together.
+    index: Duration,
     /// The code sources: indexing the tree before the change, and `git grep`.
     code: code::TimeLimits,
     /// `gh`, fetching the linked issue.
@@ -306,6 +308,7 @@ struct TimeLimits {
 
 const TIME_LIMITS: TimeLimits = TimeLimits {
     index_file: index::TIME_LIMIT,
+    index: index::REVIEW_TIME,
     code: code::TIME_LIMITS,
     issue: issue::TIME_LIMIT,
     line_history: line_history::TIME_BUDGET,
@@ -315,8 +318,8 @@ const TIME_LIMITS: TimeLimits = TimeLimits {
 /// model calls the review would make with them.
 ///
 /// The cheap sources are built first. The slow ones have time limits of their own: each
-/// analyzer `analyzers.timeout_secs`, each file indexed about a second, `gh` 10 s, the line
-/// history 5 s and `git grep` 5 s. `progress` hears each [`Step`] as it starts.
+/// analyzer `analyzers.timeout_secs`, each file indexed about a second and the index of
+/// both trees 30 s together, `gh` 10 s, the line history 5 s and `git grep` 5 s. `progress` hears each [`Step`] as it starts.
 ///
 /// It changes nothing but Archer's caches: the code index, the rules extracted from
 /// instruction files and the vectors of notes.
@@ -652,7 +655,8 @@ impl Sources<'_> {
     }
 
     /// Indexes the code after the change and adds the sources that read the index, then
-    /// returns the top-level definitions of the changed files.
+    /// returns the top-level definitions of the changed files. Indexing the trees after and
+    /// before the change spends one budget.
     fn code_sources(
         &self,
         store: &mut Store,
@@ -662,6 +666,7 @@ impl Sources<'_> {
     ) -> TopLevel {
         progress(Step::Index);
         let request = self.request;
+        let mut budget = index::Budget::lasting(self.limits.index);
         let indexed = self.head_files.map(|head| {
             index::update_listed(
                 store,
@@ -669,6 +674,7 @@ impl Sources<'_> {
                 &head.listing,
                 request.now,
                 self.limits.index_file,
+                &mut budget,
             )
         });
         let from_index =
@@ -693,17 +699,20 @@ impl Sources<'_> {
                 TopLevel::new()
             }
             Ok(Ok(head)) => {
-                if let Some(unfinished) = head.summary().unfinished {
+                for path in &head.summary().missing {
+                    missing.limit(Limit::NotInClone, 1, Some(path));
+                }
+                progress(Step::Code);
+                let code = self.code(store, &head, &mut budget, items, missing);
+                if let Some(unfinished) = budget.unfinished() {
                     missing.stated(
                         Source::ChangedSymbols,
                         format_args!(
                             "the code index is incomplete, so symbols, callers, definitions and \
-                             tests may be missing: {unfinished}; the next review goes on with them"
+                             tests may be missing: {unfinished}"
                         ),
                     );
                 }
-                progress(Step::Code);
-                let code = self.code(store, &head, items, missing);
                 progress(Step::Tests);
                 self.tests(store, &head, &code, items, missing);
                 top_level_definitions(store, &head, self.changed)
@@ -744,6 +753,7 @@ impl Sources<'_> {
         &self,
         store: &mut Store,
         head: &index::IndexedTree,
+        budget: &mut index::Budget,
         items: &mut Vec<Item>,
         missing: &mut Missing,
     ) -> code::CodeContext {
@@ -755,7 +765,7 @@ impl Sources<'_> {
             files: self.files,
             now: self.request.now,
         };
-        let mut code = code::gather_within(store, &request, self.limits.code);
+        let mut code = code::gather_within(store, &request, self.limits.code, budget);
         for left_out in code.left_out.drain(..) {
             missing.code(left_out);
         }
@@ -1332,12 +1342,13 @@ enum Limit {
     AnalyzerWarnings,
     LongLines,
     ScopedNotes,
+    NotInClone,
 }
 
 impl Limit {
     fn source(self) -> Source {
         match self {
-            Limit::OldSides | Limit::Symbols => Source::ChangedSymbols,
+            Limit::OldSides | Limit::Symbols | Limit::NotInClone => Source::ChangedSymbols,
             Limit::GuessedFunctions => Source::Callers,
             Limit::Names | Limit::AmbiguousNames => Source::Definitions,
             Limit::TestedNames | Limit::References => Source::Tests,
@@ -1405,6 +1416,14 @@ impl Limit {
                  model.context_tokens to review them",
                 files()
             ),
+            Limit::NotInClone => match owners.len() {
+                1 => "1 file is not in this partial clone, so its code is not read".to_owned(),
+                files => {
+                    format!(
+                        "{files} files are not in this partial clone, so their code is not read"
+                    )
+                }
+            },
             Limit::ScopedNotes => format!(
                 "{} past the quarter of the window that notes may take, the least specific \
                  first, which may still be dropped for room: {}",
@@ -1461,6 +1480,7 @@ impl Missing {
             Code::Ambiguous { path, count } => {
                 self.limit(Limit::AmbiguousNames, count, Some(&path));
             }
+            Code::NotInClone { path } => self.limit(Limit::NotInClone, 1, Some(&path)),
             Code::Files { .. } | Code::HunksNotRead { .. } | Code::ReadLimit => {
                 self.stated(left_out.source(), left_out);
             }
@@ -1583,6 +1603,7 @@ mod tests {
     /// Longer than any test needs, so a loaded machine cannot leave anything out.
     const LONG_ENOUGH: TimeLimits = TimeLimits {
         index_file: Duration::from_secs(600),
+        index: Duration::from_secs(600),
         code: code::TimeLimits {
             index_file: Duration::from_secs(600),
             grep: Duration::from_secs(600),
@@ -1665,6 +1686,15 @@ mod tests {
             reviewer: Result<&dyn Backend, &ModelError>,
             embedder: &dyn Fn() -> Result<NoteEmbedder, ModelError>,
         ) -> Context {
+            self.assemble_within(reviewer, embedder, LONG_ENOUGH)
+        }
+
+        fn assemble_within(
+            &mut self,
+            reviewer: Result<&dyn Backend, &ModelError>,
+            embedder: &dyn Fn() -> Result<NoteEmbedder, ModelError>,
+            limits: TimeLimits,
+        ) -> Context {
             let target = Target::Commit(self.head.clone());
             let search_path = self.search_path();
             let request = Request {
@@ -1680,7 +1710,7 @@ mod tests {
                 home_instructions: None,
                 now: T0,
             };
-            assemble_within(&mut self.store, &request, &mut |_| {}, LONG_ENOUGH).unwrap()
+            assemble_within(&mut self.store, &request, &mut |_| {}, limits).unwrap()
         }
     }
 
@@ -2331,5 +2361,68 @@ mod tests {
         );
         let tests = context.items.iter().find(|item| item.item.source() == Source::Tests).unwrap();
         assert!(tests.item.text().contains("tests/refunds.rs"), "{}", tests.item.text());
+    }
+
+    /// What the code sources left out, joined, or nothing.
+    fn code_left_out(context: &Context) -> &str {
+        let found = context.left_out.iter().find(|left| left.source == Source::ChangedSymbols);
+        found.map_or("", |left| left.detail.as_str())
+    }
+
+    const INCOMPLETE: &str = "the code index is incomplete";
+
+    #[test]
+    fn an_index_out_of_time_for_both_trees_says_so_once() {
+        let mut fixture = Fixture::new();
+        let no_time = TimeLimits { index: Duration::ZERO, ..LONG_ENOUGH };
+
+        let context =
+            fixture.assemble_within(Err(&unreachable()), &|| Ok(NoteEmbedder::Off), no_time);
+
+        let left_out = code_left_out(&context);
+        assert_eq!(left_out.matches(INCOMPLETE).count(), 1, "{left_out}");
+        assert!(left_out.contains("because a review indexes for at most 30 seconds"), "{left_out}");
+    }
+
+    #[test]
+    fn an_index_of_the_tree_before_the_change_out_of_time_says_so() {
+        let mut fixture = Fixture::new();
+        index::update(&mut fixture.store, &fixture.repo, fixture.head.as_str(), T0).unwrap();
+        let no_time = TimeLimits { index: Duration::ZERO, ..LONG_ENOUGH };
+
+        let context =
+            fixture.assemble_within(Err(&unreachable()), &|| Ok(NoteEmbedder::Off), no_time);
+
+        let left_out = code_left_out(&context);
+        assert_eq!(left_out.matches(INCOMPLETE).count(), 1, "{left_out}");
+        assert!(left_out.contains("1 file was not parsed"), "{left_out}");
+    }
+
+    #[test]
+    fn files_a_partial_clone_lacks_are_counted_once_in_left_out() {
+        let mut fixture = Fixture::new();
+        write(fixture.dir.path(), "lib/a.rs", "pub fn a() {}\n");
+        write(fixture.dir.path(), "lib/b.rs", "pub fn b() {}\n");
+        commit(fixture.dir.path(), "Add a library");
+        let remote = TempDir::new().unwrap();
+        let (origin, clone) = (remote.path().join("origin.git"), remote.path().join("clone"));
+        git(fixture.dir.path(), &["clone", "-q", "--bare", ".", origin.to_str().unwrap()]);
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        let url = format!("file://{}", origin.display());
+        let clone_args = ["clone", "-q", "--filter=blob:none", "--sparse", &url, "clone"];
+        git(remote.path(), &[&["-c", "protocol.file.allow=always"], &clone_args[..]].concat());
+        git(&clone, &["-c", "protocol.file.allow=always", "sparse-checkout", "set", "src"]);
+        write(&clone, "src/pay.rs", PAY_BEFORE);
+        fixture.head = commit(&clone, "Uncap refunds");
+        fixture.repo = Repo::discover(&clone).unwrap();
+
+        let context = fixture.assemble(Err(&unreachable()));
+
+        let left_out = code_left_out(&context);
+        assert!(
+            left_out.contains("2 files are not in this partial clone, so their code is not read"),
+            "{left_out}"
+        );
+        assert!(!left_out.contains(INCOMPLETE), "{left_out}");
     }
 }

@@ -11,8 +11,10 @@ CREATE TABLE indexed_blobs (
     indexer_version INTEGER NOT NULL,   -- that language's extraction rules
     outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large', 'timed_out', 'too_slow')),
     used_at         INTEGER NOT NULL,
+    row_count       INTEGER NOT NULL DEFAULT 0 CHECK (row_count >= 0),  -- definitions, references and imports
     UNIQUE (oid, language)
 );
+CREATE INDEX indexed_blobs_by_row_count ON indexed_blobs (row_count);  -- sums them without reading the table
 
 CREATE TABLE definitions (
     blob_id    INTEGER NOT NULL REFERENCES indexed_blobs (id) ON DELETE CASCADE,

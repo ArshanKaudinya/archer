@@ -103,8 +103,10 @@ the names it uses and what it imports.
   language; every later commit only parses the files that changed. A file over 1 MiB, or
   with more than 25,000 definitions, uses and imports, is not parsed, and neither is one
   that runs out of time, about a second, in two reviews. A review indexes for at most 30
-  seconds and stores at most 2 million rows; `archer context` says when the index is
-  incomplete, and the next review goes on from there.
+  seconds and stores at most 2 million rows, over the code after and before the change
+  together; `archer context` says when the index is incomplete, and the next review goes
+  on from there. Once the whole index holds 8 million rows, reviews add nothing to it
+  until old rows are pruned; see [What it costs](#what-it-costs).
 - Python is read from `.py` and `.pyi` files, Go from `.go`, Rust from `.rs`, JavaScript
   from `.js`, `.mjs`, `.cjs` and `.jsx`, TypeScript from `.ts`, `.mts` and `.cts`,
   declaration files included, and TSX from `.tsx`.
@@ -456,7 +458,7 @@ twice gives the same answer.
 
 | What | Where it lives | Disk | Time |
 | --- | --- | --- | --- |
-| Code index | Archer's database, `~/.local/share/archer/archer.db` (`$XDG_DATA_HOME/archer/`) | About 5 to 26 MiB per thousand files, depending on the language. Every version of a file a review reads is kept until no review has read it for 30 days. One review adds at most 2 million rows, about 60 MiB, and one file at most 25,000 | The first index of a repository takes about 0.4 to 2 seconds per thousand files. Later reviews parse only the files that changed. One review indexes for at most 30 seconds, and the next goes on from there |
+| Code index | Archer's database, `~/.local/share/archer/archer.db` (`$XDG_DATA_HOME/archer/`) | About 5 to 26 MiB per thousand files, depending on the language. Every version of a file a review reads is kept until no review has read it for 30 days. One review adds at most 2 million rows, about 120 to 170 MiB, and one file at most 25,000. The whole index holds at most 8 million rows, about 470 to 690 MiB | The first index of a repository takes about 0.4 to 2 seconds per thousand files. Later reviews parse only the files that changed. One review indexes for at most 30 seconds, and the next goes on from there |
 | Rules from instruction files, note vectors, token ratios | The same database | Small: a few KiB per file or note | One model call per instruction file, and one embedding per note, the first time each is read or after it changes |
 | clippy's and tsc's builds | `~/.cache/archer/<hash>/` (`$XDG_CACHE_HOME/archer/`), one folder per repository | clippy's: an estimate of about as much as a debug build of the workspace, often a few gigabytes. tsc's: its build information only | clippy's first run is about as long as a debug build. Each analyzer stops at `analyzers.timeout_secs`, 120 seconds by default |
 | Line history, callers outside the index, the linked issue | Nothing kept | None | At most 5 seconds for the line history, 5 for `git grep`, and 10 for `gh` |
@@ -469,9 +471,20 @@ To reclaim the space:
   folder is named by a hash of the repository's git directory.
 - **The code index** is pruned on its own. When the engine starts, and once a day while it
   runs, it deletes the index of every file version no review has read for 30 days, and the
-  database reuses that space. The index shares the database with your findings, so do not
-  edit it by hand. Deleting `~/.local/share/archer/archer.db` resets everything, your
+  database reuses that space. The index shares the database with your findings, so edit
+  it only with the command below. Deleting `~/.local/share/archer/archer.db` resets everything, your
   findings and verdicts included, which is rarely what you want.
+- **When the code index is full**, `archer context` says so, and reviews use what is
+  indexed without adding to it until pruning frees rows. To clear the index alone, stop
+  the engine and run
+  `sqlite3 ~/.local/share/archer/archer.db 'PRAGMA foreign_keys = ON; DELETE FROM indexed_blobs; VACUUM;'`.
+  Reviews then index the code they read again, as on the first run.
+
+The cap of 8 million rows was measured. A row takes about 61 bytes on disk, indexes
+included, in Go's source (1.35 million rows, 79 MiB), Python's standard library and npm
+packages, and about 90 in 93 Rust crates (1.5 million rows, 131 MiB). So the full index
+takes about 470 to 690 MiB, and holds about five trees the size of Go's with 30 days of
+their changes.
 
 Privacy: all of this stays on your machine, in folders only you can read. Nothing is sent
 anywhere except to your model server, and to GitHub through `gh` only if you turn on
@@ -589,4 +602,5 @@ your global configuration alone.
   command.
 - Archer's git never fetches. In a partial clone, an object the clone lacks stays missing:
   a source that needs it, such as the line history or the search for callers, leaves out
-  what it could not read, and the review goes on.
+  what it could not read, and the review goes on. `left_out` counts the files whose code
+  the index and the code sources could not read for this reason.

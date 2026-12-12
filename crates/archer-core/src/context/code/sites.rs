@@ -165,7 +165,10 @@ impl<'r> SiteReader<'r> {
                 }
                 Read::NotKept
             }
-            Err(BlobError::NotFound { .. }) => Read::Unreadable,
+            Err(BlobError::NotFound { .. }) => {
+                self.left_out.push(LeftOut::NotInClone { path: path.to_owned() });
+                Read::Unreadable
+            }
             Err(BlobError::Git(error)) => self.unreadable(path, error),
         }
     }
@@ -327,5 +330,35 @@ mod tests {
 
         assert_eq!(tried(20), [] as [&str; 0]);
         assert_eq!(tried(19), ["a.rs:1\n1  \tone"]);
+    }
+
+    #[test]
+    fn a_file_whose_content_the_clone_lacks_is_said_to_be_not_in_it() {
+        use std::io::Write as _;
+        let (dir, repo, _) = committed(&[("a.rs", "one\n")]);
+        let present = run_git(dir.path(), &["rev-parse", "HEAD:a.rs"]);
+        let listing =
+            format!("100644 blob {present}\ta.rs\n100644 blob {}\tabsent.rs\n", "1".repeat(40));
+        let mut mktree = Command::new("git")
+            .args(["mktree", "--missing"])
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("git runs");
+        mktree.stdin.take().expect("stdin").write_all(listing.as_bytes()).expect("write");
+        let output = mktree.wait_with_output().expect("git mktree");
+        let tree = String::from_utf8(output.stdout).expect("utf-8").trim_end().to_owned();
+        let mut reader = SiteReader::new(&repo, &tree);
+
+        let excerpts = reader.excerpts(&[site("absent.rs", 1), site("a.rs", 1)]);
+
+        assert_eq!(texts(&excerpts), ["a.rs:1\n1  \tone"]);
+        assert_eq!(
+            reader.left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["absent.rs: it is not in this partial clone, so its code is not read"]
+        );
     }
 }

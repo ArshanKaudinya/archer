@@ -514,6 +514,7 @@ mod tests {
                     "discarded_by_job",
                     "findings_by_state",
                     "findings_live_fingerprint",
+                    "indexed_blobs_by_row_count",
                     "jobs_ready",
                     "model_calls_by_job",
                     "symbol_references_by_blob",

@@ -85,8 +85,11 @@ Linux best-effort, and Claude Code as the only agent.
 - A cloned repository can no longer hold up every review for minutes or fill the disk:
   guessing changed functions and following links between notes take time in proportion
   to their input, a review follows at most 200 links between notes, and the code index
-  stores at most 25,000 rows per file and 2 million per review, parses for at most 30
-  seconds per review, and stops retrying a file that runs out of time twice.
-  `archer context` says what each limit left out.
+  stores at most 25,000 rows per file, 2 million per review and 8 million in all, parses
+  for at most 30 seconds per review, both trees of the change together, and stops retrying
+  a file that runs out of time twice. `archer context` says what each limit left out, once
+  per review, and how to free a full index.
+- In a partial clone, `archer context` counts the files whose code the index could not read
+  because the clone lacks them, instead of leaving them out silently.
 - A model call whose prompt Ollama may have cut, losing the instructions, no longer gives findings: it is asked again in smaller calls, and one review moves the measured bytes per token by at most 5%.
 - A model answer stuck repeating itself now stops at 2048 tokens instead of running into the 5-minute timeout, and a review says when an answer was cut off there.

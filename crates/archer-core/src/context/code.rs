@@ -183,6 +183,12 @@ pub enum LeftOut {
     /// Files past the bytes read for call sites in one review were not read, so their
     /// call sites are not shown.
     ReadLimit,
+    /// A file of either tree whose content is not in this partial clone, so the index
+    /// does not read it and no call site in it is shown.
+    NotInClone {
+        /// The file.
+        path: String,
+    },
 }
 
 impl LeftOut {
@@ -193,7 +199,8 @@ impl LeftOut {
             LeftOut::Files { .. }
             | LeftOut::Base(_)
             | LeftOut::OldSide { .. }
-            | LeftOut::Symbols { .. } => Source::ChangedSymbols,
+            | LeftOut::Symbols { .. }
+            | LeftOut::NotInClone { .. } => Source::ChangedSymbols,
             LeftOut::Failed { source, .. } => *source,
             LeftOut::Names { .. } | LeftOut::Ambiguous { .. } => Source::Definitions,
             LeftOut::Functions { .. }
@@ -299,6 +306,11 @@ impl fmt::Display for LeftOut {
                 "call sites in files read past the first {} MiB are not shown",
                 MAX_BYTES_READ >> 20
             ),
+            LeftOut::NotInClone { path } => write!(
+                f,
+                "{}: it is not in this partial clone, so its code is not read",
+                shown(path)
+            ),
         }
     }
 }
@@ -345,14 +357,16 @@ pub enum CodeError {
 /// Failures that leave out part of the context, such as one file that cannot be read, are
 /// reported in [`CodeContext::left_out`].
 pub fn gather(store: &mut Store, request: &Request<'_>) -> CodeContext {
-    gather_within(store, request, TIME_LIMITS)
+    gather_within(store, request, TIME_LIMITS, &mut index::Budget::for_review())
 }
 
-/// [`gather`], with the slow steps limited to `limits`.
+/// [`gather`], with the slow steps limited to `limits`, indexing the tree before the change
+/// with what is left of the review's `budget`.
 pub(super) fn gather_within(
     store: &mut Store,
     request: &Request<'_>,
     limits: TimeLimits,
+    budget: &mut index::Budget,
 ) -> CodeContext {
     let mut left_out = Vec::new();
     let mut changed: Vec<&FileDiff> =
@@ -361,18 +375,7 @@ pub(super) fn gather_within(
         left_out.push(LeftOut::Files { count: changed.len() - MAX_FILES });
         changed.truncate(MAX_FILES);
     }
-    let base = match request.base {
-        None => Base::Empty,
-        Some(base) => {
-            match index::update_within(store, request.repo, base, request.now, limits.index_file) {
-                Ok(indexed) => Base::Indexed(indexed),
-                Err(error) => {
-                    left_out.push(LeftOut::Base(error));
-                    Base::Unknown
-                }
-            }
-        }
-    };
+    let base = Base::index(store, request, limits.index_file, budget, &mut left_out);
     let head = request.head_index;
     let store: &Store = store;
 
@@ -457,9 +460,33 @@ pub(super) fn gather_within(
 enum Base {
     /// The change starts from nothing.
     Empty,
-    Indexed(IndexedTree),
+    Indexed(Box<IndexedTree>),
     /// It could not be indexed.
     Unknown,
+}
+
+impl Base {
+    /// Indexes the tree before the change with what is left of `budget`.
+    fn index(
+        store: &mut Store,
+        request: &Request<'_>,
+        time_limit: Duration,
+        budget: &mut index::Budget,
+        left_out: &mut Vec<LeftOut>,
+    ) -> Base {
+        let Some(base) = request.base else { return Base::Empty };
+        match index::update_within(store, request.repo, base, request.now, time_limit, budget) {
+            Ok(indexed) => {
+                let missing = indexed.summary().missing.iter();
+                left_out.extend(missing.map(|path| LeftOut::NotInClone { path: path.clone() }));
+                Base::Indexed(Box::new(indexed))
+            }
+            Err(error) => {
+                left_out.push(LeftOut::Base(error));
+                Base::Unknown
+            }
+        }
+    }
 }
 
 /// A changed file, and what changed in it.
@@ -1026,8 +1053,15 @@ mod tests {
         let files =
             diff::parse(&repo.diff(&DiffSpec::Commit(head_id)).expect("diff")).expect("parse");
         let mut store = Store::open_in_memory().expect("store");
-        let head_index = index::update_within(&mut store, &repo, &head, T0, LONG_ENOUGH.index_file)
-            .expect("index");
+        let head_index = index::update_within(
+            &mut store,
+            &repo,
+            &head,
+            T0,
+            LONG_ENOUGH.index_file,
+            &mut index::Budget::for_review(),
+        )
+        .expect("index");
         let request = Request {
             repo: &repo,
             base: Some(&base),
@@ -1036,7 +1070,7 @@ mod tests {
             files: &files,
             now: T0,
         };
-        gather_within(&mut store, &request, LONG_ENOUGH)
+        gather_within(&mut store, &request, LONG_ENOUGH, &mut index::Budget::for_review())
     }
 
     fn shown(context: &CodeContext, source: Source) -> Vec<(&str, &str)> {
@@ -1957,8 +1991,15 @@ end
         let files =
             diff::parse(&repo.diff(&DiffSpec::Commit(head_id)).expect("diff")).expect("parse");
         let mut store = Store::open_in_memory().expect("store");
-        let head_index = index::update_within(&mut store, &repo, &head, T0, LONG_ENOUGH.index_file)
-            .expect("index");
+        let head_index = index::update_within(
+            &mut store,
+            &repo,
+            &head,
+            T0,
+            LONG_ENOUGH.index_file,
+            &mut index::Budget::for_review(),
+        )
+        .expect("index");
         let missing = "0123456789012345678901234567890123456789";
         let request = Request {
             repo: &repo,
@@ -1969,7 +2010,8 @@ end
             now: T0,
         };
 
-        let context = gather_within(&mut store, &request, LONG_ENOUGH);
+        let context =
+            gather_within(&mut store, &request, LONG_ENOUGH, &mut index::Budget::for_review());
 
         assert_eq!(
             shown(&context, Source::ChangedSymbols),
