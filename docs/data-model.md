@@ -121,7 +121,7 @@ CREATE TABLE jobs (
     repo_id          INTEGER NOT NULL REFERENCES repos (id),
     worktree         TEXT    NOT NULL,   -- absolute path of the worktree it came from
     target_kind      TEXT    NOT NULL CHECK (target_kind IN ('commit', 'range', 'tree')),
-    target           TEXT    NOT NULL,   -- commit sha · "base..head" · tree sha
+    target           TEXT    NOT NULL,   -- commit sha · "base..head" · "base..tree" (see Targets)
     pipeline_version INTEGER NOT NULL,
     priority         INTEGER NOT NULL,   -- lower runs first
     state            TEXT    NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed', 'cancelled')),
@@ -203,9 +203,12 @@ shares its findings and suppressions. A job records which worktree it came from.
 - A `tree` job reviews uncommitted changes. When the engine takes a `turn_end` event, it
   snapshots the worktree into a git tree without touching the user's index: it copies the
   index to a temporary `GIT_INDEX_FILE`, runs `git add -A` against it, then runs
-  `git write-tree`. The job reviews that tree against `HEAD`, so the code reviewed is the
-  code hashed, even if the worktree changes before the job runs. The snapshot leaves
-  unreferenced objects in the repository, which `git gc` removes as usual.
+  `git write-tree`. It records `HEAD` before it starts, and the job reviews the tree
+  against that commit, never against a later `HEAD`. So the code reviewed is the code
+  hashed, even if the worktree changes or a commit lands before the job runs. The target is
+  stored as `<base>..<tree>`, where `base` is that commit, or empty (`..<tree>`) while
+  `HEAD` is unborn. The snapshot leaves unreferenced objects in the repository, which
+  `git gc` removes as usual.
 - A newer `tree` job from the same worktree cancels any older one still queued.
 
 ### Enqueueing

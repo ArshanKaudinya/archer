@@ -56,7 +56,7 @@ git hooks / agent hooks / CLI
 
 ## Setup
 
-You need a stable [Rust toolchain](https://rustup.rs) (1.89 or newer).
+You need a stable [Rust toolchain](https://rustup.rs) (1.89 or newer) and git 2.34 or newer.
 
 ```sh
 git clone https://github.com/ArshanKaudinya/archer.git
