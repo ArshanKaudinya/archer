@@ -59,9 +59,12 @@ pub struct Review {
     pub calls: u32,
     /// Tokens the model read, over all calls.
     pub prompt_tokens: u64,
-    /// Bytes of the system and user messages, over all calls: the text `prompt_tokens`
-    /// counted, without the chat template around it.
-    pub prompt_bytes: u64,
+    /// Bytes of the system and user messages of the calls whose prompt the model read whole:
+    /// the text `whole_prompt_tokens` counted, without the chat template around it.
+    pub whole_prompt_bytes: u64,
+    /// Tokens the model read in those calls. A prompt it may have cut is left out of both,
+    /// because its count is not that of its bytes.
+    pub whole_prompt_tokens: u64,
     /// Tokens the model wrote, over all calls.
     pub output_tokens: u64,
 }
@@ -98,7 +101,8 @@ impl ContextSummary {
     }
 }
 
-/// A finding a review left out. Text in it has control characters escaped.
+/// A finding, or a call's findings, a review left out. Text in it has control characters
+/// escaped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dropped {
     /// The model's evidence is not in the lines it pointed at, in the diff of its call.
@@ -114,6 +118,27 @@ pub enum Dropped {
         /// The path as the model wrote it.
         path: String,
     },
+    /// A call whose prompt reached into the room kept for the answer, so the model server may
+    /// have cut its start, where the instructions are. Its findings were not used.
+    Truncated {
+        /// The files of its diff.
+        paths: Vec<String>,
+        /// The prompt tokens the model server reported for it.
+        prompt_tokens: u32,
+        /// What the review did instead.
+        recovery: Recovery,
+    },
+}
+
+/// What a review did with a call whose prompt the model server may have cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    /// Planned it again, at the bytes per token its own prompt showed, and asked again in
+    /// calls that fit.
+    RetriedSmaller,
+    /// Did not review it: it was a retry and was cut too, or, planned again, it found no
+    /// room.
+    NotReviewed,
 }
 
 /// Why a review could not be completed.
@@ -135,7 +160,8 @@ pub enum ReviewError {
 
 /// Reviews the change in `context` for logic and error-handling defects: one model call for
 /// each of its calls, with exactly the messages [`Context::messages`] gives, keeping only
-/// the findings whose evidence is in the diff that call shows.
+/// the findings whose evidence is in the diff that call shows. A call whose prompt the model
+/// server may have cut is reported as [`Dropped::Truncated`] and asked again smaller, once.
 ///
 /// # Errors
 ///
@@ -143,23 +169,94 @@ pub enum ReviewError {
 /// the answer for a call and its retry are invalid.
 pub fn review(backend: &dyn Backend, context: &Context) -> Result<Review, ReviewError> {
     let mut review = Review { context: ContextSummary::of(context), ..Review::default() };
-    let context_tokens = context.budget.context_tokens;
+    let budget = Budget { context_tokens: context.budget.context_tokens };
     for call in &context.calls {
         let messages = context.messages(call);
-        review_call(backend, &messages, call.files(), context_tokens, &mut review)?;
+        let planned = Planned {
+            files: call.files(),
+            messages: &messages,
+            applying: &applying(context, call),
+            top_level: &context.top_level,
+        };
+        review_call(backend, &planned, &budget, &mut review)?;
     }
     Ok(review)
 }
 
-/// Asks the model about one call, and keeps the findings grounded in `files`, its diff.
+/// Every item besides the diff that applies to `call`, read by it or left out of it, in
+/// the context's order.
+fn applying(context: &Context, call: &crate::context::Call) -> Vec<Item> {
+    let mut ids: Vec<usize> =
+        call.items.iter().copied().chain(call.dropped.iter().map(|dropped| dropped.item)).collect();
+    ids.sort_unstable();
+    ids.iter()
+        .filter_map(|id| context.items.get(id.checked_sub(1)?))
+        .map(|numbered| &numbered.item)
+        .filter(|item| item.source() != Source::Diff)
+        .cloned()
+        .collect()
+}
+
+/// One model call as planned, with what planning it again needs.
+struct Planned<'a> {
+    /// Its piece of the diff.
+    files: &'a [FileDiff],
+    messages: &'a Messages,
+    /// Every item besides the diff that applies to it, read or left out.
+    applying: &'a [Item],
+    /// Where its diff is best cut.
+    top_level: &'a TopLevel,
+}
+
+/// Asks the model about one call, and keeps the findings grounded in its diff. A call whose
+/// prompt the model server may have cut is planned again, at the bytes per token that
+/// prompt showed, and asked again once.
 fn review_call(
     backend: &dyn Backend,
-    messages: &Messages,
-    files: &[FileDiff],
-    context_tokens: u32,
+    planned: &Planned<'_>,
+    budget: &Budget,
     review: &mut Review,
 ) -> Result<(), ReviewError> {
-    for claim in ask(backend, messages, context_tokens, review)? {
+    let Planned { files, messages, applying, top_level } = *planned;
+    let prompt_tokens = match ask(backend, messages, budget.context_tokens, review)? {
+        Asked::Claims(claims) => {
+            keep_grounded(claims, files, review);
+            return Ok(());
+        }
+        Asked::Truncated { prompt_tokens } => prompt_tokens,
+    };
+    review.dropped.push(truncated(files, prompt_tokens, Recovery::RetriedSmaller));
+    let ratio = TokenRatio::clamped(message_bytes(messages), u64::from(prompt_tokens));
+    let plan = plan_calls(files, applying, &window(budget, ratio), top_level);
+    let unplanned = plan.too_large.iter().chain(plan.crowded.iter().map(|crowded| &crowded.path));
+    for path in unplanned {
+        review.dropped.push(Dropped::Truncated {
+            paths: vec![escape::for_display(path).into_owned()],
+            prompt_tokens,
+            recovery: Recovery::NotReviewed,
+        });
+    }
+    for call in &plan.calls {
+        let kept: Vec<&Item> = call.packed.kept.iter().map(|&index| &applying[index]).collect();
+        let messages = call_messages(&call.files, &kept);
+        match ask(backend, &messages, budget.context_tokens, review)? {
+            Asked::Claims(claims) => keep_grounded(claims, &call.files, review),
+            Asked::Truncated { prompt_tokens } => {
+                review.dropped.push(truncated(&call.files, prompt_tokens, Recovery::NotReviewed));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn truncated(files: &[FileDiff], prompt_tokens: u32, recovery: Recovery) -> Dropped {
+    let paths = files.iter().map(|file| escape::for_display(file.path()).into_owned()).collect();
+    Dropped::Truncated { paths, prompt_tokens, recovery }
+}
+
+/// Keeps the claims grounded in `files`, and records why each other one was dropped.
+fn keep_grounded(claims: Vec<Claim>, files: &[FileDiff], review: &mut Review) {
+    for claim in claims {
         let claimed = claim.line_start..=claim.line_end;
         match grounding::locate(files, &claim.path, claimed, &claim.evidence) {
             Location::Found(grounded) => review.findings.push(claim.into_finding(grounded)),
@@ -172,7 +269,6 @@ fn review_call(
             }),
         }
     }
-    Ok(())
 }
 
 /// The request for one call's messages and seed.
@@ -392,30 +488,53 @@ fn attribute(value: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+/// What the model said about one call.
+enum Asked {
+    Claims(Vec<Claim>),
+    /// The prompt may have been cut, so the answer is not used.
+    Truncated {
+        prompt_tokens: u32,
+    },
+}
+
 /// Asks the model about one call, retrying once with another seed if the answer is invalid.
 fn ask(
     backend: &dyn Backend,
     messages: &Messages,
     context_tokens: u32,
     review: &mut Review,
-) -> Result<Vec<Claim>, ReviewError> {
+) -> Result<Asked, ReviewError> {
+    let bytes = message_bytes(messages);
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
-        let request = request(messages, seed, context_tokens);
-        let response = backend.chat(&request)?;
+        let response = backend.chat(&request(messages, seed, context_tokens))?;
         review.calls += 1;
         review.prompt_tokens += u64::from(response.prompt_tokens);
-        review.prompt_bytes +=
-            u64::try_from(request.system.len() + request.user.len()).unwrap_or(u64::MAX);
         review.output_tokens += u64::from(response.output_tokens);
+        if fills_window(response.prompt_tokens, context_tokens) {
+            return Ok(Asked::Truncated { prompt_tokens: response.prompt_tokens });
+        }
+        review.whole_prompt_bytes += bytes;
+        review.whole_prompt_tokens += u64::from(response.prompt_tokens);
         match parse_answer(&response.content) {
-            Ok(claims) => return Ok(claims),
+            Ok(claims) => return Ok(Asked::Claims(claims)),
             Err(problem) => problems.push(format!("answer with seed {seed}: {problem}")),
         }
     }
     Err(ReviewError::InvalidOutput {
         detail: escape::for_display(&problems.join("; ")).into_owned(),
     })
+}
+
+/// Whether a prompt of `prompt_tokens` reached into the room kept for the answer. Ollama cuts
+/// a prompt longer than the window down to it, and shifts out the start of a prompt to make
+/// room for an answer that outgrows the window, so either way the instructions may be lost.
+fn fills_window(prompt_tokens: u32, context_tokens: u32) -> bool {
+    u64::from(prompt_tokens) + u64::from(ANSWER_TOKENS) >= u64::from(context_tokens)
+}
+
+fn message_bytes(messages: &Messages) -> u64 {
+    u64::try_from(messages.system.len() + messages.user.len()).unwrap_or(u64::MAX)
 }
 
 fn parse_answer(content: &str) -> Result<Vec<Claim>, String> {
@@ -518,6 +637,8 @@ impl Claim {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -579,8 +700,16 @@ index 1111111..2222222 100644
             (request_key(&request(&messages, seed, CONTEXT_TOKENS)), response(content))
         });
         let backend = Replay::new("model@sha256:test", recordings);
+        let applying: Vec<Item> = context.iter().map(|item| (*item).clone()).collect();
+        let planned = Planned {
+            files: &files,
+            messages: &messages,
+            applying: &applying,
+            top_level: &TopLevel::new(),
+        };
+        let budget = Budget { context_tokens: CONTEXT_TOKENS };
         let mut review = Review::default();
-        review_call(&backend, &messages, &files, CONTEXT_TOKENS, &mut review)?;
+        review_call(&backend, &planned, &budget, &mut review)?;
         Ok(review)
     }
 
@@ -629,7 +758,7 @@ index 1111111..2222222 100644
         let review = review_one_call(REFUND_DIFF, &["not json".to_owned(), answer(&[])]).unwrap();
 
         assert_eq!(review.calls, 2);
-        assert_eq!(review.prompt_bytes, 2 * u64::try_from(message_bytes).unwrap());
+        assert_eq!(review.whole_prompt_bytes, 2 * u64::try_from(message_bytes).unwrap());
     }
 
     #[test]
@@ -830,7 +959,8 @@ index 1111111..2222222 100644
                 calls: 1,
                 prompt_tokens: 1000,
                 output_tokens: 50,
-                prompt_bytes: review.prompt_bytes,
+                whole_prompt_bytes: review.whole_prompt_bytes,
+                whole_prompt_tokens: 1000,
                 ..Review::default()
             }
         );
@@ -841,6 +971,178 @@ index 1111111..2222222 100644
         let result = review_one_call(REFUND_DIFF, &[]);
 
         assert!(matches!(result, Err(ReviewError::Model(ModelError::NoRecording { .. }))));
+    }
+
+    /// A model server on which a prompt of some bytes takes `tokens_of` them, which cuts a
+    /// prompt longer than the window to the window, as Ollama does, and answers every call
+    /// with `answer`. It keeps the user message of each call.
+    struct Cutting {
+        tokens_of: fn(usize) -> u32,
+        answer: String,
+        users: Mutex<Vec<String>>,
+    }
+
+    impl Cutting {
+        /// Answers with one finding grounded in `REFUND_DIFF`.
+        fn new(tokens_of: fn(usize) -> u32) -> Cutting {
+            let answer =
+                answer(&[claim("payments/refund.py", 43, 43, "if amount <= order.total:")]);
+            Cutting { tokens_of, answer, users: Mutex::default() }
+        }
+    }
+
+    impl Backend for Cutting {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            self.users.lock().unwrap().push(request.user.to_owned());
+            let tokens = (self.tokens_of)(request.system.len() + request.user.len());
+            Ok(ChatResponse {
+                content: self.answer.clone(),
+                prompt_tokens: tokens.min(request.sampling.context_tokens),
+                output_tokens: 50,
+            })
+        }
+
+        fn model_id(&self) -> &'static str {
+            "model@sha256:test"
+        }
+    }
+
+    /// Reviews `REFUND_DIFF` on `server` in one call that also reads three items of line
+    /// history, planned at the default three bytes per token, and returns the user messages.
+    fn review_cut(server: &Cutting) -> (Review, Vec<String>) {
+        let files = parse(REFUND_DIFF).unwrap();
+        let history: Vec<Item> = (0..3)
+            .map(|n| {
+                Item::new(
+                    Source::LineHistory,
+                    format!("History {n}"),
+                    vec!["payments/refund.py".to_owned()],
+                    ["a commit on these lines"; 80].join("\n"),
+                )
+            })
+            .collect();
+        let budget = Budget { context_tokens: CONTEXT_TOKENS };
+        let planned = window(&budget, TokenRatio::DEFAULT);
+        let plan = plan_calls(&files, &history, &planned, &TopLevel::new());
+        let [call] = plan.calls.as_slice() else { panic!("{plan:?}") };
+        assert_eq!(call.packed.kept, [0, 1, 2], "all of the history fits at three bytes a token");
+        let kept: Vec<&Item> = history.iter().collect();
+        let messages = call_messages(&files, &kept);
+
+        let planned = Planned {
+            files: &files,
+            messages: &messages,
+            applying: &history,
+            top_level: &TopLevel::new(),
+        };
+        let mut review = Review::default();
+        review_call(server, &planned, &budget, &mut review).unwrap();
+
+        (review, server.users.lock().unwrap().clone())
+    }
+
+    #[test]
+    fn a_prompt_cut_to_the_window_loses_its_findings_and_is_asked_again_smaller() {
+        let tokens_of = |bytes: usize| u32::try_from(bytes * 10 / 18).unwrap();
+        let server = Cutting::new(tokens_of);
+
+        let (review, users) = review_cut(&server);
+
+        assert_eq!(
+            review.dropped,
+            [Dropped::Truncated {
+                paths: vec!["payments/refund.py".to_owned()],
+                prompt_tokens: CONTEXT_TOKENS,
+                recovery: Recovery::RetriedSmaller,
+            }]
+        );
+        assert_eq!(review.findings.len(), 1, "only the retry's finding is kept");
+        let [first, retry] = users.as_slice() else { panic!("{users:?}") };
+        assert!(retry.len() < first.len(), "the retry reads less history");
+        assert_eq!(review.calls, 2);
+        let retry_bytes = SYSTEM_PROMPT.len() + retry.len();
+        assert_eq!(
+            (review.whole_prompt_bytes, review.whole_prompt_tokens),
+            (u64::try_from(retry_bytes).unwrap(), u64::from(tokens_of(retry_bytes))),
+            "the cut prompt is not measured as a whole one"
+        );
+    }
+
+    #[test]
+    fn a_retry_cut_again_is_not_reviewed() {
+        let tokens_of = |bytes: usize| u32::try_from(bytes * 10 / 11).unwrap();
+        let server = Cutting::new(tokens_of);
+
+        let (review, users) = review_cut(&server);
+
+        let paths = vec!["payments/refund.py".to_owned()];
+        assert_eq!(
+            review.dropped,
+            [
+                Dropped::Truncated {
+                    paths: paths.clone(),
+                    prompt_tokens: CONTEXT_TOKENS,
+                    recovery: Recovery::RetriedSmaller,
+                },
+                Dropped::Truncated {
+                    paths,
+                    prompt_tokens: CONTEXT_TOKENS,
+                    recovery: Recovery::NotReviewed,
+                },
+            ]
+        );
+        assert!(review.findings.is_empty());
+        assert_eq!(users.len(), 2, "asked once more, then given up");
+        assert_eq!((review.whole_prompt_bytes, review.whole_prompt_tokens), (0, 0));
+    }
+
+    #[test]
+    fn a_hunk_planned_again_is_cut_between_definitions() {
+        let body = (1..=70).fold(String::new(), |mut body, n| {
+            let _ = write!(body, "+def f{n}(x):\n+    a = x + {n}\n+\n+    return a\n+\n");
+            body
+        });
+        let diff = format!(
+            "diff --git a/big.py b/big.py\nnew file mode 100644\n--- /dev/null\n+++ b/big.py\n\
+             @@ -0,0 +1,350 @@\n{body}"
+        );
+        let files = parse(&diff).unwrap();
+        let definitions = (0..70).map(|n| 5 * n + 1..=5 * n + 4).collect();
+        let top_level = TopLevel::from([("big.py".to_owned(), definitions)]);
+        let budget = Budget { context_tokens: CONTEXT_TOKENS };
+        let first = plan_calls(&files, &[], &window(&budget, TokenRatio::DEFAULT), &top_level);
+        assert_eq!(first.calls.len(), 1, "the whole file fits one call at three bytes a token");
+        let messages = call_messages(&files, &[]);
+        let server = Cutting {
+            tokens_of: |bytes| u32::try_from(bytes * 10 / 22).unwrap(),
+            answer: answer(&[]),
+            users: Mutex::default(),
+        };
+        let planned =
+            Planned { files: &files, messages: &messages, applying: &[], top_level: &top_level };
+
+        let mut review = Review::default();
+        review_call(&server, &planned, &budget, &mut review).unwrap();
+
+        assert!(matches!(
+            review.dropped.as_slice(),
+            [Dropped::Truncated { recovery: Recovery::RetriedSmaller, .. }]
+        ));
+        let users = server.users.lock().unwrap();
+        assert!(users.len() > 2, "the retry is split, into {} calls", users.len() - 1);
+        for user in &users[1..] {
+            let first_line = user.lines().find(|line| line.contains(" +\t")).unwrap();
+            assert!(first_line.contains("+\tdef f"), "{first_line}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_reaches_into_the_room_for_the_answer_may_have_been_cut() {
+        let limit = CONTEXT_TOKENS - ANSWER_TOKENS;
+
+        assert!(!fills_window(limit - 1, CONTEXT_TOKENS));
+        assert!(fills_window(limit, CONTEXT_TOKENS));
+        assert!(fills_window(CONTEXT_TOKENS, CONTEXT_TOKENS));
     }
 
     #[test]

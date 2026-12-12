@@ -152,6 +152,9 @@ pub struct Context {
     /// says the same to a reader.
     #[serde(skip)]
     pub model_outage: Option<ModelError>,
+    /// The top-level definitions of each changed file, where a call planned again is best cut.
+    #[serde(skip)]
+    pub(crate) top_level: TopLevel,
 }
 
 impl Context {
@@ -364,6 +367,7 @@ fn assemble_within(
         unavailable: Vec::new(),
         left_out: Vec::new(),
         model_outage: None,
+        top_level: TopLevel::new(),
     };
     let changed: Vec<&str> =
         files.iter().filter(|file| !file.hunks.is_empty()).map(FileDiff::path).collect();
@@ -417,6 +421,7 @@ fn assemble_within(
     let (numbered, calls) = numbered(&files, items, plan, window.ratio);
     context.items = numbered;
     context.calls = calls;
+    context.top_level = top_level;
     (context.unavailable, context.left_out) = missing.sorted();
     Ok(context)
 }
@@ -1950,14 +1955,14 @@ mod tests {
     #[test]
     fn the_ratio_measured_for_the_configured_model_is_used_while_the_server_is_down() {
         let mut fixture = Fixture::new();
-        let measurement = token_ratio::Measurement::new(12_000, 3_000).unwrap();
+        let measurement = token_ratio::Measurement::new(9_300, 3_000).unwrap();
         token_ratio::record(&mut fixture.store, "qwen2.5-coder:14b", measurement, T0).unwrap();
         let down = ModelError::Unreachable { url: "http://127.0.0.1:1".to_owned() };
 
         let context = fixture.assemble(Err(&down));
 
         assert!(context.budget.measured);
-        assert!((context.budget.bytes_per_token - 4.0).abs() < f64::EPSILON);
+        assert!((context.budget.bytes_per_token - 3.1).abs() < f64::EPSILON);
     }
 
     /// 200 documented functions of 10 lines each, with a blank line inside each body too,

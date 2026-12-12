@@ -510,7 +510,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&finished).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}}}}}}"#
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"truncated":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}}}}}}"#
             )
         );
         assert_eq!(

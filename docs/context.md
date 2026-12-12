@@ -336,8 +336,16 @@ by the model's name and tag, and assumes 3 bytes per token until it has measured
 tokens. After every review, it
 divides the bytes of the whole prompt, system message included, by the prompt tokens Ollama
 reported. Ollama counts every token, even those of a prefix it reused from its cache, and
-its count includes the chat template's own tokens, so the estimate errs towards too many
-tokens, never towards a prompt that Ollama would cut. It leaves 5% of the window spare.
+its count includes the chat template's own tokens, so for the text measured the estimate
+errs towards too many tokens. One ratio serves all your repositories, so each review moves
+it by at most 5%, and a repository whose text makes unusual tokens cannot pull it far. It
+leaves 5% of the window spare.
+
+Ollama cuts a prompt too long for the window from its start, where the instructions are,
+without saying so. So when a call's prompt reaches into the room kept for the answer, its
+findings are not used and its prompt is not measured: the call is planned again, at the
+bytes per token that prompt showed, and asked once more in smaller calls. If one of those
+is cut too, that part of the change is not reviewed.
 
 A review is split into model calls, each with its own piece of the diff and the context
 about that piece's files. Several files or hunks share a call while their diff takes at

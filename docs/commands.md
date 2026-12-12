@@ -271,10 +271,13 @@ In text these read `1 queued`, `queued again`, `joined the existing review`,
 A `job_finished` line has the job's `outcome`, and for a finished review a `summary`: the
 changed `files` reviewed and `skipped`, the model `calls`, the findings `inserted`,
 `updated`, `suppressed` as rejected before, and `dropped` because their evidence was not in
-the diff of their call, and the `context` the review read:
+the diff of their call; the calls `truncated`, not reviewed because the model server may have
+cut their prompt even when asked again smaller (see
+[context.md](context.md#fitting-it-into-the-context-window)); and the `context` the review
+read:
 
 ```json
-{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 1, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}}, "at": 1765532109000}
+{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 1, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "truncated": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and

@@ -21,7 +21,7 @@ use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Job, JobId, QueueError, Target};
-use crate::review::{self, ContextSummary, ReviewError};
+use crate::review::{self, ContextSummary, Dropped, Recovery, ReviewError};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -88,6 +88,9 @@ pub struct ReviewSummary {
     pub suppressed: usize,
     /// Findings left out because their evidence was not in the diff of their call.
     pub dropped: usize,
+    /// Calls, or parts of one, not reviewed because the model server may have cut their
+    /// prompt even when they were asked again smaller.
+    pub truncated: usize,
     /// What the review read besides the diff.
     pub context: ContextSummary,
 }
@@ -226,7 +229,9 @@ fn review_and_store(
     let review = review::review(reviewer.backend, &context)?;
     let now = finished();
     let backend = reviewer.backend;
-    if let Some(measurement) = Measurement::new(review.prompt_bytes, review.prompt_tokens) {
+    if let Some(measurement) =
+        Measurement::new(review.whole_prompt_bytes, review.whole_prompt_tokens)
+    {
         // A lost measurement barely moves an average over a million tokens, while failing the
         // job for it would review the change again.
         let _ = token_ratio::record(store, backend.model_id(), measurement, now);
@@ -241,7 +246,18 @@ fn review_and_store(
         files: reviewed_files.len(),
         skipped: context.skipped_files.len(),
         calls: review.calls,
-        dropped: review.dropped.len(),
+        dropped: review
+            .dropped
+            .iter()
+            .filter(|dropped| !matches!(dropped, Dropped::Truncated { .. }))
+            .count(),
+        truncated: review
+            .dropped
+            .iter()
+            .filter(|dropped| {
+                matches!(dropped, Dropped::Truncated { recovery: Recovery::NotReviewed, .. })
+            })
+            .count(),
         context: review.context,
         ..ReviewSummary::default()
     };
@@ -836,7 +852,8 @@ mod tests {
         let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
         let messages = context.messages(call);
         let bytes = messages.system.len() + messages.user.len();
-        let tokens = u32::try_from(bytes / 4).unwrap();
+        // Within one step of the default three bytes per token, so neither review is bounded.
+        let tokens = u32::try_from(bytes * 100 / 309).unwrap();
         let measured =
             ChatResponse { content: nothing(), prompt_tokens: tokens, output_tokens: 40 };
         let backend = Replay::new(MODEL, [(key(&messages, 0), measured)]);

@@ -333,11 +333,16 @@ CREATE TABLE note_embeddings (
   much longer than a day, so a blob a running job uses is never deleted under it. A job
   that finds a blob pruned since it looked it up indexes it again.
   [context.md](context.md#what-it-costs) says how large the index gets.
-- **Token ratios are measured.** After each model call, the prompt's bytes and the
-  token count the server reported are added to the row of the model's name and tag, such as
-  `qwen2.5-coder:14b`, never its digest, so a ratio can be read without asking the server
-  for the digest. When `tokens` passes one million, both columns are halved, so recent
-  calls count most. See [context.md](context.md#fitting-it-into-the-context-window).
+- **Token ratios are measured.** After each review, the bytes of the prompts the model read
+  whole and the token count the server reported for them are added to the row of the
+  model's name and tag, such as `qwen2.5-coder:14b`, never its digest, so a ratio can be read
+  without asking the server for the digest. A prompt the server may have cut is left out.
+  `bytes` over `tokens` is the ratio, and one review moves it by at most 5%, starting from 3
+  bytes per token: `bytes` is held between `tokens` times the old ratio times 20/21 and times
+  21/20. The step is the 5% of the window left spare, so one repository's unusual text cannot
+  pull the ratio far for the others. When `tokens` passes one million, both columns are
+  halved, so recent reviews count most. See
+  [context.md](context.md#fitting-it-into-the-context-window).
 - `language` and `kind` have no `CHECK`, because both sets grow with each language.
 
 ## Repositories

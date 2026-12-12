@@ -4,8 +4,10 @@
 //! The rule: the bytes of the whole prompt, system and user messages, divided by the
 //! server's prompt token count. Ollama counts every prompt token, a prefix it reused from its
 //! cache included, and its count also holds the chat template's own tokens, which the bytes
-//! leave out. So the measured ratio is at most the true one, and an estimate made with it
-//! errs towards too many tokens, never towards a prompt Ollama would silently cut.
+//! leave out. So the ratio of the text measured is at most the true one. But one ratio
+//! serves every repository, and another's text may tokenize differently, so each review
+//! moves it by at most one `STEP`, and a call whose prompt Ollama may have cut is planned
+//! again rather than trusted (see `review`).
 //!
 //! A ratio is stored under the model's name with its tag, `qwen2.5-coder:14b`, never its
 //! digest, so that a review, which knows the exact model, and `archer context`, which may
@@ -24,6 +26,11 @@ use crate::time::Timestamp;
 const MIN_MEASURED_TOKENS: u64 = 2000;
 /// Past this many tokens, a row is halved, so recent reviews count most.
 const HALVING_TOKENS: u64 = 1_000_000;
+/// The most one review moves a ratio: by a factor of 21/20, the 5% of the window left
+/// spare. A repository whose text tokenizes unusually then makes the prompts of every other
+/// overrun their estimate by no more than the spare absorbs, while a lasting change still
+/// doubles or halves the ratio in about 15 reviews.
+const STEP: (u64, u64) = (21, 20);
 /// The sane range of bytes per token: 1.5, as bytes over tokens, to 6.
 const MIN_RATIO: (u64, u64) = (3, 2);
 const MAX_RATIO: u64 = 6;
@@ -72,7 +79,7 @@ impl TokenRatio {
     }
 
     /// `bytes` over `tokens`, clamped into the sane range.
-    fn clamped(bytes: u64, tokens: u64) -> TokenRatio {
+    pub(crate) fn clamped(bytes: u64, tokens: u64) -> TokenRatio {
         let (bytes, tokens) =
             if bytes.saturating_mul(MIN_RATIO.1) < tokens.saturating_mul(MIN_RATIO.0) {
                 MIN_RATIO
@@ -109,8 +116,7 @@ fn key(model: &str) -> String {
     with_default_tag(model.split_once('@').map_or(model, |(name, _)| name))
 }
 
-/// Adds `measurement` to `model`'s row, halving both columns while its tokens are past one
-/// million.
+/// Moves `model`'s row towards `measurement`, by at most one [`STEP`].
 ///
 /// # Errors
 ///
@@ -123,13 +129,7 @@ pub(crate) fn record(
 ) -> Result<(), StoreError> {
     store.write(|tx| {
         let model = key(model);
-        let (mut bytes, mut tokens) = stored(tx, &model)?.unwrap_or((0, 0));
-        bytes = bytes.saturating_add(measurement.bytes);
-        tokens = tokens.saturating_add(measurement.tokens);
-        while tokens > HALVING_TOKENS {
-            bytes /= 2;
-            tokens /= 2;
-        }
+        let (bytes, tokens) = next_row(stored(tx, &model)?, measurement);
         tx.execute(
             "INSERT INTO token_ratios (model, bytes, tokens, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (model) DO UPDATE
@@ -143,6 +143,31 @@ pub(crate) fn record(
         )?;
         Ok(())
     })
+}
+
+/// The row after `measurement`: the average of `row` and `measurement`, weighted by their
+/// tokens, kept within one [`STEP`] of the ratio of `row`, or of the default without one.
+/// Both columns are halved while its tokens are past one million.
+fn next_row(row: Option<(u64, u64)>, measurement: Measurement) -> (u64, u64) {
+    let (weight, from) = match row {
+        Some((bytes, tokens)) if tokens > 0 => (tokens, TokenRatio::clamped(bytes, tokens)),
+        _ => (0, TokenRatio::DEFAULT),
+    };
+    let mut tokens = weight.saturating_add(measurement.tokens);
+    let (from_bytes, from_tokens) = (u128::from(from.bytes), u128::from(from.tokens));
+    let averaged = (u128::from(weight).saturating_mul(from_bytes) / from_tokens)
+        .saturating_add(u128::from(measurement.bytes));
+    let within = |numerator: u64, denominator: u64| {
+        u128::from(tokens).saturating_mul(from_bytes).saturating_mul(u128::from(numerator))
+            / (from_tokens * u128::from(denominator))
+    };
+    let (at_least, at_most) = (within(STEP.1, STEP.0), within(STEP.0, STEP.1));
+    let mut bytes = u64::try_from(averaged.clamp(at_least, at_most)).unwrap_or(u64::MAX);
+    while tokens > HALVING_TOKENS {
+        bytes /= 2;
+        tokens /= 2;
+    }
+    (bytes, tokens)
 }
 
 /// The ratio measured for `model`, or [`TokenRatio::DEFAULT`] until enough of its tokens have
@@ -218,18 +243,42 @@ mod tests {
     }
 
     #[test]
-    fn adds_each_measurement_to_the_models_row() {
+    fn adds_each_measurement_within_a_step_to_the_models_row() {
         let mut store = Store::open_in_memory().unwrap();
         let later = Timestamp::from_millis(T0.as_millis() + 1000);
 
-        record(&mut store, MODEL, Measurement::new(7400, 1900).unwrap(), T0).unwrap();
-        record(&mut store, MODEL, Measurement::new(7200, 1800).unwrap(), later).unwrap();
+        record(&mut store, MODEL, Measurement::new(5800, 1900).unwrap(), T0).unwrap();
+        record(&mut store, MODEL, Measurement::new(5600, 1800).unwrap(), later).unwrap();
 
-        assert_eq!(row(&store), Some((14_600, 3700, later.as_millis())));
+        assert_eq!(row(&store), Some((11_400, 3700, later.as_millis())));
         let ratio = read(&store, MODEL).unwrap();
         assert!(ratio.is_measured());
-        assert_eq!(ratio.tokens(14_600), 3700);
-        assert!((ratio.bytes_per_token() - 14_600.0 / 3700.0).abs() < 1e-12);
+        assert_eq!(ratio.tokens(11_400), 3700);
+        assert!((ratio.bytes_per_token() - 11_400.0 / 3700.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn one_review_moves_the_ratio_by_at_most_five_percent() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        record(&mut store, MODEL, Measurement::new(12_000, 2000).unwrap(), T0).unwrap();
+        let up = read(&store, MODEL).unwrap();
+        record(&mut store, MODEL, Measurement::new(3000, 2000).unwrap(), T0).unwrap();
+        let down = read(&store, MODEL).unwrap();
+
+        assert_eq!(row(&store), Some((12_000, 4000, T0.as_millis())));
+        assert!((up.bytes_per_token() - 3.15).abs() < 1e-12, "{}", up.bytes_per_token());
+        assert!((down.bytes_per_token() - 3.0).abs() < 1e-12, "{}", down.bytes_per_token());
+    }
+
+    #[test]
+    fn a_review_with_many_tokens_moves_the_ratio_no_further() {
+        let mut store = Store::open_in_memory().unwrap();
+        write_row(&mut store, 300_000, 100_000);
+
+        record(&mut store, MODEL, Measurement::new(5_400_000, 900_000).unwrap(), T0).unwrap();
+
+        assert_eq!(row(&store), Some((3_150_000, 1_000_000, T0.as_millis())));
     }
 
     #[test]
@@ -237,12 +286,12 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
 
         let exact = "qwen2.5-coder:latest@sha256:0123abcd";
-        record(&mut store, exact, Measurement::new(8000, 2000).unwrap(), T0).unwrap();
+        record(&mut store, exact, Measurement::new(6200, 2000).unwrap(), T0).unwrap();
 
         for name in ["qwen2.5-coder", "qwen2.5-coder:latest", exact] {
             let ratio = read(&store, name).unwrap();
             assert!(ratio.is_measured(), "{name}");
-            assert_eq!(ratio.tokens(8000), 2000, "{name}");
+            assert_eq!(ratio.tokens(6200), 2000, "{name}");
         }
         assert!(!read(&store, "qwen2.5-coder:14b").unwrap().is_measured());
     }
@@ -264,15 +313,15 @@ mod tests {
     fn keeps_the_default_until_two_thousand_tokens_are_measured() {
         let mut store = Store::open_in_memory().unwrap();
 
-        record(&mut store, MODEL, Measurement::new(7996, 1999).unwrap(), T0).unwrap();
+        record(&mut store, MODEL, Measurement::new(6200, 1999).unwrap(), T0).unwrap();
         let under = read(&store, MODEL).unwrap();
         record(&mut store, MODEL, Measurement::new(4, 1).unwrap(), T0).unwrap();
         let at = read(&store, MODEL).unwrap();
 
         assert!(!under.is_measured());
-        assert_eq!(under.tokens(8000), 2667);
+        assert_eq!(under.tokens(6204), 2068);
         assert!(at.is_measured());
-        assert_eq!(at.tokens(8000), 2000);
+        assert_eq!(at.tokens(6204), 2000);
     }
 
     #[test]
