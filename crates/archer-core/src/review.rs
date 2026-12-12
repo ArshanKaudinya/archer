@@ -27,7 +27,7 @@ static SCHEMA: LazyLock<serde_json::Value> =
 
 const MAX_FINDINGS: usize = 10;
 /// A longer commit message would crowd the diff out of the context window.
-const MAX_INTENT_BYTES: usize = 4096;
+pub(crate) const MAX_INTENT_BYTES: usize = 4096;
 const INTENT_TRUNCATED: &str = " … (commit message truncated)";
 const ANSWER_TOKENS: u64 = 2048;
 /// At temperature 0 the same seed repeats the same answer, so the retry needs another one.

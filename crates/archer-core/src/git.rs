@@ -1,21 +1,25 @@
 //! Typed access to git, run through the `git` command.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
 const STDERR_LIMIT: usize = 2048;
-const SNAPSHOT_INDEX_PREFIX: &str = "archer-snapshot-index";
+const TEMPORARY_INDEX_PREFIX: &str = "archer-temporary-index";
+const GENERATED_ATTRIBUTE: &str = "linguist-generated";
 
 /// Variables that point git at a repository other than its working directory. An engine
 /// started from inside a git hook would otherwise inherit them and act on the wrong repository.
 const REPOSITORY_ENV_VARS: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_ATTR_SOURCE",
     "GIT_COMMON_DIR",
     "GIT_DIR",
     "GIT_INDEX_FILE",
@@ -75,6 +79,17 @@ pub enum GitError {
     UnknownRevision {
         /// The revision or object id as given.
         rev: String,
+    },
+    /// Two commits share no history, so the changes between them cannot be told apart.
+    #[error(
+        "`{base}` and `{head}` share no history, so Archer cannot tell which changes `{head}` \
+         made; review its commits one at a time instead"
+    )]
+    NoMergeBase {
+        /// The older side of the range.
+        base: String,
+        /// The newer side of the range.
+        head: String,
     },
     /// Git reported a path that is not valid UTF-8.
     #[error(
@@ -195,7 +210,9 @@ pub struct CommitInfo {
 pub enum DiffSpec {
     /// One commit against its first parent, or against nothing for a root commit.
     Commit(CommitId),
-    /// `base` against `head`.
+    /// The changes `head` made since it diverged from `base`: the merge base of the two
+    /// against `head`, so that exactly the commits reachable from `head` and not from `base`
+    /// are covered.
     Range {
         /// The older side.
         base: CommitId,
@@ -377,6 +394,7 @@ impl Repo {
     pub fn diff(&self, spec: &DiffSpec) -> Result<String, GitError> {
         let mut args = vec!["-c", "core.quotePath=false", "-c", "diff.suppressBlankEmpty=false"];
         let empty_tree;
+        let merge_base;
         let objects: Vec<&str>;
         match spec {
             DiffSpec::Commit(id) => {
@@ -388,7 +406,8 @@ impl Repo {
             DiffSpec::Range { base, head } => {
                 args.push("diff");
                 args.extend(DIFF_FLAGS);
-                objects = vec![base.as_str(), head.as_str()];
+                merge_base = self.merge_base(base, head)?;
+                objects = vec![merge_base.as_str(), head.as_str()];
             }
             DiffSpec::Snapshot(Snapshot { base, tree }) => {
                 args.push("diff");
@@ -405,6 +424,82 @@ impl Repo {
         args.extend(&objects);
         let mut command = self.git(&args);
         Ok(String::from_utf8_lossy(&stdout_naming(&mut command, &objects)?).into_owned())
+    }
+
+    /// The paths among `paths` that `.gitattributes` marks `linguist-generated` (set or
+    /// true), reading `.gitattributes` from `tree`, a commit or tree id, rather than from the
+    /// worktree. Git loads `tree` into a temporary index for this, leaving the user's alone.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when `tree` does not exist, [`GitError::UnexpectedOutput`]
+    /// when git's answer does not list exactly the paths asked about, in order, or another
+    /// [`GitError`].
+    pub fn generated_paths(&self, tree: &str, paths: &[&str]) -> Result<HashSet<String>, GitError> {
+        if paths.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let index = TemporaryIndex::beside(&self.index_path()?)?;
+        // A split index would leave a new sharedindex file in the git dir on every call.
+        let mut read_tree =
+            self.git(&["-c", "core.splitIndex=false", "read-tree", "--end-of-options", tree]);
+        read_tree.env("GIT_INDEX_FILE", &index.path);
+        stdout_naming(&mut read_tree, &[tree])?;
+
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        let mut command =
+            self.git(&["check-attr", "--cached", "-z", "--stdin", GENERATED_ATTRIBUTE]);
+        command.env("GIT_INDEX_FILE", &index.path);
+        let output = output_with_input(&mut command, &input)?;
+        if !output.status.success() {
+            return Err(command_failed(&command, &output));
+        }
+        let stdout = utf8(&command, output.stdout)?;
+        let fields: Vec<&str> = stdout
+            .strip_suffix('\0')
+            .ok_or_else(|| unexpected(&command, "output does not end with NUL"))?
+            .split('\0')
+            .collect();
+        let triples = fields.chunks_exact(3);
+        if !triples.remainder().is_empty() || triples.len() != paths.len() {
+            return Err(unexpected(
+                &command,
+                &format!("expected {} path, attribute, value triples", paths.len()),
+            ));
+        }
+        let mut generated = HashSet::new();
+        for (triple, expected) in triples.zip(paths) {
+            let [path, attribute, value] = triple else {
+                return Err(unexpected(&command, "a triple does not have three fields"));
+            };
+            if path != expected || *attribute != GENERATED_ATTRIBUTE {
+                return Err(unexpected(&command, "triples do not match the paths asked about"));
+            }
+            if matches!(*value, "set" | "true") {
+                generated.insert((*path).to_owned());
+            }
+        }
+        Ok(generated)
+    }
+
+    fn merge_base(&self, base: &CommitId, head: &CommitId) -> Result<CommitId, GitError> {
+        let mut command = self.git(&["merge-base", base.as_str(), head.as_str()]);
+        let output = output(&mut command)?;
+        match output.status.code() {
+            Some(0) => {
+                let stdout = utf8(&command, output.stdout)?;
+                parse_id(&command, stdout.trim_end())
+            }
+            Some(1) if output.stderr.is_empty() => Err(GitError::NoMergeBase {
+                base: base.as_str().to_owned(),
+                head: head.as_str().to_owned(),
+            }),
+            _ => Err(failed_naming(&command, &output, &[base.as_str(), head.as_str()])),
+        }
     }
 
     fn try_resolve_commit(&self, rev: &str) -> Result<Option<CommitId>, GitError> {
@@ -449,31 +544,9 @@ struct TemporaryIndex {
 }
 
 impl TemporaryIndex {
+    /// A copy of `index`, or no file yet if `index` does not exist.
     fn copy_of(index: &Path) -> Result<Self, GitError> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let directory = index.parent().ok_or_else(|| GitError::Io {
-            action: "find the directory of the index",
-            path: index.to_owned(),
-            source: io::Error::from(io::ErrorKind::NotFound),
-        })?;
-        let name = format!(
-            "{SNAPSHOT_INDEX_PREFIX}.{}.{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let temporary = Self { path: directory.join(name) };
-        // A crashed process with the same id may have left a file here; never build on it.
-        match fs::remove_file(&temporary.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(GitError::Io {
-                    action: "remove a stale temporary index",
-                    path: temporary.path.clone(),
-                    source,
-                });
-            }
-        }
+        let temporary = Self::beside(index)?;
         let mut source = match File::open(index) {
             Ok(file) => file,
             // Git creates an index on first use, so an absent one means an empty one.
@@ -501,6 +574,35 @@ impl TemporaryIndex {
         })?;
         Ok(temporary)
     }
+
+    /// A fresh path in the directory of `index`, with no file there yet.
+    fn beside(index: &Path) -> Result<Self, GitError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = index.parent().ok_or_else(|| GitError::Io {
+            action: "find the directory of the index",
+            path: index.to_owned(),
+            source: io::Error::from(io::ErrorKind::NotFound),
+        })?;
+        let name = format!(
+            "{TEMPORARY_INDEX_PREFIX}.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let temporary = Self { path: directory.join(name) };
+        // A crashed process with the same id may have left a file here; never build on it.
+        match fs::remove_file(&temporary.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(GitError::Io {
+                    action: "remove a stale temporary index",
+                    path: temporary.path.clone(),
+                    source,
+                });
+            }
+        }
+        Ok(temporary)
+    }
 }
 
 impl Drop for TemporaryIndex {
@@ -526,16 +628,49 @@ fn git(cwd: &Path, args: &[&str]) -> Command {
 }
 
 fn output(command: &mut Command) -> Result<Output, GitError> {
-    command.output().map_err(|source| {
-        let cwd = command.get_current_dir().unwrap_or(Path::new("."));
-        if source.kind() != io::ErrorKind::NotFound {
-            GitError::Io { action: "run git in", path: cwd.to_owned(), source }
-        } else if cwd.is_dir() {
-            GitError::GitNotFound
-        } else {
-            GitError::NotARepository { path: cwd.to_owned() }
-        }
-    })
+    command.output().map_err(|source| spawn_failed(command, source))
+}
+
+/// Like [`output`], but feeds `input` to git's stdin. A separate thread writes it, because
+/// git may fill its output pipe before it has read all of its input.
+fn output_with_input(command: &mut Command, input: &[u8]) -> Result<Output, GitError> {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|source| spawn_failed(command, source))?;
+    let stdin = child.stdin.take();
+    let (written, output) = thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut stdin| stdin.write_all(input)));
+        let output = child.wait_with_output();
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the thread writing git's input panicked")));
+        (written, output)
+    });
+    let cwd = command.get_current_dir().unwrap_or(Path::new(".")).to_owned();
+    let output = output.map_err(|source| GitError::Io {
+        action: "read the output of git in",
+        path: cwd.clone(),
+        source,
+    })?;
+    // Git stopping early breaks the pipe; its exit status then says why, so report that.
+    if output.status.success() {
+        written.map_err(|source| GitError::Io {
+            action: "write the input of git in",
+            path: cwd,
+            source,
+        })?;
+    }
+    Ok(output)
+}
+
+fn spawn_failed(command: &Command, source: io::Error) -> GitError {
+    let cwd = command.get_current_dir().unwrap_or(Path::new("."));
+    if source.kind() != io::ErrorKind::NotFound {
+        GitError::Io { action: "run git in", path: cwd.to_owned(), source }
+    } else if cwd.is_dir() {
+        GitError::GitNotFound
+    } else {
+        GitError::NotARepository { path: cwd.to_owned() }
+    }
 }
 
 fn stdout(command: &mut Command) -> Result<Vec<u8>, GitError> {
@@ -550,11 +685,19 @@ fn stdout_naming(command: &mut Command, objects: &[&str]) -> Result<Vec<u8>, Git
     if output.status.success() {
         return Ok(output.stdout);
     }
+    Err(failed_naming(command, &output, objects))
+}
+
+/// The error for a failed `command`: [`GitError::UnknownRevision`] naming whichever of
+/// `objects` git said is missing, or [`GitError::CommandFailed`].
+fn failed_naming(command: &Command, output: &Output, objects: &[&str]) -> GitError {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let missing = stderr.contains("bad object") || stderr.contains("unknown revision");
+    let missing = ["bad object", "unknown revision", "Not a valid", "failed to unpack tree object"]
+        .iter()
+        .any(|complaint| stderr.contains(complaint));
     match objects.iter().find(|object| stderr.contains(**object)) {
-        Some(object) if missing => Err(GitError::UnknownRevision { rev: (*object).to_owned() }),
-        _ => Err(command_failed(command, &output)),
+        Some(object) if missing => GitError::UnknownRevision { rev: (*object).to_owned() },
+        _ => command_failed(command, output),
     }
 }
 
@@ -640,6 +783,9 @@ mod tests {
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // `generated_paths_ignores_an_inherited_attribute_source` sets it for the code
+            // under test, not for building fixtures.
+            .env_remove("GIT_ATTR_SOURCE")
             .env("GIT_AUTHOR_NAME", "Ada Author")
             .env("GIT_AUTHOR_EMAIL", "ada@example.com")
             .env("GIT_AUTHOR_DATE", &date)
@@ -697,11 +843,11 @@ mod tests {
         assert!(!diff.contains("\n fn unrelated"), "{diff}");
     }
 
-    fn snapshot_index_leftovers(repo: &Repo) -> Vec<String> {
+    fn temporary_index_leftovers(repo: &Repo) -> Vec<String> {
         fs::read_dir(repo.common_dir())
             .expect("read git dir")
             .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(SNAPSHOT_INDEX_PREFIX))
+            .filter(|name| name.starts_with(TEMPORARY_INDEX_PREFIX))
             .collect()
     }
 
@@ -936,6 +1082,63 @@ mod tests {
     }
 
     #[test]
+    fn diff_of_a_range_covers_only_the_commits_after_the_merge_base() {
+        let dir = new_repo();
+        write(dir.path(), "shared.txt", "shared\n");
+        let fork = commit_all(dir.path(), "Fork point");
+        run_git(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        write(dir.path(), "feature.txt", "feature\n");
+        let head = commit_all(dir.path(), "Add feature");
+        run_git(dir.path(), &["checkout", "-q", "main"]);
+        write(dir.path(), "main.txt", "main\n");
+        let base = commit_all(dir.path(), "Add main");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let diff =
+            repo.diff(&DiffSpec::Range { base: base.clone(), head: head.clone() }).expect("diff");
+
+        assert_eq!(repo.commits_in_range(&base, &head).expect("range"), [head]);
+        assert_ne!(base, fork);
+        assert!(diff.contains("+++ b/feature.txt"), "{diff}");
+        assert!(!diff.contains("main.txt"), "{diff}");
+    }
+
+    #[test]
+    fn diff_of_a_range_without_shared_history_names_both_commits() {
+        let dir = new_repo();
+        write(dir.path(), "a.txt", "a\n");
+        let base = commit_all(dir.path(), "First history");
+        run_git(dir.path(), &["checkout", "-q", "--orphan", "other"]);
+        write(dir.path(), "b.txt", "b\n");
+        let head = commit_all(dir.path(), "Second history");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let error = repo
+            .diff(&DiffSpec::Range { base: base.clone(), head: head.clone() })
+            .expect_err("no merge base");
+
+        assert!(
+            matches!(&error, GitError::NoMergeBase { base: b, head: h } if *b == base.as_str() && *h == head.as_str()),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn diff_of_a_range_reports_a_missing_commit_as_an_unknown_revision() {
+        let (_dir, repo, first, _) = repo_with_function_change();
+        let missing: CommitId = "0123456789abcdef0123456789abcdef01234567".parse().expect("id");
+
+        let error = repo
+            .diff(&DiffSpec::Range { base: first, head: missing.clone() })
+            .expect_err("missing");
+
+        assert!(
+            matches!(&error, GitError::UnknownRevision { rev } if *rev == missing.as_str()),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn diff_of_a_range_shows_the_whole_changed_function() {
         let (_dir, repo, first, second) = repo_with_function_change();
 
@@ -1022,7 +1225,7 @@ mod tests {
         );
         assert_eq!(run_git(dir.path(), &["status", "--porcelain"]), status_before);
         assert_eq!(fs::read(&index).expect("index"), index_before);
-        assert_eq!(snapshot_index_leftovers(&repo), Vec::<String>::new());
+        assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
     }
 
     #[test]
@@ -1037,7 +1240,7 @@ mod tests {
 
         assert_eq!(tree_files(dir.path(), &snapshot.tree), ["first.txt"]);
         assert!(!index.exists());
-        assert_eq!(snapshot_index_leftovers(&repo), Vec::<String>::new());
+        assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
     }
 
     #[test]
@@ -1059,7 +1262,7 @@ mod tests {
             tree_files(dir.path(), &snapshot.tree),
             ["inside/kept.txt", "outside/hidden.txt", "outside/new.txt"]
         );
-        assert_eq!(snapshot_index_leftovers(&repo), Vec::<String>::new());
+        assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
     }
 
     #[test]
@@ -1087,7 +1290,133 @@ mod tests {
 
         assert!(tree_files(dir.path(), &snapshot.tree).contains(&"untracked.txt".to_owned()));
         assert_eq!(shared_indexes(), before);
-        assert_eq!(snapshot_index_leftovers(&repo), Vec::<String>::new());
+        assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
+    }
+
+    #[test]
+    fn generated_paths_lists_only_paths_marked_set_or_true() {
+        let dir = new_repo();
+        write(
+            dir.path(),
+            ".gitattributes",
+            "gen/** linguist-generated\n\
+             schema.rs linguist-generated=true\n\
+             unset.rs -linguist-generated\n\
+             false.rs linguist-generated=false\n\
+             other.rs linguist-vendored\n",
+        );
+        let commit = commit_all(dir.path(), "Mark generated code");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let generated = repo
+            .generated_paths(
+                commit.as_str(),
+                &["gen/api.rs", "src/schema.rs", "unset.rs", "false.rs", "other.rs", "plain.rs"],
+            )
+            .expect("check attributes");
+
+        assert_eq!(generated, HashSet::from(["gen/api.rs".to_owned(), "src/schema.rs".to_owned()]));
+        assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
+    }
+
+    #[test]
+    fn generated_paths_reads_the_attributes_of_the_tree_not_the_worktree() {
+        let dir = new_repo();
+        write(dir.path(), ".gitattributes", "gen.rs linguist-generated\n");
+        write(dir.path(), "gen.rs", "fn generated() {}\n");
+        write(dir.path(), "lib.rs", "fn written() {}\n");
+        let commit = commit_all(dir.path(), "Add code");
+        write(dir.path(), ".gitattributes", "* linguist-generated\n");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let generated =
+            repo.generated_paths(commit.as_str(), &["gen.rs", "lib.rs"]).expect("check attributes");
+
+        assert_eq!(generated, HashSet::from(["gen.rs".to_owned()]));
+    }
+
+    #[test]
+    fn generated_paths_reads_a_snapshot_tree() {
+        let dir = new_repo();
+        write(dir.path(), "lib.rs", "fn written() {}\n");
+        commit_all(dir.path(), "Add code");
+        write(dir.path(), ".gitattributes", "lib.rs linguist-generated\n");
+        let repo = Repo::discover(dir.path()).expect("discover");
+        let snapshot = repo.snapshot_worktree().expect("snapshot");
+
+        let generated =
+            repo.generated_paths(snapshot.tree.as_str(), &["lib.rs"]).expect("check attributes");
+
+        assert_eq!(generated, HashSet::from(["lib.rs".to_owned()]));
+    }
+
+    #[test]
+    fn generated_paths_handles_spaces_and_non_ascii_characters() {
+        let dir = new_repo();
+        write(dir.path(), ".gitattributes", "*é.rs linguist-generated\n");
+        let commit = commit_all(dir.path(), "Mark generated code");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let generated = repo
+            .generated_paths(
+                commit.as_str(),
+                &["dir with space/naïve é.rs", "dir with space/plain.rs"],
+            )
+            .expect("check attributes");
+
+        assert_eq!(generated, HashSet::from(["dir with space/naïve é.rs".to_owned()]));
+    }
+
+    #[test]
+    fn generated_paths_reads_more_output_than_a_pipe_holds() {
+        let dir = new_repo();
+        write(dir.path(), ".gitattributes", "*.gen.rs linguist-generated\n");
+        let commit = commit_all(dir.path(), "Mark generated code");
+        let repo = Repo::discover(dir.path()).expect("discover");
+        let paths: Vec<String> =
+            (0..20_000).map(|i| format!("src/module_{i:05}/file.gen.rs")).collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+        let generated = repo.generated_paths(commit.as_str(), &paths).expect("check attributes");
+
+        assert_eq!(generated.len(), paths.len());
+    }
+
+    #[test]
+    fn generated_paths_reports_a_missing_tree_as_an_unknown_revision() {
+        let dir = new_repo();
+        let repo = Repo::discover(dir.path()).expect("discover");
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+
+        let error = repo.generated_paths(missing, &["a.rs"]).expect_err("missing tree");
+
+        assert!(matches!(&error, GitError::UnknownRevision { rev } if rev == missing), "{error:?}");
+        assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
+    }
+
+    #[test]
+    fn generated_paths_of_no_paths_does_not_run_git() {
+        let dir = new_repo();
+        let repo = Repo::discover(dir.path()).expect("discover");
+        drop(dir);
+
+        assert_eq!(repo.generated_paths("HEAD", &[]).expect("no paths"), HashSet::new());
+        assert!(repo.generated_paths("HEAD", &["a.rs"]).is_err(), "git fails without a worktree");
+    }
+
+    #[test]
+    fn generated_paths_ignores_an_inherited_attribute_source() {
+        // Setting the variable in this process would need `unsafe`, which the workspace
+        // forbids, so another test runs in a child process that inherits it.
+        let child = "git::tests::generated_paths_lists_only_paths_marked_set_or_true";
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([child, "--exact", "--test-threads=1"])
+            .env("GIT_ATTR_SOURCE", "garbage")
+            .output()
+            .expect("run test binary");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
     }
 
     #[test]

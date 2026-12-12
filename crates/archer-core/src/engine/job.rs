@@ -1,1 +1,842 @@
 //! Running one claimed job: diff, review, store, and record the outcome in the queue.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the engine's event loop, written alongside this module, is the only caller"
+    )
+)]
+
+use std::cell::OnceCell;
+use std::error::Error;
+
+use rusqlite::ErrorCode;
+
+use crate::diff::{self, DiffError};
+use crate::finding::{self, FindingError, Origin, Stored};
+use crate::git::{DiffSpec, GitError, Repo};
+use crate::model::{Backend, ModelError};
+use crate::queue::{self, Job, JobId, QueueError, Target};
+use crate::review::{self, Budget, ReviewError, Subject};
+use crate::store::{Store, StoreError};
+use crate::time::Timestamp;
+
+/// What running one job did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ran {
+    /// The job that ran.
+    pub job: JobId,
+    /// The outcome recorded in the queue.
+    pub outcome: Outcome,
+    /// What the review found and stored; present only when the outcome is [`Outcome::Done`].
+    pub review: Option<ReviewSummary>,
+}
+
+/// The outcome of a job, as recorded in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Reviewed, and every finding stored.
+    Done,
+    /// Failed in a way that may pass; queued again for this time.
+    RetryAt(Timestamp),
+    /// Failed in a way a retry would repeat.
+    Failed,
+}
+
+/// What a completed review covered, cost and stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReviewSummary {
+    /// Changed files that were reviewed.
+    pub files: usize,
+    /// Changed files left out as lockfiles, vendored, binary or generated.
+    pub skipped: usize,
+    /// Model calls made, including retries.
+    pub calls: u32,
+    /// Findings stored as new.
+    pub inserted: usize,
+    /// Findings that were already stored and moved to this review.
+    pub updated: usize,
+    /// Findings not stored because they were rejected before.
+    pub suppressed: usize,
+    /// Findings and code the review left out.
+    pub dropped: usize,
+}
+
+/// The queue could not record a job's outcome.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "could not record the outcome of job {job}, which stays running until the engine restarts: \
+     {source}"
+)]
+pub(crate) struct JobError {
+    job: JobId,
+    #[source]
+    source: QueueError,
+}
+
+/// Reviews what `job` targets, stores the findings and records exactly one outcome for it
+/// in the queue. `clock` is read once, after the model has answered, so a long review
+/// records the time it finished.
+///
+/// # Errors
+///
+/// [`JobError`] only if the queue cannot record the outcome. Every other failure is
+/// recorded as the job's outcome.
+pub(crate) fn run(
+    store: &mut Store,
+    backend: &dyn Backend,
+    budget: &Budget,
+    job: &Job,
+    clock: &dyn Fn() -> Timestamp,
+) -> Result<Ran, JobError> {
+    let finished_at = OnceCell::new();
+    let now = || *finished_at.get_or_init(clock);
+    let recorded = match review_and_store(store, backend, budget, job, &now) {
+        Ok(summary) => {
+            queue::complete(store, job.id, now()).map(|()| (Outcome::Done, Some(summary)))
+        }
+        Err(failure) => {
+            let error = one_line(&failure);
+            match kind(&failure) {
+                Kind::Transient => queue::retry_later(store, job.id, &error, now())
+                    .map(|at| (Outcome::RetryAt(at), None)),
+                Kind::Permanent => {
+                    queue::fail(store, job.id, &error, now()).map(|()| (Outcome::Failed, None))
+                }
+            }
+        }
+    };
+    let (outcome, review) = recorded.map_err(|source| JobError { job: job.id, source })?;
+    Ok(Ran { job: job.id, outcome, review })
+}
+
+fn review_and_store(
+    store: &mut Store,
+    backend: &dyn Backend,
+    budget: &Budget,
+    job: &Job,
+    now: &dyn Fn() -> Timestamp,
+) -> Result<ReviewSummary, Failure> {
+    let repo = Repo::discover(&job.worktree)?;
+    let (spec, intent, commit, reviewed_tree) = match &job.target {
+        Target::Commit(id) => {
+            let info = repo.commit_info(id)?;
+            let intent = format!("{}\n\n{}", info.subject, info.body);
+            (DiffSpec::Commit(id.clone()), Some(intent), Some(id.clone()), id.as_str())
+        }
+        Target::Range { base, head } => {
+            let mut intent = String::from("Commits in this range:");
+            for id in repo.commits_in_range(base, head)? {
+                // The review cuts the intent at this length, so further subjects are unused.
+                if intent.len() > review::MAX_INTENT_BYTES {
+                    break;
+                }
+                intent.push('\n');
+                intent.push_str(&repo.commit_info(&id)?.subject);
+            }
+            let spec = DiffSpec::Range { base: base.clone(), head: head.clone() };
+            (spec, Some(intent), Some(head.clone()), head.as_str())
+        }
+        Target::Snapshot(snapshot) => {
+            (DiffSpec::Snapshot(snapshot.clone()), None, None, snapshot.tree.as_str())
+        }
+    };
+
+    let mut files = diff::parse(&repo.diff(&spec)?)?;
+    let paths: Vec<&str> = files.iter().map(diff::FileDiff::path).collect();
+    let generated = repo.generated_paths(reviewed_tree, &paths)?;
+    let changed = files.len();
+    files.retain(|file| diff::skip_reason(file, |path| generated.contains(path)).is_none());
+    let mut summary = ReviewSummary {
+        files: files.len(),
+        skipped: changed - files.len(),
+        ..ReviewSummary::default()
+    };
+    if files.is_empty() {
+        return Ok(summary);
+    }
+
+    let review =
+        review::review(backend, &Subject { files: &files, intent: intent.as_deref() }, budget)?;
+    summary.calls = review.calls;
+    summary.dropped = review.dropped.len();
+    let origin = Origin {
+        job: job.id,
+        commit,
+        model: backend.model_id().to_owned(),
+        prompt_version: review::PROMPT_VERSION,
+    };
+    let now = now();
+    for found in &review.findings {
+        match finding::store(store, &origin, found, now)? {
+            Stored::Inserted(_) => summary.inserted += 1,
+            Stored::Updated(_) => summary.updated += 1,
+            Stored::Suppressed(_) => summary.suppressed += 1,
+        }
+    }
+    Ok(summary)
+}
+
+/// Why a job did not complete. Each failure is recorded in the queue as its outcome.
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Git(#[from] GitError),
+    #[error(transparent)]
+    Diff(#[from] DiffError),
+    #[error(transparent)]
+    Review(#[from] ReviewError),
+    #[error(transparent)]
+    Finding(#[from] FindingError),
+}
+
+/// Whether a retry of the job may succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Transient,
+    Permanent,
+}
+
+/// Findings stored before a failure stay stored. That is safe because storing is idempotent:
+/// a retry that stores them again only updates them, and a rejected one stays suppressed.
+///
+/// No arm is a catch-all, so a new error variant does not compile until it is classified.
+fn kind(failure: &Failure) -> Kind {
+    match failure {
+        Failure::Git(
+            GitError::CommandFailed { .. }
+            | GitError::Io { .. }
+            // Installing git fixes it, without any change to the repository.
+            | GitError::GitNotFound,
+        )
+        | Failure::Review(ReviewError::Model(
+            ModelError::Unreachable { .. }
+            | ModelError::Transport { .. }
+            | ModelError::Timeout { .. }
+            // The user may still pull the model.
+            | ModelError::ModelNotFound { .. },
+        ))
+        | Failure::Finding(FindingError::Store(
+            StoreError::Busy { .. } | StoreError::Unreadable { .. },
+        )) => Kind::Transient,
+
+        // A server error or rate limit may pass; any other status repeats for the same request.
+        Failure::Review(ReviewError::Model(ModelError::Http { status, .. }))
+            if *status == 429 || *status >= 500 =>
+        {
+            Kind::Transient
+        }
+        Failure::Finding(FindingError::Store(
+            StoreError::Open { source, .. }
+            | StoreError::Query { source, .. }
+            | StoreError::Sqlite(source),
+        )) if is_io(source) => Kind::Transient,
+
+        Failure::Git(
+            // The commit or the worktree is gone.
+            GitError::UnknownRevision { .. }
+            | GitError::NotARepository { .. }
+            // A range between unrelated histories stays unrelated.
+            | GitError::NoMergeBase { .. }
+            // Git answers the same way about the same objects.
+            | GitError::UnexpectedOutput { .. }
+            // Only renaming the repository fixes it.
+            | GitError::NonUtf8Path { .. },
+        )
+        | Failure::Diff(DiffError::UnexpectedLine { .. } | DiffError::UnexpectedEnd { .. })
+        | Failure::Review(
+            // Both seeds gave invalid output, and a retry would repeat them.
+            ReviewError::InvalidOutput { .. }
+            | ReviewError::Model(
+                ModelError::Truncated { .. }
+                | ModelError::InvalidResponse { .. }
+                | ModelError::Http { .. }
+                // The replay backend answers the same request the same way.
+                | ModelError::NoRecording { .. }
+                // A backend's URL and fixtures do not change while it runs.
+                | ModelError::InvalidUrl { .. }
+                | ModelError::FixtureIo { .. }
+                | ModelError::InvalidFixture { .. },
+            ),
+        )
+        | Failure::Finding(
+            FindingError::InvalidFinding { .. }
+            // A retry would read the same job and finding rows.
+            | FindingError::UnknownJob(_)
+            | FindingError::InvalidRow { .. }
+            // Storing never changes a finding's state, so these would be a bug a retry repeats.
+            | FindingError::NotFound(_)
+            | FindingError::IllegalTransition { .. }
+            | FindingError::OnlyUserMayOverride { .. }
+            | FindingError::Store(
+                // The database file is damaged or belongs to another version of Archer, and
+                // only the user can fix that.
+                StoreError::NotADatabase { .. }
+                | StoreError::Corrupt { .. }
+                | StoreError::WalUnavailable { .. }
+                | StoreError::SchemaTooNew { .. }
+                | StoreError::Migrate { .. }
+                // Not I/O, so a constraint or type error that a retry would repeat.
+                | StoreError::Open { .. }
+                | StoreError::Query { .. }
+                | StoreError::Sqlite(_),
+            ),
+        ) => Kind::Permanent,
+    }
+}
+
+fn is_io(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(
+            ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+        )
+    )
+}
+
+/// The error and its causes on one line, with control characters escaped, because it is
+/// stored for `archer status` and may quote git, the model or the repository.
+fn one_line(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        let detail = source.to_string();
+        if !text.contains(&detail) {
+            text.push_str(": ");
+            text.push_str(&detail);
+        }
+        cause = source.source();
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::diff::FileDiff;
+    use crate::finding::{Actor, Filter, Finding, Verdict};
+    use crate::git::CommitId;
+    use crate::model::{ChatRequest, ChatResponse, Replay, request_key};
+    use crate::queue::{JobState, NewJob, Priority, RepoId, Request};
+
+    const MODEL: &str = "qwen2.5-coder:14b@sha256:test";
+    const T0: Timestamp = Timestamp::from_millis(1_765_532_400_000);
+    const FINISHED: Timestamp = Timestamp::from_millis(1_765_532_460_000);
+    const EVIDENCE: &str = "return sum(items) - 1";
+
+    fn budget() -> Budget {
+        Budget { context_tokens: 8192 }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada Author")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada Author")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn commit_file(dir: &Path, name: &str, contents: &str, message: &str) -> CommitId {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", message]);
+        run_git(dir, &["rev-parse", "HEAD"]).parse().unwrap()
+    }
+
+    /// A repository whose first commit adds `calc.py` and whose second makes it off by one.
+    fn repo_with_bug() -> (TempDir, CommitId, CommitId) {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        let first = commit_file(
+            dir.path(),
+            "calc.py",
+            "def total(items):\n    return sum(items)\n",
+            "Add total",
+        );
+        let second = commit_file(
+            dir.path(),
+            "calc.py",
+            &format!("def total(items):\n    {EVIDENCE}\n"),
+            "Leave out the last item\n\nThe last item is a header.",
+        );
+        (dir, first, second)
+    }
+
+    fn open_store(dir: &Path) -> (Store, RepoId) {
+        let mut store = Store::open_in_memory().unwrap();
+        let common_dir = Repo::discover(dir).unwrap().common_dir().to_owned();
+        let repo = queue::register_repo(&mut store, &common_dir, T0).unwrap();
+        (store, repo)
+    }
+
+    /// Enqueues `target`, or queues it again if it already ran, and claims it.
+    fn claim(store: &mut Store, repo: RepoId, dir: &Path, target: Target) -> Job {
+        let job = NewJob {
+            repo,
+            worktree: dir.to_owned(),
+            target,
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            requested: Request::Review { force: true },
+        };
+        queue::enqueue(store, &job, T0).unwrap();
+        queue::claim_next(store, T0).unwrap().unwrap()
+    }
+
+    fn files_of(dir: &Path, spec: &DiffSpec) -> Vec<FileDiff> {
+        diff::parse(&Repo::discover(dir).unwrap().diff(spec).unwrap()).unwrap()
+    }
+
+    fn key(files: &[FileDiff], intent: Option<&str>, seed: u64) -> String {
+        let user = review::user_message(files, intent);
+        let request: ChatRequest<'_> = review::request(&user, seed, &budget());
+        request_key(&request)
+    }
+
+    fn response(content: &str) -> ChatResponse {
+        ChatResponse { content: content.to_owned(), prompt_tokens: 500, output_tokens: 40 }
+    }
+
+    fn answer_with_finding() -> String {
+        json!({"findings": [{
+            "path": "calc.py",
+            "evidence": EVIDENCE,
+            "line_start": 2,
+            "line_end": 2,
+            "title": "The total leaves out the last item",
+            "body": "Subtracting one changes the sum, not the number of items.",
+            "category": "logic",
+            "severity": "high",
+            "confidence": 0.9,
+        }]})
+        .to_string()
+    }
+
+    fn findings(store: &Store) -> Vec<Finding> {
+        finding::list(
+            store,
+            &Filter {
+                states: vec![finding::State::Open, finding::State::Rejected],
+                ..Filter::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn job_row(store: &Store, id: JobId) -> Job {
+        queue::get(store, id).unwrap().unwrap()
+    }
+
+    /// Replay that remembers whether it has answered, to check when the clock is read.
+    struct Watched {
+        replay: Replay,
+        answered: AtomicBool,
+    }
+
+    /// A model server that is not running.
+    struct Unreachable;
+
+    impl Backend for Unreachable {
+        fn chat(&self, _: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            Err(ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() })
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+    }
+
+    impl Backend for Watched {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let answer = self.replay.chat(request);
+            self.answered.store(true, Ordering::SeqCst);
+            answer
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
+    #[test]
+    fn a_commit_with_a_real_finding_is_done_and_stores_it_with_its_commit_and_model() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
+        let intent = "Leave out the last item\n\nThe last item is a header.";
+        let backend = Watched {
+            replay: Replay::new(
+                MODEL,
+                [(key(&files, Some(intent), 0), response(&answer_with_finding()))],
+            ),
+            answered: AtomicBool::new(false),
+        };
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
+        let clock = || {
+            assert!(
+                backend.answered.load(Ordering::SeqCst),
+                "clock read before the model answered"
+            );
+            FINISHED
+        };
+
+        let ran = run(&mut store, &backend, &budget(), &job, &clock).unwrap();
+
+        assert_eq!(
+            ran,
+            Ran {
+                job: job.id,
+                outcome: Outcome::Done,
+                review: Some(ReviewSummary {
+                    files: 1,
+                    calls: 1,
+                    inserted: 1,
+                    ..ReviewSummary::default()
+                }),
+            }
+        );
+        assert_eq!(job_row(&store, job.id).state, JobState::Done);
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(stored.commit, Some(second));
+        assert_eq!(stored.model, MODEL);
+        assert_eq!(stored.job, job.id);
+        assert_eq!(stored.prompt_version, review::PROMPT_VERSION);
+        assert_eq!(stored.created_at, FINISHED);
+    }
+
+    #[test]
+    fn running_a_requeued_job_again_updates_its_finding_instead_of_adding_one() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
+        let intent = "Leave out the last item\n\nThe last item is a header.";
+        let backend =
+            Replay::new(MODEL, [(key(&files, Some(intent), 0), response(&answer_with_finding()))]);
+        let first = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
+        run(&mut store, &backend, &budget(), &first, &|| FINISHED).unwrap();
+
+        let again = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        let ran = run(&mut store, &backend, &budget(), &again, &|| FINISHED).unwrap();
+
+        assert_eq!(
+            ran.review,
+            Some(ReviewSummary { files: 1, calls: 1, updated: 1, ..ReviewSummary::default() })
+        );
+        assert_eq!(findings(&store).len(), 1);
+    }
+
+    #[test]
+    fn a_rejected_finding_found_again_is_suppressed() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
+        let intent = "Leave out the last item\n\nThe last item is a header.";
+        let backend =
+            Replay::new(MODEL, [(key(&files, Some(intent), 0), response(&answer_with_finding()))]);
+        let first = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
+        run(&mut store, &backend, &budget(), &first, &|| FINISHED).unwrap();
+        let [found] = findings(&store).try_into().unwrap();
+        finding::resolve(
+            &mut store,
+            found.id,
+            Verdict::Rejected,
+            "intended",
+            Actor::User,
+            None,
+            FINISHED,
+        )
+        .unwrap();
+
+        let again = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        let ran = run(&mut store, &backend, &budget(), &again, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        assert_eq!(
+            ran.review,
+            Some(ReviewSummary { files: 1, calls: 1, suppressed: 1, ..ReviewSummary::default() })
+        );
+        let [still] = findings(&store).try_into().unwrap();
+        assert_eq!(still.state, finding::State::Rejected);
+    }
+
+    #[test]
+    fn a_commit_touching_only_skipped_files_is_done_without_calling_the_model() {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        commit_file(
+            dir.path(),
+            ".gitattributes",
+            "api.pb.go linguist-generated\n",
+            "Mark generated code",
+        );
+        fs::write(dir.path().join("api.pb.go"), "package api\n").unwrap();
+        let commit = commit_file(dir.path(), "Cargo.lock", "version = 4\n", "Update dependencies");
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(commit));
+
+        let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        assert_eq!(ran.review, Some(ReviewSummary { skipped: 2, ..ReviewSummary::default() }));
+    }
+
+    #[test]
+    fn a_range_lists_its_commits_as_the_intent_and_stores_its_head() {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        let base = commit_file(dir.path(), "README", "calc\n", "Start");
+        commit_file(
+            dir.path(),
+            "calc.py",
+            "def total(items):\n    return sum(items)\n",
+            "Add total",
+        );
+        let head = commit_file(
+            dir.path(),
+            "calc.py",
+            &format!("def total(items):\n    {EVIDENCE}\n"),
+            "Leave out the last item\n\nThe last item is a header.",
+        );
+        let files =
+            files_of(dir.path(), &DiffSpec::Range { base: base.clone(), head: head.clone() });
+        let intent = "Commits in this range:\nAdd total\nLeave out the last item";
+        let backend =
+            Replay::new(MODEL, [(key(&files, Some(intent), 0), response(&answer_with_finding()))]);
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Range { base, head: head.clone() });
+
+        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(stored.commit, Some(head));
+    }
+
+    #[test]
+    fn a_snapshot_stores_its_findings_without_a_commit() {
+        let (dir, _, _) = repo_with_bug();
+        fs::write(dir.path().join("calc.py"), format!("def total(items):\n    {EVIDENCE} - 1\n"))
+            .unwrap();
+        let snapshot = Repo::discover(dir.path()).unwrap().snapshot_worktree().unwrap();
+        let files = files_of(dir.path(), &DiffSpec::Snapshot(snapshot.clone()));
+        let backend =
+            Replay::new(MODEL, [(key(&files, None, 0), response(&answer_with_finding()))]);
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Snapshot(snapshot));
+
+        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(stored.commit, None);
+    }
+
+    #[test]
+    fn an_unreachable_model_is_retried_later_and_later() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let first = run(&mut store, &Unreachable, &budget(), &job, &|| FINISHED).unwrap();
+        let Outcome::RetryAt(first_retry) = first.outcome else { panic!("{first:?}") };
+        let job = queue::claim_next(&mut store, first_retry).unwrap().unwrap();
+        let second = run(&mut store, &Unreachable, &budget(), &job, &|| first_retry).unwrap();
+
+        let Outcome::RetryAt(second_retry) = second.outcome else { panic!("{second:?}") };
+        assert_eq!(first_retry.as_millis() - FINISHED.as_millis(), 5_000);
+        assert_eq!(second_retry.as_millis() - first_retry.as_millis(), 10_000);
+        assert_eq!((first.review, second.review), (None, None));
+        let error = job_row(&store, job.id).error.unwrap();
+        assert!(error.starts_with("cannot connect to the model server"), "{error}");
+    }
+
+    #[test]
+    fn model_http_errors_are_retried_only_for_server_errors_and_rate_limits() {
+        let http = |status| {
+            kind(&Failure::Review(ReviewError::Model(ModelError::Http {
+                status,
+                body: String::new(),
+            })))
+        };
+
+        assert_eq!([500, 503, 429].map(http), [Kind::Transient; 3]);
+        assert_eq!([400, 401, 404, 413, 302].map(http), [Kind::Permanent; 5]);
+    }
+
+    #[test]
+    fn a_missing_recording_fails_because_replay_would_repeat_it() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Failed);
+    }
+
+    #[test]
+    fn uncommitted_attributes_do_not_skip_the_files_of_the_reviewed_commit() {
+        let (dir, _, second) = repo_with_bug();
+        fs::write(dir.path().join(".gitattributes"), "* linguist-generated\n").unwrap();
+        let (mut store, repo) = open_store(dir.path());
+        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
+        let intent = "Leave out the last item\n\nThe last item is a header.";
+        let backend =
+            Replay::new(MODEL, [(key(&files, Some(intent), 0), response(&answer_with_finding()))]);
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(
+            ran.review,
+            Some(ReviewSummary { files: 1, calls: 1, inserted: 1, ..ReviewSummary::default() })
+        );
+    }
+
+    #[test]
+    fn a_long_range_gives_the_model_the_same_intent_as_listing_every_commit() {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        let base = commit_file(dir.path(), "README", "calc\n", "Start");
+        commit_file(
+            dir.path(),
+            "calc.py",
+            &format!("def total(items):\n    {EVIDENCE}\n"),
+            "Add total",
+        );
+        let mut subjects = vec!["Add total".to_owned()];
+        for i in 0..30 {
+            let subject = format!("Tidy step {i:02} {}", "x".repeat(200));
+            run_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", &subject]);
+            subjects.push(subject);
+        }
+        let head: CommitId = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+        let every_commit = format!("Commits in this range:\n{}", subjects.join("\n"));
+        assert!(every_commit.len() > review::MAX_INTENT_BYTES + 1000);
+        let files =
+            files_of(dir.path(), &DiffSpec::Range { base: base.clone(), head: head.clone() });
+        let backend = Replay::new(
+            MODEL,
+            [(key(&files, Some(&every_commit), 0), response(&answer_with_finding()))],
+        );
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Range { base, head });
+
+        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+    }
+
+    #[test]
+    fn a_commit_that_no_longer_exists_fails_with_its_error_recorded() {
+        let (dir, _, _) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let gone: CommitId = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(gone));
+
+        let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran, Ran { job: job.id, outcome: Outcome::Failed, review: None });
+        let row = job_row(&store, job.id);
+        assert_eq!(row.state, JobState::Failed);
+        assert_eq!(
+            row.error.as_deref(),
+            Some(
+                "`0123456789abcdef0123456789abcdef01234567` does not name a commit or tree in \
+                 this repository; check the name, or fetch it first"
+            )
+        );
+    }
+
+    #[test]
+    fn a_worktree_that_no_longer_exists_fails() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        drop(dir);
+
+        let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Failed);
+    }
+
+    #[test]
+    fn invalid_output_on_both_seeds_fails() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
+        let intent = "Leave out the last item\n\nThe last item is a header.";
+        let backend = Replay::new(
+            MODEL,
+            [0, 1].map(|seed| (key(&files, Some(intent), seed), response("not json"))),
+        );
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Failed);
+        let error = job_row(&store, job.id).error.unwrap();
+        assert!(error.contains("did not follow the output schema"), "{error}");
+        assert!(findings(&store).is_empty());
+    }
+
+    #[test]
+    fn a_job_that_is_no_longer_running_is_a_queue_error() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        queue::fail(&mut store, job.id, "stopped by hand", T0).unwrap();
+
+        let error =
+            run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap_err();
+
+        assert!(matches!(error.source, QueueError::NotRunning { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn the_recorded_error_is_one_line_with_its_causes_and_no_control_characters() {
+        let failure = Failure::Git(GitError::Io {
+            action: "read",
+            path: "/repo/\x1b[2Jindex".into(),
+            source: std::io::Error::other("disk\nfull"),
+        });
+
+        assert_eq!(one_line(&failure), "could not read /repo/\\u{1b}[2Jindex: disk\\nfull");
+    }
+}

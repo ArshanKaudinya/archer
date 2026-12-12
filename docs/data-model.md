@@ -204,6 +204,8 @@ shares its findings and suppressions. A job records which worktree it came from.
 ### Targets
 
 - A `commit` or `range` job reviews exactly those commits.
+- Generated files are judged by the `.gitattributes` of the code under review: the commit,
+  the range's head or the snapshot's tree, never the worktree.
 - A `tree` job reviews uncommitted changes. When the engine takes a `turn_end` event, it
   snapshots the worktree into a git tree without touching the user's index: it copies the
   index to a temporary `GIT_INDEX_FILE`, runs `git add -A` against it, then runs
