@@ -69,6 +69,13 @@ impl IndexedTree {
         &self.summary
     }
 
+    /// The paths of the tree's files in a language the index reads, in no particular order,
+    /// except those missing from the repository or out of time. Files too large to parse
+    /// are among them.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.blob_of_path.keys().map(String::as_str)
+    }
+
     /// Whether the tree's file at `path` was parsed: it is in a language the index reads,
     /// and was neither too large to parse nor out of time nor missing. A file with no
     /// symbols in it is still indexed.
@@ -346,7 +353,7 @@ fn later() {
     }
 
     #[test]
-    fn a_file_is_indexed_when_parsed_even_with_no_symbols_but_not_when_too_large() {
+    fn a_file_is_indexed_when_parsed_even_with_no_symbols_but_not_when_too_large_though_listed() {
         let dir = TempDir::new().expect("temp dir");
         run_git(dir.path(), &["init", "-q", "-b", "main"]);
         fs::write(dir.path().join("empty.rs"), "// nothing here\n").expect("write file");
@@ -362,5 +369,8 @@ fn later() {
             .map(|path| indexed.indexes(&store, path).expect("query"));
 
         assert_eq!(answers, [true, false, false, false]);
+        let mut paths: Vec<&str> = indexed.paths().collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["empty.rs", "huge.rs"]);
     }
 }

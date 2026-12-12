@@ -15,6 +15,7 @@ use std::fmt;
 use std::time::Duration;
 
 use super::item::{FIRST_CALLERS, Item, Source};
+use super::test_paths::is_test_path;
 use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
 use crate::escape;
 use crate::git::{GitError, Repo, WordMatches};
@@ -746,18 +747,6 @@ fn site_rank<'s>(site: &'s Site, folder: &str) -> (bool, bool, bool, &'s str, u3
 
 fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
-}
-
-/// Whether `path` looks like a test, by the conventions of the common languages.
-fn is_test_path(path: &str) -> bool {
-    let (folders, file) = path.rsplit_once('/').unwrap_or(("", path));
-    let (stem, extension) = file.rsplit_once('.').unwrap_or((file, ""));
-    folders.split('/').any(|folder| matches!(folder, "test" | "tests" | "spec" | "__tests__"))
-        || (extension == "go" && stem.ends_with("_test"))
-        || (extension == "py" && (stem.starts_with("test_") || stem.ends_with("_test")))
-        || (extension == "rb" && (stem.ends_with("_spec") || stem.ends_with("_test")))
-        || file.contains(".test.")
-        || file.contains(".spec.")
 }
 
 /// Where a definition is, from the changed file's point of view; nearer is better.
@@ -1846,16 +1835,5 @@ app/\\u{7}use.rb:1
 1  \trefund(\"\\u{1b}[31m\")"
             )]
         );
-    }
-
-    #[test]
-    fn tests_are_told_by_their_folder_or_their_name() {
-        assert!(is_test_path("spec/models/shop_spec.rb"));
-        assert!(is_test_path("lib/shop_spec.rb"));
-        assert!(is_test_path("pkg/pay/pay_test.go"));
-        assert!(is_test_path("tests/test_pay.py"));
-        assert!(is_test_path("web/pay.test.ts"));
-        assert!(!is_test_path("lib/spec_helper.rb"));
-        assert!(!is_test_path("src/pay.rs"));
     }
 }
