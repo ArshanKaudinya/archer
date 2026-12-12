@@ -1,0 +1,328 @@
+# The review engine
+
+The review engine turns a change and its [context](context.md) into findings an agent can
+act on. It makes a few narrow model calls rather than one big prompt. Every finding has to
+quote the diff, and serious ones must survive a check that tries to refute them, before an
+agent sees them. This page is the design. [architecture.md](architecture.md) shows where the
+engine sits.
+
+## The pipeline
+
+1. **Triage**, rules only: is there anything to review, and what does the change touch.
+2. **Passes**, per call of the plan, in a fixed order: `correctness`, then `security`, then
+   `intent`.
+3. **Grounding**, per call: each finding must quote the diff that call showed.
+4. **Merge** the grounded findings of every pass.
+5. **Whole-change pass**, for risky or cross-file changes: plan lookups, then answer.
+6. **Gate**: only findings an agent could be sent go on to refutation.
+7. **Refutation**: one call per finding argues the case and has to show its work.
+8. **Store**: findings, what each pass reported, and what was discarded and why.
+
+The job has a time budget. When the budget runs out, the steps not yet done are skipped and
+reported, in the order above, so the most valuable work runs first.
+
+Every model call is cached on its exact request. A job that stops part-way, or a review that
+is retried, only pays for the calls it has not made yet.
+
+## Triage
+
+Triage uses no model, so it takes milliseconds.
+
+**Skip.** A job reviews nothing, and is `done` with the reason recorded, when every changed
+file is skipped by the diff rules (lockfiles, generated or vendored files, `.archerignore`),
+or when the change only:
+
+- edits prose: `.md`, `.rst` and `.adoc` files that no code includes (a file named in an
+  `include_str!`, `include`, `embed` or similar is code);
+- renames files without changing them, when the code index shows no imports of the old path;
+- changes whitespace at line ends or blank lines (`--ignore-space-at-eol
+  --ignore-blank-lines`). Indentation always counts, because in Python, YAML and Makefiles
+  it carries meaning.
+
+**Tags** are hints, not gates. They come from added *and removed* lines, and from the
+changed symbols where the language is indexed. Each tag has one rule, kept in one table in
+the code:
+
+| Tag | Set when the changed lines |
+| --- | --- |
+| `auth` | touch names about auth, sessions, tokens, permissions, roles or passwords |
+| `input` | parse or decode outside input: requests, arguments, files, environment, deserializers |
+| `db` | contain SQL or call a database client |
+| `shell` | build a command line or call a shell, `eval` or `exec` |
+| `paths` | join or resolve file paths from variables |
+| `crypto` | call hashing, signing, encryption or random-number functions |
+| `web` | set cookies, CORS, headers, TLS verification, or render raw HTML |
+| `config` | change CI workflows, Dockerfiles, or deployment and security settings |
+| `cross_file` | change a symbol that another changed file references |
+| `public_api` | change the signature of an exported or public symbol |
+
+**Risk** is 0 to 3: one point for a large change (more than 200 changed lines or 5 files),
+one for any of `auth`, `db`, `shell`, `paths`, `crypto`, `web` or `config`, and one for
+`public_api`.
+
+A tag never stops a pass from running. It adds focused lines to the `security` pass's
+checklist and decides whether the whole-change pass runs. A missed tag therefore costs
+focus, never a finding.
+
+**Decision: rules, no model.** The product plan allows a small model here. Rules are
+instant, deterministic and testable, and a wrong tag only changes focus. A model can sit
+behind the same `Triage` value later, if the evals show rules are too coarse.
+
+## Passes
+
+| Pass | Runs when | Requires | Looks for |
+| --- | --- | --- | --- |
+| `correctness` | always | the diff | wrong results and mishandled errors: conditions, bounds, empty and null cases, units, ignored or swallowed errors, leaked resources |
+| `security` | non-test code changed | the diff | injection, missing or weakened authorization, path traversal, unsafe deserialization, leaked secrets, weak crypto, insecure settings |
+| `intent` | the intent holds an explicit request or a linked issue | the intent | code that contradicts the request, or breaks a recorded decision in the scoped notes. Never "not done yet": agents commit in steps |
+
+A pass is skipped for one call when a source it requires was left out of that call, and
+the skip is recorded.
+
+**Decision: three passes, not six.** The product plan names six specialist passes. Each
+costs a call per chunk. On a 14B model, six passes plus refutation and the whole-change
+pass take 5 to 7 minutes per commit, and the reviews fall behind an agent that commits
+every few minutes. The other three are folded in or deferred:
+
+- `errors` overlaps `correctness`, which already reports error handling and leaks;
+- `contract` (callers not updated) needs code outside the diff, which is the whole-change
+  pass's job;
+- `tests` needs the tests in the window, and the packer drops them early, so it would
+  report gaps it cannot see.
+
+A deferred pass is added only when the eval suite shows it finds bugs the others miss, at
+an equal false-finding budget.
+
+### One prompt, several passes
+
+Ollama reuses the longest token prefix a prompt shares with the one before it. Every pass
+of a call therefore sends the same request up to its last part:
+
+- **System message**, shared by all passes: what Archer is, the input format, the untrusted
+  input rules, the severity and confidence rubric, and the answer format.
+- **User message**: the diff and the context items, exactly as today, then a fixed
+  `<task pass="…">` delimiter, then that pass's checklist and examples, ending with one
+  restated line: review only the `<diff>` above, quote it verbatim, and an empty list is a
+  normal answer.
+
+The instructions go at the end of the same user message, not in a third message. When a
+prompt is longer than the window, Ollama drops whole earlier messages, keeping only the
+system and the last one. A third message would mean the diff vanishes silently and the model
+reviews nothing. Examples sit in `<example>` tags with plainly invented paths, so the model
+never mistakes one for the diff.
+
+To make the reuse happen:
+- all passes of one call run one after another, before the next call;
+- every call of a job uses the same window size (a different `num_ctx` reloads the model);
+- `format` (the answer schema) may differ per pass, because Ollama applies it while
+  sampling, not in the prompt.
+
+**Truncation.** A call is treated as cut, and planned again smaller as in
+[context.md](context.md), in two cases: its prompt reaches into the answer's room, or the
+reported prompt tokens are far below what its bytes predict, which happens when Ollama has
+dropped a message.
+
+**Answers** are capped at 5 findings per pass, and `num_predict` limits the tokens of an
+answer, so a model stuck repeating whitespace stops quickly.
+
+**Failure.** A `correctness` call that gives an invalid answer twice fails the job, as
+today. Any other pass that does so is recorded as not reviewed, and the job goes on.
+
+## Merge
+
+Merging runs after grounding, on corrected line numbers. Two findings merge when they are in
+the same file, their line ranges overlap, and they have the same category or overlapping
+evidence. The merged finding:
+
+- takes the highest severity, then the highest confidence;
+- uses the wording of the finding with the highest severity, then confidence;
+- takes its category by a fixed precedence: `security` > `intent` > `error_handling` >
+  `resource_leak` > `logic` > `rule`.
+
+Each pass's own report is kept (see [Data](#data)).
+
+A static-analysis warning on the finding's lines is attached as evidence. It raises the
+confidence by 0.1 only when the warning's kind matches the finding's category, for example
+a security rule on a security finding; a style warning never raises it.
+
+**Fingerprints** no longer include the category. A defect reported as `logic` by one pass
+and `security` by another is the same defect, so rejecting it once must suppress both. The
+recipe becomes `archer-finding-v2`, and migration 3 recomputes the stored fingerprints.
+
+## Whole-change pass
+
+**When it runs:** the risk is 2 or more, or the change has the `cross_file` tag. A small
+change confined to one file skips it.
+
+**What it gets:** the changed symbols, the callers, the rules, the scoped notes and the
+findings so far.
+
+**What it looks for:**
+
+- changed files that no longer agree with each other;
+- what the change should have included: a schema change with no migration, an endpoint with
+  no auth check, a config key with no default;
+- callers or code outside the diff that the change breaks;
+- broken project rules or recorded decisions.
+
+It makes two calls, both through `format`, so they work with any model and are cached like
+any other call:
+
+1. **Plan.** The model asks for at most 4 lookups.
+2. **Answer.** Archer runs the lookups deterministically. The model then gets their
+   results as context items, and returns findings.
+
+| Lookup | Returns |
+| --- | --- |
+| `read_file(path, start, end)` | up to 200 lines of a file in the reviewed commit |
+| `find_references(name)` | up to 20 places that use a name, from the code index |
+| `search_notes(query)` | up to 3 notes |
+| `line_history(path, start, end)` | up to 5 earlier commits on those lines |
+
+**Decision: plan then answer, not native tool calling.** With `format` set, the model
+cannot emit a tool call on that turn. qwen2.5-coder also often writes tool calls as plain
+text. Two structured calls are deterministic, cacheable, and work with every model.
+
+Its findings are grounded against the whole job's diff, not one call's. The evidence must be
+the changed line that needs a counterpart (the changed signature, the schema line), and the
+body names where the counterpart should be.
+
+## Gate
+
+The gate runs before refutation, so refutation is only spent on findings that could be
+delivered. A finding passes it when its severity is at least `delivery.min_severity`
+(default `medium`). At most 5 per job go on to refutation, by severity, then confidence.
+
+A finding that does not pass is stored as `open` with `gate = 'report'`. It shows in
+`archer findings`, but is never pushed into an agent's session. `deliver` only sends
+findings with `gate = 'deliver'`.
+
+**Confidence is not gated yet.** The prompts already tell the model not to report below
+0.7, so a threshold of 0.6 would do nothing. Phase 5 calibrates confidence from your
+verdicts, and only then gates on it.
+
+## Refutation
+
+A finding that passes the gate gets one more call. That call reuses its chunk's prompt
+prefix, and adds the claim, the 40 lines around the evidence, and the definitions it calls.
+
+The claim is framed as another reviewer's hypothesis, without its severity or confidence,
+and the prompt says both outcomes are common. The answer must give, before its verdict:
+
+- `failing_input`: a concrete input or situation that goes wrong;
+- `trace`: the steps from that input to the failure;
+- `preventing_code`: if the model says the defect cannot happen, the code that prevents it,
+  quoted verbatim.
+
+Then code, not the model, decides:
+
+| Verdict | Kept when | Effect |
+| --- | --- | --- |
+| `real` | `failing_input` is not empty | delivered |
+| `not_real` | `preventing_code` is found in the prompt, as grounding matches quotes | discarded, with the reason stored |
+| `unsure` | anything else, including a `not_real` whose quote is not found | kept, one severity lower, then gated again |
+
+**Measured, not assumed.** The eval suite reports what share of planted bugs refutation
+removes and what share of false findings. It stays only if it removes at least 30% of false
+findings while losing at most 5% of true ones. Otherwise it is turned off by default.
+
+## The call cache
+
+The cache is a `Backend` wrapper. Each answer is stored under the request's identity:
+`model::request_key` (system, user, schema, temperature, seed, window), plus `num_predict`
+and the model's exact digest. It stores the raw answer, invalid ones included, and
+validates it again on read.
+
+As a result:
+- a prompt edit changes the request, so only the calls it touches are made again;
+- a change to validation or grounding needs no new key;
+- a job retried after a crash makes no call twice, seed retries included.
+
+Cached answers never feed the bytes-per-token ratio again. A job stores the ratio it
+planned with, so a resumed job plans the same calls. A target's own findings are left out
+of its `past_findings`, so a second review of an unchanged commit sends the same prompts.
+
+Rows record their model, size and use. A row unused for 30 days, or whose model is no
+longer installed, is pruned with the code index.
+
+## Data
+
+Schema version 3:
+
+- `call_cache`: one row per answered request.
+- `model_calls`: one row per call a job made or found in the cache. It records the stage
+  (a pass, `whole_change_plan` or `refutation`), the chunk, whether the cache answered, tokens, the time Ollama reports for reading and
+  writing, and the outcome. This is where "the pass did not run" and "the prompt was cut"
+  show up.
+- `finding_reports`: one row per pass and job that reported a finding. It holds that pass's
+  own category, severity, confidence, title and prompt version. A finding merged from two
+  passes has two rows, and a re-review adds rows rather than losing the old values.
+- `refutations`: one row per finding and job that was refuted and kept: the verdict (`real`
+  or `unsure`), the failing input, the trace and the reason.
+- `discarded`: each candidate that did not become a finding: ungrounded, refuted
+  `not_real`, or from an invalid answer. Each row keeps its pass, location, title, evidence
+  and reason. Phase 5's miss diagnosis needs these.
+- `jobs` gains `triage` (JSON: tags, risk, the passes run and skipped, and why) and
+  `token_ratio` (the ratio the job planned with).
+- `findings` gains `gate` (`deliver` or `report`). Its `severity` and `confidence` are the
+  values after merge and refutation; each report keeps the raw ones.
+
+`Pass` gains `security`, `intent` and `whole_change`.
+[data-model.md](data-model.md) holds the exact schema.
+
+## Measuring it: the eval suite
+
+`evals/` holds cases, each a small repository built by a script, with no network:
+
+- a clean commit, then a commit to review;
+- its intent (commit message, an agent request);
+- what is expected: the bug's file and lines, and a few keywords the finding must mention,
+  or nothing, for a clean case.
+
+**Size.** A development set of about 40 bug cases and 20 clean ones, plus a held-out set of
+about 30 that prompts are never tuned on. The cases include:
+
+- one-file and multi-file agent-style commits;
+- bugs that are only visible through context (a caller, a note, a rule);
+- decoys that look wrong but are right;
+- prompt-injection attempts.
+
+**Scoring.** A case is found when a delivered finding, from any pass, is in the file, within
+3 lines, and mentions a keyword. The runner reports:
+
+- recall;
+- false delivered findings per clean commit;
+- precision;
+- p50 and p90 time per job, with context assembly reported separately;
+- calls per job.
+
+Each case runs 3 times with the call cache off, because results vary slightly even at
+temperature 0.
+
+**Guarding against overfitting:**
+- prompt examples never come from eval cases, and a test checks that;
+- tuning uses only the development set;
+- real misses found while dogfooding go into the held-out set first;
+- the runner can turn off any stage (`--without refutation`, `--passes correctness`), and a
+  stage stays only if it beats the single correctness pass at an equal false-finding
+  budget.
+
+The runner needs the local model, so it is run by hand, on every prompt change, and never
+in tests. Its scoring is tested with the Replay backend.
+
+## Time
+
+Targets on the default 14B model on an Apple M2 Max, measured by the eval runner, for the
+review alone, without context assembly:
+
+- p50 under 90 seconds and p90 under 3 minutes, for a typical 1 to 3-file commit;
+- the job's time budget (default 4 minutes) bounds the worst case.
+
+What keeps it there:
+- passes after the first read only their own instructions, because the prompt prefix is
+  shared;
+- refutation is limited to at most 5 findings that could be delivered;
+- the whole-change pass runs only for risky or cross-file changes.
+
+When an agent commits faster than reviews finish, queued commits on one branch are merged
+into one range job, so the reviews do not fall behind.

@@ -86,16 +86,21 @@ embedding search is used only for prose.
 
 ### Review engine
 
-1. **Triage.** Rules skip commits with nothing to review. A small model scores risk and tags
-   what the change touches.
-2. **Specialist passes.** Narrow prompts, each with its own context: correctness, errors and
-   resources, contracts, security, intent, tests.
-3. **Whole-change pass.** For riskier or multi-file changes: what does this break elsewhere?
-4. **Grounding.** The quoted evidence must exist in the diff the model was shown. Context
+[review.md](review.md) has the design.
+
+1. **Triage.** Rules skip changes with nothing to review, and tag what a change touches.
+   No model.
+2. **Passes.** Correctness, security and intent, each a narrow prompt. A call's passes share
+   one prompt prefix, so the model reads the context once.
+3. **Grounding.** The quoted evidence must exist in the diff the model was shown. Context
    is reference material, so a finding about a line shown only as context is dropped.
-5. **Refutation.** A second call argues that each finding is not a defect.
+4. **Merge.** Findings of different passes about the same lines become one.
+5. **Whole-change pass.** For risky or cross-file changes: the model plans up to 4 lookups,
+   then answers.
 6. **Gate.** Per-repository thresholds decide what is delivered and what only goes in the
    report.
+7. **Refutation.** A second call must show a failing input, or quote the code that prevents
+   the defect, before a deliverable finding is kept or dropped.
 
 ### Findings store
 
