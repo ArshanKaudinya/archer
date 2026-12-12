@@ -10,6 +10,11 @@
 //! None of that exists yet. See `docs/architecture.md` for the design and the
 //! milestone order.
 
+pub mod git;
+pub mod model;
+pub mod paths;
+pub mod store;
+
 /// The version of Archer this crate was built as.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

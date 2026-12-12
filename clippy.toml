@@ -1,0 +1,2 @@
+# Proper nouns that clippy::doc_markdown would otherwise ask to wrap in backticks.
+doc-valid-idents = ["SQLite", ".."]
