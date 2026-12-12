@@ -20,7 +20,7 @@ bump, so this document changes before the code does. For how the parts use this 
 
 | What              | Path                                                            | Notes                                                    |
 | ----------------- | --------------------------------------------------------------- | -------------------------------------------------------- |
-| Global config     | `$XDG_CONFIG_HOME/archer/config.toml` (`~/.config/archer/`)     | Format arrives with the config module                    |
+| Global config     | `$XDG_CONFIG_HOME/archer/config.toml` (`~/.config/archer/`)     | Format in [configuration.md](configuration.md)           |
 | Database          | `$XDG_DATA_HOME/archer/archer.db` (`~/.local/share/archer/`)    | One per user, shared by all repositories                 |
 | Engine lock       | `$XDG_STATE_HOME/archer/engine.lock` (`~/.local/state/archer/`) | Held exclusively by the one running engine               |
 | Socket            | `$XDG_STATE_HOME/archer/archer.sock`                            | Mode `0600`; created by the lock holder                  |

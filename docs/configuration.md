@@ -1,0 +1,85 @@
+# Configuration
+
+Archer works without any configuration. Every setting has a default, and you change only
+the ones you need. For where other files live, see [data-model.md](data-model.md).
+
+## Files
+
+| File | Path | Who writes it |
+| --- | --- | --- |
+| Global | `$XDG_CONFIG_HOME/archer/config.toml` (`~/.config/archer/config.toml`) | You |
+| Repository | `<repo>/.archer/config.toml` | Anyone who can commit to the repository |
+
+A missing file is not an error. A file must be a regular file of at most 64 KiB of UTF-8
+text. Both files use the same TOML format:
+
+```toml
+[model]
+name = "qwen2.5-coder:14b"
+url = "http://127.0.0.1:11434"
+timeout_secs = 300
+context_tokens = 16384
+
+[delivery]
+max_findings_per_commit = 5
+```
+
+## Precedence
+
+Lowest to highest:
+
+1. Built-in defaults.
+2. The global file.
+3. The repository file.
+4. Environment variables.
+
+Each layer sets only the keys it contains. Everything else keeps the value from the layer
+below.
+
+## Keys
+
+| Key | Default | Valid values | Meaning |
+| --- | --- | --- | --- |
+| `model.name` | `"qwen2.5-coder:14b"` | Non-empty, no whitespace | Ollama model tag |
+| `model.url` | `"http://127.0.0.1:11434"` | `http://` and a host, no whitespace | Ollama server |
+| `model.timeout_secs` | `300` | 1 to 86400 | Time limit for one model call |
+| `model.context_tokens` | `16384` | 2048 to 1048576 | Context window requested from the model (`num_ctx`) |
+| `delivery.max_findings_per_commit` | `5` | 1 to 50 | Most findings delivered for one commit |
+
+Parsing is strict:
+
+- An unknown table or key is an error that names the file, the key and the valid keys, so
+  a typo is never silently ignored.
+- A value of the wrong type is an error that names the file and shows the offending line.
+- A value out of range is an error that names the key and where the value came from: the
+  default, a file, or an environment variable.
+
+## Environment variables
+
+| Variable | Overrides |
+| --- | --- |
+| `ARCHER_MODEL` | `model.name` |
+| `ARCHER_MODEL_URL` | `model.url` |
+
+A variable that is set is used, even when it is empty. An empty value then fails
+validation instead of being ignored.
+
+## Repository files are untrusted
+
+A repository file arrives with `git clone`, so Archer treats it as data from a stranger:
+
+- **The `[model]` table is ignored.** Each key in it produces a warning. A repository can
+  therefore never choose the model or redirect your code to another server. Set `[model]`
+  in your global file or the environment.
+- **It never makes Archer do anything.** No key runs a command or causes any other action.
+  It can only adjust the `[delivery]` settings above.
+- **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
+  stops with an error instead of following it, so a clone cannot point Archer at a device
+  or at a secret file. Links are followed for the global file, because you may link your
+  dotfiles.
+- **Size is capped.** Anything other than a regular file, or a file larger than 64 KiB, is
+  refused. Archer never reads more than 64 KiB of it.
+- An unknown table, or an unknown key in `[delivery]`, is still an error, as in the global
+  file.
+- Text from the file is shown in errors and warnings with control characters escaped, so it
+  cannot send escape sequences to your terminal.
