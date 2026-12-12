@@ -1,6 +1,7 @@
 //! `archer resolve`: marks a finding accepted, rejected or fixed.
 
-use archer_core::finding::{self, Actor, FindingId, Resolution, State, Verdict};
+use archer_core::agent::Agent;
+use archer_core::finding::{self, Actor, FindingError, FindingId, Resolution, State, Verdict};
 use archer_core::time::Timestamp;
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use serde::Serialize;
@@ -27,6 +28,11 @@ pub(crate) struct Args {
     /// Why. Needed to reject a finding, so that it is not raised again.
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+
+    /// The coding agent giving the verdict, for agents resolving the findings delivered to
+    /// them.
+    #[arg(long, hide = true, value_name = "AGENT")]
+    agent: Option<Agent>,
 }
 
 /// What `--json` prints.
@@ -38,7 +44,8 @@ struct Resolved {
 }
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
-    let Args { id, verdict, reason } = args;
+    let Args { id, verdict, reason, agent } = args;
+    let actor = agent.map_or(Actor::User, Actor::Agent);
     let Some(mut store) = open_existing_store()? else {
         return Err(no_such_finding(id));
     };
@@ -50,11 +57,16 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
             id,
             verdict,
             reason.unwrap_or(NO_REASON),
-            Actor::User,
+            actor,
             None,
             Timestamp::now(),
         )
-        .map_err(finding_failure)?,
+        .map_err(|error| match error {
+            FindingError::OnlyUserMayOverride { id } if agent.is_some() => Box::new(Message(
+                format!("#{id} was rejected, and only the user can accept it again."),
+            )),
+            error => finding_failure(error),
+        })?,
     };
 
     let state = verdict.state();

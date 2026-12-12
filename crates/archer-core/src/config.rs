@@ -17,11 +17,15 @@ const DEFAULT_MODEL_URL: &str = "http://127.0.0.1:11434";
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CONTEXT_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
+const DEFAULT_WAIT_SECS: u64 = 540;
 
 const MODEL_URL_SCHEME: &str = "http://";
 const TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=86_400;
 const CONTEXT_TOKENS_RANGE: RangeInclusive<u32> = 2048..=1_048_576;
 const MAX_FINDINGS_PER_COMMIT_RANGE: RangeInclusive<u32> = 1..=50;
+/// The installed commit hook has a `timeout` of 600 s; the wait ends 30 s before Claude Code
+/// would stop it.
+const WAIT_SECS_RANGE: RangeInclusive<u64> = 10..=570;
 
 const MODEL_NAME_VAR: &str = "ARCHER_MODEL";
 const MODEL_URL_VAR: &str = "ARCHER_MODEL_URL";
@@ -55,6 +59,8 @@ pub struct ModelConfig {
 pub struct DeliveryConfig {
     /// The most findings delivered for one commit.
     pub max_findings_per_commit: u32,
+    /// How long an agent's commit hook waits for the commit's review.
+    pub wait: Duration,
 }
 
 /// Something in a config file that was ignored rather than rejected.
@@ -324,6 +330,7 @@ struct ModelTable {
 #[serde(deny_unknown_fields)]
 struct DeliveryTable {
     max_findings_per_commit: Option<u32>,
+    wait_secs: Option<u64>,
 }
 
 struct Setting<T> {
@@ -349,6 +356,7 @@ struct Settings {
     timeout_secs: Setting<u64>,
     context_tokens: Setting<u32>,
     max_findings_per_commit: Setting<u32>,
+    wait_secs: Setting<u64>,
 }
 
 impl Default for Settings {
@@ -359,6 +367,7 @@ impl Default for Settings {
             timeout_secs: Setting::built_in(DEFAULT_TIMEOUT_SECS),
             context_tokens: Setting::built_in(DEFAULT_CONTEXT_TOKENS),
             max_findings_per_commit: Setting::built_in(DEFAULT_MAX_FINDINGS_PER_COMMIT),
+            wait_secs: Setting::built_in(DEFAULT_WAIT_SECS),
         }
     }
 }
@@ -373,13 +382,20 @@ impl Settings {
     }
 
     fn apply_delivery(&mut self, table: DeliveryTable, origin: &Origin) {
-        let DeliveryTable { max_findings_per_commit } = table;
+        let DeliveryTable { max_findings_per_commit, wait_secs } = table;
         self.max_findings_per_commit.apply(max_findings_per_commit, origin);
+        self.wait_secs.apply(wait_secs, origin);
     }
 
     fn validate(self) -> Result<Config, ConfigError> {
-        let Self { model_name, model_url, timeout_secs, context_tokens, max_findings_per_commit } =
-            self;
+        let Self {
+            model_name,
+            model_url,
+            timeout_secs,
+            context_tokens,
+            max_findings_per_commit,
+            wait_secs,
+        } = self;
         let name = check(
             "model.name",
             model_name,
@@ -413,6 +429,12 @@ impl Settings {
             |count| MAX_FINDINGS_PER_COMMIT_RANGE.contains(count),
             in_range(&MAX_FINDINGS_PER_COMMIT_RANGE),
         )?;
+        let wait_secs = check(
+            "delivery.wait_secs",
+            wait_secs,
+            |secs| WAIT_SECS_RANGE.contains(secs),
+            in_range(&WAIT_SECS_RANGE),
+        )?;
         Ok(Config {
             model: ModelConfig {
                 name,
@@ -420,7 +442,10 @@ impl Settings {
                 timeout: Duration::from_secs(timeout_secs),
                 context_tokens,
             },
-            delivery: DeliveryConfig { max_findings_per_commit },
+            delivery: DeliveryConfig {
+                max_findings_per_commit,
+                wait: Duration::from_secs(wait_secs),
+            },
         })
     }
 }
@@ -484,7 +509,7 @@ mod tests {
                 timeout: Duration::from_secs(300),
                 context_tokens: 16384,
             },
-            delivery: DeliveryConfig { max_findings_per_commit: 5 },
+            delivery: DeliveryConfig { max_findings_per_commit: 5, wait: Duration::from_secs(540) },
         }
     }
 
@@ -527,7 +552,7 @@ mod tests {
     fn global_file_overrides_only_the_keys_it_sets() {
         let loaded = global_only(
             "[model]\nname = \"llama3:8b\"\ntimeout_secs = 60\n\
-             [delivery]\nmax_findings_per_commit = 3\n",
+             [delivery]\nmax_findings_per_commit = 3\nwait_secs = 60\n",
         )
         .unwrap();
 
@@ -535,6 +560,7 @@ mod tests {
         expected.model.name = "llama3:8b".to_owned();
         expected.model.timeout = Duration::from_secs(60);
         expected.delivery.max_findings_per_commit = 3;
+        expected.delivery.wait = Duration::from_secs(60);
         assert_eq!(loaded.config, expected);
     }
 
@@ -704,6 +730,15 @@ mod tests {
         assert_global_accepts("[delivery]\nmax_findings_per_commit = 1\n");
         assert_global_accepts("[delivery]\nmax_findings_per_commit = 50\n");
         assert_global_rejects("[delivery]\nmax_findings_per_commit = 51\n", key);
+    }
+
+    #[test]
+    fn wait_must_be_within_bounds() {
+        let key = "delivery.wait_secs";
+        assert_global_rejects("[delivery]\nwait_secs = 9\n", key);
+        assert_global_accepts("[delivery]\nwait_secs = 10\n");
+        assert_global_accepts("[delivery]\nwait_secs = 570\n");
+        assert_global_rejects("[delivery]\nwait_secs = 571\n", key);
     }
 
     #[test]

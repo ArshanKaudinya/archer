@@ -13,7 +13,10 @@ pub(crate) mod status;
 pub(crate) mod uninstall;
 
 use std::env;
-use std::fs;
+use std::error::Error;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use archer_core::escape;
@@ -23,7 +26,9 @@ use archer_core::paths::Paths;
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 
-use crate::output::{Failure, Message};
+use crate::output::{self, Failure, Message};
+
+const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Commits are shown by their first 7 characters, as the engine's activity lines show them.
 const SHORT_COMMIT_LEN: usize = 7;
@@ -67,6 +72,28 @@ fn open_existing_store() -> Result<Option<Store>, Failure> {
         return Ok(None);
     }
     Ok(Some(Store::open(&database)?))
+}
+
+/// Appends one line about `failure` to the log, for commands run by hooks, which have no
+/// one to tell. If even that fails, the failure is dropped: there is nowhere else to put it.
+fn log_failure(paths: &Paths, command: &str, args: &[String], failure: &dyn Error) {
+    let line = format!(
+        "{} archer {command} {}: {}\n",
+        Timestamp::now().as_millis(),
+        escape::for_display(&args.join(" ")),
+        output::one_line(failure)
+    );
+    let _ = append_to_log(paths, &line);
+}
+
+fn append_to_log(paths: &Paths, line: &str) -> io::Result<()> {
+    paths.create_state_dir().map_err(io::Error::other)?;
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(paths.log())?
+        .write_all(line.as_bytes())
 }
 
 fn no_such_finding(id: FindingId) -> Failure {

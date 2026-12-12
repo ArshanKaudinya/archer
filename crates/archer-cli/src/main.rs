@@ -67,7 +67,8 @@ fn main() -> ExitCode {
         Some(Command::Init(args)) => command::init::run(args, &mut out),
         Some(Command::Uninstall(args)) => command::uninstall::run(args, &mut out),
         Some(Command::Notify(args)) => command::notify::run(args, &mut out),
-        Some(Command::Hook(args)) => command::hook::run(args, &mut out),
+        // A hook reports through its exit status and never fails.
+        Some(Command::Hook(args)) => return command::hook::run(args, &mut out),
     };
     drop(out);
 

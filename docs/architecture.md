@@ -134,6 +134,7 @@ Events, the database schema, findings and file locations are specified in
 [data-model.md](data-model.md).
 Settings and their safe layering are specified in [configuration.md](configuration.md).
 The commands are described in [commands.md](commands.md).
+How findings reach agents, and the Claude Code hooks, are described in [agents.md](agents.md).
 
 ## Roadmap
 

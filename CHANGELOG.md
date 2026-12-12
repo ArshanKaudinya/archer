@@ -16,3 +16,6 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one in full, record your verdict on it, or hide it for a while.
 - `archer` runs the engine and prints what it reviews and finds.
 - `archer status` shows whether the engine, the model and the queue are working.
+- Claude Code hooks (`archer hook claude`): Claude's commits are reviewed first and their
+  findings wake Claude, unseen findings arrive at the end of its turn and with your next
+  prompt, and Claude records its verdicts with `archer resolve --agent claude`.

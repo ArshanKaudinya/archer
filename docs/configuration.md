@@ -22,6 +22,7 @@ context_tokens = 16384
 
 [delivery]
 max_findings_per_commit = 5
+wait_secs = 540
 ```
 
 ## Precedence
@@ -45,6 +46,7 @@ below.
 | `model.timeout_secs` | `300` | 1 to 86400 | Time limit for one model call |
 | `model.context_tokens` | `16384` | 2048 to 1048576 | Context window requested from the model (`num_ctx`) |
 | `delivery.max_findings_per_commit` | `5` | 1 to 50 | Most findings delivered for one commit |
+| `delivery.wait_secs` | `540` | 10 to 570 | How long an agent's commit hook waits for the commit's review. At most 570, so it ends before Claude Code stops the hook at its installed `timeout` of 600 (see [agents.md](agents.md#claude-code)) |
 
 Parsing is strict:
 

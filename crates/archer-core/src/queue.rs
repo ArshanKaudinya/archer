@@ -715,6 +715,24 @@ pub fn get(store: &Store, id: JobId) -> Result<Option<Job>, QueueError> {
     found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
 }
 
+/// The job that reviews `target` in `repo` under the current [`PIPELINE_VERSION`], if
+/// there is one. Changes nothing.
+///
+/// # Errors
+///
+/// Fails if the database fails or the job's row is malformed.
+pub fn find_job(store: &Store, repo: RepoId, target: &Target) -> Result<Option<Job>, QueueError> {
+    let found = store.read(|conn| {
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs
+             WHERE repo_id = ?1 AND target_kind = ?2 AND target = ?3 AND pipeline_version = ?4"
+        );
+        let args = params![repo.0, target.kind(), target.encode(), PIPELINE_VERSION];
+        Ok(conn.query_row(&sql, args, read_job).optional()?)
+    })?;
+    found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
+}
+
 /// How many jobs are queued, running and failed, across all repositories.
 ///
 /// # Errors
@@ -1516,5 +1534,39 @@ mod tests {
         enqueue(&mut store, &new_job(repo, Target::Commit(commit('e'))), at(60_000)).unwrap();
 
         assert_eq!(counts(&store).unwrap(), JobCounts { queued: 2, running: 1, failed: 1 });
+    }
+
+    #[test]
+    fn find_job_finds_the_job_for_a_target_in_its_repository_only() {
+        let (mut store, repo) = setup();
+        let other = register_repo(&mut store, Path::new("/src/blog/.git"), T0).unwrap();
+        let done = run_to_done(&mut store, &new_job(repo, Target::Commit(commit('a'))));
+        let range = Target::Range { base: commit('a'), head: commit('b') };
+        let queued = id_of(enqueue(&mut store, &new_job(repo, range.clone()), T0).unwrap());
+
+        let found = find_job(&store, repo, &Target::Commit(commit('a'))).unwrap().unwrap();
+
+        assert_eq!((found.id, found.state), (done, JobState::Done));
+        assert_eq!(find_job(&store, repo, &range).unwrap().unwrap().id, queued);
+        assert_eq!(find_job(&store, repo, &Target::Commit(commit('b'))).unwrap(), None);
+        assert_eq!(find_job(&store, other, &Target::Commit(commit('a'))).unwrap(), None);
+    }
+
+    #[test]
+    fn find_job_ignores_jobs_of_other_pipeline_versions() {
+        let (mut store, repo) = setup();
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version,
+                                       priority, state, next_attempt_at, created_at, updated_at)
+                     VALUES (?1, '/src/shop', 'commit', ?2, ?3, 1, 'done', 0, 0, 0)",
+                    params![repo.0, commit('a').as_str(), PIPELINE_VERSION + 1],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(find_job(&store, repo, &Target::Commit(commit('a'))).unwrap(), None);
     }
 }

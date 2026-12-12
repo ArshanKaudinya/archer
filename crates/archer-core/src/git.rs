@@ -242,6 +242,9 @@ pub struct CommitInfo {
     pub author_name: String,
     /// When the commit was authored, in Unix milliseconds.
     pub author_time_ms: i64,
+    /// When the commit was made, in Unix milliseconds. Unlike the author time, an amend or
+    /// a rebase moves it.
+    pub committer_time_ms: i64,
     /// The first paragraph of the message, joined onto one line.
     pub subject: String,
     /// The rest of the message, without trailing whitespace.
@@ -441,28 +444,42 @@ impl Repo {
             "--no-notes",
             "--no-mailmap",
             "--encoding=UTF-8",
-            "--format=%P%x00%an%x00%at%x00%s%x00%b",
+            "--format=%P%x00%an%x00%at%x00%ct%x00%s%x00%b",
             id.as_str(),
         ]);
         let bytes = stdout_naming(&mut command, &[id.as_str()])?;
         let stdout = String::from_utf8_lossy(&bytes);
-        let mut fields = stdout.splitn(5, '\0');
-        let (Some(parents), Some(author_name), Some(author_time), Some(subject), Some(body)) =
-            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        let mut fields = stdout.splitn(6, '\0');
+        let (
+            Some(parents),
+            Some(author_name),
+            Some(author_time),
+            Some(committer_time),
+            Some(subject),
+            Some(body),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
         else {
-            return Err(unexpected(&command, "expected five NUL-separated fields"));
+            return Err(unexpected(&command, "expected six NUL-separated fields"));
         };
         let parents = parse_ids(&command, parents.split_whitespace())?;
-        let author_time_ms = author_time
-            .parse::<i64>()
-            .ok()
-            .and_then(|seconds| seconds.checked_mul(1000))
-            .ok_or_else(|| unexpected(&command, "author time is not a Unix time in seconds"))?;
+        let millis = |seconds: &str, which: &str| {
+            seconds.parse::<i64>().ok().and_then(|seconds| seconds.checked_mul(1000)).ok_or_else(
+                || unexpected(&command, &format!("{which} time is not a Unix time in seconds")),
+            )
+        };
         Ok(CommitInfo {
             id: id.clone(),
             parents,
             author_name: author_name.to_owned(),
-            author_time_ms,
+            author_time_ms: millis(author_time, "author")?,
+            committer_time_ms: millis(committer_time, "committer")?,
             subject: subject.to_owned(),
             body: body.trim_end().to_owned(),
         })
@@ -1318,10 +1335,26 @@ mod tests {
                 parents: Vec::new(),
                 author_name: "Ada Author".to_owned(),
                 author_time_ms: AUTHOR_TIME * 1000,
+                committer_time_ms: AUTHOR_TIME * 1000,
                 subject: "Start the project".to_owned(),
                 body: "First line of body.\nSecond line.".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn commit_info_reads_the_committer_time_apart_from_the_author_time() {
+        let dir = new_repo();
+        write(dir.path(), "a.txt", "a\n");
+        commit_all(dir.path(), "Start");
+        run_git(dir.path(), &["commit", "-q", "--amend", "--no-edit", "--date=1600000000 +0000"]);
+        let repo = Repo::discover(dir.path()).expect("discover");
+        let head = repo.resolve_commit("HEAD").expect("head");
+
+        let info = repo.commit_info(&head).expect("info");
+
+        assert_eq!(info.author_time_ms, 1_600_000_000_000);
+        assert_eq!(info.committer_time_ms, AUTHOR_TIME * 1000);
     }
 
     #[test]

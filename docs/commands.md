@@ -241,6 +241,10 @@ work as well.
 - You can accept a finding that was rejected. `fixed` and `stale` are final. Other changes
   follow the [lifecycle](data-model.md#lifecycle), and a refused one says why, such as
   `#43 is fixed, which is final.`
+- Agents add `--agent <claude|codex|cursor|gemini>`, which records the verdict as that
+  agent's instead of yours. The flag is hidden from `--help`, because the messages that
+  deliver findings tell agents to use it (see [agents.md](agents.md)). An agent cannot
+  accept a finding that was rejected; only you can.
 
 Exits 1 if a rejection has no reason, the finding does not exist, or the lifecycle does
 not allow the change.
@@ -295,3 +299,25 @@ and finishes within 50 ms; only `--help` prints. Arguments after the event's own
 ignored, in case a later git passes more. When something goes wrong, it records
 nothing and writes one line to `archer.log` in the state directory (see
 [data-model.md](data-model.md#where-data-lives)).
+
+### `archer hook`
+
+```text
+archer hook claude <post-tool-use|post-tool-use-failure|stop|user-prompt-submit|session-start>
+```
+
+The Claude Code hooks `archer init` installs run it, with Claude Code's hook input as JSON
+on stdin. It tags Claude's commits, reports the end of Claude's turns, and delivers
+findings. [agents.md](agents.md#claude-code) says what each event does and shows the
+settings.
+
+| Event | Prints | Exit status |
+| --- | --- | --- |
+| `post-tool-use`, `post-tool-use-failure` | The commit's findings on stderr, if its review found any | 2 when it printed, so Claude wakes; otherwise 0 |
+| `stop` | `{"decision": "block", "reason": "…"}` when there are findings Claude has not seen | 0 |
+| `user-prompt-submit`, `session-start` | `{"hookSpecificOutput": {"hookEventName": "…", "additionalContext": "…"}}` when there are findings Claude has not seen | 0 |
+
+It never disrupts Claude. Whatever its arguments or input, any failure prints nothing,
+exits 0 and writes one line to `archer.log`, as `notify` does. That includes an unknown
+event and an agent Archer has no hooks for yet. Working outside a git repository is not a
+failure: the hook exits 0 and logs nothing. Arguments after the event are ignored.

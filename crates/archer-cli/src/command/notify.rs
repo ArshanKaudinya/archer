@@ -3,23 +3,18 @@
 //! A hook must never slow down or fail a git command, so this prints nothing and always
 //! exits 0. A failure goes to the log instead.
 
-use std::error::Error;
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read};
 use std::time::Instant;
 
 use archer_core::agent::Agent;
-use archer_core::escape;
 use archer_core::event::{self, Event, EventError, EventKind};
 use archer_core::git::{CommitId, Repo};
 use archer_core::ipc::{self, SEND_DEADLINE};
 use archer_core::paths::Paths;
 use archer_core::time::Timestamp;
 
-use crate::output::{self, Failure, Message, Output};
-
-const PRIVATE_FILE_MODE: u32 = 0o600;
+use super::log_failure;
+use crate::output::{Failure, Message, Output};
 
 /// Arguments of `archer notify`. Clap takes them as they are and [`parse`] reads them, so
 /// that no argument a hook passes can make `notify` fail.
@@ -60,7 +55,7 @@ pub(crate) fn run(args: Args, _out: &mut Output) -> Result<(), Failure> {
     if let Err(failure) =
         parse(&args).map_err(Failure::from).and_then(|notice| notify(&paths, notice))
     {
-        log_failure(&paths, &args, failure.as_ref());
+        log_failure(&paths, "notify", &args, failure.as_ref());
     }
     Ok(())
 }
@@ -191,28 +186,6 @@ fn parse_rewrites(input: &str) -> Result<Vec<(CommitId, CommitId)>, Message> {
             }
         })
         .collect()
-}
-
-/// Appends one line to the log. If even that fails, the failure is dropped: there is no
-/// other place a hook may report it.
-fn log_failure(paths: &Paths, args: &[String], failure: &dyn Error) {
-    let line = format!(
-        "{} archer notify {}: {}\n",
-        Timestamp::now().as_millis(),
-        escape::for_display(&args.join(" ")),
-        output::one_line(failure)
-    );
-    let _ = append_to_log(paths, &line);
-}
-
-fn append_to_log(paths: &Paths, line: &str) -> io::Result<()> {
-    paths.create_state_dir().map_err(io::Error::other)?;
-    OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(PRIVATE_FILE_MODE)
-        .open(paths.log())?
-        .write_all(line.as_bytes())
 }
 
 #[cfg(test)]
