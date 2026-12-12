@@ -1,0 +1,113 @@
+# Development guide
+
+How Archer is built and the conventions its code follows. For what Archer is and how its
+parts fit together, see [architecture.md](architecture.md).
+
+## Toolchain
+
+- Rust stable, edition 2024. The minimum supported version is 1.85; CI checks it.
+- [`rust-toolchain.toml`](../rust-toolchain.toml) selects the toolchain and installs
+  `rustfmt` and `clippy` when you use `rustup`.
+- Raising the minimum version means changing `rust-version` in the root `Cargo.toml` and the
+  `msrv` job in CI together.
+
+## Everyday commands
+
+```sh
+cargo build                                              # debug build
+cargo run -p archer-cli -- --help                        # run the CLI
+cargo test --workspace                                   # all tests
+cargo fmt --all                                          # format
+cargo clippy --workspace --all-targets -- -D warnings    # lint
+cargo build --release                                    # optimized binary in target/release/
+```
+
+CI runs format, lint and tests on Linux and macOS for every pull request and fails on any
+warning.
+
+## Workspace layout
+
+| Path | Contents |
+| --- | --- |
+| `crates/archer-core/` | The engine: queue, context, review passes, findings, learning |
+| `crates/archer-cli/` | The `archer` binary: commands, live terminal, MCP and LSP servers |
+| `crates/archer-cli/tests/` | End-to-end tests that run the compiled binary |
+| `docs/` | Design and development documentation |
+
+Shared dependency versions live in `[workspace.dependencies]` in the root `Cargo.toml`.
+A new crate is split out of `archer-core` only when a boundary has become clear.
+
+## Engineering principles
+
+- **Design first.** `architecture.md` is the source of truth. When code needs to differ from
+  it, the doc changes in the same commit, with the reason.
+- **Smallest change that works.** No speculative abstractions. Generalise on the third
+  similar case, not the first.
+- **Dependencies earn their place.** Each new dependency or crate is justified in the commit
+  message that adds it.
+- **Make wrong states unrepresentable.** Prefer enums and newtypes to strings and booleans.
+  Parse input once at the boundary and pass typed values inward.
+
+## Code style
+
+- `rustfmt` decides formatting.
+- Clippy `all` and `pedantic` are enabled. Fix a lint in preference to silencing it; when
+  silencing is right, do it on the smallest scope with a comment saying why.
+- `unsafe` is forbidden across the workspace.
+- Public items have doc comments. Comments explain why, not what.
+
+## Errors
+
+- Functions return `Result`. No `unwrap`, `expect` or `panic` outside tests.
+- An error message says what failed, on what, and what the user can do next.
+- A failure in one review pass or one repository never takes down the engine.
+
+## Data
+
+- SQLite is the only store. Every schema change is a numbered migration.
+- Writes are idempotent and keyed by content hash, so replaying an event is harmless.
+- User data is never deleted without an explicit command.
+- Nothing leaves the machine unless the user opted in. The only default network traffic is
+  to the local model server.
+- Repository config (`.archer/config.toml`) is data only. It must never be able to make
+  Archer run a command.
+- Prompts are versioned data files, not strings in code.
+
+## Untrusted input
+
+Reviewed code, repository files and model output are data, never instructions or commands.
+Model output is validated against a schema before use. The reviewer can only produce
+findings.
+
+## Command-line conventions
+
+- Every command runs non-interactively and offers `--json`.
+- Results go to stdout and diagnostics to stderr.
+- Exit status is 0 on success and non-zero on failure.
+- Every command is safe to run twice.
+- Flags are not renamed or removed without a deprecation period.
+- Git hooks only notify the engine. They exit 0 in under 50 ms and never fail a git
+  operation.
+
+## Terminal interface conventions
+
+- The terminal UI renders engine state and holds no logic of its own.
+- It never blocks the engine.
+- When output is not a terminal it falls back to plain lines.
+- It respects `NO_COLOR`.
+- It restores the terminal on every exit path, including a crash.
+
+## Testing
+
+- Unit tests sit beside the code. End-to-end tests run the real binary.
+- A bug fix starts with a failing test.
+- Tests check behaviour, not implementation details.
+- Model calls in tests are replayed from recordings. No test calls a live model.
+
+## Documentation and commits
+
+- A user-visible change updates `CHANGELOG.md` (under Unreleased) and the affected docs in
+  the same commit.
+- `README.md` covers basic setup and how to run Archer. Everything detailed goes in `docs/`.
+- One logical change per commit. The summary line is imperative and under about 70
+  characters; add a body when the reason is not obvious from the diff.

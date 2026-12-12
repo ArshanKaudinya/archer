@@ -54,7 +54,7 @@ git hooks / agent hooks / CLI
 | M5 · Learning | Finding lifecycle, suppressions, stats, self-tuning, bug memory |
 | M6 · v0.1 | `archer init`, `archer doctor`, packaging, docs |
 
-## Building from source
+## Setup
 
 You need a stable [Rust toolchain](https://rustup.rs) (1.85 or newer).
 
@@ -62,18 +62,30 @@ You need a stable [Rust toolchain](https://rustup.rs) (1.85 or newer).
 git clone https://github.com/ArshanKaudinya/archer.git
 cd archer
 cargo build --release
-./target/release/archer --version
 ```
 
-## Repository layout
+The binary is written to `target/release/archer`. To put it on your `PATH`:
 
-```text
-crates/
-  archer-cli/    the `archer` binary: command line and terminal interface
-  archer-core/   the engine: queue, context, review passes, findings
-docs/
-  architecture.md
+```sh
+cargo install --path crates/archer-cli
 ```
+
+## Running
+
+```sh
+archer --version
+archer --help
+```
+
+That is everything the current build does. Once the core loop lands, you will run `archer`
+in a terminal beside your coding agent and leave it open.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): what Archer is, how its parts fit together,
+  and the roadmap.
+- [docs/development.md](docs/development.md): toolchain, commands, repository layout, and the
+  conventions the code follows.
 
 ## Contributing
 

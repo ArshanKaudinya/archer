@@ -47,13 +47,11 @@ cargo test --workspace
 Write a short summary line in the imperative ("Add job queue", not "Added job queue"), under
 about 70 characters. Add a body when the reason for the change is not obvious from the diff.
 
-## Code style
+## Conventions
 
-- `rustfmt` decides formatting. Do not hand-format.
-- Clippy warnings are errors in CI. Prefer fixing a lint to silencing it. If you must
-  silence one, do it on the smallest scope and say why in a comment.
-- `unsafe` code is forbidden across the workspace.
-- Public items need doc comments.
+[docs/development.md](docs/development.md) has the full conventions for code style, errors,
+data, the command line, the terminal interface and testing. Please read it before a larger
+change.
 
 ## Design principles
 
