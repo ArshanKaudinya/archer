@@ -1,0 +1,63 @@
+ALTER TABLE repos ADD COLUMN trusted_at INTEGER;  -- `archer trust`; null = not trusted
+ALTER TABLE jobs  ADD COLUMN transcript TEXT;     -- from the event; filled if empty on merge
+
+CREATE TABLE indexed_blobs (
+    id              INTEGER PRIMARY KEY,
+    oid             TEXT    NOT NULL,   -- git blob id
+    language        TEXT    NOT NULL,   -- python · javascript · typescript · tsx · go · rust
+    indexer_version INTEGER NOT NULL,   -- that language's extraction rules
+    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large', 'unparsable')),
+    used_at         INTEGER NOT NULL,
+    UNIQUE (oid, language)
+);
+
+CREATE TABLE definitions (
+    blob_id    INTEGER NOT NULL REFERENCES indexed_blobs (id) ON DELETE CASCADE,
+    name       TEXT    NOT NULL,
+    kind       TEXT    NOT NULL,        -- function · method · class · interface · type · module · constant · macro
+    line_start INTEGER NOT NULL,        -- the whole definition, 1-based and inclusive
+    line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
+    signature  TEXT    NOT NULL         -- the declaration up to its body, on one line, at most 512 bytes
+);
+CREATE INDEX definitions_by_name ON definitions (name);
+CREATE INDEX definitions_by_blob ON definitions (blob_id);
+
+CREATE TABLE symbol_references (
+    name    TEXT    NOT NULL,
+    blob_id INTEGER NOT NULL REFERENCES indexed_blobs (id) ON DELETE CASCADE,
+    line    INTEGER NOT NULL,
+    kind    TEXT    NOT NULL,           -- call · type · other
+    PRIMARY KEY (name, blob_id, line)
+) WITHOUT ROWID;
+CREATE INDEX symbol_references_by_blob ON symbol_references (blob_id);
+
+CREATE TABLE imports (
+    blob_id INTEGER NOT NULL REFERENCES indexed_blobs (id) ON DELETE CASCADE,
+    module  TEXT    NOT NULL,           -- as written: "./refund", "payments.refund", "crate::refund"
+    line    INTEGER NOT NULL,
+    PRIMARY KEY (blob_id, module, line)
+) WITHOUT ROWID;
+
+CREATE TABLE token_ratios (
+    model      TEXT    PRIMARY KEY,     -- exact model digest, as in findings.model
+    chars      INTEGER NOT NULL,        -- prompt characters over the calls measured
+    tokens     INTEGER NOT NULL,        -- prompt tokens the model server reported for them
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE instruction_rules (
+    content_hash   TEXT    NOT NULL,    -- blake3 of the instruction file's bytes
+    model          TEXT    NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    rules          TEXT    NOT NULL,    -- JSON; see Instruction rules
+    created_at     INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, model, prompt_version)
+);
+
+CREATE TABLE note_embeddings (
+    content_hash TEXT    NOT NULL,      -- blake3 of the note's text
+    model        TEXT    NOT NULL,
+    vector       BLOB    NOT NULL,      -- little-endian f32
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, model)
+);

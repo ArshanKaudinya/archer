@@ -9,7 +9,10 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 
 /// Migration *n* (counting from 1) moves the schema from version *n − 1* to *n*.
 /// Released migrations are never edited.
-const MIGRATIONS: &[&str] = &[include_str!("store/migrations/0001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("store/migrations/0001_initial.sql"),
+    include_str!("store/migrations/0002_context.sql"),
+];
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -410,37 +413,74 @@ mod tests {
         assert_eq!(busy_timeout, 5000);
     }
 
-    #[test]
-    fn the_first_migration_is_the_schema_in_the_data_model_doc() {
+    fn doc_schema(heading: &str) -> &'static str {
         let doc = include_str!("../../../docs/data-model.md");
-        let schema = doc
-            .split_once("### Schema version 1")
+        let Some((block, _)) = doc
+            .split_once(heading)
             .and_then(|(_, rest)| rest.split_once("```sql\n"))
             .and_then(|(_, rest)| rest.split_once("```"))
-            .map(|(block, _)| block)
-            .expect("docs/data-model.md has a ```sql block under \"Schema version 1\"");
+        else {
+            panic!("docs/data-model.md has a ```sql block under {heading:?}");
+        };
+        block
+    }
 
+    #[test]
+    fn the_first_migration_is_the_schema_in_the_data_model_doc() {
         assert_eq!(
-            schema, MIGRATIONS[0],
+            doc_schema("### Schema version 1"),
+            MIGRATIONS[0],
             "update docs/data-model.md and 0001_initial.sql together"
         );
     }
+
+    #[test]
+    fn the_second_migration_is_the_schema_in_the_data_model_doc() {
+        assert_eq!(
+            doc_schema("### Schema version 2"),
+            MIGRATIONS[1],
+            "update docs/data-model.md and 0002_context.sql together"
+        );
+    }
+
     #[test]
     fn a_fresh_database_reaches_the_current_schema() {
         let (_dir, path) = temp_db();
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         assert_eq!(
             names(&store, "table"),
             BTreeSet::from(
-                ["deliveries", "findings", "jobs", "repos", "verdicts"].map(String::from)
+                [
+                    "definitions",
+                    "deliveries",
+                    "findings",
+                    "imports",
+                    "indexed_blobs",
+                    "instruction_rules",
+                    "jobs",
+                    "note_embeddings",
+                    "repos",
+                    "symbol_references",
+                    "token_ratios",
+                    "verdicts",
+                ]
+                .map(String::from)
             )
         );
         assert_eq!(
             names(&store, "index"),
             BTreeSet::from(
-                ["findings_by_state", "findings_live_fingerprint", "jobs_ready"].map(String::from)
+                [
+                    "definitions_by_blob",
+                    "definitions_by_name",
+                    "findings_by_state",
+                    "findings_live_fingerprint",
+                    "jobs_ready",
+                    "symbol_references_by_blob",
+                ]
+                .map(String::from)
             )
         );
     }
@@ -454,7 +494,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         assert_eq!(count_repos(&store), 1);
     }
 
@@ -464,8 +504,10 @@ mod tests {
         let mut other = Connection::open(&path).unwrap();
         other.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(())).unwrap();
         let migration = other.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
-        migration.execute_batch(MIGRATIONS[0]).unwrap();
-        migration.pragma_update(None, "user_version", 1).unwrap();
+        for sql in MIGRATIONS {
+            migration.execute_batch(sql).unwrap();
+        }
+        migration.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
 
         let opener = std::thread::spawn({
             let path = path.clone();
@@ -474,7 +516,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         migration.commit().unwrap();
 
-        assert_eq!(opener.join().unwrap().unwrap(), 1);
+        assert_eq!(opener.join().unwrap().unwrap(), 2);
     }
 
     #[test]
@@ -487,7 +529,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::SchemaTooNew { path: p, found: 99, supported: 1 } if *p == path
+                StoreError::SchemaTooNew { path: p, found: 99, supported: 2 } if *p == path
             ),
             "{error:?}"
         );
@@ -676,5 +718,182 @@ mod tests {
 
         assert!(matches!(&error, StoreError::Open { path: p, .. } if *p == path), "{error:?}");
         assert!(!parent.exists());
+    }
+
+    fn version_1_database(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        let repo = insert_repo(&conn, "/src/shop/.git");
+        let job = insert_job(&conn, repo, "abc", "done").unwrap();
+        insert_finding(&conn, repo, job, "f1", "high", "open").unwrap();
+        conn
+    }
+
+    fn rows(conn: &Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
+        let width = stmt.column_count();
+        stmt.query_map([], |row| (0..width).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn schema(conn: &Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt =
+            conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY name").unwrap();
+        stmt.query_map([], |row| (0..3).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn insert_indexed_blob(conn: &Connection, oid: &str, outcome: &str) -> rusqlite::Result<i64> {
+        conn.execute(
+            "INSERT INTO indexed_blobs (oid, language, indexer_version, outcome, used_at)
+             VALUES (?1, 'rust', 1, ?2, 0)",
+            params![oid, outcome],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn insert_definition(
+        conn: &Connection,
+        blob_id: i64,
+        line_start: i64,
+        line_end: i64,
+    ) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO definitions (blob_id, name, kind, line_start, line_end, signature)
+             VALUES (?1, 'refund', 'function', ?2, ?3, 'fn refund()')",
+            params![blob_id, line_start, line_end],
+        )?;
+        Ok(())
+    }
+
+    fn index_rows_of(store: &Store, blob_id: i64) -> [i64; 3] {
+        store
+            .read(|conn| {
+                let count = |table: &str| {
+                    conn.query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE blob_id = ?1"),
+                        [blob_id],
+                        |row| row.get(0),
+                    )
+                };
+                Ok([count("definitions")?, count("symbol_references")?, count("imports")?])
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_version_1_database_migrates_to_version_2_keeping_every_row() {
+        let (_dir, path) = temp_db();
+        let tables = ["repos", "jobs", "findings"];
+        let conn = version_1_database(&path);
+        let before = tables.map(|table| rows(&conn, table));
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+
+        assert_eq!(store.schema_version().unwrap(), 2);
+        for (table, old) in tables.into_iter().zip(before) {
+            assert_eq!(old.len(), 1, "{table}");
+            let kept: Vec<_> = rows(&store.conn, table)
+                .into_iter()
+                .map(|row| row[..old[0].len()].to_vec())
+                .collect();
+            assert_eq!(kept, old, "{table}");
+        }
+    }
+
+    #[test]
+    fn columns_added_by_version_2_are_null_on_old_rows() {
+        let (_dir, path) = temp_db();
+        drop(version_1_database(&path));
+
+        let store = Store::open(&path).unwrap();
+
+        let (trusted_at, transcript) = store
+            .read(|conn| {
+                let trusted_at: Option<i64> =
+                    conn.query_row("SELECT trusted_at FROM repos", [], |row| row.get(0))?;
+                let transcript: Option<String> =
+                    conn.query_row("SELECT transcript FROM jobs", [], |row| row.get(0))?;
+                Ok((trusted_at, transcript))
+            })
+            .unwrap();
+        assert_eq!(trusted_at, None);
+        assert_eq!(transcript, None);
+    }
+
+    #[test]
+    fn migrating_a_migrated_database_again_changes_nothing() {
+        let (_dir, path) = temp_db();
+        drop(version_1_database(&path));
+        let mut store = Store::open(&path).unwrap();
+        let schema_before = schema(&store.conn);
+        let rows_before = ["repos", "jobs", "findings"].map(|table| rows(&store.conn, table));
+
+        migrate(&mut store.conn, &path).unwrap();
+
+        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(schema(&store.conn), schema_before);
+        assert_eq!(
+            ["repos", "jobs", "findings"].map(|table| rows(&store.conn, table)),
+            rows_before
+        );
+    }
+
+    #[test]
+    fn deleting_an_indexed_blob_deletes_its_definitions_references_and_imports() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (gone, kept) = store
+            .write(|tx| {
+                let gone = insert_indexed_blob(tx, &"a".repeat(40), "indexed")?;
+                let kept = insert_indexed_blob(tx, &"b".repeat(40), "indexed")?;
+                for blob in [gone, kept] {
+                    insert_definition(tx, blob, 1, 3)?;
+                    tx.execute(
+                        "INSERT INTO symbol_references (name, blob_id, line, kind)
+                         VALUES ('refund', ?1, 2, 'call')",
+                        [blob],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO imports (blob_id, module, line) VALUES (?1, './refund', 1)",
+                        [blob],
+                    )?;
+                }
+                Ok((gone, kept))
+            })
+            .unwrap();
+
+        store
+            .write(|tx| Ok(tx.execute("DELETE FROM indexed_blobs WHERE id = ?1", [gone])?))
+            .unwrap();
+
+        assert_eq!(index_rows_of(&store, gone), [0, 0, 0]);
+        assert_eq!(index_rows_of(&store, kept), [1, 1, 1]);
+    }
+
+    #[test]
+    fn an_indexed_blob_outcome_must_be_a_known_value() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        let result = store.write(|tx| Ok(insert_indexed_blob(tx, &"a".repeat(40), "skipped")?));
+
+        assert_eq!(extended_code(result), ffi::SQLITE_CONSTRAINT_CHECK);
+    }
+
+    #[test]
+    fn a_definition_cannot_end_before_it_starts() {
+        let mut store = Store::open_in_memory().unwrap();
+        let blob =
+            store.write(|tx| Ok(insert_indexed_blob(tx, &"a".repeat(40), "indexed")?)).unwrap();
+
+        store.write(|tx| Ok(insert_definition(tx, blob, 4, 4)?)).unwrap();
+        let result = store.write(|tx| Ok(insert_definition(tx, blob, 4, 3)?));
+
+        assert_eq!(extended_code(result), ffi::SQLITE_CONSTRAINT_CHECK);
     }
 }
