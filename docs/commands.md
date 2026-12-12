@@ -22,6 +22,92 @@ The event and target shapes are specified in [data-model.md](data-model.md#event
 A finding is named by its number: `43`. `#43` works too, but quote it (`'#43'`), because the
 shell reads an unquoted `#` as the start of a comment. Ids are shared by all repositories, so
 `show`, `resolve` and `snooze` work from any directory.
+## `archer init`
+
+```text
+archer init [--json]
+```
+
+Makes the repository report its commits to Archer by installing two git hooks,
+`post-commit` and `post-rewrite`, in the directory git runs hooks from: `core.hooksPath`
+when it is set, and otherwise the repository's own hooks directory, shared by all of its
+worktrees. If the repository's own hooks directory is missing, as after
+`git init --template=`, it is created and left in place, as git itself would.
+
+```text
+Installed the post-commit hook.
+Installed the post-rewrite hook (your existing hook still runs after it).
+Next: run `archer` in a terminal and commit as usual.
+```
+
+Each hook is a short shell script that starts with
+``# Installed by `archer init`; remove it with `archer uninstall`.`` It runs the `archer`
+that installed it, or `archer` on `PATH` if that one has moved, and does nothing if
+neither exists. It runs `archer notify` (see [Plumbing](#plumbing)), so it never slows
+down or fails a commit.
+
+For each hook, `init` finds one of these:
+
+- **No hook:** Archer writes its own, with mode `0755`.
+- **Archer's hook,** or a link to it: it is left as it is:
+  `The post-commit hook is already installed.` If you have not changed it but it would
+  now be written differently, as when `archer` has moved, it is rewritten:
+  ``Updated the post-commit hook to run this `archer`.``
+- **Your own executable hook:** it moves to `<hook>.archer-chained`, keeping its mode, and
+  Archer's hook runs it from its own directory after notifying Archer, with the same
+  arguments and, for `post-rewrite`, the same input. Its exit status is your hook's. It
+  now runs under the name `<hook>.archer-chained`, so a hook that looks at its own name
+  (`$0`) should be added to a hook manager instead. If `<hook>.archer-chained` already
+  exists, `init` fails and changes nothing.
+- **A hook git does not run,** because it is not executable: it is left alone, and nothing
+  is installed in its place. Make it executable or delete it, then run `init` again.
+- **A hook a hook manager generated:** husky (its `.husky/_` directory, or a hook that
+  sources husky's `h` or `husky.sh`), pre-commit or lefthook. Those find the hook to run
+  by its name, so it is left alone, and `init` prints the line to add to the manager's own
+  configuration instead.
+
+Two cases change nothing at all:
+
+- **A hooks directory tracked by git:** those files belong to everyone who clones the
+  repository, so `init` prints the line to add to each hook instead, and exits 0:
+
+  ```sh
+  if command -v archer >/dev/null 2>&1; then archer notify commit; fi
+  if command -v archer >/dev/null 2>&1; then archer notify rewrite "$1"; fi
+  ```
+
+- **A hooks directory outside the repository,** such as a global `core.hooksPath`: every
+  repository that uses it would run Archer's hooks, so `init` fails, naming the directory
+  and the lines above to add by hand.
+
+Every check is made before anything changes. Each change is recorded in the install
+manifest, `<git dir>/archer/manifest.json`, before it is made, so `archer uninstall` can
+undo it. While `init` or `uninstall` runs, it holds a lock, `<git dir>/archer/install.lock`,
+so runs at the same time take turns. Running `init` again changes nothing that is
+already in place.
+
+The manifest records hooks by name, and both commands act on the hooks directory git
+uses now, so the manifest still applies after you move the repository.
+
+**Exit status:** 1 when the directory is not in a git worktree, the hooks directory does
+not exist or is outside the repository, a `<hook>.archer-chained` already exists, or a
+file cannot be written.
+
+**JSON:**
+
+```json
+{"v": 1, "changes": [{"kind": "moved", "hook": "post-rewrite"}, {"kind": "wrote", "hook": "post-rewrite", "blake3": "13ca…"}], "notices": [{"kind": "already_installed", "path": "/home/ana/src/shop/.git/hooks/post-commit"}]}
+```
+
+- `changes` are what this run did, in order: `wrote` Archer's `hook` (`post-commit` or
+  `post-rewrite`), whose content has the BLAKE3 hash `blake3`, or `moved` your `hook` to
+  `<hook>.archer-chained`. The manifest, `{"v": 1, "changes": […]}`, records the same
+  objects.
+- `notices` are everything else, each with the hook's `path`: `already_installed`,
+  `updated`, `not_runnable`, `hooks_dir_tracked` with the `line` to add, or
+  `managed_hook` with the `manager` (`husky`, `husky_legacy`, `pre_commit` or
+  `lefthook`) and the `line` to add.
+
 ## `archer`
 
 ```text
@@ -277,6 +363,41 @@ With `--json` it prints the time the snooze ends, in Unix milliseconds:
 ```json
 {"id": 43, "snoozed_until": 1766137261000, "changed": true}
 ```
+## `archer uninstall`
+
+```text
+archer uninstall [--json]
+```
+
+Undoes what `archer init` recorded in the install manifest, in the hooks directory git
+uses now, newest first, saving the manifest after each change. It removes the manifest and
+its lock once nothing is left in it.
+
+```text
+Removed the post-rewrite hook.
+Restored your own post-rewrite hook.
+Removed the post-commit hook.
+```
+
+It never removes anything Archer did not create:
+
+- A file Archer wrote is removed only while it holds exactly what Archer wrote. If you
+  changed it, it is kept and reported, and stays in the manifest.
+- A hook Archer moved aside goes back only if its original place is free; it never
+  replaces a file. Otherwise it stays at `<hook>.archer-chained` and is reported.
+- A file that is already gone is dropped from the manifest.
+- If you changed `core.hooksPath` after `init`, the hooks Archer installed in the old
+  directory no longer run, and `uninstall` finds whatever has those names in the new one,
+  which does not match what Archer wrote, so it keeps those files and reports them.
+
+With nothing left to undo, it prints `Nothing to remove.`
+
+**Exit status:** 1 when the directory is not in a git worktree, the manifest cannot be
+used, or a file cannot be removed or moved. Running it again finishes what is left.
+
+**JSON:** the same shape as for `init`. `changes` are what this run undid, and `notices`
+are what it kept: `edited` with the file's `path`, or `original_taken` with `from` and
+`to`.
 
 ## Plumbing
 

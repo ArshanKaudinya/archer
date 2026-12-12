@@ -708,14 +708,47 @@ impl Repo {
         parse_id(&command, stdout.trim_end())
     }
 
+    /// The directory git runs this repository's hooks from: `core.hooksPath` when it is
+    /// set, and otherwise the one shared by every worktree. It may not exist.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be run or prints no path.
+    pub fn hooks_dir(&self) -> Result<PathBuf, GitError> {
+        self.git_path("hooks")
+    }
+
+    /// Whether git tracks `path`, or any file under it, in this worktree. A path outside
+    /// the worktree is never tracked.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NonUtf8Path`] when `path` is not valid UTF-8, or another [`GitError`]
+    /// when git cannot be run.
+    pub fn tracks(&self, path: &Path) -> Result<bool, GitError> {
+        let Ok(relative) = path.strip_prefix(&self.worktree) else {
+            return Ok(false);
+        };
+        let relative =
+            relative.to_str().ok_or_else(|| GitError::NonUtf8Path { path: path.to_owned() })?;
+        let pathspec = format!(":(literal){}", if relative.is_empty() { "." } else { relative });
+        let mut command = self.git(&["ls-files", "-z", "--", &pathspec]);
+        Ok(!stdout(&mut command)?.is_empty())
+    }
+
     fn index_path(&self) -> Result<PathBuf, GitError> {
-        let mut command = self.git(&["rev-parse", "--git-path", "index"]);
+        self.git_path("index")
+    }
+
+    /// Where git keeps `name`, which `rev-parse` prints relative to the worktree or absolute.
+    fn git_path(&self, name: &str) -> Result<PathBuf, GitError> {
+        let mut command = self.git(&["rev-parse", "--git-path", name]);
         let stdout = utf8_path(stdout(&mut command)?)?;
-        let index = stdout.strip_suffix('\n').unwrap_or(&stdout);
-        if index.is_empty() {
-            return Err(unexpected(&command, "empty index path"));
+        let path = stdout.strip_suffix('\n').unwrap_or(&stdout);
+        if path.is_empty() {
+            return Err(unexpected(&command, &format!("empty {name} path")));
         }
-        Ok(self.worktree.join(index))
+        Ok(self.worktree.join(path))
     }
 
     fn git(&self, args: &[&str]) -> Command {

@@ -19,3 +19,5 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Claude Code hooks (`archer hook claude`): Claude's commits are reviewed first and their
   findings wake Claude, unseen findings arrive at the end of its turn and with your next
   prompt, and Claude records its verdicts with `archer resolve --agent claude`.
+- `archer init` installs git hooks that report each commit, running any hook you already
+  had, and `archer uninstall` removes exactly what it added.
