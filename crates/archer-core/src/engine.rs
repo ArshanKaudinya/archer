@@ -1,4 +1,880 @@
 //! The engine: takes events, runs jobs and stores what the reviews find.
+//!
+//! One engine runs per user. The caller's thread takes events from the socket and the
+//! spool and turns them into jobs; one worker thread runs the jobs. Everything either thread
+//! does is reported to the caller's thread as [`Activity`].
 
 mod accept;
+mod activity;
 mod job;
+mod worker;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use self::accept::{AcceptError, Accepted, accept};
+pub use self::activity::{Activity, EventType};
+pub use self::job::{JobError, Outcome, ReviewSummary};
+use self::worker::{Backoff, RECONNECT, Worker};
+use crate::event::Event;
+use crate::finding::{self, FindingError};
+use crate::ipc::{DrainError, EngineLock, Incoming, IpcError, Listener, spool_drain};
+use crate::model::{Backend, ModelError};
+use crate::paths::{Paths, PathsError};
+use crate::queue::{self, Enqueued, QueueError};
+use crate::review::Budget;
+use crate::store::{Store, StoreError};
+use crate::time::Timestamp;
+
+/// A just-exited engine's lock can outlive it while one of its git children is still
+/// starting, because the child holds a copy of the lock's descriptor until it execs.
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+/// How often the spool is drained and due snoozes are reopened.
+const TICK: Duration = Duration::from_secs(5);
+
+/// The longest the loop thread waits before it looks at the worker's activity and at
+/// [`Stop`] again.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Connects to the model. Called on the worker thread whenever it has no backend.
+pub type Connect = Box<dyn Fn() -> Result<Box<dyn Backend>, ModelError> + Send>;
+
+/// What [`start`] found.
+#[expect(clippy::large_enum_variant, reason = "made once per process and unpacked at once")]
+pub enum Start {
+    /// This process now runs the engine.
+    Started(Engine),
+    /// Another process runs the engine.
+    AlreadyRunning,
+}
+
+/// A started engine: it holds the engine lock and its socket accepts events, which wait
+/// until [`Engine::run`] takes them.
+pub struct Engine {
+    lock: EngineLock,
+    paths: Paths,
+    store: Store,
+    worker_store: Store,
+    incoming: Receiver<Incoming>,
+    connect: Connect,
+    budget: Budget,
+    reconnect: Backoff,
+    stop: Stop,
+}
+
+/// Asks a running engine to stop. It can be cloned and used from any thread.
+#[derive(Debug, Clone, Default)]
+pub struct Stop {
+    requested: Arc<AtomicBool>,
+}
+
+impl Stop {
+    /// Makes [`Engine::run`] return within about 100 ms, or once the job running then has
+    /// finished.
+    pub fn stop(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+    }
+
+    fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+}
+
+/// Why the engine could not start, or stopped without being asked.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// The data directory could not be created.
+    #[error(transparent)]
+    DataDir(#[from] PathsError),
+    /// The engine lock, the socket or the spool could not be used.
+    #[error(transparent)]
+    Ipc(#[from] IpcError),
+    /// The database could not be opened, or failed in a way that waiting does not fix.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The job queue failed in a way that waiting does not fix.
+    #[error(transparent)]
+    Queue(#[from] QueueError),
+    /// Reopening snoozed findings failed in a way that waiting does not fix.
+    #[error(transparent)]
+    Finding(#[from] FindingError),
+    /// A job's outcome could not be recorded.
+    #[error(transparent)]
+    Job(#[from] JobError),
+    /// The worker thread could not be started.
+    #[error(
+        "could not start the engine's worker thread; the system may be out of threads or memory"
+    )]
+    SpawnWorker(#[source] std::io::Error),
+    /// The worker thread panicked.
+    #[error("the engine's worker thread crashed; restart Archer, and report this as a bug")]
+    WorkerPanicked,
+    /// The database can no longer be used, and only the user can fix it.
+    #[error("{detail}")]
+    DatabaseUnusable {
+        /// What failed, on one line.
+        detail: String,
+    },
+    /// The thread that accepts connections on the socket ended.
+    #[error("the engine stopped accepting connections on its socket; restart Archer")]
+    ListenerStopped,
+}
+
+/// Takes the engine lock, opens the database, requeues jobs a crash left running and binds
+/// the socket. It does not connect to the model, so the engine takes events even while the
+/// model server is down.
+///
+/// # Errors
+///
+/// [`EngineError`] when a directory, the lock, the database or the socket cannot be used.
+pub fn start(paths: &Paths, connect: Connect, budget: Budget) -> Result<Start, EngineError> {
+    let Some(lock) = acquire_lock(paths)? else {
+        return Ok(Start::AlreadyRunning);
+    };
+    paths.create_data_dir()?;
+    let mut store = Store::open(&paths.database())?;
+    let worker_store = Store::open(&paths.database())?;
+    queue::requeue_interrupted(&mut store, Timestamp::now())?;
+    let incoming = Listener::bind(&lock, paths)?.spawn()?;
+    Ok(Start::Started(Engine {
+        lock,
+        paths: paths.clone(),
+        store,
+        worker_store,
+        incoming,
+        connect,
+        budget,
+        reconnect: RECONNECT,
+        stop: Stop::default(),
+    }))
+}
+
+fn acquire_lock(paths: &Paths) -> Result<Option<EngineLock>, IpcError> {
+    if let Some(lock) = EngineLock::try_acquire(paths)? {
+        return Ok(Some(lock));
+    }
+    thread::sleep(LOCK_RETRY_DELAY);
+    EngineLock::try_acquire(paths)
+}
+
+impl Engine {
+    /// A handle that stops [`Engine::run`] from another thread.
+    #[must_use]
+    pub fn stop_handle(&self) -> Stop {
+        self.stop.clone()
+    }
+
+    /// Runs until `Stop::stop` is called or a fatal error occurs. Activity is reported on the
+    /// calling thread.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError`] when the database fails in a way that waiting does not fix, the spool
+    /// cannot be read, or the worker thread or the socket's thread ends.
+    pub fn run(self, mut report: impl FnMut(&Activity)) -> Result<(), EngineError> {
+        let Engine {
+            mut lock,
+            paths,
+            mut store,
+            worker_store,
+            incoming,
+            connect,
+            budget,
+            reconnect,
+            stop,
+        } = self;
+        report(&Activity::Listening { socket: paths.socket() });
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (sender, activities) = mpsc::channel();
+        let worker = Worker {
+            store: worker_store,
+            connect,
+            budget,
+            reconnect,
+            stop: stop.clone(),
+            wake: woken,
+            activity: sender,
+        };
+        let handle = thread::Builder::new()
+            .name("archer-worker".to_owned())
+            .spawn(move || worker.run())
+            .map_err(EngineError::SpawnWorker)?;
+
+        let mut ingest = Ingest {
+            lock: &mut lock,
+            paths: &paths,
+            store: &mut store,
+            wake: &wake,
+            waiting: false,
+        };
+        let served = serve(&mut ingest, &incoming, &activities, &stop, &mut report);
+
+        stop.stop();
+        drop(wake);
+        for activity in &activities {
+            report(&activity);
+        }
+        let worker_result = handle.join().unwrap_or(Err(EngineError::WorkerPanicked));
+        served.and(worker_result)
+    }
+}
+
+/// The loop thread's share of the engine: turning events into jobs.
+struct Ingest<'a> {
+    lock: &'a mut EngineLock,
+    paths: &'a Paths,
+    store: &'a mut Store,
+    wake: &'a SyncSender<()>,
+    /// Whether events are failing for a reason that may pass, already reported.
+    waiting: bool,
+}
+
+/// Returns when stopped, when the worker thread ends, or at the first fatal error.
+fn serve(
+    ingest: &mut Ingest<'_>,
+    incoming: &Receiver<Incoming>,
+    activities: &Receiver<Activity>,
+    stop: &Stop,
+    report: &mut impl FnMut(&Activity),
+) -> Result<(), EngineError> {
+    let mut next_tick = Instant::now();
+    loop {
+        if Instant::now() >= next_tick {
+            ingest.tick(report)?;
+            next_tick = Instant::now() + TICK;
+        }
+        match incoming.recv_timeout(next_tick.saturating_duration_since(Instant::now()).min(POLL)) {
+            Ok(received) => ingest.take(received, report)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(EngineError::ListenerStopped),
+        }
+        loop {
+            match activities.try_recv() {
+                Ok(activity) => report(&activity),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if stop.is_requested() {
+            return Ok(());
+        }
+    }
+}
+
+impl Ingest<'_> {
+    fn take(
+        &mut self,
+        received: Incoming,
+        report: &mut impl FnMut(&Activity),
+    ) -> Result<(), EngineError> {
+        match accept_and_wake(self.store, self.wake, &received.event) {
+            Ok(accepted) => {
+                let activity = Activity::EventAccepted {
+                    event: EventType::from(received.event.kind()),
+                    repo: received.event.repo().to_owned(),
+                    queued: queued(&accepted),
+                    cancelled: accepted.cancelled.len(),
+                };
+                received.ack();
+                self.waiting = false;
+                report(&activity);
+            }
+            Err(AcceptError::Rejected { detail }) => {
+                received.ack();
+                report(&Activity::EventRejected { detail });
+            }
+            // Unacknowledged, the sender spools the event, and a later drain retries it.
+            Err(AcceptError::Transient { detail }) => {
+                drop(received);
+                self.wait_for(detail, report);
+            }
+            Err(AcceptError::Fatal { detail }) => {
+                return Err(EngineError::DatabaseUnusable { detail });
+            }
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, report: &mut impl FnMut(&Activity)) -> Result<(), EngineError> {
+        let (mut events, mut rejected, mut any_accepted) = (0, 0, false);
+        let drained = spool_drain(self.lock, self.paths, |line| {
+            let Ok(event) = line else {
+                events += 1;
+                rejected += 1;
+                return Ok(());
+            };
+            match accept_and_wake(self.store, self.wake, &event) {
+                Ok(_) => any_accepted = true,
+                Err(AcceptError::Rejected { .. }) => rejected += 1,
+                Err(AcceptError::Transient { detail }) => return Err(DrainStop::Waiting(detail)),
+                Err(AcceptError::Fatal { detail }) => return Err(DrainStop::Fatal(detail)),
+            }
+            events += 1;
+            Ok(())
+        });
+        if any_accepted {
+            self.waiting = false;
+        }
+        match drained {
+            Ok(_) if events > 0 => report(&Activity::SpoolDrained { events, rejected }),
+            Ok(_) => {}
+            // The draining file is kept, and the next drain takes all of its events again.
+            Err(DrainError::Handle { source: DrainStop::Waiting(detail), .. }) => {
+                self.wait_for(detail, report);
+            }
+            Err(DrainError::Handle { source: DrainStop::Fatal(detail), .. }) => {
+                return Err(EngineError::DatabaseUnusable { detail });
+            }
+            Err(DrainError::Spool(error)) => return Err(error.into()),
+        }
+
+        match finding::reopen_due_snoozes(self.store, Timestamp::now()) {
+            Ok(0) => {}
+            Ok(count) => report(&Activity::SnoozesReopened { count }),
+            Err(FindingError::Store(error)) if is_busy(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    /// Reports the first of a run of events that could not be accepted for now.
+    fn wait_for(&mut self, detail: String, report: &mut impl FnMut(&Activity)) {
+        if !self.waiting {
+            self.waiting = true;
+            report(&Activity::EventsWaiting { detail });
+        }
+    }
+}
+
+/// Why a drain stopped part way, keeping its events for the next one.
+#[derive(Debug)]
+enum DrainStop {
+    Waiting(String),
+    Fatal(String),
+}
+
+fn accept_and_wake(
+    store: &mut Store,
+    wake: &SyncSender<()>,
+    event: &Event,
+) -> Result<Accepted, AcceptError> {
+    let accepted = accept(store, event, Timestamp::now())?;
+    if queued(&accepted) > 0 {
+        // A full channel already holds a wake-up, and a gone worker is noticed by the loop.
+        let _ = wake.try_send(());
+    }
+    Ok(accepted)
+}
+
+/// Jobs the event added or put back in the queue, not those already reviewed.
+fn queued(accepted: &Accepted) -> usize {
+    accepted
+        .queued
+        .iter()
+        .filter(|(_, enqueued)| !matches!(enqueued, Enqueued::AlreadyDone(_)))
+        .count()
+}
+
+/// Busy means another process held the database for the whole busy timeout, which passes.
+fn is_busy(error: &StoreError) -> bool {
+    matches!(error, StoreError::Busy { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::Receiver;
+    use std::thread::JoinHandle;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::diff;
+    use crate::event::EventKind;
+    use crate::finding::{Filter, State};
+    use crate::git::{CommitId, DiffSpec, Repo};
+    use crate::ipc::{Sent, send, spool_append};
+    use crate::model::{ChatRequest, ChatResponse, Replay, request_key};
+    use crate::queue::{JobId, Target};
+    use crate::review;
+
+    const MODEL: &str = "qwen2.5-coder:14b@sha256:test";
+    const MESSAGE: &str = "Leave out the last item\n\nThe last item is a header.";
+    const EVIDENCE: &str = "return sum(items) - 1";
+    /// Long enough for git and SQLite on a loaded machine; a passing test never waits it.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    fn budget() -> Budget {
+        Budget { context_tokens: 8192 }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada Author")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada Author")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    /// A repository whose last commit makes `calc.py` off by one, and that commit.
+    fn repo_with_bug() -> (TempDir, PathBuf, CommitId) {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        fs::write(dir.path().join("calc.py"), "def total(items):\n    return sum(items)\n")
+            .unwrap();
+        run_git(dir.path(), &["add", "-A"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "Add total"]);
+        fs::write(dir.path().join("calc.py"), format!("def total(items):\n    {EVIDENCE}\n"))
+            .unwrap();
+        run_git(dir.path(), &["commit", "-q", "-am", MESSAGE]);
+        let head = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+        let worktree = fs::canonicalize(dir.path()).unwrap();
+        (dir, worktree, head)
+    }
+
+    /// A model that answers the review of `commit` with `answer`.
+    fn answers(dir: &Path, commit: &CommitId, answer: &serde_json::Value) -> Replay {
+        let repo = Repo::discover(dir).unwrap();
+        let files = diff::parse(&repo.diff(&DiffSpec::Commit(commit.clone())).unwrap()).unwrap();
+        let user = review::user_message(&files, Some(MESSAGE));
+        let key = request_key(&review::request(&user, 0, &budget()));
+        let response =
+            ChatResponse { content: answer.to_string(), prompt_tokens: 500, output_tokens: 40 };
+        Replay::new(MODEL, [(key, response)])
+    }
+
+    /// A model that finds the bug in `commit`.
+    fn finds_the_bug(dir: &Path, commit: &CommitId) -> Replay {
+        let answer = json!({"findings": [{
+            "path": "calc.py",
+            "evidence": EVIDENCE,
+            "line_start": 2,
+            "line_end": 2,
+            "title": "The total leaves out the last item",
+            "body": "Subtracting one changes the sum, not the number of items.",
+            "category": "logic",
+            "severity": "high",
+            "confidence": 0.9,
+        }]});
+        answers(dir, commit, &answer)
+    }
+
+    fn unreachable() -> ModelError {
+        ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() }
+    }
+
+    /// A model server that stopped after the backend connected.
+    struct Gone;
+
+    impl Backend for Gone {
+        fn chat(&self, _: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            Err(unreachable())
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+    }
+
+    /// Answers, then takes the database's write lock on a connection of its own, which it
+    /// keeps in `held` for the test to release.
+    #[derive(Clone)]
+    struct LocksTheDatabase {
+        replay: Replay,
+        database: PathBuf,
+        held: Arc<Mutex<Option<rusqlite::Connection>>>,
+    }
+
+    impl Backend for LocksTheDatabase {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let answer = self.replay.chat(request);
+            let connection = rusqlite::Connection::open(&self.database).unwrap();
+            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+            *self.held.lock().unwrap() = Some(connection);
+            answer
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+    }
+
+    fn attempts_of(paths: &Paths, job: JobId) -> u32 {
+        let store = Store::open(&paths.database()).unwrap();
+        queue::get(&store, job).unwrap().unwrap().attempts
+    }
+
+    fn connect_to(replay: Replay) -> Connect {
+        Box::new(move || Ok(Box::new(replay.clone()) as Box<dyn Backend>))
+    }
+
+    fn paths_in(home: &Path) -> Paths {
+        let home = OsString::from(home);
+        Paths::from_vars(move |name| (name == "HOME").then(|| home.clone())).unwrap()
+    }
+
+    fn commit_event(dir: &Path, commit: &CommitId) -> Event {
+        Event::new(dir.to_owned(), EventKind::Commit(commit.clone()), Timestamp::now()).unwrap()
+    }
+
+    fn started(paths: &Paths, connect: Connect) -> Engine {
+        match start(paths, connect, budget()).unwrap() {
+            Start::Started(engine) => engine,
+            Start::AlreadyRunning => panic!("another engine holds the lock"),
+        }
+    }
+
+    struct Running {
+        stop: Stop,
+        activities: Receiver<Activity>,
+        seen: Vec<Activity>,
+        handle: JoinHandle<Result<(), EngineError>>,
+    }
+
+    impl Running {
+        fn new(engine: Engine) -> Self {
+            let stop = engine.stop_handle();
+            let (sender, activities) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                engine.run(|activity| sender.send(activity.clone()).unwrap())
+            });
+            Running { stop, activities, seen: Vec::new(), handle }
+        }
+
+        /// Every activity up to and including the first that matches.
+        fn until(&mut self, wanted: impl Fn(&Activity) -> bool) -> Vec<Activity> {
+            let deadline = Instant::now() + PATIENCE;
+            let mut got = Vec::new();
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let activity = self
+                    .activities
+                    .recv_timeout(left)
+                    .unwrap_or_else(|error| panic!("{error:?} waiting; saw {:?}", self.seen));
+                self.seen.push(activity.clone());
+                got.push(activity.clone());
+                if wanted(&activity) {
+                    return got;
+                }
+            }
+        }
+
+        fn stop(self) -> Duration {
+            let asked = Instant::now();
+            self.stop.stop();
+            let deadline = asked + PATIENCE;
+            while !self.handle.is_finished() {
+                assert!(Instant::now() < deadline, "the engine did not stop");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let took = asked.elapsed();
+            self.handle.join().unwrap().unwrap();
+            took
+        }
+    }
+
+    fn is_job_finished(activity: &Activity) -> bool {
+        matches!(activity, Activity::JobFinished { .. })
+    }
+
+    fn found_the_bug(job: JobId, commit: &CommitId) -> Activity {
+        Activity::JobFinished {
+            job,
+            target: Target::Commit(commit.clone()),
+            outcome: Outcome::Done,
+            summary: Some(ReviewSummary { files: 1, calls: 1, inserted: 1, ..Default::default() }),
+        }
+    }
+
+    fn job_of(activity: &Activity) -> JobId {
+        match activity {
+            Activity::JobStarted { job, .. } | Activity::JobFinished { job, .. } => *job,
+            other => panic!("not a job: {other:?}"),
+        }
+    }
+
+    fn open_findings(paths: &Paths) -> Vec<finding::Finding> {
+        let store = Store::open(&paths.database()).unwrap();
+        finding::list(&store, &Filter { states: vec![State::Open], ..Filter::default() }).unwrap()
+    }
+
+    #[test]
+    fn an_event_sent_to_the_engine_is_acknowledged_and_its_review_is_stored() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, worktree, commit) = repo_with_bug();
+        let mut engine =
+            Running::new(started(&paths, connect_to(finds_the_bug(dir.path(), &commit))));
+        let ready = engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+
+        let sent = send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap();
+
+        let reviewed = engine.until(is_job_finished);
+        let job = job_of(&reviewed[1]);
+        assert_eq!(sent, Sent::Engine);
+        assert_eq!(
+            ready,
+            [
+                Activity::Listening { socket: paths.socket() },
+                Activity::ModelReady { model: MODEL.to_owned() },
+            ]
+        );
+        assert_eq!(
+            reviewed,
+            [
+                Activity::EventAccepted {
+                    event: EventType::Commit,
+                    repo: dir.path().to_owned(),
+                    queued: 1,
+                    cancelled: 0,
+                },
+                Activity::JobStarted { job, target: Target::Commit(commit.clone()), worktree },
+                found_the_bug(job, &commit),
+            ]
+        );
+        engine.stop();
+        let [stored] = open_findings(&paths).try_into().unwrap();
+        assert_eq!((stored.job, stored.commit), (job, Some(commit)));
+    }
+
+    #[test]
+    fn an_event_spooled_before_the_start_is_reviewed_at_the_start() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        paths.create_state_dir().unwrap();
+        spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
+
+        let mut engine =
+            Running::new(started(&paths, connect_to(finds_the_bug(dir.path(), &commit))));
+
+        let seen = engine.until(is_job_finished);
+        assert!(seen.contains(&Activity::SpoolDrained { events: 1, rejected: 0 }), "{seen:?}");
+        assert_eq!(seen.last(), Some(&found_the_bug(job_of(seen.last().unwrap()), &commit)));
+        engine.stop();
+    }
+
+    #[test]
+    fn a_second_engine_starts_only_after_the_first_stops() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let connect = || connect_to(Replay::new(MODEL, []));
+        let mut first = Running::new(started(&paths, connect()));
+        first.until(|activity| matches!(activity, Activity::Listening { .. }));
+
+        let while_running = start(&paths, connect(), budget()).unwrap();
+        assert!(matches!(while_running, Start::AlreadyRunning));
+        first.stop();
+
+        let after = start(&paths, connect(), budget()).unwrap();
+        assert!(matches!(after, Start::Started(_)));
+    }
+
+    #[test]
+    fn a_model_outage_is_reported_once_and_spends_no_attempt() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        paths.create_state_dir().unwrap();
+        spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
+        let replay = finds_the_bug(dir.path(), &commit);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let connect: Connect = Box::new(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(unreachable())
+            } else {
+                Ok(Box::new(replay.clone()))
+            }
+        });
+        let mut engine = started(&paths, connect);
+        engine.reconnect =
+            Backoff { first: Duration::from_millis(100), max: Duration::from_millis(150) };
+        let mut engine = Running::new(engine);
+
+        let seen = engine.until(is_job_finished);
+
+        let model_lines: Vec<&Activity> = seen
+            .iter()
+            .filter(|activity| {
+                matches!(activity, Activity::ModelReady { .. } | Activity::ModelUnavailable { .. })
+            })
+            .collect();
+        let [Activity::ModelUnavailable { detail }, Activity::ModelReady { .. }] = &model_lines[..]
+        else {
+            panic!("{seen:?}");
+        };
+        assert!(detail.contains("cannot connect to the model server"), "{detail}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let job = job_of(seen.last().unwrap());
+        assert_eq!(seen.last(), Some(&found_the_bug(job, &commit)));
+        engine.stop();
+        assert_eq!(attempts_of(&paths, job), 1);
+    }
+
+    #[test]
+    fn a_model_lost_during_a_job_is_reconnected_and_the_job_runs_again() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        paths.create_state_dir().unwrap();
+        spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
+        let replay = finds_the_bug(dir.path(), &commit);
+        let connects = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connects);
+        let connect: Connect = Box::new(move || match counted.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(Box::new(Gone)),
+            1 => Err(unreachable()),
+            _ => Ok(Box::new(replay.clone())),
+        });
+        let mut engine = started(&paths, connect);
+        engine.reconnect =
+            Backoff { first: Duration::from_millis(100), max: Duration::from_millis(150) };
+        let mut engine = Running::new(engine);
+
+        let seen = engine.until(|activity| {
+            matches!(activity, Activity::JobFinished { outcome: Outcome::Done, .. })
+        });
+
+        let steps: Vec<&str> = seen
+            .iter()
+            .filter_map(|activity| match activity {
+                Activity::ModelReady { .. } => Some("ready"),
+                Activity::ModelUnavailable { .. } => Some("unavailable"),
+                Activity::JobStarted { .. } => Some("started"),
+                Activity::JobFinished { outcome: Outcome::RetryAt(_), .. } => Some("retry"),
+                Activity::JobFinished { outcome: Outcome::Done, .. } => Some("done"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            ["ready", "started", "retry", "unavailable", "ready", "started", "done"],
+            "{seen:?}"
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
+        let job = job_of(seen.last().unwrap());
+        engine.stop();
+        assert_eq!(attempts_of(&paths, job), 2);
+    }
+
+    #[test]
+    fn an_outcome_is_recorded_once_a_busy_database_is_released() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let held = Arc::new(Mutex::new(None));
+        let backend = LocksTheDatabase {
+            replay: answers(dir.path(), &commit, &json!({"findings": []})),
+            database: paths.database(),
+            held: Arc::clone(&held),
+        };
+        let connect: Connect = Box::new(move || Ok(Box::new(backend.clone())));
+        let mut engine = Running::new(started(&paths, connect));
+        assert_eq!(
+            send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap(),
+            Sent::Engine
+        );
+        let locked = Instant::now();
+        while held.lock().unwrap().is_none() {
+            assert!(locked.elapsed() < PATIENCE, "the model was never asked");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Past the database's 5 s busy timeout, so the first attempt to record fails.
+        thread::sleep(Duration::from_secs(6));
+        held.lock().unwrap().take();
+
+        let seen = engine.until(is_job_finished);
+        let job = job_of(seen.last().unwrap());
+        assert_eq!(
+            seen.last(),
+            Some(&Activity::JobFinished {
+                job,
+                target: Target::Commit(commit),
+                outcome: Outcome::Done,
+                summary: Some(ReviewSummary { files: 1, calls: 1, ..Default::default() }),
+            })
+        );
+        engine.stop();
+        assert_eq!(attempts_of(&paths, job), 1);
+    }
+
+    #[test]
+    fn a_rejected_event_is_acknowledged_and_reported_and_the_engine_goes_on() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let not_a_repo = TempDir::new().unwrap();
+        let (dir, _, commit) = repo_with_bug();
+        let mut engine = Running::new(started(&paths, connect_to(Replay::new(MODEL, []))));
+        let turn_end =
+            Event::new(not_a_repo.path().to_owned(), EventKind::TurnEnd, Timestamp::now()).unwrap();
+
+        let sent = send(&paths, &turn_end, PATIENCE).unwrap();
+
+        assert_eq!(sent, Sent::Engine);
+        let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
+        let Some(Activity::EventRejected { detail }) = seen.last() else { unreachable!() };
+        assert!(detail.contains("not a directory inside a git worktree"), "{detail}");
+        assert_eq!(
+            send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap(),
+            Sent::Engine
+        );
+        engine.until(|activity| matches!(activity, Activity::EventAccepted { .. }));
+        engine.stop();
+    }
+
+    #[test]
+    fn a_job_left_running_by_a_crash_is_requeued_at_the_start_and_runs() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        paths.create_data_dir().unwrap();
+        let crashed = {
+            let mut store = Store::open(&paths.database()).unwrap();
+            accept(&mut store, &commit_event(dir.path(), &commit), Timestamp::now()).unwrap();
+            queue::claim_next(&mut store, Timestamp::now()).unwrap().unwrap().id
+        };
+
+        let mut engine =
+            Running::new(started(&paths, connect_to(finds_the_bug(dir.path(), &commit))));
+
+        let seen = engine.until(is_job_finished);
+        assert_eq!(seen.last(), Some(&found_the_bug(crashed, &commit)));
+        engine.stop();
+    }
+
+    #[test]
+    fn stop_makes_run_return_within_a_second() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let mut engine = Running::new(started(&paths, connect_to(Replay::new(MODEL, []))));
+        engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+
+        let took = engine.stop();
+
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+}

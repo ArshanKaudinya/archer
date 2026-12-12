@@ -289,9 +289,11 @@ Job states move `queued → running → done | failed | cancelled`.
   exponentially (5 s doubling, up to 10 minutes).
 - A job ends as `failed` only when its error cannot be retried, such as a commit that no
   longer exists.
-- When the engine starts, jobs still marked `running` are a crash leftover. They are set
-  back to `queued` with the same backoff as a failed attempt, so a job that crashes the
-  engine is retried at growing intervals rather than straight away.
+- When the engine starts, jobs still marked `running` were interrupted by a stop or a
+  crash, and are set back to `queued`. A job interrupted for the first time is due at
+  once, so a review stopped with Ctrl-C resumes on the next start. A job claimed *n* times
+  waits the backoff of *n − 1* failed attempts, so a job that keeps crashing the engine is
+  retried at growing intervals rather than straight away.
 
 ## Findings
 

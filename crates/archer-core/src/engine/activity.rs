@@ -1,0 +1,332 @@
+//! What the engine reports as it works, for the CLI to print as a line or as JSON.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use super::job::{Outcome, ReviewSummary};
+use crate::escape::{for_display, for_display_truncated};
+use crate::event::EventKind;
+use crate::git::CommitId;
+use crate::queue::{JobId, Target};
+
+const SHORT_ID_CHARS: usize = 7;
+
+/// Error details can quote a whole git or model message; a line shows this much of one.
+const MAX_DETAIL_CHARS: usize = 300;
+
+/// One thing the engine did. `Display` renders it as one short line, with all text from
+/// outside Archer escaped. The JSON form is not escaped, because JSON escapes for itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Activity {
+    /// The engine is taking events on this socket.
+    Listening {
+        /// The socket path.
+        socket: PathBuf,
+    },
+    /// The model server answered, and jobs run.
+    ModelReady {
+        /// The exact model that reviews.
+        model: String,
+    },
+    /// The model server could not be used. Jobs wait, without spending attempts, until a
+    /// retry succeeds. Reported once per outage.
+    ModelUnavailable {
+        /// Why, as the model backend said.
+        detail: String,
+    },
+    /// An event from the socket changed the queue, or needed no change.
+    EventAccepted {
+        /// What happened.
+        event: EventType,
+        /// The worktree the event came from.
+        repo: PathBuf,
+        /// Jobs added, or merged into a job for the same target.
+        queued: usize,
+        /// Queued jobs the event made pointless.
+        cancelled: usize,
+    },
+    /// Events cannot be accepted for now, for a reason that may pass, such as a full disk.
+    /// They wait in the spool and are tried again. Reported once until an event is accepted.
+    EventsWaiting {
+        /// Why, as the last attempt failed.
+        detail: String,
+    },
+    /// An event from the socket can never be accepted, and was dropped.
+    EventRejected {
+        /// Why.
+        detail: String,
+    },
+    /// Events were taken from the spool.
+    SpoolDrained {
+        /// Lines taken, rejected ones included.
+        events: usize,
+        /// Lines that were not valid events, or named something that is not there.
+        rejected: usize,
+    },
+    /// A review began.
+    JobStarted {
+        /// The job.
+        job: JobId,
+        /// What it reviews.
+        target: Target,
+        /// The worktree it came from.
+        worktree: PathBuf,
+    },
+    /// A review ended, and its outcome is recorded in the queue.
+    JobFinished {
+        /// The job.
+        job: JobId,
+        /// What it reviewed.
+        target: Target,
+        /// What the queue recorded.
+        outcome: Outcome,
+        /// What the review stored; present only when the outcome is [`Outcome::Done`].
+        summary: Option<ReviewSummary>,
+    },
+    /// Snoozed findings whose time had come were opened again.
+    SnoozesReopened {
+        /// How many.
+        count: usize,
+    },
+}
+
+/// What kind of event arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventType {
+    /// A commit was made.
+    Commit,
+    /// Commits were amended or rebased.
+    Rewrite,
+    /// An agent finished a turn.
+    TurnEnd,
+    /// You asked for a review.
+    Review,
+}
+
+impl From<&EventKind> for EventType {
+    fn from(kind: &EventKind) -> Self {
+        match kind {
+            EventKind::Commit(_) => EventType::Commit,
+            EventKind::Rewrite(_) => EventType::Rewrite,
+            EventKind::TurnEnd => EventType::TurnEnd,
+            EventKind::Review { .. } => EventType::Review,
+        }
+    }
+}
+
+impl fmt::Display for Activity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Activity::Listening { socket } => {
+                write!(f, "listen   on {}", for_display(&socket.to_string_lossy()))
+            }
+            Activity::ModelReady { model } => write!(f, "model    {} is ready", for_display(model)),
+            Activity::ModelUnavailable { detail } => {
+                write!(
+                    f,
+                    "model    unavailable, retrying: {}",
+                    for_display_truncated(detail, MAX_DETAIL_CHARS)
+                )
+            }
+            Activity::EventAccepted { event, repo, queued, cancelled } => {
+                let label = match event {
+                    EventType::Commit => "commit",
+                    EventType::Rewrite => "rewrite",
+                    EventType::TurnEnd => "turn end",
+                    EventType::Review => "review",
+                };
+                write!(f, "{label:<8} {}: ", name(repo))?;
+                match (queued, cancelled) {
+                    (0, 0) => f.write_str("nothing to queue"),
+                    (queued, 0) => write!(f, "{queued} queued"),
+                    (0, cancelled) => write!(f, "{cancelled} cancelled"),
+                    (queued, cancelled) => write!(f, "{queued} queued, {cancelled} cancelled"),
+                }
+            }
+            Activity::EventsWaiting { detail } => write!(
+                f,
+                "waiting  events wait in the spool: {}",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+            Activity::EventRejected { detail } => {
+                write!(f, "rejected {}", for_display_truncated(detail, MAX_DETAIL_CHARS))
+            }
+            Activity::SpoolDrained { events, rejected } => {
+                write!(f, "spool    {events} {} taken", plural(*events, "event", "events"))?;
+                if *rejected > 0 {
+                    write!(f, ", {rejected} rejected")?;
+                }
+                Ok(())
+            }
+            Activity::JobStarted { target, worktree, .. } => {
+                write!(f, "review   {}  {}", short(target), name(worktree))
+            }
+            Activity::JobFinished { target, outcome, summary, .. } => {
+                let target = short(target);
+                match outcome {
+                    Outcome::Done => found(f, &target, &summary.unwrap_or_default()),
+                    Outcome::RetryAt(_) => {
+                        write!(f, "retry    {target}  failed for now; it will be tried again")
+                    }
+                    Outcome::Failed => {
+                        write!(f, "failed   {target}  the review failed and will not be retried")
+                    }
+                }
+            }
+            Activity::SnoozesReopened { count } => write!(
+                f,
+                "snooze   {count} snoozed {} reopened",
+                plural(*count, "finding", "findings")
+            ),
+        }
+    }
+}
+
+fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> fmt::Result {
+    let counts: Vec<String> = [
+        (summary.inserted, "new"),
+        (summary.updated, "updated"),
+        (summary.suppressed, "suppressed"),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect();
+    let counts = if counts.is_empty() { "nothing".to_owned() } else { counts.join(", ") };
+    let calls = match summary.calls {
+        0 => "no model call".to_owned(),
+        1 => "1 call".to_owned(),
+        calls => format!("{calls} calls"),
+    };
+    write!(f, "found    {counts}  in {target} ({calls})")
+}
+
+fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
+}
+
+/// The last component of `path`, which names a worktree well enough on one line.
+fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    for_display(&name.to_string_lossy()).into_owned()
+}
+
+fn short(target: &Target) -> String {
+    let id = |commit: &CommitId| {
+        commit.as_str().get(..SHORT_ID_CHARS).unwrap_or(commit.as_str()).to_owned()
+    };
+    match target {
+        Target::Commit(commit) => id(commit),
+        Target::Range { base, head } => format!("{}..{}", id(base), id(head)),
+        Target::Snapshot(snapshot) => match &snapshot.base {
+            Some(base) => format!("uncommitted changes on {}", id(base)),
+            None => "uncommitted changes".to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::Timestamp;
+
+    const SHA_A: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+    const SHA_B: &str = "1b2e1d63ff1b2e1d63ff1b2e1d63ff1b2e1d63ff";
+
+    fn commit(sha: &str) -> Target {
+        Target::Commit(sha.parse().unwrap())
+    }
+
+    #[test]
+    fn display_escapes_a_control_character_in_a_path() {
+        let started = Activity::JobStarted {
+            job: JobId(1),
+            target: commit(SHA_A),
+            worktree: PathBuf::from("/src/shop\u{1b}[31m"),
+        };
+
+        let line = started.to_string();
+
+        assert_eq!(line, "review   9fceb02  shop\\u{001B}[31m");
+    }
+
+    #[test]
+    fn a_finished_review_counts_what_it_found_on_one_line() {
+        let finished = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Done,
+            summary: Some(ReviewSummary {
+                files: 3,
+                calls: 1,
+                inserted: 2,
+                updated: 1,
+                suppressed: 1,
+                ..ReviewSummary::default()
+            }),
+        };
+
+        assert_eq!(
+            finished.to_string(),
+            "found    2 new, 1 updated, 1 suppressed  in 9fceb02 (1 call)"
+        );
+    }
+
+    #[test]
+    fn a_range_and_a_retry_render_their_short_ids() {
+        let retried = Activity::JobFinished {
+            job: JobId(7),
+            target: Target::Range { base: SHA_A.parse().unwrap(), head: SHA_B.parse().unwrap() },
+            outcome: Outcome::RetryAt(Timestamp::from_millis(0)),
+            summary: None,
+        };
+
+        assert_eq!(
+            retried.to_string(),
+            "retry    9fceb02..1b2e1d6  failed for now; it will be tried again"
+        );
+    }
+
+    #[test]
+    fn json_carries_the_kind_plain_ids_and_unescaped_text() {
+        let finished = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Done,
+            summary: Some(ReviewSummary { files: 1, calls: 1, inserted: 2, ..Default::default() }),
+        };
+        let retried = Activity::JobFinished {
+            job: JobId(8),
+            target: commit(SHA_B),
+            outcome: Outcome::RetryAt(Timestamp::from_millis(1_765_532_405_000)),
+            summary: None,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&finished).unwrap(),
+            format!(
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"inserted":2,"updated":0,"suppressed":0,"dropped":0}}}}"#
+            )
+        );
+        assert_eq!(
+            serde_json::to_string(&retried).unwrap(),
+            format!(
+                r#"{{"kind":"job_finished","job":8,"target":"{SHA_B}","outcome":{{"state":"retry","retry_at":1765532405000}},"summary":null}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn json_keeps_text_as_it_is() {
+        let rejected = Activity::ModelUnavailable { detail: "down\n".to_owned() };
+
+        assert_eq!(
+            serde_json::to_string(&rejected).unwrap(),
+            r#"{"kind":"model_unavailable","detail":"down\n"}"#
+        );
+    }
+}

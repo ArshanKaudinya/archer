@@ -1,13 +1,5 @@
 //! Running one claimed job: diff, review, store, and record the outcome in the queue.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the engine's event loop, written alongside this module, is the only caller"
-    )
-)]
-
 use std::cell::OnceCell;
 use std::error::Error;
 
@@ -32,22 +24,26 @@ pub(crate) struct Ran {
     pub outcome: Outcome,
     /// What the review found and stored; present only when the outcome is [`Outcome::Done`].
     pub review: Option<ReviewSummary>,
+    /// The job is to be retried because the model server could not be reached.
+    pub model_unreachable: bool,
 }
 
 /// The outcome of a job, as recorded in the queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Outcome {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "state", content = "retry_at")]
+pub enum Outcome {
     /// Reviewed, and every finding stored.
     Done,
     /// Failed in a way that may pass; queued again for this time.
+    #[serde(rename = "retry")]
     RetryAt(Timestamp),
     /// Failed in a way a retry would repeat.
     Failed,
 }
 
 /// What a completed review covered, cost and stored.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ReviewSummary {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ReviewSummary {
     /// Changed files that were reviewed.
     pub files: usize,
     /// Changed files left out as lockfiles, vendored, binary or generated.
@@ -64,16 +60,26 @@ pub(crate) struct ReviewSummary {
     pub dropped: usize,
 }
 
-/// The queue could not record a job's outcome.
+/// The queue could not record a job's outcome. It carries the outcome, so recording can be
+/// tried again without reviewing again.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "could not record the outcome of job {job}, which stays running until the engine restarts: \
      {source}"
 )]
-pub(crate) struct JobError {
-    job: JobId,
+pub struct JobError {
+    pub(super) job: JobId,
+    pub(super) conclusion: Box<Conclusion>,
     #[source]
-    source: QueueError,
+    pub(super) source: QueueError,
+}
+
+/// What running a job concluded, before the queue records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Conclusion {
+    Reviewed(ReviewSummary),
+    MayPass { error: String, model_unreachable: bool },
+    WillRepeat { error: String },
 }
 
 /// Reviews what `job` targets, stores the findings and records exactly one outcome for it
@@ -93,23 +99,56 @@ pub(crate) fn run(
 ) -> Result<Ran, JobError> {
     let finished_at = OnceCell::new();
     let now = || *finished_at.get_or_init(clock);
-    let recorded = match review_and_store(store, backend, budget, job, &now) {
-        Ok(summary) => {
-            queue::complete(store, job.id, now()).map(|()| (Outcome::Done, Some(summary)))
-        }
+    let conclusion = match review_and_store(store, backend, budget, job, &now) {
+        Ok(summary) => Conclusion::Reviewed(summary),
         Err(failure) => {
             let error = one_line(&failure);
             match kind(&failure) {
-                Kind::Transient => queue::retry_later(store, job.id, &error, now())
-                    .map(|at| (Outcome::RetryAt(at), None)),
-                Kind::Permanent => {
-                    queue::fail(store, job.id, &error, now()).map(|()| (Outcome::Failed, None))
+                Kind::Transient => {
+                    Conclusion::MayPass { error, model_unreachable: is_unreachable(&failure) }
                 }
+                Kind::Permanent => Conclusion::WillRepeat { error },
             }
         }
     };
-    let (outcome, review) = recorded.map_err(|source| JobError { job: job.id, source })?;
-    Ok(Ran { job: job.id, outcome, review })
+    record(store, job.id, conclusion, now())
+}
+
+/// Records `conclusion` as the outcome of the running job `job`.
+///
+/// # Errors
+///
+/// [`JobError`], carrying `conclusion` back, if the queue cannot record it.
+pub(super) fn record(
+    store: &mut Store,
+    job: JobId,
+    conclusion: Conclusion,
+    now: Timestamp,
+) -> Result<Ran, JobError> {
+    let recorded = match &conclusion {
+        Conclusion::Reviewed(_) => queue::complete(store, job, now).map(|()| Outcome::Done),
+        Conclusion::MayPass { error, .. } => {
+            queue::retry_later(store, job, error, now).map(Outcome::RetryAt)
+        }
+        Conclusion::WillRepeat { error } => {
+            queue::fail(store, job, error, now).map(|()| Outcome::Failed)
+        }
+    };
+    match recorded {
+        Ok(outcome) => Ok(Ran {
+            job,
+            outcome,
+            review: match conclusion {
+                Conclusion::Reviewed(summary) => Some(summary),
+                Conclusion::MayPass { .. } | Conclusion::WillRepeat { .. } => None,
+            },
+            model_unreachable: matches!(
+                conclusion,
+                Conclusion::MayPass { model_unreachable: true, .. }
+            ),
+        }),
+        Err(source) => Err(JobError { job, conclusion: Box::new(conclusion), source }),
+    }
 }
 
 fn review_and_store(
@@ -286,6 +325,10 @@ fn kind(failure: &Failure) -> Kind {
             ),
         ) => Kind::Permanent,
     }
+}
+
+fn is_unreachable(failure: &Failure) -> bool {
+    matches!(failure, Failure::Review(ReviewError::Model(ModelError::Unreachable { .. })))
 }
 
 fn is_io(error: &rusqlite::Error) -> bool {
@@ -523,6 +566,7 @@ mod tests {
                     inserted: 1,
                     ..ReviewSummary::default()
                 }),
+                model_unreachable: false,
             }
         );
         assert_eq!(job_row(&store, job.id).state, JobState::Done);
@@ -662,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreachable_model_is_retried_later_and_later() {
+    fn an_unreachable_model_is_retried_later_and_later_and_says_so() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
@@ -676,6 +720,7 @@ mod tests {
         assert_eq!(first_retry.as_millis() - FINISHED.as_millis(), 5_000);
         assert_eq!(second_retry.as_millis() - first_retry.as_millis(), 10_000);
         assert_eq!((first.review, second.review), (None, None));
+        assert!(first.model_unreachable && second.model_unreachable);
         let error = job_row(&store, job.id).error.unwrap();
         assert!(error.starts_with("cannot connect to the model server"), "{error}");
     }
@@ -779,7 +824,10 @@ mod tests {
 
         let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
 
-        assert_eq!(ran, Ran { job: job.id, outcome: Outcome::Failed, review: None });
+        assert_eq!(
+            ran,
+            Ran { job: job.id, outcome: Outcome::Failed, review: None, model_unreachable: false }
+        );
         let row = job_row(&store, job.id);
         assert_eq!(row.state, JobState::Failed);
         assert_eq!(

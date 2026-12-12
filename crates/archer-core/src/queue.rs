@@ -35,7 +35,8 @@ impl fmt::Display for RepoId {
 }
 
 /// A job in the queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(transparent)]
 pub struct JobId(pub(crate) i64);
 
 impl fmt::Display for JobId {
@@ -104,6 +105,13 @@ impl Target {
             }
             _ => Err(format!("unknown target kind `{kind}`")),
         }
+    }
+}
+
+/// As the target is stored: the commit id, `base..head`, or `base..tree`.
+impl serde::Serialize for Target {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.encode())
     }
 }
 
@@ -650,9 +658,11 @@ pub fn fail(store: &mut Store, id: JobId, error: &str, now: Timestamp) -> Result
 }
 
 /// Puts every running job back in the queue. Run when the engine starts, because a job
-/// still running then was left behind by an engine that stopped mid-review. Each job waits
-/// the same backoff as [`retry_later`], so a job that crashes the engine is retried ever
-/// more slowly. Returns how many jobs it moved.
+/// still running then was left behind by an engine that stopped mid-review. A job
+/// interrupted once is due at once, so a stopped review resumes on the next start. A job
+/// claimed `n` times waits the backoff [`retry_later`] gives after `n - 1` attempts, so a
+/// job that keeps crashing the engine is retried ever more slowly. Returns how many jobs it
+/// moved.
 ///
 /// # Errors
 ///
@@ -665,7 +675,7 @@ pub fn requeue_interrupted(store: &mut Store, now: Timestamp) -> Result<usize, Q
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for &(id, attempts) in &interrupted {
             // A malformed count gets the longest delay rather than stopping the engine start.
-            let delay = retry_delay(u32::try_from(attempts).unwrap_or(u32::MAX));
+            let delay = interrupted_delay(u32::try_from(attempts).unwrap_or(u32::MAX));
             tx.execute(
                 "UPDATE jobs SET state = 'queued', next_attempt_at = ?2, updated_at = ?3
                  WHERE id = ?1 AND state = 'running'",
@@ -705,6 +715,13 @@ pub fn counts(store: &Store) -> Result<JobCounts, QueueError> {
             |row| Ok(JobCounts { queued: row.get(0)?, running: row.get(1)?, failed: row.get(2)? }),
         )?)
     })?)
+}
+
+fn interrupted_delay(attempts: u32) -> Duration {
+    match attempts {
+        0 | 1 => Duration::ZERO,
+        attempts => retry_delay(attempts - 1),
+    }
 }
 
 fn retry_delay(attempts: u32) -> Duration {
@@ -1281,7 +1298,7 @@ mod tests {
     }
 
     #[test]
-    fn requeue_interrupted_returns_running_jobs_to_the_queue_with_backoff() {
+    fn requeue_interrupted_resumes_a_first_interruption_at_once_and_backs_off_repeats() {
         let (mut store, repo) = setup();
         let first =
             id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
@@ -1299,16 +1316,19 @@ mod tests {
             let requeued = job(&store, id);
             assert_eq!((requeued.state, requeued.attempts), (JobState::Queued, 1));
         }
-        assert_eq!(claim_next(&mut store, at(5_009)).unwrap().unwrap().id, waiting);
-        assert_eq!(claim_next(&mut store, at(5_009)).unwrap(), None);
-        assert_eq!(claim_next(&mut store, at(5_010)).unwrap().unwrap().id, first);
+        assert_eq!(claim_next(&mut store, at(10)).unwrap().unwrap().id, first);
+        assert_eq!(claim_next(&mut store, at(10)).unwrap().unwrap().id, second);
 
         assert_eq!(requeue_interrupted(&mut store, at(6_000)).unwrap(), 2);
 
-        assert_eq!(claim_next(&mut store, at(15_999)).unwrap().unwrap().id, second);
-        assert_eq!(claim_next(&mut store, at(15_999)).unwrap().unwrap().id, waiting);
-        assert_eq!(claim_next(&mut store, at(15_999)).unwrap(), None);
-        assert_eq!(claim_next(&mut store, at(16_000)).unwrap().unwrap().id, first);
+        assert_eq!(claim_next(&mut store, at(10_999)).unwrap().unwrap().id, waiting);
+        assert_eq!(claim_next(&mut store, at(10_999)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(11_000)).unwrap().unwrap().id, first);
+        assert_eq!(claim_next(&mut store, at(11_000)).unwrap().unwrap().id, second);
+        assert_eq!(requeue_interrupted(&mut store, at(12_000)).unwrap(), 3);
+        assert_eq!(claim_next(&mut store, at(12_000)).unwrap().unwrap().id, waiting);
+        assert_eq!(claim_next(&mut store, at(21_999)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(22_000)).unwrap().unwrap().id, first);
     }
 
     #[test]

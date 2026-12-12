@@ -1,13 +1,5 @@
 //! Turning one event into changes to the job queue.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the engine's event loop, written alongside this module, is the only caller"
-    )
-)]
-
 use rusqlite::ErrorCode;
 
 use super::job::one_line;
@@ -47,6 +39,13 @@ pub(crate) enum AcceptError {
         /// What failed, escaped and on one line.
         detail: String,
     },
+    /// The database is damaged or belongs to another version of Archer, and no event can be
+    /// accepted until the user acts; the engine does not acknowledge, and stops.
+    #[error("no event can be accepted: {detail}")]
+    Fatal {
+        /// What failed, escaped and on one line.
+        detail: String,
+    },
 }
 
 /// Makes exactly the queue changes `event` calls for. The jobs record the canonical top
@@ -54,8 +53,9 @@ pub(crate) enum AcceptError {
 ///
 /// # Errors
 ///
-/// [`AcceptError::Rejected`] when the event names something that is not there, and
-/// [`AcceptError::Transient`] when git or the database failed in a way a retry may pass.
+/// [`AcceptError::Rejected`] when the event names something that is not there,
+/// [`AcceptError::Transient`] when git or the database failed in a way a retry may pass, and
+/// [`AcceptError::Fatal`] when only the user can make the database usable again.
 pub(crate) fn accept(
     store: &mut Store,
     event: &Event,
@@ -63,10 +63,10 @@ pub(crate) fn accept(
 ) -> Result<Accepted, AcceptError> {
     apply(store, event, now).map_err(|failure| {
         let detail = one_line(&failure);
-        if is_transient(&failure) {
-            AcceptError::Transient { detail }
-        } else {
-            AcceptError::Rejected { detail }
+        match class(&failure) {
+            Class::Transient => AcceptError::Transient { detail },
+            Class::Rejected => AcceptError::Rejected { detail },
+            Class::Fatal => AcceptError::Fatal { detail },
         }
     })
 }
@@ -144,18 +144,26 @@ enum Failure {
     Queue(#[from] QueueError),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Transient,
+    Rejected,
+    Fatal,
+}
+
 /// Whether the same event may be accepted later. Only a missing git, a file operation or
-/// a database that is busy, short of resources or failing I/O may pass; everything else
-/// repeats for the same event, and calling it transient would keep it in the spool forever.
+/// a database that is busy, short of resources or failing I/O may pass. A database only the
+/// user can repair fails every event, so it is fatal. Everything else repeats for the same
+/// event, and calling it transient would keep it in the spool forever.
 /// No arm is a catch-all, so a new error variant does not compile until it is classified.
-fn is_transient(failure: &Failure) -> bool {
+fn class(failure: &Failure) -> Class {
     match failure {
         Failure::Git(
             // Installing git, or a file operation tried again, may succeed with the same event.
             GitError::GitNotFound | GitError::Io { .. },
         )
         | Failure::Queue(QueueError::Store(StoreError::Busy { .. } | StoreError::Unreadable { .. })) => {
-            true
+            Class::Transient
         }
 
         Failure::Queue(QueueError::Store(
@@ -163,7 +171,13 @@ fn is_transient(failure: &Failure) -> bool {
             | StoreError::Query { source, .. }
             | StoreError::Migrate { source, .. }
             | StoreError::Sqlite(source),
-        )) => may_pass(source),
+        )) => {
+            if may_pass(source) {
+                Class::Transient
+            } else {
+                Class::Rejected
+            }
+        }
 
         Failure::Git(
             // Git ran and failed, and fails the same way on the same repository and input.
@@ -184,15 +198,16 @@ fn is_transient(failure: &Failure) -> bool {
             // these would be a bug that a retry repeats.
             | QueueError::NotRunning { .. }
             | QueueError::UnknownJob { .. }
-            | QueueError::InvalidRow { .. }
-            // Only the user can repair, move or upgrade the database.
-            | QueueError::Store(
-                StoreError::NotADatabase { .. }
-                | StoreError::Corrupt { .. }
-                | StoreError::WalUnavailable { .. }
-                | StoreError::SchemaTooNew { .. },
-            ),
-        ) => false,
+            | QueueError::InvalidRow { .. },
+        ) => Class::Rejected,
+
+        // Only the user can repair, move or upgrade the database.
+        Failure::Queue(QueueError::Store(
+            StoreError::NotADatabase { .. }
+            | StoreError::Corrupt { .. }
+            | StoreError::WalUnavailable { .. }
+            | StoreError::SchemaTooNew { .. },
+        )) => Class::Fatal,
     }
 }
 
@@ -714,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn only_failures_that_may_pass_are_transient() {
+    fn failures_are_transient_only_if_they_may_pass_and_fatal_only_if_the_database_is_unusable() {
         use std::os::unix::process::ExitStatusExt;
         use std::process::ExitStatus;
 
@@ -750,17 +765,32 @@ mod tests {
             Failure::Git(GitError::NonUtf8Path { path: path.clone() }),
             Failure::Queue(QueueError::NonUtf8Path { path: path.clone() }),
             Failure::Queue(QueueError::Store(query(rusqlite::ffi::SQLITE_CONSTRAINT))),
+        ];
+        let fatal = [
             Failure::Queue(QueueError::Store(StoreError::Corrupt {
                 path: path.clone(),
                 source: sqlite(rusqlite::ffi::SQLITE_CORRUPT),
             })),
+            Failure::Queue(QueueError::Store(StoreError::NotADatabase { path: path.clone() })),
+            Failure::Queue(QueueError::Store(StoreError::WalUnavailable {
+                path: path.clone(),
+                journal_mode: "delete".to_owned(),
+            })),
+            Failure::Queue(QueueError::Store(StoreError::SchemaTooNew {
+                path: path.clone(),
+                found: 99,
+                supported: 1,
+            })),
         ];
 
         for failure in &transient {
-            assert!(is_transient(failure), "{failure:?}");
+            assert_eq!(class(failure), Class::Transient, "{failure:?}");
         }
         for failure in &rejected {
-            assert!(!is_transient(failure), "{failure:?}");
+            assert_eq!(class(failure), Class::Rejected, "{failure:?}");
+        }
+        for failure in &fatal {
+            assert_eq!(class(failure), Class::Fatal, "{failure:?}");
         }
     }
 }

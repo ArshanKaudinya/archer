@@ -47,7 +47,8 @@ git hooks / agent hooks / CLI
   no-op.
 - Commits that land close together are reviewed as one range. A job for a commit that was
   amended or rebased away is cancelled.
-- One model call runs at a time per GPU. Context building runs in parallel on the CPU.
+- One worker thread runs one job at a time, so one model call runs at a time. While the
+  model server is unreachable, jobs wait in the queue without spending an attempt.
 - When Archer is not running, hooks append events to a spool file that is replayed on the
   next start.
 
