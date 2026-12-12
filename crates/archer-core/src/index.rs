@@ -1,0 +1,1197 @@
+//! The code index: what each file defines, which names it uses and what it imports, parsed
+//! with tree-sitter and stored per git blob, so equal content is parsed once whatever commit,
+//! branch or repository it appears in. `docs/context.md` describes it and
+//! `docs/data-model.md` its tables.
+
+mod extract;
+mod language;
+mod query;
+mod rust;
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZero;
+use std::ops::RangeInclusive;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, ScopedJoinHandle};
+use std::time::{Duration, Instant};
+
+use rusqlite::{OptionalExtension, Transaction, params};
+
+use crate::escape;
+use crate::git::{Blob, BlobError, BlobId, BlobReader, GitError, Repo};
+use crate::store::{Store, StoreError};
+use crate::time::Timestamp;
+
+use extract::{Extraction, Extractor, MAX_FILE_BYTES, Symbols, TIME_LIMIT};
+use language::Language;
+
+const MAX_THREADS: usize = 8;
+
+/// A write transaction ends after this many blobs or rows, whichever comes first, so
+/// another process waiting for the database is kept well under a second, and well under its
+/// five-second busy timeout. See `ROWS_PER_TRANSACTION` for the measurement. A single blob
+/// is never split, so one file of many rows can make one transaction longer.
+const BLOBS_PER_TRANSACTION: usize = 256;
+const ROWS_PER_TRANSACTION: usize = 20_000;
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// `used_at` is refreshed at most once a day, so indexing an unchanged tree writes nothing.
+const USE_RECORDED_EVERY_MS: i64 = DAY_MS;
+
+/// How long a blob may go unused before [`prune`] deletes its index.
+const PRUNED_AFTER_UNUSED_MS: i64 = 30 * DAY_MS;
+
+/// What a definition is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DefinitionKind {
+    /// A free function.
+    Function,
+    /// A function that belongs to a type or trait.
+    Method,
+    /// A class, or a type with fields or variants such as a struct, enum or union.
+    Class,
+    /// An interface or trait.
+    Interface,
+    /// A type alias.
+    Type,
+    /// A module.
+    Module,
+    /// A constant or static.
+    Constant,
+    /// A macro.
+    Macro,
+}
+
+impl DefinitionKind {
+    /// As stored in the database.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DefinitionKind::Function => "function",
+            DefinitionKind::Method => "method",
+            DefinitionKind::Class => "class",
+            DefinitionKind::Interface => "interface",
+            DefinitionKind::Type => "type",
+            DefinitionKind::Module => "module",
+            DefinitionKind::Constant => "constant",
+            DefinitionKind::Macro => "macro",
+        }
+    }
+
+    fn parse(text: &str) -> Option<DefinitionKind> {
+        Some(match text {
+            "function" => DefinitionKind::Function,
+            "method" => DefinitionKind::Method,
+            "class" => DefinitionKind::Class,
+            "interface" => DefinitionKind::Interface,
+            "type" => DefinitionKind::Type,
+            "module" => DefinitionKind::Module,
+            "constant" => DefinitionKind::Constant,
+            "macro" => DefinitionKind::Macro,
+            _ => return None,
+        })
+    }
+}
+
+/// How a name is used. Ordered by preference, when one line uses a name in several ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReferenceKind {
+    /// Called, as a function, method or macro.
+    Call,
+    /// Used as a type.
+    Type,
+    /// Used some other way.
+    Other,
+}
+
+impl ReferenceKind {
+    /// As stored in the database.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReferenceKind::Call => "call",
+            ReferenceKind::Type => "type",
+            ReferenceKind::Other => "other",
+        }
+    }
+
+    fn parse(text: &str) -> Option<ReferenceKind> {
+        Some(match text {
+            "call" => ReferenceKind::Call,
+            "type" => ReferenceKind::Type,
+            "other" => ReferenceKind::Other,
+            _ => return None,
+        })
+    }
+}
+
+/// A symbol a file defines. The name and signature come from the repository: escape them
+/// before printing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    /// At most 256 bytes.
+    pub name: String,
+    /// What it is.
+    pub kind: DefinitionKind,
+    /// The whole definition, 1-based and inclusive.
+    pub lines: RangeInclusive<u32>,
+    /// The declaration up to its body, with whitespace collapsed, at most 512 bytes.
+    pub signature: String,
+}
+
+impl Definition {
+    /// By first line, then outer definitions before those nested in them.
+    fn reading_order(a: &Definition, b: &Definition) -> Ordering {
+        a.lines
+            .start()
+            .cmp(b.lines.start())
+            .then(b.lines.end().cmp(a.lines.end()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then(a.kind.cmp(&b.kind))
+    }
+}
+
+/// A use of a name. The name comes from the repository: escape it before printing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Reference {
+    /// 1-based.
+    pub line: u32,
+    /// At most 256 bytes.
+    pub name: String,
+    /// How it is used.
+    pub kind: ReferenceKind,
+}
+
+/// A module a file imports, as written. It comes from the repository: escape it before
+/// printing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    /// As written, such as `crate::store::Store`; at most 256 bytes.
+    pub module: String,
+    /// 1-based.
+    pub line: u32,
+}
+
+/// Something found in the file at `path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located<T> {
+    /// Relative to the root of the tree.
+    pub path: String,
+    /// What was found there.
+    pub item: T,
+}
+
+/// What [`update`] found and did. Counts other than `files` and `supported` are of distinct
+/// blobs, because files with equal content share one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSummary {
+    /// Regular files in the tree whose path is valid UTF-8.
+    pub files: usize,
+    /// Of those, the files in a language the index parses.
+    pub supported: usize,
+    /// Blobs indexed by this call.
+    pub parsed: usize,
+    /// Blobs already indexed by an earlier call or another process.
+    pub reused: usize,
+    /// Blobs recorded as too large to parse.
+    pub too_large: usize,
+    /// Blobs whose parsing passed the time limit, about a second each. They are not
+    /// recorded, so the next update tries them again.
+    pub timed_out: usize,
+    /// Blobs the repository does not have, as in a partial clone. They are left out.
+    pub missing: usize,
+    /// How long the update took.
+    pub elapsed: Duration,
+}
+
+/// One tree, indexed: answers questions about the code in it.
+#[derive(Debug)]
+pub struct IndexedTree {
+    summary: IndexSummary,
+    blob_of_path: HashMap<String, i64>,
+    paths_of_blob: HashMap<i64, Vec<String>>,
+}
+
+/// Why the code index could not be updated or queried.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum IndexError {
+    /// Git failed to list the tree or read a file.
+    #[error(transparent)]
+    Git(#[from] GitError),
+
+    /// The database failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    /// A language's built-in parser or queries could not be loaded.
+    #[error(
+        "Archer's rules for parsing {language} could not be loaded ({detail}); this is a bug \
+         in Archer, please report it"
+    )]
+    Grammar {
+        /// The language.
+        language: &'static str,
+        /// What tree-sitter reported.
+        detail: String,
+    },
+
+    /// A row of the index holds a value this version of Archer cannot read.
+    #[error(
+        "the code index holds {detail}; it was written by a newer version of Archer or edited \
+         by hand, so upgrade Archer"
+    )]
+    InvalidRow {
+        /// What was wrong, with any text from the row escaped.
+        detail: String,
+    },
+
+    /// A thread that reads or parses files stopped unexpectedly.
+    #[error(
+        "a thread indexing code stopped unexpectedly; this is a bug in Archer, please report it"
+    )]
+    ThreadPanicked,
+}
+
+/// `indexed_blobs.outcome`. Running out of time is not an outcome: it is not recorded, so
+/// the file is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Indexed,
+    TooLarge,
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Indexed => "indexed",
+            Outcome::TooLarge => "too_large",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Outcome, IndexError> {
+        match text {
+            "indexed" => Ok(Outcome::Indexed),
+            "too_large" => Ok(Outcome::TooLarge),
+            other => Err(IndexError::InvalidRow {
+                detail: format!("an unknown outcome `{}`", escape::for_display(other)),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlobKey {
+    oid: BlobId,
+    language: Language,
+}
+
+/// A row of `indexed_blobs`.
+struct Stored {
+    id: i64,
+    outcome: Outcome,
+}
+
+/// Makes sure every supported file in `tree` is indexed, and returns the tree's index.
+/// `tree` is any revision that names a tree, such as a commit id or a tree id.
+///
+/// Only blobs not indexed yet, or indexed by older rules, are read and parsed. Another
+/// process may index the same tree at the same time; both succeed and each blob is stored
+/// once.
+///
+/// # Errors
+///
+/// [`IndexError::Git`] when the tree cannot be listed or its files read,
+/// [`IndexError::Store`] when the database fails, or another [`IndexError`] on a bug.
+pub fn update(
+    store: &mut Store,
+    repo: &Repo,
+    tree: &str,
+    now: Timestamp,
+) -> Result<IndexedTree, IndexError> {
+    update_within(store, repo, tree, now, TIME_LIMIT)
+}
+
+fn update_within(
+    store: &mut Store,
+    repo: &Repo,
+    tree: &str,
+    now: Timestamp,
+    time_limit: Duration,
+) -> Result<IndexedTree, IndexError> {
+    let started = Instant::now();
+    let listing = repo.files(tree)?;
+    let files_in_tree = listing.files.len();
+    let files: Vec<(String, BlobKey)> = listing
+        .files
+        .into_iter()
+        .filter_map(|file| {
+            let language = Language::of_path(&file.path)?;
+            Some((file.path, BlobKey { oid: file.oid, language }))
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let keys: Vec<&BlobKey> =
+        files.iter().map(|(_, key)| key).filter(|k| seen.insert(*k)).collect();
+
+    let mut stored = HashMap::new();
+    let mut needed = Vec::new();
+    let mut unused_lately = Vec::new();
+    let recorded_since =
+        Timestamp::from_millis(now.as_millis().saturating_sub(USE_RECORDED_EVERY_MS));
+    for (key, found) in keys.iter().zip(look_up(store, &keys)?) {
+        match found {
+            Some(row)
+                if row.indexer_version >= i64::from(key.language.grammar().indexer_version) =>
+            {
+                if row.used_at < recorded_since {
+                    unused_lately.push(((*key).clone(), row.stored));
+                } else {
+                    stored.insert((*key).clone(), row.stored);
+                }
+            }
+            _ => needed.push((*key).clone()),
+        }
+    }
+    let refreshed = record_use(store, unused_lately, now)?;
+    stored.extend(refreshed.still_indexed);
+    needed.extend(refreshed.vanished);
+    let reused = stored.len();
+    let parsed = parse_and_store(store, repo, &needed, now, time_limit)?;
+    let parsed_count = parsed.stored.len();
+    stored.extend(parsed.stored);
+
+    let summary = IndexSummary {
+        files: files_in_tree,
+        supported: files.len(),
+        parsed: parsed_count,
+        reused,
+        too_large: stored.values().filter(|row| row.outcome == Outcome::TooLarge).count(),
+        timed_out: parsed.timed_out,
+        missing: parsed.missing,
+        elapsed: started.elapsed(),
+    };
+    let mut blob_of_path = HashMap::new();
+    let mut paths_of_blob: HashMap<i64, Vec<String>> = HashMap::new();
+    for (path, key) in files {
+        if let Some(row) = stored.get(&key) {
+            blob_of_path.insert(path.clone(), row.id);
+            paths_of_blob.entry(row.id).or_default().push(path);
+        }
+    }
+    Ok(IndexedTree { summary, blob_of_path, paths_of_blob })
+}
+
+/// Deletes the index of every blob no tree has used for 30 days, and returns how many
+/// blobs it deleted.
+///
+/// The window is fixed, and much longer than the day between refreshes of `used_at`, so a
+/// blob that an [`IndexedTree`] in use points to is never deleted under it.
+///
+/// # Errors
+///
+/// [`IndexError::Store`] when the database fails.
+pub fn prune(store: &mut Store, now: Timestamp) -> Result<usize, IndexError> {
+    let unused_since = now.as_millis().saturating_sub(PRUNED_AFTER_UNUSED_MS);
+    Ok(store.write(|tx| {
+        Ok(tx.execute("DELETE FROM indexed_blobs WHERE used_at < ?1", [unused_since])?)
+    })?)
+}
+
+struct Found {
+    stored: Stored,
+    indexer_version: i64,
+    used_at: Timestamp,
+}
+
+fn look_up(store: &Store, keys: &[&BlobKey]) -> Result<Vec<Option<Found>>, IndexError> {
+    let rows = store.read(|conn| {
+        let mut statement = conn.prepare_cached(
+            "SELECT id, outcome, indexer_version, used_at FROM indexed_blobs
+             WHERE oid = ?1 AND language = ?2",
+        )?;
+        let mut rows = Vec::with_capacity(keys.len());
+        for key in keys {
+            let row = statement
+                .query_row(params![key.oid.as_str(), key.language.as_str()], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?))
+                })
+                .optional()?;
+            rows.push(row);
+        }
+        Ok(rows)
+    })?;
+    rows.into_iter()
+        .map(|row| {
+            row.map(|(id, outcome, indexer_version, used_at)| {
+                Ok(Found {
+                    stored: Stored { id, outcome: Outcome::parse(&outcome)? },
+                    indexer_version,
+                    used_at: Timestamp::from_millis(used_at),
+                })
+            })
+            .transpose()
+        })
+        .collect()
+}
+
+/// What [`record_use`] found.
+#[derive(Default)]
+struct Refreshed {
+    still_indexed: Vec<(BlobKey, Stored)>,
+    /// Pruned since they were looked up.
+    vanished: Vec<BlobKey>,
+}
+
+/// Sets `used_at` on blobs last used more than a day ago. A blob that was pruned since it
+/// was looked up, even if its id now names another blob, comes back as vanished.
+fn record_use(
+    store: &mut Store,
+    blobs: Vec<(BlobKey, Stored)>,
+    now: Timestamp,
+) -> Result<Refreshed, IndexError> {
+    if blobs.is_empty() {
+        return Ok(Refreshed::default());
+    }
+    let refreshed = store.write(|tx| {
+        let mut statement = tx.prepare_cached(
+            "UPDATE indexed_blobs SET used_at = ?1 WHERE id = ?2 AND oid = ?3 AND language = ?4",
+        )?;
+        let mut refreshed = Vec::with_capacity(blobs.len());
+        for (key, row) in &blobs {
+            let changed = statement.execute(params![
+                now.as_millis(),
+                row.id,
+                key.oid.as_str(),
+                key.language.as_str()
+            ])?;
+            refreshed.push(changed == 1);
+        }
+        Ok(refreshed)
+    })?;
+    let (kept, vanished): (Vec<_>, Vec<_>) =
+        blobs.into_iter().zip(refreshed).partition(|(_, refreshed)| *refreshed);
+    Ok(Refreshed {
+        still_indexed: kept.into_iter().map(|(blob, _)| blob).collect(),
+        vanished: vanished.into_iter().map(|((key, _), _)| key).collect(),
+    })
+}
+
+#[derive(Default)]
+struct Parsed {
+    stored: HashMap<BlobKey, Stored>,
+    timed_out: usize,
+    missing: usize,
+}
+
+/// Reads `needed` on one thread, parses on a few, and writes from this one.
+fn parse_and_store(
+    store: &mut Store,
+    repo: &Repo,
+    needed: &[BlobKey],
+    now: Timestamp,
+    time_limit: Duration,
+) -> Result<Parsed, IndexError> {
+    if needed.is_empty() {
+        return Ok(Parsed::default());
+    }
+    let reader = repo.blobs()?;
+    let threads =
+        thread::available_parallelism().map_or(1, NonZero::get).min(MAX_THREADS).min(needed.len());
+    thread::scope(|scope| {
+        let (blobs_tx, blobs_rx) = mpsc::sync_channel(threads * 2);
+        let (results_tx, results_rx) = mpsc::sync_channel(threads * 2);
+        // Shared so that it closes, and stops the reader, when the last parser stops.
+        let blobs_rx = Arc::new(Mutex::new(blobs_rx));
+        let reading = scope.spawn(move || read_blobs(reader, needed, &blobs_tx));
+        let parsing: Vec<_> = (0..threads)
+            .map(|_| {
+                let blobs = Arc::clone(&blobs_rx);
+                let results = results_tx.clone();
+                scope.spawn(move || parse_blobs(&blobs, &results, time_limit))
+            })
+            .collect();
+        drop((blobs_rx, results_tx));
+
+        let written = store_results(store, &results_rx, now);
+        drop(results_rx);
+        let missing = joined(reading);
+        let parsed: Result<Vec<()>, _> = parsing.into_iter().map(joined).collect();
+        let (stored, timed_out) = written?;
+        parsed?;
+        Ok(Parsed { stored, timed_out, missing: missing? })
+    })
+}
+
+fn joined<T>(handle: ScopedJoinHandle<'_, Result<T, IndexError>>) -> Result<T, IndexError> {
+    handle.join().map_err(|_| IndexError::ThreadPanicked)?
+}
+
+fn read_blobs(
+    mut reader: BlobReader,
+    needed: &[BlobKey],
+    blobs: &SyncSender<(BlobKey, Blob)>,
+) -> Result<usize, IndexError> {
+    let mut missing = 0;
+    for key in needed {
+        let blob = match reader.read(&key.oid, MAX_FILE_BYTES) {
+            Ok(blob) => blob,
+            Err(BlobError::NotFound { .. }) => {
+                missing += 1;
+                continue;
+            }
+            Err(BlobError::Git(error)) => return Err(error.into()),
+        };
+        if blobs.send((key.clone(), blob)).is_err() {
+            break;
+        }
+    }
+    Ok(missing)
+}
+
+fn parse_blobs(
+    blobs: &Mutex<Receiver<(BlobKey, Blob)>>,
+    results: &SyncSender<(BlobKey, Extraction)>,
+    time_limit: Duration,
+) -> Result<(), IndexError> {
+    let mut extractor = Extractor::new();
+    loop {
+        // A poisoned lock means another parser panicked; joining it reports that.
+        let Ok(next) = blobs.lock().map(|blobs| blobs.recv()) else { return Ok(()) };
+        let Ok((key, blob)) = next else { return Ok(()) };
+        let extraction = match blob {
+            Blob::TooLarge { .. } => Extraction::TooLarge,
+            Blob::Content(source) => extractor.extract(key.language, &source, time_limit)?,
+        };
+        if results.send((key, extraction)).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+/// Writes results as they come, in transactions cut by blobs and by rows, and returns the
+/// rows stored and how many blobs timed out.
+fn store_results(
+    store: &mut Store,
+    results: &Receiver<(BlobKey, Extraction)>,
+    now: Timestamp,
+) -> Result<(HashMap<BlobKey, Stored>, usize), IndexError> {
+    let mut stored = HashMap::new();
+    let mut timed_out = 0;
+    let mut batch = Vec::with_capacity(BLOBS_PER_TRANSACTION);
+    let mut rows = 0;
+    loop {
+        let next = results.recv().ok();
+        let done = next.is_none();
+        match next {
+            Some((_, Extraction::TimedOut)) => timed_out += 1,
+            Some((key, Extraction::Indexed(symbols))) => {
+                rows += symbols.rows() + 1;
+                batch.push((key, Some(symbols)));
+            }
+            Some((key, Extraction::TooLarge)) => {
+                rows += 1;
+                batch.push((key, None));
+            }
+            None => {}
+        }
+        if batch.len() >= BLOBS_PER_TRANSACTION
+            || rows >= ROWS_PER_TRANSACTION
+            || (done && !batch.is_empty())
+        {
+            let ids = store.write(|tx| {
+                batch
+                    .iter()
+                    .map(|(key, symbols)| Ok(store_blob(tx, key, symbols.as_ref(), now)?))
+                    .collect::<Result<Vec<_>, StoreError>>()
+            })?;
+            for ((key, symbols), id) in batch.drain(..).zip(ids) {
+                let outcome = if symbols.is_some() { Outcome::Indexed } else { Outcome::TooLarge };
+                stored.insert(key, Stored { id, outcome });
+            }
+            rows = 0;
+        }
+        if done {
+            return Ok((stored, timed_out));
+        }
+    }
+}
+
+/// Stores one blob's index, or records it as too large when `symbols` is `None`, and returns
+/// its row id. A row from older rules is replaced, and its old rows go with it. A row another
+/// process wrote meanwhile is kept as it is.
+fn store_blob(
+    tx: &Transaction<'_>,
+    key: &BlobKey,
+    symbols: Option<&Symbols>,
+    now: Timestamp,
+) -> rusqlite::Result<i64> {
+    let (oid, language) = (key.oid.as_str(), key.language.as_str());
+    let indexer_version = key.language.grammar().indexer_version;
+    let outcome = if symbols.is_some() { Outcome::Indexed } else { Outcome::TooLarge };
+    tx.prepare_cached(
+        "DELETE FROM indexed_blobs WHERE oid = ?1 AND language = ?2 AND indexer_version < ?3",
+    )?
+    .execute(params![oid, language, indexer_version])?;
+    let inserted = tx
+        .prepare_cached(
+            "INSERT INTO indexed_blobs (oid, language, indexer_version, outcome, used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (oid, language) DO NOTHING
+             RETURNING id",
+        )?
+        .query_row(
+            params![oid, language, indexer_version, outcome.as_str(), now.as_millis()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(id) = inserted else {
+        return tx
+            .prepare_cached("SELECT id FROM indexed_blobs WHERE oid = ?1 AND language = ?2")?
+            .query_row(params![oid, language], |row| row.get(0));
+    };
+    let Some(symbols) = symbols else { return Ok(id) };
+    let mut statement = tx.prepare_cached(
+        "INSERT INTO definitions (blob_id, name, kind, line_start, line_end, signature)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for definition in &symbols.definitions {
+        statement.execute(params![
+            id,
+            definition.name,
+            definition.kind.as_str(),
+            definition.lines.start(),
+            definition.lines.end(),
+            definition.signature,
+        ])?;
+    }
+    let mut statement = tx.prepare_cached(
+        "INSERT INTO symbol_references (name, blob_id, line, kind) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for reference in &symbols.references {
+        statement.execute(params![reference.name, id, reference.line, reference.kind.as_str()])?;
+    }
+    let mut statement =
+        tx.prepare_cached("INSERT INTO imports (blob_id, module, line) VALUES (?1, ?2, ?3)")?;
+    for import in &symbols.imports {
+        statement.execute(params![id, import.module, import.line])?;
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const T0: Timestamp = Timestamp::from_millis(1_700_000_000_000);
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+    const LIMIT: usize = 100;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada Author")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Cy Committer")
+            .env("GIT_COMMITTER_EMAIL", "cy@example.com")
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git failed: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).expect("utf-8 output").trim_end().to_owned()
+    }
+
+    fn new_repo() -> (TempDir, Repo) {
+        let dir = TempDir::new().expect("temp dir");
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        let repo = Repo::discover(dir.path()).expect("discover");
+        (dir, repo)
+    }
+
+    fn write(dir: &Path, path: &str, contents: impl AsRef<[u8]>) {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    }
+
+    fn commit_all(dir: &Path) -> String {
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", "Commit"]);
+        run_git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn count(store: &Store, table: &str) -> i64 {
+        store
+            .read(|conn| {
+                Ok(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))?)
+            })
+            .expect("count")
+    }
+
+    fn used_at(store: &Store) -> Vec<i64> {
+        store
+            .read(|conn| {
+                let mut statement =
+                    conn.prepare("SELECT used_at FROM indexed_blobs ORDER BY id")?;
+                Ok(statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+            })
+            .expect("used_at")
+    }
+
+    fn located<T>(path: &str, item: T) -> Located<T> {
+        Located { path: path.to_owned(), item }
+    }
+
+    fn function(name: &str, lines: RangeInclusive<u32>, signature: &str) -> Definition {
+        Definition {
+            name: name.to_owned(),
+            kind: DefinitionKind::Function,
+            lines,
+            signature: signature.to_owned(),
+        }
+    }
+
+    fn call(line: u32, name: &str) -> Reference {
+        Reference { line, name: name.to_owned(), kind: ReferenceKind::Call }
+    }
+
+    const LIB: &str = "\
+mod refund;
+use crate::refund::refund;
+
+pub fn pay(amount: u32) -> u32 {
+    refund(amount)
+}
+";
+
+    const REFUND: &str = "\
+pub fn refund(amount: u32) -> u32 {
+    amount
+}
+";
+
+    const MAIN: &str = "\
+fn main() {
+    shop::pay(1);
+    shop::refund(2);
+}
+";
+
+    /// `src/lib.rs`, `src/refund.rs`, `src/main.rs`, a copy of `src/refund.rs` and a README.
+    fn shop() -> (TempDir, Repo, String) {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "src/lib.rs", LIB);
+        write(dir.path(), "src/refund.rs", REFUND);
+        write(dir.path(), "src/main.rs", MAIN);
+        write(dir.path(), "vendor/refund.rs", REFUND);
+        write(dir.path(), "README.md", "# Shop\n");
+        let commit = commit_all(dir.path());
+        (dir, repo, commit)
+    }
+
+    #[test]
+    fn the_first_update_parses_every_supported_blob_once() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+
+        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+
+        let summary = indexed.summary();
+        assert_eq!(
+            *summary,
+            IndexSummary {
+                files: 5,
+                supported: 4,
+                parsed: 3,
+                reused: 0,
+                too_large: 0,
+                timed_out: 0,
+                missing: 0,
+                elapsed: summary.elapsed,
+            }
+        );
+        assert_eq!(count(&store, "indexed_blobs"), 3);
+    }
+
+    #[test]
+    fn an_unchanged_tree_parses_nothing_the_second_time() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        update(&mut store, &repo, &commit, T0).expect("first update");
+        let definitions = count(&store, "definitions");
+
+        let indexed = update(&mut store, &repo, &commit, T0).expect("second update");
+
+        assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
+        assert_eq!(count(&store, "definitions"), definitions);
+    }
+
+    #[test]
+    fn a_commit_changing_one_file_parses_only_that_file() {
+        let (dir, repo, first) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        update(&mut store, &repo, &first, T0).expect("first update");
+        write(dir.path(), "src/main.rs", "fn main() {}\n");
+        let second = commit_all(dir.path());
+
+        let indexed = update(&mut store, &repo, &second, T0).expect("second update");
+
+        assert_eq!((indexed.summary().parsed, indexed.summary().reused), (1, 2));
+        assert_eq!(indexed.references_to(&store, "pay", LIMIT).expect("query"), []);
+    }
+
+    #[test]
+    fn a_renamed_but_unchanged_file_parses_nothing() {
+        let (dir, repo, first) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        update(&mut store, &repo, &first, T0).expect("first update");
+        run_git(dir.path(), &["mv", "src/main.rs", "src/bin.rs"]);
+        let second = commit_all(dir.path());
+
+        let indexed = update(&mut store, &repo, &second, T0).expect("second update");
+
+        assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
+        assert_eq!(
+            indexed.definitions_named(&store, "main", LIMIT).expect("query"),
+            [located("src/bin.rs", function("main", 1..=4, "fn main()"))]
+        );
+    }
+
+    #[test]
+    fn blobs_indexed_by_older_rules_are_replaced_with_new_rows_and_then_reused() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        update(&mut store, &repo, &commit, T0).expect("first update");
+        let (definitions, references, imports) = (
+            count(&store, "definitions"),
+            count(&store, "symbol_references"),
+            count(&store, "imports"),
+        );
+        store
+            .write(|tx| {
+                Ok(tx.execute_batch(
+                    "UPDATE indexed_blobs SET indexer_version = 0;
+                     CREATE TEMP TABLE old_ids AS SELECT id FROM indexed_blobs;",
+                )?)
+            })
+            .expect("age the rows");
+
+        let upgraded = update(&mut store, &repo, &commit, T0).expect("update after the upgrade");
+        let after = update(&mut store, &repo, &commit, T0).expect("update after that");
+
+        assert_eq!((upgraded.summary().parsed, upgraded.summary().reused), (3, 0));
+        assert_eq!((after.summary().parsed, after.summary().reused), (0, 3));
+        assert_eq!(count(&store, "indexed_blobs WHERE indexer_version = 1"), 3);
+        assert_eq!(count(&store, "indexed_blobs WHERE id IN (SELECT id FROM old_ids)"), 0);
+        assert_eq!(count(&store, "definitions WHERE blob_id IN (SELECT id FROM old_ids)"), 0);
+        assert_eq!(count(&store, "definitions"), definitions);
+        assert_eq!(count(&store, "symbol_references"), references);
+        assert_eq!(count(&store, "imports"), imports);
+    }
+
+    #[test]
+    fn blobs_indexed_by_newer_rules_are_kept() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        update(&mut store, &repo, &commit, T0).expect("first update");
+        store
+            .write(|tx| Ok(tx.execute("UPDATE indexed_blobs SET indexer_version = 1000", [])?))
+            .expect("raise the rows");
+
+        let indexed = update(&mut store, &repo, &commit, T0).expect("second update");
+
+        assert_eq!((indexed.summary().parsed, indexed.summary().reused), (0, 3));
+    }
+
+    #[test]
+    fn use_is_recorded_at_most_once_a_day() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        let an_hour_later = Timestamp::from_millis(T0.as_millis() + HOUR_MS);
+        let a_day_later = Timestamp::from_millis(T0.as_millis() + 25 * HOUR_MS);
+
+        update(&mut store, &repo, &commit, T0).expect("first update");
+        update(&mut store, &repo, &commit, an_hour_later).expect("update an hour later");
+        let after_an_hour = used_at(&store);
+        update(&mut store, &repo, &commit, a_day_later).expect("update a day later");
+        let after_a_day = used_at(&store);
+
+        assert_eq!(after_an_hour, [T0.as_millis(); 3]);
+        assert_eq!(after_a_day, [a_day_later.as_millis(); 3]);
+    }
+
+    #[test]
+    fn prune_deletes_blobs_unused_for_30_days_with_their_rows() {
+        let (dir, repo, first) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        update(&mut store, &repo, &first, T0).expect("first update");
+        write(dir.path(), "src/main.rs", "fn main() { other(); }\n");
+        let second = commit_all(dir.path());
+        let day_29 = Timestamp::from_millis(T0.as_millis() + 29 * DAY_MS);
+        let day_31 = Timestamp::from_millis(T0.as_millis() + 31 * DAY_MS);
+        let indexed = update(&mut store, &repo, &second, day_29).expect("second update");
+
+        let on_day_29 = prune(&mut store, day_29).expect("prune");
+        let on_day_31 = prune(&mut store, day_31).expect("prune");
+
+        assert_eq!((on_day_29, on_day_31), (0, 1));
+        assert_eq!(count(&store, "indexed_blobs"), 3);
+        assert_eq!(count(&store, "symbol_references WHERE name = 'pay'"), 0);
+        assert_eq!(
+            indexed.references_to(&store, "other", LIMIT).expect("query"),
+            [located("src/main.rs", call(1, "other"))]
+        );
+    }
+
+    #[test]
+    fn a_blob_pruned_after_it_was_looked_up_is_indexed_again_even_if_its_id_was_reused() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        update(&mut store, &repo, &commit, T0).expect("first update");
+        let newest: String = store
+            .read(|conn| {
+                let query = "SELECT oid FROM indexed_blobs ORDER BY id DESC LIMIT 1";
+                Ok(conn.query_row(query, [], |row| row.get(0))?)
+            })
+            .expect("newest blob");
+        let key = BlobKey { oid: newest.parse().expect("blob id"), language: Language::Rust };
+        let looked_up = look_up(&store, &[&key]).expect("look up");
+        let Some(Some(found)) = looked_up.into_iter().next() else { panic!("not indexed") };
+        store
+            .write(|tx| {
+                tx.execute("DELETE FROM indexed_blobs WHERE id = ?1", [found.stored.id])?;
+                Ok(tx.execute(
+                    "INSERT INTO indexed_blobs (oid, language, indexer_version, outcome, used_at)
+                     VALUES (?1, 'rust', 1, 'indexed', 0)",
+                    ["2".repeat(40)],
+                )?)
+            })
+            .expect("prune, and reuse the id");
+
+        let refreshed =
+            record_use(&mut store, vec![(key.clone(), found.stored)], T0).expect("record use");
+
+        assert!(refreshed.still_indexed.is_empty());
+        assert_eq!(refreshed.vanished, [key]);
+        assert_eq!(count(&store, "indexed_blobs WHERE used_at = 0"), 1);
+    }
+
+    #[test]
+    fn a_tree_last_used_long_ago_is_indexed_again_when_its_blobs_were_pruned() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        update(&mut store, &repo, &commit, T0).expect("first update");
+        let day_31 = Timestamp::from_millis(T0.as_millis() + 31 * DAY_MS);
+        prune(&mut store, day_31).expect("prune");
+
+        let indexed = update(&mut store, &repo, &commit, day_31).expect("second update");
+
+        assert_eq!((indexed.summary().parsed, indexed.summary().reused), (3, 0));
+        assert_eq!(
+            indexed.references_to(&store, "pay", LIMIT).expect("query"),
+            [located("src/main.rs", call(2, "pay"))]
+        );
+    }
+
+    #[test]
+    fn a_blob_that_runs_out_of_time_is_not_recorded_and_is_tried_again() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+
+        let rushed =
+            update_within(&mut store, &repo, &commit, T0, Duration::ZERO).expect("first update");
+        let recorded = count(&store, "indexed_blobs");
+        let unhurried = update(&mut store, &repo, &commit, T0).expect("second update");
+
+        assert_eq!((rushed.summary().parsed, rushed.summary().timed_out), (0, 3));
+        assert_eq!(recorded, 0);
+        assert_eq!(rushed.definitions_named(&store, "pay", LIMIT).expect("query"), []);
+        assert_eq!((unhurried.summary().parsed, unhurried.summary().timed_out), (3, 0));
+    }
+
+    #[test]
+    fn queries_answer_for_the_tree_they_were_built_for() {
+        let (dir, repo, first) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        let old = update(&mut store, &repo, &first, T0).expect("first update");
+        write(dir.path(), "src/refund.rs", "pub fn refund_all() {}\n");
+        let second = commit_all(dir.path());
+        let new = update(&mut store, &repo, &second, T0).expect("second update");
+
+        let in_old = old.definitions_named(&store, "refund", LIMIT).expect("query");
+        let in_new = new.definitions_named(&store, "refund", LIMIT).expect("query");
+
+        let module = Definition {
+            name: "refund".to_owned(),
+            kind: DefinitionKind::Module,
+            lines: 1..=1,
+            signature: "mod refund;".to_owned(),
+        };
+        let refund = function("refund", 1..=3, "pub fn refund(amount: u32) -> u32");
+        assert_eq!(
+            in_old,
+            [
+                located("src/lib.rs", module.clone()),
+                located("src/refund.rs", refund.clone()),
+                located("vendor/refund.rs", refund.clone()),
+            ]
+        );
+        assert_eq!(in_new, [located("src/lib.rs", module), located("vendor/refund.rs", refund)]);
+    }
+
+    #[test]
+    fn definitions_in_a_line_range_are_those_that_overlap_it() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+
+        let overlapping = indexed.definitions_in(&store, "src/lib.rs", 5..=9).expect("query");
+        let none = indexed.definitions_in(&store, "src/lib.rs", 2..=3).expect("query");
+        let unknown = indexed.definitions_in(&store, "src/nowhere.rs", 1..=9).expect("query");
+        let unsupported = indexed.definitions_in(&store, "README.md", 1..=9).expect("query");
+
+        assert_eq!(overlapping, [function("pay", 4..=6, "pub fn pay(amount: u32) -> u32")]);
+        assert_eq!(none, []);
+        assert_eq!(unknown, []);
+        assert_eq!(unsupported, []);
+    }
+
+    #[test]
+    fn references_to_a_name_are_listed_by_path_then_line() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+
+        let found = indexed.references_to(&store, "refund", LIMIT).expect("query");
+
+        assert_eq!(
+            found,
+            [located("src/lib.rs", call(5, "refund")), located("src/main.rs", call(3, "refund"))]
+        );
+    }
+
+    #[test]
+    fn a_limit_keeps_the_first_rows_in_path_and_line_order() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+
+        let references = indexed.references_to(&store, "refund", 1).expect("query");
+        let definitions = indexed.definitions_named(&store, "refund", 2).expect("query");
+
+        assert_eq!(references, [located("src/lib.rs", call(5, "refund"))]);
+        let paths: Vec<_> = definitions.iter().map(|found| found.path.as_str()).collect();
+        assert_eq!(paths, ["src/lib.rs", "src/refund.rs"]);
+    }
+
+    #[test]
+    fn imports_of_a_file_are_listed_by_line() {
+        let (_dir, repo, commit) = shop();
+        let mut store = Store::open_in_memory().expect("store");
+        let indexed = update(&mut store, &repo, &commit, T0).expect("update");
+
+        let found = indexed.imports_of(&store, "src/lib.rs").expect("query");
+
+        assert_eq!(
+            found,
+            [
+                Import { module: "refund".to_owned(), line: 1 },
+                Import { module: "crate::refund::refund".to_owned(), line: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_over_1_mib_is_recorded_as_too_large_and_not_read_again() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "big.rs", format!("//{}", "x".repeat(1024 * 1024)));
+        write(dir.path(), "small.rs", "fn small() {}\n");
+        let commit = commit_all(dir.path());
+        let mut store = Store::open_in_memory().expect("store");
+
+        let first = update(&mut store, &repo, &commit, T0).expect("first update");
+        let second = update(&mut store, &repo, &commit, T0).expect("second update");
+
+        assert_eq!((first.summary().parsed, first.summary().too_large), (2, 1));
+        assert_eq!((second.summary().parsed, second.summary().too_large), (0, 1));
+    }
+
+    #[test]
+    fn a_blob_missing_from_the_repository_is_counted_and_left_out() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "present.rs", "fn present() {}\n");
+        commit_all(dir.path());
+        let present = run_git(dir.path(), &["rev-parse", "HEAD:present.rs"]);
+        let listing = format!(
+            "100644 blob {present}\tpresent.rs\n100644 blob {}\tabsent.rs\n",
+            "1".repeat(40)
+        );
+        let tree = mktree_missing(dir.path(), &listing);
+        let mut store = Store::open_in_memory().expect("store");
+
+        let indexed = update(&mut store, &repo, &tree, T0).expect("update");
+
+        assert_eq!((indexed.summary().parsed, indexed.summary().missing), (1, 1));
+        assert_eq!(indexed.definitions_in(&store, "absent.rs", 1..=1).expect("query"), []);
+    }
+
+    fn mktree_missing(dir: &Path, listing: &str) -> String {
+        use std::io::Write as _;
+        let mut child = Command::new("git")
+            .args(["mktree", "--missing"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("git runs");
+        child.stdin.take().expect("stdin").write_all(listing.as_bytes()).expect("write");
+        let output = child.wait_with_output().expect("git mktree");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).expect("utf-8").trim_end().to_owned()
+    }
+
+    #[test]
+    fn two_processes_indexing_one_tree_at_once_both_succeed_and_store_each_blob_once() {
+        let (dir, repo) = new_repo();
+        for i in 0..300 {
+            write(dir.path(), &format!("src/f{i}.rs"), format!("pub fn f{i}() {{ g{i}(); }}\n"));
+        }
+        let commit = commit_all(dir.path());
+        let data = TempDir::new().expect("temp dir");
+        let database = data.path().join("archer.db");
+        Store::open(&database).expect("create the database");
+
+        let summaries: Vec<IndexSummary> = thread::scope(|scope| {
+            let runs: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut store = Store::open(&database).expect("store");
+                        update(&mut store, &repo, &commit, T0).expect("update").summary().clone()
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().expect("no panic")).collect()
+        });
+
+        let store = Store::open(&database).expect("store");
+        assert_eq!(count(&store, "indexed_blobs"), 300);
+        assert_eq!(count(&store, "definitions"), 300);
+        assert_eq!(count(&store, "symbol_references"), 300);
+        for summary in summaries {
+            assert_eq!(summary.parsed + summary.reused, 300, "{summary:?}");
+        }
+    }
+}

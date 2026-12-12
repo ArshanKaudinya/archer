@@ -248,7 +248,7 @@ CREATE TABLE indexed_blobs (
     oid             TEXT    NOT NULL,   -- git blob id
     language        TEXT    NOT NULL,   -- python · javascript · typescript · tsx · go · rust
     indexer_version INTEGER NOT NULL,   -- that language's extraction rules
-    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large', 'unparsable')),
+    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large')),
     used_at         INTEGER NOT NULL,
     UNIQUE (oid, language)
 );
@@ -261,7 +261,7 @@ CREATE TABLE definitions (
     line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
     signature  TEXT    NOT NULL         -- the declaration up to its body, on one line, at most 512 bytes
 );
-CREATE INDEX definitions_by_name ON definitions (name);
+CREATE INDEX definitions_by_name ON definitions (name, blob_id);
 CREATE INDEX definitions_by_blob ON definitions (blob_id);
 
 CREATE TABLE symbol_references (
@@ -313,10 +313,13 @@ CREATE TABLE note_embeddings (
   parses equally.
 - **Indexing is incremental.** Before a job uses a commit's index, every supported file
   in it whose `(oid, language)` row is missing, or has an older `indexer_version`, is
-  parsed and stored. A file over 1 MiB is recorded as `too_large`, and one that fails to
-  parse as `unparsable`, so neither is tried again.
+  parsed and stored. A file over 1 MiB is recorded as `too_large`, so it is not tried
+  again. A file that takes more than about a second to parse is not recorded, because that
+  depends on how busy the machine is, so a later job tries it again.
 - **Old index rows are pruned.** A job sets `used_at` on the blobs it uses, at most once a
   day each. The engine deletes blobs unused for 30 days, and the cascade removes their rows.
+  The 30 days are fixed, and much longer than a day, so a blob a running job uses is never
+  deleted under it. A job that finds a blob pruned since it looked it up indexes it again.
 - **Token ratios are measured.** After each model call, the prompt's bytes and the
   token count the server reported are added to the model's row. When `tokens` passes one
   million, both columns are halved, so recent calls count most. See

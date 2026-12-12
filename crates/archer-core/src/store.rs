@@ -240,6 +240,8 @@ fn configure(conn: &Connection) -> rusqlite::Result<String> {
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
+    // `rarray()`, so a query can take a list of ids as one parameter.
+    rusqlite::vtab::array::load_module(conn)?;
     Ok(journal_mode)
 }
 

@@ -1,0 +1,78 @@
+//! The languages the code index parses, and the rules it parses each one with.
+
+use std::path::Path;
+
+use tree_sitter::Node;
+
+use super::extract::{Deadline, TimedOut};
+use super::{DefinitionKind, Import, ReferenceKind, rust};
+
+/// A language the code index can parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Language {
+    Rust,
+}
+
+impl Language {
+    const ALL: [Language; 1] = [Language::Rust];
+
+    /// The language of the file at `path`, judged by its extension.
+    pub(crate) fn of_path(path: &str) -> Option<Language> {
+        let extension = Path::new(path).extension()?.to_str()?;
+        Language::ALL
+            .into_iter()
+            .find(|language| language.grammar().extensions.contains(&extension))
+    }
+
+    /// As stored in `indexed_blobs.language`.
+    pub(crate) fn as_str(self) -> &'static str {
+        self.grammar().name
+    }
+
+    pub(crate) fn grammar(self) -> &'static Grammar {
+        match self {
+            Language::Rust => &rust::GRAMMAR,
+        }
+    }
+}
+
+/// Turns a node captured as `@import` into the modules it imports, checking the deadline as
+/// it goes.
+pub(crate) type ReadImports =
+    fn(Node<'_>, &[u8], Deadline, &mut Vec<Import>) -> Result<(), TimedOut>;
+
+/// Everything the index needs to know about one language. Adding a language means adding
+/// one of these and a variant of [`Language`].
+pub(crate) struct Grammar {
+    pub(crate) name: &'static str,
+    /// Raised whenever this language's extraction changes, so its blobs are parsed again.
+    pub(crate) indexer_version: u32,
+    pub(crate) extensions: &'static [&'static str],
+    pub(crate) tree_sitter: fn() -> tree_sitter::Language,
+    /// Compiled as one query. When several patterns capture the same definition the first
+    /// wins, as in tree-sitter's tags convention, so Archer's corrections come before the
+    /// grammar's published tags query.
+    pub(crate) queries: &'static [&'static str],
+    /// The `@definition.*` capture names this language uses. `@name` captures the name.
+    pub(crate) definitions: &'static [(&'static str, DefinitionKind)],
+    /// The `@reference.*` capture names this language uses. `@name` captures the name.
+    pub(crate) references: &'static [(&'static str, ReferenceKind)],
+    /// The field that holds a definition's body: its signature is everything before it.
+    pub(crate) body_field: &'static str,
+    pub(crate) imports: ReadImports,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_language_is_judged_by_its_extension() {
+        assert_eq!(Language::of_path("src/main.rs"), Some(Language::Rust));
+        assert_eq!(Language::of_path("lib.rs"), Some(Language::Rust));
+        assert_eq!(Language::of_path("src/main.rs.orig"), None);
+        assert_eq!(Language::of_path("src/.rs"), None);
+        assert_eq!(Language::of_path("rs"), None);
+        assert_eq!(Language::of_path("README.md"), None);
+    }
+}

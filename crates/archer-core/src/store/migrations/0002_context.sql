@@ -6,7 +6,7 @@ CREATE TABLE indexed_blobs (
     oid             TEXT    NOT NULL,   -- git blob id
     language        TEXT    NOT NULL,   -- python · javascript · typescript · tsx · go · rust
     indexer_version INTEGER NOT NULL,   -- that language's extraction rules
-    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large', 'unparsable')),
+    outcome         TEXT    NOT NULL CHECK (outcome IN ('indexed', 'too_large')),
     used_at         INTEGER NOT NULL,
     UNIQUE (oid, language)
 );
@@ -19,7 +19,7 @@ CREATE TABLE definitions (
     line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
     signature  TEXT    NOT NULL         -- the declaration up to its body, on one line, at most 512 bytes
 );
-CREATE INDEX definitions_by_name ON definitions (name);
+CREATE INDEX definitions_by_name ON definitions (name, blob_id);
 CREATE INDEX definitions_by_blob ON definitions (blob_id);
 
 CREATE TABLE symbol_references (

@@ -131,6 +131,9 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
 - **Dependencies for the core loop:** `clap`, `rusqlite` (bundled SQLite), `serde` and
   `serde_json`, `toml`, `ureq` (blocking HTTP to Ollama), `thiserror`, `blake3`
   (fingerprints and content hashes), and `tempfile` for tests only.
+- **Dependencies for the context engine:** `tree-sitter` and `tree-sitter-rust`, to parse
+  code by its structure for the code index. `rusqlite`'s `array` feature lets a query take a
+  tree's blob ids as one parameter.
 
 Events, the database schema, findings, the install manifest and file locations are
 specified in [data-model.md](data-model.md).
@@ -175,6 +178,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `finding` | Fingerprints, storage, lifecycle transitions, verdicts and deliveries |
 | `git` | Typed access to git, through the `git` command |
 | `glob` | Matching paths against patterns in `.gitignore` syntax |
+| `index` | The code index: definitions, references and imports of every supported file, keyed by git blob |
 | `install` | What `archer init` adds and `archer uninstall` removes, and the install manifest |
 | `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
 | `model` | The Ollama client, and the replay backend that tests use |
