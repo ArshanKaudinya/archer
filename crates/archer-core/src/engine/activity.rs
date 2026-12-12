@@ -16,6 +16,9 @@ const SHORT_ID_CHARS: usize = 7;
 /// Error details can quote a whole git or model message; a line shows this much of one.
 const MAX_DETAIL_CHARS: usize = 300;
 
+/// A finished review names the first source it could not build, in this much of a line.
+const MAX_UNAVAILABLE_CHARS: usize = 120;
+
 /// One thing the engine did. `Display` renders it as one short line, with all text from
 /// outside Archer escaped. The JSON form is not escaped, because JSON escapes for itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -35,6 +38,17 @@ pub enum Activity {
     /// retry succeeds. Reported once per outage.
     ModelUnavailable {
         /// Why, as the model backend said.
+        detail: String,
+    },
+    /// The config of the next job cannot be read or is invalid. Jobs wait, without
+    /// spending attempts, until it is fixed. Reported once per outage.
+    ConfigInvalid {
+        /// Why, naming the file.
+        detail: String,
+    },
+    /// A config file sets something Archer ignores. Reported once per engine run.
+    ConfigWarning {
+        /// What was ignored, naming the file.
         detail: String,
     },
     /// An event changed the queue, or needed no change.
@@ -131,6 +145,14 @@ impl fmt::Display for Activity {
                     for_display_truncated(detail, MAX_DETAIL_CHARS)
                 )
             }
+            Activity::ConfigInvalid { detail } => write!(
+                f,
+                "config   config.toml is invalid: {}; reviews wait until it is fixed",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+            Activity::ConfigWarning { detail } => {
+                write!(f, "config   warning: {}", for_display_truncated(detail, MAX_DETAIL_CHARS))
+            }
             Activity::EventAccepted {
                 event,
                 repo,
@@ -226,8 +248,16 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
         calls => format!("{calls} calls"),
     };
     write!(f, "found    {counts}  in {target} ({calls})")?;
-    if let Some(problem) = &summary.archerignore_problem {
-        write!(f, "; {}", for_display_truncated(problem, MAX_DETAIL_CHARS))?;
+    let context = &summary.context;
+    if context.items > 0 {
+        write!(f, " with {} {}", context.items, plural(context.items, "item", "items"))?;
+        if context.dropped > 0 {
+            write!(f, " ({} left out)", context.dropped)?;
+        }
+    }
+    if let Some(first) = context.unavailable.first() {
+        let unavailable = format!("{}: {}", first.source.name(), first.detail);
+        write!(f, "; {}", for_display_truncated(&unavailable, MAX_UNAVAILABLE_CHARS))?;
     }
     Ok(())
 }
@@ -259,6 +289,9 @@ fn short(target: &Target) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Unavailable;
+    use crate::context::item::Source;
+    use crate::review::ContextSummary;
     use crate::time::Timestamp;
 
     const SHA_A: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
@@ -303,27 +336,61 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_finished_review_says_why_its_archerignore_ignored_nothing() {
-        let finished = Activity::JobFinished {
+    fn summary_with_context(items: usize, dropped: usize, unavailable: &[&str]) -> ReviewSummary {
+        ReviewSummary {
+            files: 1,
+            calls: 1,
+            context: ContextSummary {
+                items,
+                dropped,
+                unavailable: unavailable
+                    .iter()
+                    .map(|detail| Unavailable {
+                        source: Source::StaticAnalysis,
+                        detail: (*detail).to_owned(),
+                    })
+                    .collect(),
+                left_out: Vec::new(),
+            },
+            ..ReviewSummary::default()
+        }
+    }
+
+    fn finished_with(summary: ReviewSummary) -> String {
+        Activity::JobFinished {
             job: JobId(7),
             target: commit(SHA_A),
             outcome: Outcome::Done,
-            summary: Some(ReviewSummary {
-                files: 1,
-                calls: 1,
-                archerignore_problem: Some(
-                    "`.archerignore` ignores nothing, because it is not UTF-8 text\u{1b}"
-                        .to_owned(),
-                ),
-                ..ReviewSummary::default()
-            }),
-        };
+            summary: Some(summary),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn a_finished_review_says_how_much_context_it_read_and_the_first_source_it_could_not() {
+        let not_trusted = "clippy was left out, because it runs code from this repository, \
+                           which is not trusted; run `archer trust` to allow it";
 
         assert_eq!(
-            finished.to_string(),
-            "found    nothing  in 9fceb02 (1 call); `.archerignore` ignores nothing, because it is \
-             not UTF-8 text\\u{001B}"
+            finished_with(summary_with_context(23, 4, &[not_trusted, "semgrep was left out"])),
+            "found    nothing  in 9fceb02 (1 call) with 23 items (4 left out); static_analysis: \
+             clippy was left out, because it runs code from this repository, which is not \
+             trusted; run `archer trust…"
+        );
+        assert_eq!(
+            finished_with(summary_with_context(1, 0, &[])),
+            "found    nothing  in 9fceb02 (1 call) with 1 item"
+        );
+    }
+
+    #[test]
+    fn a_finished_review_escapes_what_it_could_not_read() {
+        let line = finished_with(summary_with_context(2, 0, &["`.archerignore`\u{1b}[2J"]));
+
+        assert_eq!(
+            line,
+            "found    nothing  in 9fceb02 (1 call) with 2 items; static_analysis: \
+             `.archerignore`\\u{001B}[2J"
         );
     }
 
@@ -415,7 +482,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&finished).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"archerignore_problem":null}}}}"#
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"inserted":2,"updated":0,"suppressed":0,"dropped":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}}}}}}"#
             )
         );
         assert_eq!(

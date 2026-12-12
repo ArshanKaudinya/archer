@@ -49,7 +49,17 @@ git hooks / agent hooks / CLI
 - Commits that land close together are to be reviewed as one range (not built yet). A job
   for a commit that was amended or rebased away is cancelled.
 - One worker thread runs one job at a time, so one model call runs at a time. While the
-  model server is unreachable, jobs wait in the queue without spending an attempt.
+  model server is unreachable, or the global config cannot be read or is invalid, jobs
+  wait in the queue without spending an attempt: the worker puts the job back unrun, says
+  why once, and checks again after a growing delay. A repository's config that cannot be
+  read or is invalid is ignored with a warning instead, because a clone controls it and
+  must never be able to stop Archer.
+- The worker claims only jobs of the current pipeline version. When the engine starts, it
+  moves every queued or running job of an older version to the current one, or cancels it
+  when a job of the current version for the same target exists.
+- A model server that stops answering while the context is built, so that the rules of
+  instruction files or notes found by meaning are missing, makes the job retry later: a
+  review without them would be recorded as done and never repeated.
 - Every event is appended to a spool file, and the sender then wakes the engine through
   its socket to drain it. When Archer is not running, the spool keeps the events until its
   next start.
@@ -80,7 +90,8 @@ embedding search is used only for prose.
 2. **Specialist passes.** Narrow prompts, each with its own context: correctness, errors and
    resources, contracts, security, intent, tests.
 3. **Whole-change pass.** For riskier or multi-file changes: what does this break elsewhere?
-4. **Grounding.** The quoted evidence must exist in the code the model was shown.
+4. **Grounding.** The quoted evidence must exist in the diff the model was shown. Context
+   is reference material, so a finding about a line shown only as context is dropped.
 5. **Refutation.** A second call argues that each finding is not a defect.
 6. **Gate.** Per-repository thresholds decide what is delivered and what only goes in the
    report.
@@ -151,12 +162,18 @@ the design above:
 - **Triggers and the job queue:** built, with the git hooks, Claude Code's hooks and
   `archer review` as triggers. Merging commits that land close together into one range is
   not.
-- **Context engine:** only the diff, with whole surrounding functions and a line number on
-  every line. Lockfiles, vendored, binary and generated files, and files matched by
-  `.archerignore`, are left out.
-- **Review engine:** one correctness pass, split into chunks that fit the model's context,
-  with strict validation of the model's output and grounding. Triage, the other passes,
-  refutation and the gate are not built.
+- **Context engine:** every source in the table above, read from the code under review and
+  packed into the model calls of the review by `context::assemble`, and shown by
+  `archer context`. Lockfiles, vendored, binary and generated files, and files matched by
+  `.archerignore`, are left out. The budgeter's split and order are in
+  [context.md](context.md#fitting-it-into-the-context-window).
+- **Review engine:** one correctness pass. A job loads its repository's config, assembles
+  its target's context exactly as `archer context` does, and makes one model call per
+  planned call, with that call's messages. The model's output is validated strictly, each
+  finding is grounded in the diff of its own call, and the call's prompt bytes and token
+  count refine the model's bytes-per-token ratio. A source that fails, such as an analyzer
+  out of time or the model unable to extract rules, is reported and the review goes on.
+  Triage, the other passes, refutation and the gate are not built.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the

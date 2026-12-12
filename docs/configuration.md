@@ -82,6 +82,11 @@ Parsing is strict:
 - A value out of range is an error that names the key and where the value came from: the
   default, a file, or an environment variable.
 
+In the global file or the environment, such an error stops a command, and the running
+engine holds every review, without failing it, until it is fixed, and says so once; see
+[`archer`](commands.md#archer). A repository file with any problem in this page is
+ignored instead, with a warning, and only the global file applies.
+
 ## Environment variables
 
 | Variable | Overrides |
@@ -107,12 +112,14 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
   analyzers' time limit, and turn analyzers off. It cannot turn back on an analyzer your
   global file turns off, and it cannot trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
-  stops with an error instead of following it, so a clone cannot point Archer at a device
+  ignores the file instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your
   dotfiles.
 - **Size is capped.** Anything other than a regular file, or a file larger than 64 KiB, is
   refused. Archer never reads more than 64 KiB of it.
 - An unknown table, or an unknown key in `[delivery]`, `[notes]`, `[instructions]` or
-  `[analyzers]`, is still an error, as in the global file.
+  `[analyzers]`, makes the whole file ignored, as does any other error in it.
+- **It can never stop Archer.** A file that cannot be read or is invalid is ignored with a
+  warning, and `archer context` lists it under "Unavailable".
 - Text from the file is shown in errors and warnings with control characters escaped, so it
   cannot send escape sequences to your terminal.

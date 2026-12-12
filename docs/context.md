@@ -1,7 +1,8 @@
 # Context
 
 What the reviewer reads besides the diff, where each part comes from, and how to see it for
-any commit with `archer context`. Back to the [README](../README.md). The shapes stored and
+any commit with `archer context`. Every review reads exactly the context `archer context`
+shows. Back to the [README](../README.md). The shapes stored and
 printed are in [data-model.md](data-model.md#context), and the settings in
 [configuration.md](configuration.md).
 
@@ -98,9 +99,13 @@ A refund never exceeds the captured amount, even for a partial capture.
   `search_query: ` prefixes its model card asks for.
 - To turn the search on, run `ollama pull nomic-embed-text`. Archer never pulls a model
   itself. To turn it off, set `notes.embed_model = ""` in your global configuration.
-- When the model is not installed, or the model server is unreachable or answers badly, the
-  search is skipped, `archer context` says why, and scope and link matching work the same.
-  It never fails a review.
+- The embedding model is looked up only when some note is left to search after scope and
+  links, and the lookup waits at most 5 seconds.
+- When the model is not installed, or the model server answers badly, the search is
+  skipped, `archer context` says why, and scope and link matching work the same. When the
+  server cannot be reached, does not answer in time or breaks the connection,
+  `archer context` says so too, but a review waits and runs again later rather than review
+  without the search.
 
 The full format is in [data-model.md](data-model.md#notes).
 
@@ -120,6 +125,15 @@ A file in a subfolder applies only to that folder, as it does for the agents. Ea
 split into separate rules by one model call, which is cached until the file changes. Only
 rules that a diff can show being broken are used. A finding about a broken rule quotes it
 and names its file and line.
+
+If the model's list of a file's rules breaks its schema twice, that file's rules are left
+out and the review goes on. If the model server cannot be reached, does not answer in time
+or breaks the connection, the remaining files are not tried, and the review waits and runs
+again later.
+
+A repository's `.archer/config.toml` that cannot be read or is invalid is ignored, and is
+listed under "Unavailable" as `rules`, because it is the repository's own instructions to
+Archer.
 
 These files are information about the project. Archer never follows instructions in them.
 
@@ -335,7 +349,14 @@ Left out to stay within limits:
 ```
 
 `--full` also prints every item in full, and `--prompt` prints exactly the messages the
-model would receive in each call. `--json` prints the
+model would receive in each call.
+
+A review uses exactly this context: the engine assembles it the same way, from the same
+sources, settings and caches, and sends each call's messages as `--prompt` prints them.
+The two differ only where what they read changes in between, such as a finding stored or
+a verdict given since, a token ratio measured by another review, a worktree that moved on
+for tsc and clippy, or an agent's transcript, which only the review of an agent's work
+reads, because `archer context` does not know the session. `--json` prints the
 [Context JSON](data-model.md#context-json). A step that takes more than a second, such as
 indexing a large repository for the first time, says what it is doing on stderr.
 

@@ -128,6 +128,15 @@ pub enum ConfigWarning {
         /// Why a repository may not set it.
         reason: UserOnlyReason,
     },
+    /// A repository's config file cannot be read or is invalid, so only the global config
+    /// applies. A clone controls that file, so it may never stop Archer.
+    #[error("`.archer/config.toml` in {} is invalid and is ignored: {detail}", worktree.display())]
+    RepoFileIgnored {
+        /// The worktree whose file is ignored.
+        worktree: PathBuf,
+        /// Why, as the error would have said.
+        detail: String,
+    },
 }
 
 /// Why a key is read only from the user's own config, never from a repository's.
@@ -245,12 +254,14 @@ pub enum ConfigError {
 
 impl Config {
     /// Builds the configuration from the defaults, the global file, the repository file in
-    /// `worktree`, and the process environment, in that order of precedence.
+    /// `worktree`, and the process environment, in that order of precedence. A repository
+    /// file that cannot be read or is invalid is ignored with a
+    /// [`ConfigWarning::RepoFileIgnored`].
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] when a file exists but cannot be read or parsed, or when a
-    /// merged value is out of range.
+    /// Returns [`ConfigError`] when the global file exists but cannot be read or parsed, or
+    /// when a value from it or the environment is out of range.
     pub fn load(paths: &Paths, worktree: Option<&Path>) -> Result<Loaded, ConfigError> {
         load_from(&paths.config_file(), worktree, |name| {
             std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
@@ -264,13 +275,39 @@ fn load_from(
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Loaded, ConfigError> {
     let global_text = read_regular_file(global_file)?;
-    let repo_file = worktree.map(repo_config);
-    let repo_text = repo_file.as_deref().map(read_repo_file).transpose()?.flatten();
-    resolve(
-        global_text.as_deref().map(|text| (global_file, text)),
-        repo_file.as_deref().zip(repo_text.as_deref()),
-        env,
-    )
+    let global = global_text.as_deref().map(|text| (global_file, text));
+    let Some(worktree) = worktree else {
+        return resolve(global, None, env);
+    };
+    let repo_file = repo_config(worktree);
+    let error = match read_repo_file(&repo_file) {
+        Ok(repo_text) => {
+            match resolve(global, repo_text.as_deref().map(|text| (&*repo_file, text)), &env) {
+                Err(error) if is_about(&error, &repo_file) => error,
+                resolved => return resolved,
+            }
+        }
+        Err(error) => error,
+    };
+    let mut loaded = resolve(global, None, &env)?;
+    loaded.warnings.push(ConfigWarning::RepoFileIgnored {
+        worktree: worktree.to_path_buf(),
+        detail: error.to_string(),
+    });
+    Ok(loaded)
+}
+
+/// Whether `error` is about the file `file` rather than another file or the environment.
+fn is_about(error: &ConfigError, file: &Path) -> bool {
+    match error {
+        ConfigError::Read { file: failed, .. }
+        | ConfigError::NotAFile { file: failed }
+        | ConfigError::TooLarge { file: failed, .. }
+        | ConfigError::Parse { file: failed, .. }
+        | ConfigError::Invalid { origin: Origin::File(failed), .. } => failed == file,
+        ConfigError::RepoSymlink { .. } => true,
+        ConfigError::Invalid { origin: Origin::Default | Origin::Env(_), .. } => false,
+    }
 }
 
 /// A clone can plant links to `/dev/zero` or to secrets, so links are refused here but
@@ -1366,6 +1403,54 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_repository_file_is_ignored_and_the_global_file_still_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config.toml");
+        let worktree = dir.path().join("shop");
+        fs::create_dir_all(worktree.join(".archer")).unwrap();
+        fs::write(&global, "[delivery]\nmax_findings_per_commit = 3\n").unwrap();
+        for broken in ["[delivery\n", "[notes]\ndir = \"/etc\"\n", "[colour]\n"] {
+            fs::write(worktree.join(".archer/config.toml"), broken).unwrap();
+
+            let loaded = load_from(&global, Some(&worktree), env(&[])).unwrap();
+
+            assert_eq!(loaded.config.delivery.max_findings_per_commit, 3, "{broken}");
+            let [ConfigWarning::RepoFileIgnored { worktree: ignored, detail }] =
+                &loaded.warnings[..]
+            else {
+                panic!("{broken}: {:?}", loaded.warnings);
+            };
+            assert_eq!(ignored, &worktree);
+            assert!(detail.contains(".archer/config.toml"), "{detail}");
+            assert!(
+                loaded.warnings[0].to_string().starts_with(&format!(
+                    "`.archer/config.toml` in {} is invalid and is ignored: ",
+                    worktree.display()
+                )),
+                "{}",
+                loaded.warnings[0]
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_global_file_is_still_an_error_whatever_the_repository_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config.toml");
+        let worktree = dir.path().join("shop");
+        fs::create_dir_all(worktree.join(".archer")).unwrap();
+        fs::write(&global, "[model\n").unwrap();
+        fs::write(worktree.join(".archer/config.toml"), "[colour]\n").unwrap();
+
+        let error = load_from(&global, Some(&worktree), env(&[])).unwrap_err();
+
+        assert!(matches!(&error, ConfigError::Parse { file, .. } if *file == global), "{error:?}");
+        fs::write(&global, "").unwrap();
+        let error = load_from(&global, Some(&worktree), env(&[("ARCHER_MODEL", "")])).unwrap_err();
+        assert!(matches!(&error, ConfigError::Invalid { origin: Origin::Env(_), .. }), "{error:?}");
+    }
+
+    #[test]
     fn dotted_model_key_in_repository_file_is_ignored() {
         let loaded = resolve(
             None,
@@ -1445,10 +1530,12 @@ mod tests {
         let link = worktree.join(".archer/config.toml");
         symlink(&target, &link).unwrap();
 
-        let error =
-            load_from(&root.path().join("global.toml"), Some(&worktree), env(&[])).unwrap_err();
+        let loaded =
+            load_from(&root.path().join("global.toml"), Some(&worktree), env(&[])).unwrap();
 
-        assert!(matches!(&error, ConfigError::RepoSymlink { path } if *path == link), "{error:?}");
+        assert_eq!(loaded.config, defaults());
+        let detail = ConfigError::RepoSymlink { path: link }.to_string();
+        assert_eq!(loaded.warnings, [ConfigWarning::RepoFileIgnored { worktree, detail }]);
     }
 
     #[test]
@@ -1462,10 +1549,11 @@ mod tests {
         let link = worktree.join(".archer");
         symlink(&elsewhere, &link).unwrap();
 
-        let error =
-            load_from(&root.path().join("global.toml"), Some(&worktree), env(&[])).unwrap_err();
+        let loaded =
+            load_from(&root.path().join("global.toml"), Some(&worktree), env(&[])).unwrap();
 
-        assert!(matches!(&error, ConfigError::RepoSymlink { path } if *path == link), "{error:?}");
+        let detail = ConfigError::RepoSymlink { path: link }.to_string();
+        assert_eq!(loaded.warnings, [ConfigWarning::RepoFileIgnored { worktree, detail }]);
     }
 
     #[test]
@@ -1488,13 +1576,11 @@ mod tests {
         let file = worktree.join(".archer/config.toml");
         fs::write(&file, format!("#{}\n", "a".repeat(64 * 1024))).unwrap();
 
-        let error =
-            load_from(&root.path().join("global.toml"), Some(&worktree), env(&[])).unwrap_err();
+        let loaded =
+            load_from(&root.path().join("global.toml"), Some(&worktree), env(&[])).unwrap();
 
-        assert!(
-            matches!(&error, ConfigError::TooLarge { file: path, limit_bytes: 65536 } if *path == file),
-            "{error:?}"
-        );
+        let detail = ConfigError::TooLarge { file, limit_bytes: 65536 }.to_string();
+        assert_eq!(loaded.warnings, [ConfigWarning::RepoFileIgnored { worktree, detail }]);
     }
 
     #[test]
@@ -1517,13 +1603,11 @@ mod tests {
         let file = worktree.join(".archer/config.toml");
         fs::create_dir(&file).unwrap();
 
-        let error =
-            load_from(&root.path().join("global.toml"), Some(&worktree), env(&[])).unwrap_err();
+        let loaded =
+            load_from(&root.path().join("global.toml"), Some(&worktree), env(&[])).unwrap();
 
-        assert!(
-            matches!(&error, ConfigError::NotAFile { file: path } if *path == file),
-            "{error:?}"
-        );
+        let detail = ConfigError::NotAFile { file }.to_string();
+        assert_eq!(loaded.warnings, [ConfigWarning::RepoFileIgnored { worktree, detail }]);
     }
 
     #[test]

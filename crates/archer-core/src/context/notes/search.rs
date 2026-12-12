@@ -23,6 +23,11 @@ const MIN_SIMILARITY: f64 = 0.6;
 
 const MAX_QUERY_BYTES: usize = 8 * 1024;
 
+/// How long the lookup of the embedding model may take. The server answers it from its list
+/// of installed models without loading one, so a server slower than this is hung, and
+/// waiting the review's model timeout for it would hold up every job.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The embedding model notes are searched with, or why there is none.
 pub enum NoteEmbedder {
     /// `notes.embed_model` is unset.
@@ -38,7 +43,7 @@ pub enum NoteEmbedder {
 
 impl NoteEmbedder {
     /// The embedder `embed_model`, the setting `notes.embed_model`, names on the Ollama server
-    /// at `model_url`. Archer never pulls a model.
+    /// at `model_url`, whose requests to embed may take `timeout`. Archer never pulls a model.
     ///
     /// # Errors
     ///
@@ -51,7 +56,7 @@ impl NoteEmbedder {
         let Some(model) = embed_model else {
             return Ok(NoteEmbedder::Off);
         };
-        Ok(match OllamaEmbedder::connect(model_url, model, timeout)? {
+        Ok(match OllamaEmbedder::connect(model_url, model, LOOKUP_TIMEOUT, timeout)? {
             Some(embedder) => NoteEmbedder::Ready(Box::new(embedder)),
             None => NoteEmbedder::NotInstalled { model: model.to_owned() },
         })

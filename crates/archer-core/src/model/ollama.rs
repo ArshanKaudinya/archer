@@ -82,7 +82,8 @@ impl OllamaEmbedder {
     /// Connects to the Ollama server at `base_url` and resolves `model` to its exact digest,
     /// or returns `None` when `model` is not installed there.
     ///
-    /// `timeout` bounds each request from connecting to reading the last byte.
+    /// `lookup_timeout` bounds the lookup of the digest, and `timeout` each request to embed,
+    /// from connecting to reading the last byte.
     ///
     /// # Errors
     ///
@@ -90,12 +91,13 @@ impl OllamaEmbedder {
     pub fn connect(
         base_url: &str,
         model: &str,
+        lookup_timeout: Duration,
         timeout: Duration,
     ) -> Result<Option<Self>, ModelError> {
-        let server = Server::new(base_url, timeout)?;
-        let Some(model_id) = server.installed(model)? else {
+        let Some(model_id) = Server::new(base_url, lookup_timeout)?.installed(model)? else {
             return Ok(None);
         };
+        let server = Server::new(base_url, timeout)?;
         Ok(Some(Self { server, model: model.to_owned(), model_id }))
     }
 }
@@ -621,7 +623,14 @@ mod tests {
     }
 
     fn connect_embedder(url: &str) -> OllamaEmbedder {
-        OllamaEmbedder::connect(url, "nomic-embed-text", Duration::from_secs(5)).unwrap().unwrap()
+        OllamaEmbedder::connect(
+            url,
+            "nomic-embed-text",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap()
     }
 
     fn embeddings_reply(vectors: &[Vec<f32>]) -> Canned {
@@ -639,16 +648,49 @@ mod tests {
     #[test]
     fn embedder_connect_says_when_the_model_is_not_installed() {
         let (url, _requests) = serve(vec![tags_reply()]);
-        let connected = OllamaEmbedder::connect(&url, "mxbai-embed-large", Duration::from_secs(5));
+        let five = Duration::from_secs(5);
+        let connected = OllamaEmbedder::connect(&url, "mxbai-embed-large", five, five);
         assert!(matches!(connected, Ok(None)));
     }
 
     #[test]
     fn embedder_connect_reports_a_server_it_cannot_read() {
         let (url, _requests) = serve(vec![reply(500, "boom")]);
-        let error =
-            OllamaEmbedder::connect(&url, "nomic-embed-text", Duration::from_secs(5)).unwrap_err();
+        let five = Duration::from_secs(5);
+        let error = OllamaEmbedder::connect(&url, "nomic-embed-text", five, five).unwrap_err();
         assert!(matches!(error, ModelError::Http { status: 500, .. }), "{error}");
+    }
+
+    #[test]
+    fn embedder_connect_waits_for_the_model_list_only_the_lookup_timeout() {
+        let slow = Canned { delay: Duration::from_secs(3), ..tags_reply() };
+        let (url, _requests) = serve(vec![slow]);
+        let lookup = Duration::from_millis(300);
+
+        let error =
+            OllamaEmbedder::connect(&url, "nomic-embed-text", lookup, Duration::from_secs(60))
+                .unwrap_err();
+
+        assert!(matches!(error, ModelError::Timeout { after } if after == lookup), "{error}");
+    }
+
+    #[test]
+    fn embed_waits_the_request_timeout_not_the_lookup_timeout() {
+        let slow =
+            Canned { delay: Duration::from_millis(600), ..embeddings_reply(&[vec![1.0, 0.0]]) };
+        let (url, _requests) = serve(vec![tags_reply(), slow]);
+        let embedder = OllamaEmbedder::connect(
+            &url,
+            "nomic-embed-text",
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
+
+        let vectors = embedder.embed(&["text"]).unwrap().into_vectors();
+
+        assert_eq!(vectors, [vec![1.0, 0.0]]);
     }
 
     #[test]

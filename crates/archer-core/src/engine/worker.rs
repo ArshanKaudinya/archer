@@ -1,14 +1,16 @@
 //! The worker thread: connects to the model and runs one claimed job at a time.
 
+use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use super::activity::Activity;
-use super::job::{self, JobError, Ran};
-use super::{Connect, EngineError, Stop, is_busy};
+use super::job::{self, JobError, Ran, Reviewer};
+use super::{EngineError, Setup, Stop, is_busy};
+use crate::config::{Config, ConfigError};
 use crate::model::Backend;
+use crate::paths::Paths;
 use crate::queue::{self, QueueError};
-use crate::review::Budget;
 use crate::store::Store;
 use crate::time::Timestamp;
 
@@ -33,13 +35,15 @@ pub(super) const RECONNECT: Backoff =
 
 pub(super) struct Worker {
     pub store: Store,
-    pub connect: Connect,
-    pub budget: Budget,
+    pub paths: Paths,
+    pub setup: Setup,
     pub reconnect: Backoff,
     pub stop: Stop,
     /// A message means a job may have been queued; disconnection means stop.
     pub wake: Receiver<()>,
     pub activity: Sender<Activity>,
+    /// The config warnings reported in this run, each reported once.
+    pub warned: HashSet<String>,
 }
 
 enum Waited {
@@ -50,13 +54,16 @@ enum Waited {
 
 impl Worker {
     /// Runs until stopped. Returns an error only for a database failure that is not busy.
+    ///
+    /// While the model server cannot be reached, or the config of the next job is invalid,
+    /// jobs wait: the worker says why once and checks again after a growing delay.
     pub fn run(mut self) -> Result<(), EngineError> {
         let mut backend = None;
         let mut delay = self.reconnect.first;
         let mut outage_reported = false;
         while !self.stop.is_requested() {
             let Some(model) = &backend else {
-                match (self.connect)() {
+                match (self.setup.connect)() {
                     Ok(connected) => {
                         self.report(Activity::ModelReady {
                             model: connected.model_id().to_owned(),
@@ -66,21 +73,28 @@ impl Worker {
                         outage_reported = false;
                     }
                     Err(error) => {
-                        if !outage_reported {
-                            self.report(Activity::ModelUnavailable { detail: error.to_string() });
-                            outage_reported = true;
-                        }
-                        if !self.sleep(delay) {
+                        let why = || Activity::ModelUnavailable { detail: error.to_string() };
+                        if !self.wait_out(why, &mut outage_reported, &mut delay) {
                             break;
                         }
-                        delay = delay.saturating_mul(2).min(self.reconnect.max);
                     }
                 }
                 continue;
             };
-            match self.run_next(model.as_ref())? {
+            let next = self.run_next(model.as_ref())?;
+            if !matches!(next, Next::ConfigInvalid(_)) {
+                delay = self.reconnect.first;
+                outage_reported = false;
+            }
+            match next {
                 Next::LostModel => backend = None,
                 Next::Ran => {}
+                Next::ConfigInvalid(error) => {
+                    let why = || Activity::ConfigInvalid { detail: error.to_string() };
+                    if !self.wait_out(why, &mut outage_reported, &mut delay) {
+                        break;
+                    }
+                }
                 Next::Idle => {
                     if matches!(self.wait(IDLE_WAIT), Waited::Stopped) {
                         break;
@@ -89,6 +103,23 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Reports why jobs wait, unless this outage is reported already, then waits `delay`
+    /// and doubles it up to the longest. Returns `false` when stopped.
+    fn wait_out(
+        &self,
+        why: impl FnOnce() -> Activity,
+        reported: &mut bool,
+        delay: &mut Duration,
+    ) -> bool {
+        if !*reported {
+            self.report(why());
+            *reported = true;
+        }
+        let slept = self.sleep(*delay);
+        *delay = delay.saturating_mul(2).min(self.reconnect.max);
+        slept
     }
 
     fn run_next(&mut self, backend: &dyn Backend) -> Result<Next, EngineError> {
@@ -100,12 +131,38 @@ impl Worker {
             Err(QueueError::Store(error)) if is_busy(&error) => return Ok(Next::Idle),
             Err(error) => return Err(error.into()),
         };
+        let loaded = match Config::load(&self.paths, Some(&job.worktree)) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                match queue::release(&mut self.store, job.id, Timestamp::now()) {
+                    // A busy database leaves the job running, and the next start requeues it.
+                    Ok(()) => {}
+                    Err(QueueError::Store(store)) if is_busy(&store) => {}
+                    Err(other) => return Err(other.into()),
+                }
+                return Ok(Next::ConfigInvalid(error));
+            }
+        };
+        for warning in &loaded.warnings {
+            let detail = warning.to_string();
+            if self.warned.insert(detail.clone()) {
+                self.report(Activity::ConfigWarning { detail });
+            }
+        }
         self.report(Activity::JobStarted {
             job: job.id,
             target: job.target.clone(),
             worktree: job.worktree.clone(),
         });
-        let ran = match job::run(&mut self.store, backend, &self.budget, &job, &Timestamp::now) {
+        let reviewer = Reviewer {
+            backend,
+            config: &loaded.config,
+            config_warnings: &loaded.warnings,
+            search_path: &self.setup.search_path,
+            cache_dir: self.paths.cache_dir(),
+            home_instructions: self.setup.home_instructions.as_deref(),
+        };
+        let ran = match job::run(&mut self.store, &reviewer, &job, &Timestamp::now) {
             Ok(ran) => ran,
             Err(error) => match self.record_when_not_busy(error)? {
                 Some(ran) => ran,
@@ -175,6 +232,8 @@ impl Worker {
 
 enum Next {
     Ran,
+    /// The config of the claimed job is invalid, so the job went back to the queue unrun.
+    ConfigInvalid(ConfigError),
     /// A job ran and found the model server unreachable.
     LostModel,
     Idle,

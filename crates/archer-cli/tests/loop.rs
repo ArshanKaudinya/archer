@@ -9,15 +9,16 @@
 //! cargo test --release -p archer-cli --test loop -- --ignored --nocapture
 //! ```
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -153,21 +154,34 @@ impl Sandbox {
             .unwrap();
         // A command that does not read its input may already have exited.
         let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        // Read as it runs, so that output larger than a pipe holds cannot block it.
+        let drain = |mut pipe: Box<dyn Read + Send>| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                bytes
+            })
+        };
+        let stdout = drain(Box::new(child.stdout.take().unwrap()));
+        let stderr = drain(Box::new(child.stderr.take().unwrap()));
         let deadline = Instant::now() + WAIT;
-        while child.try_wait().unwrap().is_none() {
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
             if Instant::now() >= deadline {
                 let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
+                let _ = child.wait();
                 panic!(
                     "`archer {}` did not finish within {WAIT:?}; stderr: {}\nlog: {}",
                     args.join(" "),
-                    stderr(&output),
+                    String::from_utf8_lossy(&stderr.join().unwrap()),
                     self.log()
                 );
             }
             thread::sleep(Duration::from_millis(10));
-        }
-        child.wait_with_output().unwrap()
+        };
+        Output { status, stdout: stdout.join().unwrap(), stderr: stderr.join().unwrap() }
     }
 
     /// Runs Claude Code's hook for `event` with `input`, as Claude Code does.
@@ -310,10 +324,11 @@ impl Drop for Engine {
 }
 
 /// An Ollama server on 127.0.0.1 that has [`MODEL`] and answers every chat with one finding
-/// about [`EVIDENCE`]. It stops when dropped.
+/// about [`EVIDENCE`], keeping the body of each chat request. It stops when dropped.
 struct StubModel {
     url: String,
     stop: Arc<AtomicBool>,
+    chats: Arc<Mutex<Vec<Value>>>,
 }
 
 impl StubModel {
@@ -322,17 +337,34 @@ impl StubModel {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        let chats = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&chats);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 if stopped.load(Ordering::Relaxed) {
                     return;
                 }
                 if let Ok(stream) = stream {
-                    answer(stream);
+                    answer(stream, &kept);
                 }
             }
         });
-        Self { url, stop }
+        Self { url, stop, chats }
+    }
+
+    /// The body of each request for a review the model received, in order.
+    fn reviews(&self) -> Vec<Value> {
+        self.chats
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|chat| {
+                chat["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|system| system.starts_with("You are the correctness reviewer"))
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -344,8 +376,9 @@ impl Drop for StubModel {
     }
 }
 
-/// Reads one request from `stream` and answers it as Ollama would, then closes it.
-fn answer(stream: TcpStream) {
+/// Reads one request from `stream` and answers it as Ollama would, then closes it. The body of
+/// a chat is added to `chats`.
+fn answer(stream: TcpStream, chats: &Mutex<Vec<Value>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let Ok(clone) = stream.try_clone() else { return };
     let mut reader = BufReader::new(clone);
@@ -377,7 +410,10 @@ fn answer(stream: TcpStream) {
             200,
             json!({ "models": [{ "name": MODEL, "model": MODEL, "digest": format!("sha256:{DIGEST}") }] }),
         ),
-        ["POST", "/api/chat"] => (200, chat_reply()),
+        ["POST", "/api/chat"] => {
+            chats.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or_default());
+            (200, chat_reply())
+        }
         _ => (404, json!({ "error": "not found" })),
     };
     let reply = reply.to_string();
@@ -530,6 +566,75 @@ fn a_commit_made_while_the_engine_is_down_is_reviewed_when_it_starts() {
     assert_eq!(findings[0]["title"], TITLE);
     assert_eq!(sandbox.spool(), "");
     assert_eq!(sandbox.log(), "");
+}
+
+/// A new Python file of `functions` functions of 20 lines each.
+fn long_functions(functions: u32) -> String {
+    let mut file = String::new();
+    for n in 1..=functions {
+        let _ = writeln!(file, "def f{n}(value_{n}):\n    total = {n}");
+        for step in 1..=18 {
+            let _ = writeln!(file, "    total = total * {step} + value_{n} - {step}");
+        }
+        let _ = writeln!(file, "    return total\n\n");
+    }
+    file
+}
+
+#[test]
+fn archer_context_shows_the_very_requests_the_review_sends() {
+    const CONTEXT_TOKENS: u64 = 8192;
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    let config = sandbox.root.join("c/archer/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, format!("[model]\ncontext_tokens = {CONTEXT_TOKENS}\n")).unwrap();
+    sandbox.install();
+    fs::write(sandbox.repo().join("stats.py"), long_functions(40)).unwrap();
+    sandbox.git(&["add", "stats.py"]);
+    let started = Instant::now();
+    let (head, _) = sandbox.commit_bug();
+
+    eprintln!("commit took {:?}", started.elapsed());
+    let started = Instant::now();
+    let shown = sandbox.archer(&["context", "--prompt", "--json", &head], "");
+    eprintln!("context took {:?}", started.elapsed());
+    let mut engine = sandbox.start_engine();
+    let finished = engine.wait_for("end of the commit's review with 1 new finding", |line| {
+        is_finished_with_one_new_finding(line, &head)
+    });
+
+    assert_eq!(shown.status.code(), Some(0), "archer context: {}", stderr(&shown));
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let schema: Value =
+        serde_json::from_str(include_str!("../../archer-core/prompts/correctness.schema.json"))
+            .unwrap();
+    let expected: Vec<Value> = shown["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| {
+            json!({
+                "model": MODEL,
+                "messages": [
+                    { "role": "system", "content": call["system"] },
+                    { "role": "user", "content": call["user"] },
+                ],
+                "stream": false,
+                "format": schema,
+                "options": { "temperature": 0.0, "seed": 0, "num_ctx": CONTEXT_TOKENS },
+                "keep_alive": "15m",
+            })
+        })
+        .collect();
+    assert!(expected.len() >= 2, "{shown}");
+    assert_eq!(model.reviews(), expected);
+    assert_eq!(finished["summary"]["calls"], expected.len(), "{finished}");
+    let first_user = expected[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(first_user.contains("<context source=\"intent\" title=\"Intent\">"), "{first_user}");
+    let context = &finished["summary"]["context"];
+    assert!(context["items"].as_u64().unwrap() > 1, "{finished}");
+    assert!(context["unavailable"].is_array() && context["left_out"].is_array(), "{finished}");
 }
 
 /// Runs `archer notify commit` 20 times after a warm-up and returns the median and the

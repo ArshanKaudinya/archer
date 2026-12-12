@@ -19,15 +19,17 @@ use super::analyzers::{self, Analyzer, Hint};
 use super::budget::{DropReason, Window};
 use super::code;
 use super::covering_tests;
-use super::instructions::{self, Applicable, FileRules, Location, SkipReason as InstructionSkip};
+use super::instructions::{
+    self, Applicable, FileRules, Location, RulesError, SkipReason as InstructionSkip,
+};
 use super::intent::{self, Reviewed};
 use super::issue;
 use super::item::{Item, Source};
 use super::line_history;
-use super::notes::{self, Note, NoteEmbedder, SEARCH_LIMIT, Search};
+use super::notes::{self, Note, NoteEmbedder, SEARCH_LIMIT, Search, SearchError};
 use super::past_findings;
 use super::token_ratio::{self, TokenRatio};
-use crate::config::Config;
+use crate::config::{Config, ConfigWarning};
 use crate::diff::{
     self, DiffError, FileDiff, LineKind, SkipReason, escape_for_prompt, escape_path,
 };
@@ -54,11 +56,15 @@ pub struct Request<'a> {
     pub transcript: Option<&'a Path>,
     /// The configuration in effect for the repository.
     pub config: &'a Config,
+    /// What was ignored while `config` was loaded. A repository config ignored as invalid is
+    /// listed as unavailable.
+    pub config_warnings: &'a [ConfigWarning],
     /// The model that reviews, which also extracts the rules of instruction files, or why it
     /// could not be reached.
     pub reviewer: Result<&'a dyn Backend, &'a ModelError>,
-    /// The model that finds notes by meaning, or why the model server could not be reached.
-    pub embedder: Result<&'a NoteEmbedder, &'a ModelError>,
+    /// Connects to the model that finds notes by meaning. It is called only when notes are
+    /// left to search after those found by scope and links.
+    pub embedder: &'a dyn Fn() -> Result<NoteEmbedder, ModelError>,
     /// Where to look for analyzers and `gh`, in the form of `PATH`.
     pub search_path: &'a OsStr,
     /// Archer's cache folder, where analyzers that build keep their output.
@@ -116,7 +122,7 @@ pub enum ContextError {
 
 /// What a review of a change would read, shaped as the Context JSON of `docs/data-model.md`
 /// without its `"v"`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Context {
     /// The worktree.
     pub repo: PathBuf,
@@ -140,6 +146,12 @@ pub struct Context {
     /// What the sources left out to stay within their limits, one per source, in order of
     /// importance.
     pub left_out: Vec<LeftOut>,
+    /// Why the model server stopped answering while the rules or the notes found by meaning
+    /// were read, so that they are missing: it could not be reached, did not answer in time,
+    /// or broke the connection. A review waits for the server rather than review without them. `unavailable`
+    /// says the same to a reader.
+    #[serde(skip)]
+    pub model_outage: Option<ModelError>,
 }
 
 impl Context {
@@ -207,6 +219,13 @@ pub struct Call {
     pub dropped: Vec<DroppedItem>,
     #[serde(skip)]
     files: Vec<FileDiff>,
+}
+
+impl Call {
+    /// Its piece of the diff, against which its findings are grounded.
+    pub(crate) fn files(&self) -> &[FileDiff] {
+        &self.files
+    }
 }
 
 /// An item left out of a call.
@@ -317,6 +336,11 @@ fn assemble_within(
     let repo = request.repo;
     let change = Change::read(repo, request.target)?;
     let mut missing = Missing::default();
+    for warning in request.config_warnings {
+        if let ConfigWarning::RepoFileIgnored { .. } = warning {
+            missing.unavailable(Source::Rules, warning);
+        }
+    }
     let (files, skipped_files) = reviewed_files(repo, &change, &mut missing)?;
     let context_tokens = request.config.model.context_tokens;
     let ratio = match request.reviewer {
@@ -339,6 +363,7 @@ fn assemble_within(
         skipped_files,
         unavailable: Vec::new(),
         left_out: Vec::new(),
+        model_outage: None,
     };
     let changed: Vec<&str> =
         files.iter().filter(|file| !file.hunks.is_empty()).map(FileDiff::path).collect();
@@ -369,12 +394,21 @@ fn assemble_within(
     progress(Step::LineHistory);
     sources.line_history(&mut items, &mut missing);
     progress(Step::Rules);
-    sources.rules(store, &mut items, &mut missing);
+    let mut model_outage = sources.rules(store, &mut items, &mut missing);
     progress(Step::Analyzers);
     let trusted = is_trusted(store, repo_id, &mut missing);
     sources.analyzers(trusted, &mut items, &mut missing);
     progress(Step::NoteSearch);
-    sources.note_search(store, &loaded.notes, &found, &intent_text, &mut items, &mut missing);
+    let searched = NoteSearch { all: &loaded.notes, found: &found, intent: &intent_text };
+    if model_outage.is_none() {
+        model_outage = sources.note_search(store, &searched, &mut items, &mut missing);
+    } else if searched.rest().next().is_some() {
+        missing.unavailable(
+            Source::RelatedNotes,
+            "notes were not searched by meaning, because the model server stopped answering",
+        );
+    }
+    context.model_outage = model_outage;
 
     progress(Step::Packing);
     items.sort_by_key(Item::source);
@@ -752,7 +786,14 @@ impl Sources<'_> {
         }
     }
 
-    fn rules(&self, store: &mut Store, items: &mut Vec<Item>, missing: &mut Missing) {
+    /// Adds the rules of the instruction files, and returns why the model server stopped
+    /// answering, if it did. The files after the one it stopped on are not tried.
+    fn rules(
+        &self,
+        store: &mut Store,
+        items: &mut Vec<Item>,
+        missing: &mut Missing,
+    ) -> Option<ModelError> {
         let config = self.request.config;
         let listed = self.head_files.map(|head| {
             instructions::discover_listed(
@@ -769,21 +810,21 @@ impl Sources<'_> {
                     Source::Rules,
                     format_args!("instruction files could not be listed: {error}"),
                 );
-                return;
+                return None;
             }
             Ok(Err(error)) => {
                 missing.unavailable(
                     Source::Rules,
                     format_args!("instruction files could not be read: {error}"),
                 );
-                return;
+                return None;
             }
         };
         for skipped in &discovery.skipped {
             missing.instruction_file(&skipped.location, &skipped.reason);
         }
         if discovery.files.is_empty() {
-            return;
+            return None;
         }
         let backend = match self.request.reviewer {
             Ok(backend) => backend,
@@ -796,14 +837,32 @@ impl Sources<'_> {
                         instruction_files(discovery.files.len())
                     ),
                 );
-                return;
+                return None;
             }
         };
         let budget = Budget { context_tokens: config.model.context_tokens };
         let mut extracted = Vec::new();
-        for file in &discovery.files {
+        let mut outage = None;
+        for (index, file) in discovery.files.iter().enumerate() {
             match instructions::rules(store, backend, file, &budget) {
                 Ok(rules) => extracted.push(rules),
+                Err(RulesError::Model(error)) if is_outage(&error) => {
+                    let untried = discovery.files.len() - index - 1;
+                    let rest = if untried == 0 {
+                        String::new()
+                    } else {
+                        format!(", nor those of {} after it", instruction_files(untried))
+                    };
+                    missing.unavailable(
+                        Source::Rules,
+                        format_args!(
+                            "the rules of {} could not be read{rest}: {error}",
+                            file.location
+                        ),
+                    );
+                    outage = Some(error);
+                    break;
+                }
                 Err(error) => missing.unavailable(
                     Source::Rules,
                     format_args!("the rules of {} could not be read: {error}", file.location),
@@ -811,6 +870,7 @@ impl Sources<'_> {
             }
         }
         items.extend(rule_items(&extracted, self.changed));
+        outage
     }
 
     fn analyzers(&self, trusted: bool, items: &mut Vec<Item>, missing: &mut Missing) {
@@ -865,51 +925,86 @@ impl Sources<'_> {
     }
 
     /// Adds up to [`SEARCH_LIMIT`] notes found by meaning, among those not found already,
-    /// with the intent and the changed paths as the query.
+    /// with the intent and the changed paths as the query, and returns why the model server
+    /// stopped answering, if it did. It connects to the embedding model only when some note
+    /// is left to search.
     fn note_search(
         &self,
         store: &mut Store,
-        all: &[Note],
-        found: &HashSet<String>,
-        intent: &str,
+        searched: &NoteSearch<'_>,
         items: &mut Vec<Item>,
         missing: &mut Missing,
-    ) {
-        let rest: Vec<&Note> = all.iter().filter(|note| !found.contains(&note.path)).collect();
+    ) -> Option<ModelError> {
+        let rest: Vec<&Note> = searched.rest().collect();
         if rest.is_empty() {
-            return;
+            return None;
         }
-        let embedder = match self.request.embedder {
+        let unsearched = |missing: &mut Missing, error: &dyn fmt::Display| {
+            missing.unavailable(
+                Source::RelatedNotes,
+                format_args!("notes were not searched by meaning: {error}"),
+            );
+        };
+        let embedder = match (self.request.embedder)() {
             Ok(embedder) => embedder,
             Err(error) => {
-                missing.unavailable(
-                    Source::RelatedNotes,
-                    format_args!("notes were not searched by meaning: {error}"),
-                );
-                return;
+                unsearched(missing, &error);
+                return is_outage(&error).then_some(error);
             }
         };
-        let query = format!("{intent}\n{}", self.changed.join("\n"));
-        match notes::search(store, embedder, &rest, &query, SEARCH_LIMIT) {
+        let query = format!("{}\n{}", searched.intent, self.changed.join("\n"));
+        match notes::search(store, &embedder, &rest, &query, SEARCH_LIMIT) {
             Search::Found(notes) => {
                 items.extend(
                     notes.into_iter().map(|note| note_item(Source::RelatedNotes, note, Vec::new())),
                 );
+                None
             }
-            Search::Off => {}
-            Search::NotInstalled { model } => missing.unavailable(
-                Source::RelatedNotes,
-                format_args!(
-                    "notes were not searched by meaning, because the embedding model {model} is \
-                     not installed; run `ollama pull {model}`"
-                ),
-            ),
-            Search::Failed(error) => missing.unavailable(
-                Source::RelatedNotes,
-                format_args!("notes were not searched by meaning: {error}"),
-            ),
+            Search::Off => None,
+            Search::NotInstalled { model } => {
+                missing.unavailable(
+                    Source::RelatedNotes,
+                    format_args!(
+                        "notes were not searched by meaning, because the embedding model {model} \
+                         is not installed; run `ollama pull {model}`"
+                    ),
+                );
+                None
+            }
+            Search::Failed(SearchError::Model(error)) if is_outage(&error) => {
+                unsearched(missing, &error);
+                Some(error)
+            }
+            Search::Failed(error) => {
+                unsearched(missing, &error);
+                None
+            }
         }
     }
+}
+
+/// The notes a search by meaning looks among, and what it searches for.
+struct NoteSearch<'n> {
+    all: &'n [Note],
+    /// The paths of the notes found by scope and links already.
+    found: &'n HashSet<String>,
+    intent: &'n str,
+}
+
+impl NoteSearch<'_> {
+    /// The notes not found already.
+    fn rest(&self) -> impl Iterator<Item = &Note> {
+        self.all.iter().filter(|note| !self.found.contains(&note.path))
+    }
+}
+
+/// Whether `error` says the model server is down, hung or cut off, rather than that it
+/// answered badly: a later attempt may then get the answer.
+fn is_outage(error: &ModelError) -> bool {
+    matches!(
+        error,
+        ModelError::Unreachable { .. } | ModelError::Timeout { .. } | ModelError::Transport { .. }
+    )
 }
 
 /// Whether the user trusts the repository, Archer knows as `repo_id`, to run its code.
@@ -1536,13 +1631,13 @@ mod tests {
 
         /// Assembles the context of the second commit with `reviewer` and no note search.
         fn assemble(&mut self, reviewer: Result<&dyn Backend, &ModelError>) -> Context {
-            self.assemble_with(reviewer, Ok(&NoteEmbedder::Off))
+            self.assemble_with(reviewer, &|| Ok(NoteEmbedder::Off))
         }
 
         fn assemble_with(
             &mut self,
             reviewer: Result<&dyn Backend, &ModelError>,
-            embedder: Result<&NoteEmbedder, &ModelError>,
+            embedder: &dyn Fn() -> Result<NoteEmbedder, ModelError>,
         ) -> Context {
             let target = Target::Commit(self.head.clone());
             let search_path = self.search_path();
@@ -1551,6 +1646,7 @@ mod tests {
                 target: &target,
                 transcript: None,
                 config: &self.config,
+                config_warnings: &[],
                 reviewer,
                 embedder,
                 search_path: &search_path,
@@ -1931,18 +2027,148 @@ mod tests {
         let replay = rule_extractor();
         let model = Counting { inner: &replay, calls: AtomicUsize::new(0) };
         let embedded_texts = Arc::new(AtomicUsize::new(0));
-        let embedder = NoteEmbedder::Ready(Box::new(Alike(Arc::clone(&embedded_texts))));
+        let embedder =
+            || Ok(NoteEmbedder::Ready(Box::new(Alike(Arc::clone(&embedded_texts))) as _));
 
-        let first = fixture.assemble_with(Ok(&model), Ok(&embedder));
+        let first = fixture.assemble_with(Ok(&model), &embedder);
         let (calls, texts) =
             (model.calls.load(Ordering::Relaxed), embedded_texts.load(Ordering::Relaxed));
-        let second = fixture.assemble_with(Ok(&model), Ok(&embedder));
+        let second = fixture.assemble_with(Ok(&model), &embedder);
 
         assert_eq!(serde_json::to_value(&first).unwrap(), serde_json::to_value(&second).unwrap());
         assert!(first.items.iter().any(|item| item.item.title() == "Note .archer/notes/ledger.md"));
         assert_eq!((calls, texts), (1, 2), "one rules call; the query and the ledger note");
         assert_eq!(model.calls.load(Ordering::Relaxed), 1, "the rules came from the cache");
         assert_eq!(embedded_texts.load(Ordering::Relaxed), 3, "only the query was embedded again");
+    }
+
+    /// An embedder whose requests fail with `error`.
+    struct Failing(fn() -> ModelError);
+
+    impl Embedder for Failing {
+        fn embed(&self, _: &[&str]) -> Result<Embeddings, ModelError> {
+            Err((self.0)())
+        }
+
+        fn model_id(&self) -> &'static str {
+            "failing@sha256:test"
+        }
+    }
+
+    fn timeout() -> ModelError {
+        ModelError::Timeout { after: Duration::from_secs(300) }
+    }
+
+    fn unreachable() -> ModelError {
+        ModelError::Unreachable { url: "http://127.0.0.1:1".to_owned() }
+    }
+
+    fn cut_off() -> ModelError {
+        ModelError::Transport {
+            url: "http://127.0.0.1:1".to_owned(),
+            detail: "connection reset by peer".to_owned(),
+        }
+    }
+
+    fn invalid() -> ModelError {
+        ModelError::InvalidResponse { detail: "not JSON".to_owned() }
+    }
+
+    /// A model server that is down.
+    struct Down;
+
+    impl Backend for Down {
+        fn chat(&self, _: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            Err(unreachable())
+        }
+
+        fn model_id(&self) -> &'static str {
+            MODEL
+        }
+    }
+
+    #[test]
+    fn the_embedding_model_is_connected_only_when_notes_are_left_to_search() {
+        let mut fixture = Fixture::new();
+        let model = rule_extractor();
+        let connects = AtomicUsize::new(0);
+        let embedder = || {
+            connects.fetch_add(1, Ordering::Relaxed);
+            Ok(NoteEmbedder::Off)
+        };
+
+        fixture.assemble_with(Ok(&model), &embedder);
+        let after_scoped_and_linked_only = connects.load(Ordering::Relaxed);
+        write(fixture.dir.path(), ".archer/notes/ledger.md", "---\ntype: decision\n---\nLedger.\n");
+        fixture.assemble_with(Ok(&model), &embedder);
+
+        assert_eq!((after_scoped_and_linked_only, connects.load(Ordering::Relaxed)), (0, 1));
+    }
+
+    #[test]
+    fn rules_stop_at_the_first_outage_and_the_note_search_is_not_tried() {
+        let mut fixture = Fixture::new();
+        write(fixture.dir.path(), "AGENTS.md", "# Agents\n\n- Keep functions short.\n");
+        git(fixture.dir.path(), &["add", "-A"]);
+        git(fixture.dir.path(), &["commit", "-q", "--amend", "--no-edit"]);
+        fixture.head = git(fixture.dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+        write(fixture.dir.path(), ".archer/notes/ledger.md", "---\ntype: decision\n---\nLedger.\n");
+        let model = Counting { inner: &Down, calls: AtomicUsize::new(0) };
+        let connects = AtomicUsize::new(0);
+        let embedder = || {
+            connects.fetch_add(1, Ordering::Relaxed);
+            Ok(NoteEmbedder::Off)
+        };
+
+        let context = fixture.assemble_with(Ok(&model), &embedder);
+
+        assert_eq!(model.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(connects.load(Ordering::Relaxed), 0);
+        assert!(matches!(context.model_outage, Some(ModelError::Unreachable { .. })));
+        let found = unavailable(&context);
+        let rules: Vec<&str> = found
+            .iter()
+            .filter(|(of, _)| *of == Source::Rules)
+            .map(|(_, detail)| *detail)
+            .collect();
+        assert!(
+            matches!(&rules[..], [detail] if detail.contains(", nor those of 1 instruction file after it: cannot connect")),
+            "{rules:?}"
+        );
+        assert!(found.contains(&(
+            Source::RelatedNotes,
+            "notes were not searched by meaning, because the model server stopped answering"
+        )));
+    }
+
+    #[test]
+    fn only_an_embedding_model_server_that_is_down_hung_or_cut_off_is_an_outage() {
+        type Connect<'a> = &'a dyn Fn() -> Result<NoteEmbedder, ModelError>;
+        let cases: [(Connect<'_>, bool); 6] = [
+            (&|| Err(unreachable()), true),
+            (&|| Err(timeout()), true),
+            (&|| Err(cut_off()), true),
+            (&|| Ok(NoteEmbedder::Ready(Box::new(Failing(timeout)))), true),
+            (&|| Err(invalid()), false),
+            (&|| Ok(NoteEmbedder::Ready(Box::new(Failing(invalid)))), false),
+        ];
+        let mut fixture = Fixture::new();
+        write(fixture.dir.path(), ".archer/notes/ledger.md", "---\ntype: decision\n---\nLedger.\n");
+        let model = rule_extractor();
+
+        for (index, (embedder, is_outage)) in cases.into_iter().enumerate() {
+            let context = fixture.assemble_with(Ok(&model), embedder);
+
+            assert_eq!(context.model_outage.is_some(), is_outage, "case {index}");
+            assert!(
+                unavailable(&context)
+                    .iter()
+                    .any(|(source, detail)| *source == Source::RelatedNotes
+                        && detail.starts_with("notes were not searched by meaning: ")),
+                "case {index}: {:?}",
+                context.unavailable
+            );
+        }
     }
 
     #[test]

@@ -194,9 +194,31 @@ archer [--json]
 
 Runs the engine: it takes events from the git hooks, the Claude Code hooks and
 `archer review`, reviews one job at a time, and prints what it does. It runs from any
-directory, because there is one engine per user; inside a repository it also reads that
-repository's config. It never fails on the model server being down: jobs wait until it
-answers.
+directory, because there is one engine per user; each review reads the config of its own
+repository. It never fails a job for the model server being down, or for your global
+config file being unreadable or invalid: jobs wait, without spending an attempt, until the
+server answers or the file is fixed, and the engine says why once:
+
+```text
+10:36:12Z config   config.toml is invalid: /Users/ana/.config/archer/config.toml is not a valid Archer config file: …; reviews wait until it is fixed
+```
+
+A repository's `.archer/config.toml` that cannot be read or is invalid holds nothing up:
+it is ignored, that repository's reviews use the global config alone, and `archer context`
+lists it under "Unavailable". A config warning, this one or one such as a repository's
+config setting `[model]`, is printed as `config   warning: …` the first time a review reads
+it in each run of the engine:
+
+```text
+10:36:12Z config   warning: `.archer/config.toml` in /Users/ana/src/shop is invalid and is ignored: …
+```
+
+If the model server stops answering, cannot be reached or breaks the connection while a
+review reads the rules of instruction files or searches notes by meaning, the job is
+retried later rather than reviewed without them.
+
+Each review reads exactly the context that [`archer context`](#archer-context) shows for
+its target: the same items, in the same model calls, with the same messages.
 
 ```text
 archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
@@ -204,11 +226,17 @@ archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 10:35:02Z model    qwen2.5-coder:14b@sha256:0a8c2669… is ready
 10:35:04Z commit   shop: 1 queued
 10:35:04Z review   3c697c4  shop
-10:35:04Z found    1 new  in 3c697c4 (1 call)
+10:35:09Z found    1 new  in 3c697c4 (1 call) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
 ```
 
+A finished review says what it stored, how many model calls it made, how many context items
+it read, the diff included, and how many it left out of every call for lack of room. After
+a `;` comes the first source it could not build, as `archer context` lists it under
+"Unavailable", cut to 120 characters; `archer context` shows the rest.
+
 Each line starts with the time in UTC, marked `Z`, because the standard library cannot
-read the local time zone. Config warnings are printed first, as `warning: …` on stderr.
+read the local time zone. The warnings of the config read at start are printed first, as
+`warning: …` on stderr.
 
 If the engine is already running, it prints `` Archer is already running. See `archer status`. ``
 and exits 0.
@@ -223,9 +251,10 @@ lock, the next start replaces the socket, and a review that was cut off runs aga
 {"v": 1, "kind": "listening", "socket": "/Users/ana/.local/state/archer/archer.sock", "at": 1765532094000}
 ```
 
-The kinds are `listening`, `model_ready`, `model_unavailable`, `event_accepted`,
-`events_waiting`, `event_rejected`, `job_started`, `job_finished` and
-`snoozes_reopened`. An `event_accepted` line counts what the event did to the queue:
+The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
+`config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `job_started`,
+`job_finished` and `snoozes_reopened`. `config_invalid` and `config_warning` carry the
+message as `detail`. An `event_accepted` line counts what the event did to the queue:
 `queued` new jobs, finished jobs for the same target `requeued` (as a forced review
 does), jobs `merged` into the existing job for the same target, targets
 `already_reviewed` and not reviewed again, and queued jobs `cancelled`:
@@ -235,8 +264,26 @@ does), jobs `merged` into the existing job for the same target, targets
 ```
 
 In text these read `1 queued`, `queued again`, `joined the existing review`,
-`already reviewed` and `1 cancelled`, joined with commas, or `nothing to queue`. A config warning is `{"v": 1, "kind": "warning", "message": "…"}`, and
-a running engine is `{"v": 1, "kind": "already_running"}`.
+`already reviewed` and `1 cancelled`, joined with commas, or `nothing to queue`.
+
+A `job_finished` line has the job's `outcome`, and for a finished review a `summary`: the
+changed `files` reviewed and `skipped`, the model `calls`, the findings `inserted`,
+`updated`, `suppressed` as rejected before, and `dropped` because their evidence was not in
+the diff of their call, and the `context` the review read:
+
+```json
+{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 1, "inserted": 1, "updated": 0, "suppressed": 0, "dropped": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}}, "at": 1765532109000}
+```
+
+- `context.items` counts the items read by at least one call, the diff included, and
+  `context.dropped` the items left out of every call they apply to, for lack of room.
+- `context.unavailable` and `context.left_out` are the entries of the
+  [Context JSON](data-model.md#context-json) of the same names.
+- A failed or retried job has `"summary": null`, and a retry carries `retry_at`:
+  `"outcome": {"state": "retry", "retry_at": 1765532114000}`.
+
+A config warning printed at start is `{"v": 1, "kind": "warning", "message": "…"}`, and a
+running engine is `{"v": 1, "kind": "already_running"}`.
 
 **Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
 error it cannot wait out, such as an unusable database.
@@ -469,6 +516,12 @@ With no target and nothing uncommitted, it prints
 - With nothing to review, `"nothing_to_review": true` replaces `engine`, and for a
   commit or range already reviewed, `"already_reviewed": true` does.
 
+`archer review` returns once the request is saved, before the review runs, so its output
+holds no result. The engine reviews the target with exactly the context
+[`archer context`](#archer-context) shows for it, and reports what the review found and
+read on its `found` line and in the `context` of its `job_finished` JSON (see
+[`archer`](#archer)).
+
 **Exit status:** 1 when the directory is not in a git worktree, a revision is unknown, the
 range is empty, or the request could not be saved.
 
@@ -488,7 +541,8 @@ it prints `Nothing to review: no uncommitted changes.`
 
 - `--full` also prints every item in full.
 - `--prompt` prints exactly the system and user messages of each call, in place of the
-  summary.
+  summary: the messages the review of the same target sends. See
+  [context.md](context.md#seeing-the-context) for what can change between the two.
 
 It reviews nothing and needs no running engine. It writes Archer's caches, and for your
 uncommitted changes, git objects: like a review, it reads them through a temporary index

@@ -16,7 +16,7 @@ use crate::time::Timestamp;
 
 /// Raised when a change to the review pipeline should make already-reviewed targets be
 /// reviewed again: jobs are unique per pipeline version.
-pub const PIPELINE_VERSION: u32 = 1;
+pub const PIPELINE_VERSION: u32 = 2;
 
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
@@ -608,8 +608,9 @@ fn cancel_queued_commits_in(
     Ok(cancelled)
 }
 
-/// Starts the most urgent job that is due: lowest priority value first, then the oldest,
-/// then the lowest id. The job becomes `running` and its attempt count goes up by one.
+/// Starts the most urgent job of the current [`PIPELINE_VERSION`] that is due: lowest
+/// priority value first, then the oldest, then the lowest id. The job becomes `running` and
+/// its attempt count goes up by one.
 ///
 /// # Errors
 ///
@@ -619,11 +620,14 @@ pub fn claim_next(store: &mut Store, now: Timestamp) -> Result<Option<Job>, Queu
     let claimed = store.write(|tx| {
         let sql = format!(
             "UPDATE jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1
-             WHERE id = (SELECT id FROM jobs WHERE state = 'queued' AND next_attempt_at <= ?1
+             WHERE id = (SELECT id FROM jobs
+                         WHERE state = 'queued' AND next_attempt_at <= ?1
+                           AND pipeline_version = ?2
                          ORDER BY priority, created_at, id LIMIT 1)
              RETURNING {JOB_COLUMNS}"
         );
-        let Some((id, job)) = tx.query_row(&sql, [now.as_millis()], read_job).optional()? else {
+        let args = params![now.as_millis(), PIPELINE_VERSION];
+        let Some((id, job)) = tx.query_row(&sql, args, read_job).optional()? else {
             return Ok(None);
         };
         if let Err(detail) = &job {
@@ -694,6 +698,24 @@ pub fn retry_later(
     outcome.map_err(|state| not_running(id, state.as_deref()))
 }
 
+/// Puts a running job back in the queue unrun, as if it had never been claimed: its attempt
+/// is not counted, and it is due at once.
+///
+/// # Errors
+///
+/// [`QueueError::NotRunning`] if the job is not running, [`QueueError::UnknownJob`] if it
+/// does not exist, or another error if the database fails.
+pub fn release(store: &mut Store, id: JobId, now: Timestamp) -> Result<(), QueueError> {
+    finish_running(
+        store,
+        id,
+        "UPDATE jobs SET state = 'queued', attempts = max(attempts - 1, 0), updated_at = ?2
+         WHERE id = ?1 AND state = 'running'",
+        None,
+        now,
+    )
+}
+
 /// Marks a running job as failed for good, recording why.
 ///
 /// # Errors
@@ -709,6 +731,52 @@ pub fn fail(store: &mut Store, id: JobId, error: &str, now: Timestamp) -> Result
         Some(error),
         now,
     )
+}
+
+/// Moves every queued or running job of an older [`PIPELINE_VERSION`] to the current one,
+/// in one transaction, so the current pipeline reviews it. When a job of the current version
+/// for the same target already exists, the old job is cancelled instead. Run when the engine
+/// starts, before [`requeue_interrupted`].
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn upgrade_old_jobs(store: &mut Store, now: Timestamp) -> Result<(), QueueError> {
+    Ok(store.write(|tx| {
+        let old = tx
+            .prepare(
+                "SELECT id, repo_id, target_kind, target FROM jobs
+                 WHERE pipeline_version < ?1 AND state IN ('queued', 'running')
+                 ORDER BY pipeline_version DESC, id",
+            )?
+            .query_map([PIPELINE_VERSION], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(i64, i64, String, String)>>>()?;
+        let reason = format!(
+            "cancelled because a job of pipeline version {PIPELINE_VERSION} reviews the same target"
+        );
+        for (id, repo, kind, target) in old {
+            let has_current: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE repo_id = ?1 AND target_kind = ?2
+                                                     AND target = ?3 AND pipeline_version = ?4)",
+                params![repo, kind, target, PIPELINE_VERSION],
+                |row| row.get(0),
+            )?;
+            if has_current {
+                tx.execute(
+                    "UPDATE jobs SET state = 'cancelled', error = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, reason, now.as_millis()],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE jobs SET pipeline_version = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, PIPELINE_VERSION, now.as_millis()],
+                )?;
+            }
+        }
+        Ok(())
+    })?)
 }
 
 /// Puts every running job back in the queue. Run when the engine starts, because a job
@@ -1581,8 +1649,8 @@ mod tests {
                 tx.execute(
                     "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version,
                                        priority, state, next_attempt_at, created_at, updated_at)
-                     VALUES (?1, '/src/shop', 'commit', 'bad\n\u{1b}[2J', 1, 0, 'queued', 0, 0, 0)",
-                    [repo.0],
+                     VALUES (?1, '/src/shop', 'commit', 'bad\n\u{1b}[2J', ?2, 0, 'queued', 0, 0, 0)",
+                    params![repo.0, PIPELINE_VERSION],
                 )?;
                 Ok(JobId(tx.last_insert_rowid()))
             })
@@ -1658,6 +1726,91 @@ mod tests {
         assert_eq!(find_job(&store, repo, &range).unwrap().unwrap().id, queued);
         assert_eq!(find_job(&store, repo, &Target::Commit(commit('b'))).unwrap(), None);
         assert_eq!(find_job(&store, other, &Target::Commit(commit('a'))).unwrap(), None);
+    }
+
+    fn insert_old_job(store: &mut Store, repo: RepoId, target: &Target, state: &str) -> JobId {
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version,
+                                       priority, state, next_attempt_at, created_at, updated_at)
+                     VALUES (?1, '/src/shop', ?2, ?3, ?4, 1, ?5, 0, 0, 0)",
+                    params![repo.0, target.kind(), target.encode(), PIPELINE_VERSION - 1, state],
+                )?;
+                Ok(JobId(tx.last_insert_rowid()))
+            })
+            .unwrap()
+    }
+
+    fn pipeline_version(store: &Store, id: JobId) -> u32 {
+        store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT pipeline_version FROM jobs WHERE id = ?1",
+                    [id.0],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_released_job_is_queued_again_due_at_once_without_counting_its_attempt() {
+        let (mut store, repo) = setup();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+
+        release(&mut store, id, at(1)).unwrap();
+
+        assert_eq!((job(&store, id).state, job(&store, id).attempts), (JobState::Queued, 0));
+        assert_eq!(claim_next(&mut store, at(1)).unwrap().unwrap().id, id);
+        assert!(matches!(
+            release(&mut store, JobId(id.0 + 1), at(2)),
+            Err(QueueError::UnknownJob { .. })
+        ));
+    }
+
+    #[test]
+    fn claim_next_skips_jobs_of_an_older_pipeline_version() {
+        let (mut store, repo) = setup();
+        insert_old_job(&mut store, repo, &Target::Commit(commit('a')), "queued");
+
+        assert_eq!(claim_next(&mut store, T0).unwrap(), None);
+    }
+
+    #[test]
+    fn an_unfinished_job_of_an_older_pipeline_is_upgraded_and_then_claimed() {
+        let (mut store, repo) = setup();
+        let queued = insert_old_job(&mut store, repo, &Target::Commit(commit('a')), "queued");
+        let running = insert_old_job(&mut store, repo, &Target::Commit(commit('b')), "running");
+        let done = insert_old_job(&mut store, repo, &Target::Commit(commit('c')), "done");
+
+        upgrade_old_jobs(&mut store, T0).unwrap();
+
+        assert_eq!(pipeline_version(&store, queued), PIPELINE_VERSION);
+        assert_eq!(pipeline_version(&store, running), PIPELINE_VERSION);
+        assert_eq!(pipeline_version(&store, done), PIPELINE_VERSION - 1);
+        assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, queued);
+        let found = find_job(&store, repo, &Target::Commit(commit('a'))).unwrap().unwrap();
+        assert_eq!((found.id, found.state), (queued, JobState::Running));
+    }
+
+    #[test]
+    fn an_old_job_whose_target_has_a_current_job_is_cancelled_with_the_reason() {
+        let (mut store, repo) = setup();
+        let target = Target::Commit(commit('a'));
+        let old = insert_old_job(&mut store, repo, &target, "queued");
+        let current = id_of(enqueue(&mut store, &new_job(repo, target.clone()), T0).unwrap());
+
+        upgrade_old_jobs(&mut store, at(1)).unwrap();
+
+        let cancelled = job(&store, old);
+        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert!(cancelled.error.unwrap().contains("reviews the same target"));
+        assert_eq!(pipeline_version(&store, old), PIPELINE_VERSION - 1);
+        assert_eq!(find_job(&store, repo, &target).unwrap().unwrap().id, current);
+        assert_eq!(claim_next(&mut store, at(1)).unwrap().unwrap().id, current);
     }
 
     #[test]

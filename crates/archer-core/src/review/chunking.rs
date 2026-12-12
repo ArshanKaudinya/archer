@@ -30,11 +30,6 @@ pub(super) struct Sizing<'a> {
     pub(super) top_level: &'a TopLevel,
 }
 
-/// A rough token count for `bytes` of text: code averages about three bytes per token.
-pub(super) fn estimate_tokens(bytes: usize) -> u64 {
-    u64::try_from(bytes).unwrap_or(u64::MAX).div_ceil(3)
-}
-
 /// Packs files into chunks of at most `sizing.target` tokens, in diff order. A file larger
 /// than the target is split at hunk boundaries, and a hunk larger than the target gets a
 /// chunk of its own, up to the file's whole room. A hunk larger than that is split into runs
@@ -301,11 +296,6 @@ mod tests {
 
     fn piece(file: &FileDiff, hunk: usize) -> FileDiff {
         with_hunks(file, vec![file.hunks[hunk].clone()])
-    }
-
-    #[test]
-    fn estimates_three_bytes_per_token_rounding_up() {
-        assert_eq!([0, 1, 3, 4].map(estimate_tokens), [0, 1, 1, 2]);
     }
 
     #[test]

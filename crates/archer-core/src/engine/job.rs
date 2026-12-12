@@ -1,24 +1,48 @@
-//! Running one claimed job: diff, review, store, and record the outcome in the queue.
+//! Running one claimed job: assemble its context, review, store, and record the outcome in
+//! the queue.
 
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::error::Error;
+use std::ffi::OsStr;
+use std::path::Path;
 
 use rusqlite::ErrorCode;
 
+use crate::config::{Config, ConfigWarning};
+use crate::context::item::Source;
+use crate::context::notes::NoteEmbedder;
 use crate::context::token_ratio::{self, Measurement};
+use crate::context::{self, Context, ContextError, Request};
 use crate::diff::{self, DiffError, FileDiff, SkipReason};
 use crate::escape;
 use crate::finding::{self, FindingError, Origin, Stored};
-use crate::git::{Blob, BlobError, DiffSpec, GitError, Repo};
+use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Job, JobId, QueueError, Target};
-use crate::review::{self, Budget, ReviewError, Subject};
+use crate::review::{self, ContextSummary, ReviewError};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
 const ARCHERIGNORE: &str = ".archerignore";
 const MAX_ARCHERIGNORE_BYTES: u64 = 64 * 1024;
+
+/// What a job reviews with, besides its own repository and the queue.
+pub(crate) struct Reviewer<'a> {
+    /// The model that reviews, which also extracts the rules of instruction files.
+    pub backend: &'a dyn Backend,
+    /// The configuration in effect for the job's worktree.
+    pub config: &'a Config,
+    /// What was ignored while `config` was loaded.
+    pub config_warnings: &'a [ConfigWarning],
+    /// Where to look for analyzers and `gh`, in the form of `PATH`.
+    pub search_path: &'a OsStr,
+    /// Archer's cache folder, where analyzers that build keep their output.
+    pub cache_dir: &'a Path,
+    /// The user's own `~/.claude/CLAUDE.md`, which may not exist.
+    pub home_instructions: Option<&'a Path>,
+}
 
 /// What running one job did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +70,7 @@ pub enum Outcome {
     Failed,
 }
 
-/// What a completed review covered, cost and stored.
+/// What a completed review covered, read, cost and stored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ReviewSummary {
     /// Changed files that were reviewed.
@@ -62,10 +86,10 @@ pub struct ReviewSummary {
     pub updated: usize,
     /// Findings not stored because they were rejected before.
     pub suppressed: usize,
-    /// Findings and code the review left out.
+    /// Findings left out because their evidence was not in the diff of their call.
     pub dropped: usize,
-    /// Why the reviewed tree's `.archerignore` could not be used, so that it ignored nothing.
-    pub archerignore_problem: Option<String>,
+    /// What the review read besides the diff.
+    pub context: ContextSummary,
 }
 
 /// The queue could not record a job's outcome. It carries the outcome, so recording can be
@@ -90,9 +114,10 @@ pub(super) enum Conclusion {
     WillRepeat { error: String },
 }
 
-/// Reviews what `job` targets, stores the findings and records exactly one outcome for it
-/// in the queue. `clock` is read once, after the model has answered, so a long review
-/// records the time it finished.
+/// Reviews what `job` targets with exactly the context [`context::assemble`] builds for it,
+/// stores the findings and records exactly one outcome for it in the queue. `clock` is read
+/// as the job starts, which bounds what its context reads, and again once the model has
+/// answered, so a long review records the time it finished.
 ///
 /// # Errors
 ///
@@ -100,14 +125,14 @@ pub(super) enum Conclusion {
 /// recorded as the job's outcome.
 pub(crate) fn run(
     store: &mut Store,
-    backend: &dyn Backend,
-    budget: &Budget,
+    reviewer: &Reviewer<'_>,
     job: &Job,
     clock: &dyn Fn() -> Timestamp,
 ) -> Result<Ran, JobError> {
+    let started = clock();
     let finished_at = OnceCell::new();
-    let now = || *finished_at.get_or_init(clock);
-    let conclusion = match review_and_store(store, backend, budget, job, &now) {
+    let finished = || *finished_at.get_or_init(clock);
+    let conclusion = match review_and_store(store, reviewer, job, started, &finished) {
         Ok(summary) => Conclusion::Reviewed(summary),
         Err(failure) => {
             let error = one_line(&failure);
@@ -119,7 +144,7 @@ pub(crate) fn run(
             }
         }
     };
-    record(store, job.id, conclusion, now())
+    record(store, job.id, conclusion, finished())
 }
 
 /// Records `conclusion` as the outcome of the running job `job`.
@@ -156,67 +181,74 @@ pub(super) fn record(
     }
 }
 
+/// Assembles `job`'s context from the same request `archer context` makes for its target, so
+/// that the review reads exactly what `archer context` shows.
+fn context_of(
+    store: &mut Store,
+    reviewer: &Reviewer<'_>,
+    repo: &Repo,
+    job: &Job,
+    now: Timestamp,
+) -> Result<Context, Failure> {
+    let config = reviewer.config;
+    let model = &config.model;
+    let embedder =
+        || NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout);
+    let request = Request {
+        repo,
+        target: &job.target,
+        transcript: job.transcript.as_deref(),
+        config,
+        config_warnings: reviewer.config_warnings,
+        reviewer: Ok(reviewer.backend),
+        embedder: &embedder,
+        search_path: reviewer.search_path,
+        cache_dir: reviewer.cache_dir,
+        home_instructions: reviewer.home_instructions,
+        now,
+    };
+    let mut context = context::assemble(store, &request, &mut |_| {})?;
+    match context.model_outage.take() {
+        Some(error) => Err(Failure::ModelOutage(error)),
+        None => Ok(context),
+    }
+}
+
 fn review_and_store(
     store: &mut Store,
-    backend: &dyn Backend,
-    budget: &Budget,
+    reviewer: &Reviewer<'_>,
     job: &Job,
-    now: &dyn Fn() -> Timestamp,
+    started: Timestamp,
+    finished: &dyn Fn() -> Timestamp,
 ) -> Result<ReviewSummary, Failure> {
     let repo = Repo::discover(&job.worktree)?;
-    let (spec, intent, commit, reviewed_tree) = match &job.target {
-        Target::Commit(id) => {
-            let info = repo.commit_info(id)?;
-            let intent = format!("{}\n\n{}", info.subject, info.body);
-            (DiffSpec::Commit(id.clone()), Some(intent), Some(id.clone()), id.as_str())
-        }
-        Target::Range { base, head } => {
-            let mut intent = String::from("Commits in this range:");
-            for id in repo.commits_in_range(base, head)? {
-                // The review cuts the intent at this length, so further subjects are unused.
-                if intent.len() > review::MAX_INTENT_BYTES {
-                    break;
-                }
-                intent.push('\n');
-                intent.push_str(&repo.commit_info(&id)?.subject);
-            }
-            let spec = DiffSpec::Range { base: base.clone(), head: head.clone() };
-            (spec, Some(intent), Some(head.clone()), head.as_str())
-        }
-        Target::Snapshot(snapshot) => {
-            (DiffSpec::Snapshot(snapshot.clone()), None, None, snapshot.tree.as_str())
-        }
-    };
-
-    let mut files = diff::parse(&repo.diff(&spec)?)?;
-    let paths: Vec<&str> = files.iter().map(FileDiff::path).collect();
-    let generated = repo.generated_paths(reviewed_tree, &paths)?;
-    let (ignored, archerignore_problem) = match read_archerignore(&repo, reviewed_tree)? {
-        Ok(ignored) => (ignored, None),
-        Err(problem) => (GlobList::default(), Some(problem)),
-    };
-    let changed = files.len();
-    files.retain(|file| skip_reason(file, |path| generated.contains(path), &ignored).is_none());
-    let mut summary = ReviewSummary {
-        files: files.len(),
-        skipped: changed - files.len(),
-        archerignore_problem,
-        ..ReviewSummary::default()
-    };
-    if files.is_empty() {
-        return Ok(summary);
-    }
-
-    let review =
-        review::review(backend, &Subject { files: &files, intent: intent.as_deref() }, budget)?;
-    summary.calls = review.calls;
-    summary.dropped = review.dropped.len();
-    let now = now();
+    let context = context_of(store, reviewer, &repo, job, started)?;
+    let review = review::review(reviewer.backend, &context)?;
+    let now = finished();
+    let backend = reviewer.backend;
     if let Some(measurement) = Measurement::new(review.prompt_bytes, review.prompt_tokens) {
         // A lost measurement barely moves an average over a million tokens, while failing the
         // job for it would review the change again.
         let _ = token_ratio::record(store, backend.model_id(), measurement, now);
     }
+    let reviewed_files: BTreeSet<&str> = context
+        .items
+        .iter()
+        .filter(|numbered| numbered.item.source() == Source::Diff)
+        .flat_map(|numbered| numbered.item.paths().iter().map(String::as_str))
+        .collect();
+    let mut summary = ReviewSummary {
+        files: reviewed_files.len(),
+        skipped: context.skipped_files.len(),
+        calls: review.calls,
+        dropped: review.dropped.len(),
+        context: review.context,
+        ..ReviewSummary::default()
+    };
+    let commit = match &job.target {
+        Target::Commit(id) | Target::Range { head: id, .. } => Some(id.clone()),
+        Target::Snapshot(_) => None,
+    };
     let origin = Origin {
         job: job.id,
         commit,
@@ -278,9 +310,23 @@ enum Failure {
     #[error(transparent)]
     Diff(#[from] DiffError),
     #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("the model server stopped answering while the context was read: {0}")]
+    ModelOutage(ModelError),
+    #[error(transparent)]
     Review(#[from] ReviewError),
     #[error(transparent)]
     Finding(#[from] FindingError),
+}
+
+impl From<ContextError> for Failure {
+    fn from(error: ContextError) -> Self {
+        match error {
+            ContextError::Git(error) => Failure::Git(error),
+            ContextError::Diff(error) => Failure::Diff(error),
+            ContextError::Store(error) => Failure::Store(error),
+        }
+    }
 }
 
 /// Whether a retry of the job may succeed.
@@ -296,20 +342,20 @@ enum Kind {
 /// No arm is a catch-all, so a new error variant does not compile until it is classified.
 fn kind(failure: &Failure) -> Kind {
     match failure {
+        Failure::Store(error) | Failure::Finding(FindingError::Store(error)) => store_kind(error),
         Failure::Git(
             GitError::Io { .. }
             // Installing git fixes it, without any change to the repository.
             | GitError::GitNotFound,
         )
+        // Rules or notes would be missing from a review now, and never added after.
+        | Failure::ModelOutage(_)
         | Failure::Review(ReviewError::Model(
             ModelError::Unreachable { .. }
             | ModelError::Transport { .. }
             | ModelError::Timeout { .. }
             // The user may still pull the model.
             | ModelError::ModelNotFound { .. },
-        ))
-        | Failure::Finding(FindingError::Store(
-            StoreError::Busy { .. } | StoreError::Unreadable { .. },
         )) => Kind::Transient,
 
         // A server error or rate limit may pass; any other status repeats for the same request.
@@ -318,11 +364,6 @@ fn kind(failure: &Failure) -> Kind {
         {
             Kind::Transient
         }
-        Failure::Finding(FindingError::Store(
-            StoreError::Open { source, .. }
-            | StoreError::Query { source, .. }
-            | StoreError::Sqlite(source),
-        )) if is_io(source) => Kind::Transient,
 
         Failure::Git(
             // Git ran and refused; it answers the same way until the user acts.
@@ -361,26 +402,39 @@ fn kind(failure: &Failure) -> Kind {
             // Storing never changes a finding's state, so these would be a bug a retry repeats.
             | FindingError::NotFound(_)
             | FindingError::IllegalTransition { .. }
-            | FindingError::OnlyUserMayOverride { .. }
-            | FindingError::Store(
-                // The database file is damaged or belongs to another version of Archer, and
-                // only the user can fix that.
-                StoreError::NotADatabase { .. }
-                | StoreError::Corrupt { .. }
-                | StoreError::WalUnavailable { .. }
-                | StoreError::SchemaTooNew { .. }
-                | StoreError::Migrate { .. }
-                // Not I/O, so a constraint or type error that a retry would repeat.
-                | StoreError::Open { .. }
-                | StoreError::Query { .. }
-                | StoreError::Sqlite(_),
-            ),
+            | FindingError::OnlyUserMayOverride { .. },
         ) => Kind::Permanent,
     }
 }
 
+fn store_kind(error: &StoreError) -> Kind {
+    match error {
+        StoreError::Busy { .. } | StoreError::Unreadable { .. } => Kind::Transient,
+        StoreError::Open { source, .. } | StoreError::Query { source, .. } | StoreError::Sqlite(source)
+            if is_io(source) =>
+        {
+            Kind::Transient
+        }
+        // The database file is damaged or belongs to another version of Archer, and only the
+        // user can fix that.
+        StoreError::NotADatabase { .. }
+        | StoreError::Corrupt { .. }
+        | StoreError::WalUnavailable { .. }
+        | StoreError::SchemaTooNew { .. }
+        | StoreError::Migrate { .. }
+        // Not I/O, so a constraint or type error that a retry would repeat.
+        | StoreError::Open { .. }
+        | StoreError::Query { .. }
+        | StoreError::Sqlite(_) => Kind::Permanent,
+    }
+}
+
 fn is_unreachable(failure: &Failure) -> bool {
-    matches!(failure, Failure::Review(ReviewError::Model(ModelError::Unreachable { .. })))
+    matches!(
+        failure,
+        Failure::Review(ReviewError::Model(ModelError::Unreachable { .. }))
+            | Failure::ModelOutage(ModelError::Unreachable { .. })
+    )
 }
 
 fn is_io(error: &rusqlite::Error) -> bool {
@@ -414,28 +468,106 @@ pub(super) fn one_line(error: &dyn Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::fmt::Write as _;
     use std::fs;
-    use std::path::Path;
     use std::process::Command;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::diff::FileDiff;
     use crate::finding::{Actor, Filter, Finding, Verdict};
     use crate::git::CommitId;
     use crate::model::{ChatRequest, ChatResponse, Replay, request_key};
-    use crate::queue::{JobState, NewJob, Priority, RepoId, Request};
+    use crate::paths::Paths;
+    use crate::queue::{JobState, NewJob, Priority, RepoId, Request as JobRequest};
+    use crate::review::Messages;
 
     const MODEL: &str = "qwen2.5-coder:14b@sha256:test";
     const T0: Timestamp = Timestamp::from_millis(1_765_532_400_000);
     const FINISHED: Timestamp = Timestamp::from_millis(1_765_532_460_000);
     const EVIDENCE: &str = "return sum(items) - 1";
 
-    fn budget() -> Budget {
-        Budget { context_tokens: 8192 }
+    /// What a job reviews with in these tests: no note search, no instruction file of the
+    /// user's own, and only the analyzers a test puts in its own search path.
+    struct Setting {
+        config: Config,
+        bin: TempDir,
+        cache: TempDir,
+    }
+
+    impl Setting {
+        fn new() -> Setting {
+            let home = TempDir::new().unwrap();
+            let paths = Paths::from_vars(|name| {
+                (name == "HOME").then(|| home.path().as_os_str().to_owned())
+            })
+            .unwrap();
+            let mut config = Config::load(&paths, None).unwrap().config;
+            config.notes.embed_model = None;
+            config.model.context_tokens = 8192;
+            Setting { config, bin: TempDir::new().unwrap(), cache: TempDir::new().unwrap() }
+        }
+
+        fn search_path(&self) -> OsString {
+            self.bin.path().as_os_str().to_owned()
+        }
+
+        /// Runs `job` with `backend`, every job's config being this setting's.
+        fn run(
+            &self,
+            store: &mut Store,
+            backend: &dyn Backend,
+            job: &Job,
+            clock: &dyn Fn() -> Timestamp,
+        ) -> Result<Ran, JobError> {
+            let search_path = self.search_path();
+            let reviewer = Reviewer {
+                backend,
+                config: &self.config,
+                config_warnings: &[],
+                search_path: &search_path,
+                cache_dir: self.cache.path(),
+                home_instructions: None,
+            };
+            run(store, &reviewer, job, clock)
+        }
+
+        /// The context of `target` in `dir`, assembled on its own rather than by a job, as
+        /// `store` holds the findings and caches now.
+        fn context(&self, store: &mut Store, dir: &Path, target: &Target) -> Context {
+            self.context_with(store, dir, target, &Replay::new(MODEL, []))
+        }
+
+        /// [`Setting::context`] with `model` extracting the rules of instruction files.
+        fn context_with(
+            &self,
+            store: &mut Store,
+            dir: &Path,
+            target: &Target,
+            model: &dyn Backend,
+        ) -> Context {
+            let repo = Repo::discover(dir).unwrap();
+            let search_path = self.search_path();
+            let request = Request {
+                repo: &repo,
+                target,
+                transcript: None,
+                config: &self.config,
+                config_warnings: &[],
+                reviewer: Ok(model),
+                embedder: &|| Ok(NoteEmbedder::Off),
+                search_path: &search_path,
+                cache_dir: self.cache.path(),
+                home_instructions: None,
+                now: FINISHED,
+            };
+            context::assemble(store, &request, &mut |_| {}).unwrap()
+        }
     }
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -486,6 +618,16 @@ mod tests {
         (dir, first, second)
     }
 
+    /// [`repo_with_bug`], whose second commit also adds a `CLAUDE.md` with one rule.
+    fn repo_with_bug_and_rules() -> (TempDir, CommitId) {
+        let (dir, _, _) = repo_with_bug();
+        fs::write(dir.path().join("CLAUDE.md"), "# Rules\n\n- Totals count every item.\n").unwrap();
+        run_git(dir.path(), &["add", "-A"]);
+        run_git(dir.path(), &["commit", "-q", "--amend", "--no-edit"]);
+        let second = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+        (dir, second)
+    }
+
     fn open_store(dir: &Path) -> (Store, RepoId) {
         let mut store = Store::open_in_memory().unwrap();
         let common_dir = Repo::discover(dir).unwrap().common_dir().to_owned();
@@ -503,32 +645,43 @@ mod tests {
             agent: None,
             session: None,
             transcript: None,
-            requested: Request::Review { force: true },
+            requested: JobRequest::Review { force: true },
         };
         queue::enqueue(store, &job, T0).unwrap();
         queue::claim_next(store, T0).unwrap().unwrap()
-    }
-
-    fn files_of(dir: &Path, spec: &DiffSpec) -> Vec<FileDiff> {
-        diff::parse(&Repo::discover(dir).unwrap().diff(spec).unwrap()).unwrap()
-    }
-
-    fn key(files: &[FileDiff], intent: Option<&str>, seed: u64) -> String {
-        let user = review::user_message(files, intent);
-        let request: ChatRequest<'_> = review::request(&user, seed, &budget());
-        request_key(&request)
     }
 
     fn response(content: &str) -> ChatResponse {
         ChatResponse { content: content.to_owned(), prompt_tokens: 500, output_tokens: 40 }
     }
 
-    fn answer_with_finding() -> String {
+    fn key(messages: &Messages, seed: u64) -> String {
+        request_key(&review::request(messages, seed, 8192))
+    }
+
+    /// A model that answers each call of `context` with what `answer` gives for its messages.
+    fn answering(context: &Context, answer: impl Fn(&Messages) -> String) -> Replay {
+        let recordings: Vec<(String, ChatResponse)> = context
+            .calls
+            .iter()
+            .map(|call| {
+                let messages = context.messages(call);
+                (key(&messages, 0), response(&answer(&messages)))
+            })
+            .collect();
+        Replay::new(MODEL, recordings)
+    }
+
+    fn nothing() -> String {
+        json!({"findings": []}).to_string()
+    }
+
+    fn finding_on(path: &str, line: u32, evidence: &str) -> String {
         json!({"findings": [{
-            "path": "calc.py",
-            "evidence": EVIDENCE,
-            "line_start": 2,
-            "line_end": 2,
+            "path": path,
+            "evidence": evidence,
+            "line_start": line,
+            "line_end": line,
             "title": "The total leaves out the last item",
             "body": "Subtracting one changes the sum, not the number of items.",
             "category": "logic",
@@ -536,6 +689,10 @@ mod tests {
             "confidence": 0.9,
         }]})
         .to_string()
+    }
+
+    fn answer_with_finding() -> String {
+        finding_on("calc.py", 2, EVIDENCE)
     }
 
     fn findings(store: &Store) -> Vec<Finding> {
@@ -559,6 +716,37 @@ mod tests {
         answered: AtomicBool,
     }
 
+    impl Backend for Watched {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let answer = self.replay.chat(request);
+            self.answered.store(true, Ordering::SeqCst);
+            answer
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
+    /// Replay that keeps every request it receives.
+    struct Recorded {
+        replay: Replay,
+        requests: Mutex<Vec<(String, String, u64)>>,
+    }
+
+    impl Backend for Recorded {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let received =
+                (request.system.to_owned(), request.user.to_owned(), request.sampling.seed);
+            self.requests.lock().unwrap().push(received);
+            self.replay.chat(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
     /// A model server that is not running.
     struct Unreachable;
 
@@ -572,87 +760,93 @@ mod tests {
         }
     }
 
-    impl Backend for Watched {
-        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
-            let answer = self.replay.chat(request);
-            self.answered.store(true, Ordering::SeqCst);
-            answer
-        }
+    #[test]
+    fn the_model_receives_exactly_the_messages_of_the_assembled_context() {
+        let (dir, second) = repo_with_bug_and_rules();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let expected: Vec<(String, String, u64)> = context
+            .calls
+            .iter()
+            .map(|call| {
+                let messages = context.messages(call);
+                (messages.system.to_owned(), messages.user, 0)
+            })
+            .collect();
+        let backend =
+            Recorded { replay: answering(&context, |_| nothing()), requests: Mutex::default() };
+        let job = claim(&mut store, repo, dir.path(), target);
 
-        fn model_id(&self) -> &str {
-            self.replay.model_id()
-        }
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let requests = backend.requests.lock().unwrap();
+        let reviews: Vec<&(String, String, u64)> = requests
+            .iter()
+            .filter(|(_, user, _)| !user.starts_with("<instruction-file>"))
+            .collect();
+        assert_eq!(reviews, expected.iter().collect::<Vec<_>>());
+        let user = &expected[0].1;
+        assert!(user.starts_with("<diff>\n") && user.contains("=== modified: calc.py\n"), "{user}");
+        assert!(user.contains("<context source=\"intent\" title=\"Intent\">"), "{user}");
+        let summary = ran.review.unwrap();
+        assert_eq!(summary.context.items, context.calls[0].items.len());
+        assert!(
+            summary.context.unavailable.iter().any(|missing| missing.source == Source::Rules),
+            "the rules could not be extracted: {:?}",
+            summary.context.unavailable
+        );
     }
 
     #[test]
     fn a_commit_with_a_real_finding_is_done_and_stores_it_with_its_commit_and_model() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
-        let intent = "Leave out the last item\n\nThe last item is a header.";
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let backend = Watched {
-            replay: Replay::new(
-                MODEL,
-                [(key(&files, Some(intent), 0), response(&answer_with_finding()))],
-            ),
+            replay: answering(&context, |_| answer_with_finding()),
             answered: AtomicBool::new(false),
         };
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
-        let clock = || {
-            assert!(
-                backend.answered.load(Ordering::SeqCst),
-                "clock read before the model answered"
-            );
-            FINISHED
-        };
+        let clock = || if backend.answered.load(Ordering::SeqCst) { FINISHED } else { T0 };
 
-        let ran = run(&mut store, &backend, &budget(), &job, &clock).unwrap();
+        let ran = setting.run(&mut store, &backend, &job, &clock).unwrap();
 
-        assert_eq!(
-            ran,
-            Ran {
-                job: job.id,
-                outcome: Outcome::Done,
-                review: Some(ReviewSummary {
-                    files: 1,
-                    calls: 1,
-                    inserted: 1,
-                    ..ReviewSummary::default()
-                }),
-                model_unreachable: false,
-            }
-        );
+        assert_eq!((ran.job, ran.outcome, ran.model_unreachable), (job.id, Outcome::Done, false));
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.files, summary.calls, summary.inserted), (1, 1, 1));
         assert_eq!(job_row(&store, job.id).state, JobState::Done);
         let [stored] = findings(&store).try_into().unwrap();
         assert_eq!(stored.commit, Some(second));
         assert_eq!(stored.model, MODEL);
         assert_eq!(stored.job, job.id);
         assert_eq!(stored.prompt_version, review::PROMPT_VERSION);
-        assert_eq!(stored.created_at, FINISHED);
+        assert_eq!(stored.created_at, FINISHED, "stored when the model had answered");
     }
 
     #[test]
     fn each_review_adds_its_prompt_bytes_and_tokens_to_the_models_token_ratio() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
-        let intent = "Leave out the last item\n\nThe last item is a header.";
-        let user = review::user_message(&files, Some(intent));
-        let request = review::request(&user, 0, &budget());
-        let bytes = request.system.len() + request.user.len();
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
+        let messages = context.messages(call);
+        let bytes = messages.system.len() + messages.user.len();
         let tokens = u32::try_from(bytes / 4).unwrap();
-        let measured = ChatResponse {
-            content: answer_with_finding(),
-            prompt_tokens: tokens,
-            output_tokens: 40,
-        };
-        let backend = Replay::new(MODEL, [(request_key(&request), measured)]);
+        let measured =
+            ChatResponse { content: nothing(), prompt_tokens: tokens, output_tokens: 40 };
+        let backend = Replay::new(MODEL, [(key(&messages, 0), measured)]);
         assert!(!token_ratio::read(&store, MODEL).unwrap().is_measured());
         assert!(2 * u64::from(tokens) >= 2000, "two reviews measure enough tokens to use");
 
         for _ in 0..2 {
             let job = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
-            run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+            let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+            assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
         }
 
         let ratio = token_ratio::read(&store, MODEL).unwrap();
@@ -664,33 +858,33 @@ mod tests {
     fn running_a_requeued_job_again_updates_its_finding_instead_of_adding_one() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
-        let intent = "Leave out the last item\n\nThe last item is a header.";
-        let backend =
-            Replay::new(MODEL, [(key(&files, Some(intent), 0), response(&answer_with_finding()))]);
-        let first = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
-        run(&mut store, &backend, &budget(), &first, &|| FINISHED).unwrap();
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let first_context = setting.context(&mut store, dir.path(), &target);
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        let backend = answering(&first_context, |_| answer_with_finding());
+        setting.run(&mut store, &backend, &first, &|| FINISHED).unwrap();
 
-        let again = claim(&mut store, repo, dir.path(), Target::Commit(second));
-        let ran = run(&mut store, &backend, &budget(), &again, &|| FINISHED).unwrap();
+        let again_context = setting.context(&mut store, dir.path(), &target);
+        let again = claim(&mut store, repo, dir.path(), target);
+        let backend = answering(&again_context, |_| answer_with_finding());
+        let ran = setting.run(&mut store, &backend, &again, &|| FINISHED).unwrap();
 
-        assert_eq!(
-            ran.review,
-            Some(ReviewSummary { files: 1, calls: 1, updated: 1, ..ReviewSummary::default() })
-        );
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.calls, summary.inserted, summary.updated), (1, 0, 1));
         assert_eq!(findings(&store).len(), 1);
     }
 
     #[test]
-    fn a_rejected_finding_found_again_is_suppressed() {
+    fn a_rejected_finding_is_shown_to_the_model_and_suppressed_if_found_again() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
-        let intent = "Leave out the last item\n\nThe last item is a header.";
-        let backend =
-            Replay::new(MODEL, [(key(&files, Some(intent), 0), response(&answer_with_finding()))]);
-        let first = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
-        run(&mut store, &backend, &budget(), &first, &|| FINISHED).unwrap();
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let first_context = setting.context(&mut store, dir.path(), &target);
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        let backend = answering(&first_context, |_| answer_with_finding());
+        setting.run(&mut store, &backend, &first, &|| FINISHED).unwrap();
         let [found] = findings(&store).try_into().unwrap();
         finding::resolve(
             &mut store,
@@ -703,14 +897,23 @@ mod tests {
         )
         .unwrap();
 
-        let again = claim(&mut store, repo, dir.path(), Target::Commit(second));
-        let ran = run(&mut store, &backend, &budget(), &again, &|| FINISHED).unwrap();
+        let again_context = setting.context(&mut store, dir.path(), &target);
+        let again = claim(&mut store, repo, dir.path(), target);
+        let backend = answering(&again_context, |messages| {
+            assert!(
+                messages.user.contains("<context source=\"past_findings\"")
+                    && messages.user.contains("- rejected, line 2, logic:")
+                    && messages.user.contains("reason: intended"),
+                "{}",
+                messages.user
+            );
+            answer_with_finding()
+        });
+        let ran = setting.run(&mut store, &backend, &again, &|| FINISHED).unwrap();
 
         assert_eq!(ran.outcome, Outcome::Done);
-        assert_eq!(
-            ran.review,
-            Some(ReviewSummary { files: 1, calls: 1, suppressed: 1, ..ReviewSummary::default() })
-        );
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.calls, summary.suppressed), (1, 1));
         let [still] = findings(&store).try_into().unwrap();
         assert_eq!(still.state, finding::State::Rejected);
     }
@@ -730,14 +933,15 @@ mod tests {
         let (mut store, repo) = open_store(dir.path());
         let job = claim(&mut store, repo, dir.path(), Target::Commit(commit));
 
-        let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
+        let ran =
+            Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
         assert_eq!(ran.outcome, Outcome::Done);
         assert_eq!(ran.review, Some(ReviewSummary { skipped: 2, ..ReviewSummary::default() }));
     }
 
     #[test]
-    fn a_range_lists_its_commits_as_the_intent_and_stores_its_head() {
+    fn a_range_stores_its_findings_under_its_head() {
         let dir = TempDir::new().unwrap();
         run_git(dir.path(), &["init", "-q", "-b", "main"]);
         let base = commit_file(dir.path(), "README", "calc\n", "Start");
@@ -753,15 +957,17 @@ mod tests {
             &format!("def total(items):\n    {EVIDENCE}\n"),
             "Leave out the last item\n\nThe last item is a header.",
         );
-        let files =
-            files_of(dir.path(), &DiffSpec::Range { base: base.clone(), head: head.clone() });
-        let intent = "Commits in this range:\nAdd total\nLeave out the last item";
-        let backend =
-            Replay::new(MODEL, [(key(&files, Some(intent), 0), response(&answer_with_finding()))]);
         let (mut store, repo) = open_store(dir.path());
-        let job = claim(&mut store, repo, dir.path(), Target::Range { base, head: head.clone() });
+        let setting = Setting::new();
+        let target = Target::Range { base, head: head.clone() };
+        let context = setting.context(&mut store, dir.path(), &target);
+        let backend = answering(&context, |messages| {
+            assert!(messages.user.contains(": Add total\n"), "{}", messages.user);
+            answer_with_finding()
+        });
+        let job = claim(&mut store, repo, dir.path(), target);
 
-        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
 
         assert_eq!(ran.outcome, Outcome::Done);
         let [stored] = findings(&store).try_into().unwrap();
@@ -774,13 +980,14 @@ mod tests {
         fs::write(dir.path().join("calc.py"), format!("def total(items):\n    {EVIDENCE} - 1\n"))
             .unwrap();
         let snapshot = Repo::discover(dir.path()).unwrap().snapshot_worktree().unwrap();
-        let files = files_of(dir.path(), &DiffSpec::Snapshot(snapshot.clone()));
-        let backend =
-            Replay::new(MODEL, [(key(&files, None, 0), response(&answer_with_finding()))]);
         let (mut store, repo) = open_store(dir.path());
-        let job = claim(&mut store, repo, dir.path(), Target::Snapshot(snapshot));
+        let setting = Setting::new();
+        let target = Target::Snapshot(snapshot);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let backend = answering(&context, |_| answer_with_finding());
+        let job = claim(&mut store, repo, dir.path(), target);
 
-        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
 
         assert_eq!(ran.outcome, Outcome::Done);
         let [stored] = findings(&store).try_into().unwrap();
@@ -791,12 +998,13 @@ mod tests {
     fn an_unreachable_model_is_retried_later_and_later_and_says_so() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
 
-        let first = run(&mut store, &Unreachable, &budget(), &job, &|| FINISHED).unwrap();
+        let first = setting.run(&mut store, &Unreachable, &job, &|| FINISHED).unwrap();
         let Outcome::RetryAt(first_retry) = first.outcome else { panic!("{first:?}") };
         let job = queue::claim_next(&mut store, first_retry).unwrap().unwrap();
-        let second = run(&mut store, &Unreachable, &budget(), &job, &|| first_retry).unwrap();
+        let second = setting.run(&mut store, &Unreachable, &job, &|| first_retry).unwrap();
 
         let Outcome::RetryAt(second_retry) = second.outcome else { panic!("{second:?}") };
         assert_eq!(first_retry.as_millis() - FINISHED.as_millis(), 5_000);
@@ -839,7 +1047,8 @@ mod tests {
         let (mut store, repo) = open_store(dir.path());
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
 
-        let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
+        let ran =
+            Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
         assert_eq!(ran.outcome, Outcome::Failed);
     }
@@ -849,18 +1058,15 @@ mod tests {
         let (dir, _, second) = repo_with_bug();
         fs::write(dir.path().join(".gitattributes"), "* linguist-generated\n").unwrap();
         let (mut store, repo) = open_store(dir.path());
-        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
-        let intent = "Leave out the last item\n\nThe last item is a header.";
-        let backend =
-            Replay::new(MODEL, [(key(&files, Some(intent), 0), response(&answer_with_finding()))]);
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let backend = answering(&context, |_| answer_with_finding());
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
 
-        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
 
-        assert_eq!(
-            ran.review,
-            Some(ReviewSummary { files: 1, calls: 1, inserted: 1, ..ReviewSummary::default() })
-        );
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.files, summary.skipped, summary.inserted), (1, 0, 1));
     }
 
     const INTENT: &str = "Change the total\n\nThe last item is a header.";
@@ -883,18 +1089,24 @@ mod tests {
         run_git(dir, &["rev-parse", "HEAD"]).parse().unwrap()
     }
 
-    /// Replays a review that finds nothing in exactly the files at `reviewed`.
-    fn reviewing_only(dir: &Path, commit: &CommitId, reviewed: &[&str]) -> Replay {
-        let mut files = files_of(dir, &DiffSpec::Commit(commit.clone()));
-        files.retain(|file| reviewed.contains(&file.path()));
-        let answer = json!({"findings": []}).to_string();
-        Replay::new(MODEL, [(key(&files, Some(INTENT), 0), response(&answer))])
-    }
-
-    fn review_of(dir: &Path, commit: CommitId, backend: &Replay) -> ReviewSummary {
+    /// Reviews `commit`, finding nothing, and checks that exactly the files at `reviewed` were
+    /// shown to the model.
+    fn review_of(dir: &Path, commit: CommitId, reviewed: &[&str]) -> ReviewSummary {
         let (mut store, repo) = open_store(dir);
-        let job = claim(&mut store, repo, dir, Target::Commit(commit));
-        let ran = run(&mut store, backend, &budget(), &job, &|| FINISHED).unwrap();
+        let setting = Setting::new();
+        let target = Target::Commit(commit);
+        let context = setting.context(&mut store, dir, &target);
+        let mut shown: Vec<&str> = context
+            .items
+            .iter()
+            .filter(|numbered| numbered.item.source() == Source::Diff)
+            .map(|numbered| numbered.item.title())
+            .collect();
+        shown.sort_unstable();
+        assert_eq!(shown, reviewed);
+        let backend = answering(&context, |_| nothing());
+        let job = claim(&mut store, repo, dir, target);
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
         assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
         ran.review.unwrap()
     }
@@ -911,14 +1123,10 @@ mod tests {
             ],
             INTENT,
         );
-        let backend = reviewing_only(dir.path(), &commit, &["calc.py"]);
 
-        let summary = review_of(dir.path(), commit, &backend);
+        let summary = review_of(dir.path(), commit, &["calc.py"]);
 
-        assert_eq!(
-            summary,
-            ReviewSummary { files: 1, skipped: 1, calls: 1, ..ReviewSummary::default() }
-        );
+        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 1));
     }
 
     #[test]
@@ -930,14 +1138,10 @@ mod tests {
             &[("calc.py", "def total(items):\n    return sum(items)\n"), ("other.py", "x = 1\n")],
             INTENT,
         );
-        let backend = reviewing_only(dir.path(), &commit, &["calc.py"]);
 
-        let summary = review_of(dir.path(), commit, &backend);
+        let summary = review_of(dir.path(), commit, &["calc.py"]);
 
-        assert_eq!(
-            summary,
-            ReviewSummary { files: 1, skipped: 1, calls: 1, ..ReviewSummary::default() }
-        );
+        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 1));
     }
 
     #[test]
@@ -957,19 +1161,10 @@ mod tests {
             &[("attic/calc.py", &edited), ("revived.py", &edited)],
             INTENT,
         );
-        let changes: Vec<_> = files_of(dir.path(), &DiffSpec::Commit(commit.clone()))
-            .iter()
-            .map(|file| matches!(file.change, diff::Change::Renamed { .. }))
-            .collect();
-        assert_eq!(changes, [true, true], "both files are renames");
-        let backend = reviewing_only(dir.path(), &commit, &["revived.py"]);
 
-        let summary = review_of(dir.path(), commit, &backend);
+        let summary = review_of(dir.path(), commit, &["revived.py"]);
 
-        assert_eq!(
-            summary,
-            ReviewSummary { files: 1, skipped: 1, calls: 1, ..ReviewSummary::default() }
-        );
+        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 1, 1));
     }
 
     #[test]
@@ -984,7 +1179,7 @@ mod tests {
         run_git(dir.path(), &["commit", "-q", "-m", INTENT]);
         let commit: CommitId = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
 
-        let summary = review_of(dir.path(), commit, &Replay::new(MODEL, []));
+        let summary = review_of(dir.path(), commit, &[]);
 
         assert_eq!(summary, ReviewSummary { skipped: 1, ..ReviewSummary::default() });
     }
@@ -998,15 +1193,16 @@ mod tests {
             &[("gen[", "x = 1\n"), ("calc.py", "def total(items):\n    return sum(items)\n")],
             INTENT,
         );
-        let backend = reviewing_only(dir.path(), &commit, &["calc.py", "gen["]);
 
-        let summary = review_of(dir.path(), commit, &backend);
+        let summary = review_of(dir.path(), commit, &["calc.py", "gen["]);
 
         assert_eq!((summary.files, summary.skipped, summary.calls), (2, 0, 1));
-        let problem = summary.archerignore_problem.unwrap();
+        let problem = &summary.context.unavailable[0];
+        assert_eq!(problem.source, Source::Diff);
         assert!(
-            problem.starts_with("`.archerignore` ignores nothing, because line 2: "),
-            "{problem}"
+            problem.detail.starts_with("`.archerignore` ignores nothing, because line 2: "),
+            "{}",
+            problem.detail
         );
     }
 
@@ -1019,45 +1215,210 @@ mod tests {
             INTENT,
         );
         fs::write(dir.path().join(".archerignore"), "calc.py\n").unwrap();
-        let backend = reviewing_only(dir.path(), &commit, &["calc.py"]);
 
-        let summary = review_of(dir.path(), commit, &backend);
+        let summary = review_of(dir.path(), commit, &["calc.py"]);
 
-        assert_eq!(summary, ReviewSummary { files: 1, calls: 1, ..ReviewSummary::default() });
+        assert_eq!((summary.files, summary.skipped, summary.calls), (1, 0, 1));
+    }
+
+    const PLANTED: &str = "return total - 1  # planted";
+
+    /// A new Python file of 200 functions, the 70th of which has a planted bug, and the
+    /// number of the planted line.
+    fn big_file() -> (String, u32) {
+        let mut file = String::new();
+        let mut planted = 0;
+        for n in 1..=200 {
+            let last = if n == 70 { PLANTED } else { "return total" };
+            let _ = write!(
+                file,
+                "def f{n}(values):\n    total = {n}\n\n    for value in values:\n        \
+                 total += value\n    {last}\n\n\n"
+            );
+            if n == 70 {
+                planted = u32::try_from(file.lines().count()).unwrap() - 2;
+            }
+        }
+        (file, planted)
     }
 
     #[test]
-    fn a_long_range_gives_the_model_the_same_intent_as_listing_every_commit() {
-        let dir = TempDir::new().unwrap();
-        run_git(dir.path(), &["init", "-q", "-b", "main"]);
-        let base = commit_file(dir.path(), "README", "calc\n", "Start");
-        commit_file(
-            dir.path(),
-            "calc.py",
-            &format!("def total(items):\n    {EVIDENCE}\n"),
-            "Add total",
-        );
-        let mut subjects = vec!["Add total".to_owned()];
-        for i in 0..30 {
-            let subject = format!("Tidy step {i:02} {}", "x".repeat(200));
-            run_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", &subject]);
-            subjects.push(subject);
-        }
-        let head: CommitId = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
-        let every_commit = format!("Commits in this range:\n{}", subjects.join("\n"));
-        assert!(every_commit.len() > review::MAX_INTENT_BYTES + 1000);
-        let files =
-            files_of(dir.path(), &DiffSpec::Range { base: base.clone(), head: head.clone() });
-        let backend = Replay::new(
-            MODEL,
-            [(key(&files, Some(&every_commit), 0), response(&answer_with_finding()))],
-        );
+    fn a_big_new_file_is_reviewed_in_parts_and_a_bug_in_part_2_is_found_at_its_real_line() {
+        let dir = new_repo();
+        commit_files(dir.path(), &[("README", "stats\n")], "Start");
+        let (file, planted) = big_file();
+        let commit = commit_files(dir.path(), &[("stats.py", &file)], "Add the statistics");
         let (mut store, repo) = open_store(dir.path());
-        let job = claim(&mut store, repo, dir.path(), Target::Range { base, head });
+        let setting = Setting::new();
+        let target = Target::Commit(commit);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let parts: Vec<&str> = context
+            .items
+            .iter()
+            .filter(|numbered| numbered.item.source() == Source::Diff)
+            .map(|numbered| numbered.item.title())
+            .collect();
+        assert!(parts.len() > 2, "{parts:?}");
+        let second = context.messages(&context.calls[1]).user;
+        assert!(second.contains(&format!("\n{planted} +\t    {PLANTED}\n")), "{second}");
+        let backend = answering(&context, |messages| {
+            if messages.user.contains(PLANTED) {
+                finding_on("stats.py", planted, PLANTED)
+            } else {
+                nothing()
+            }
+        });
+        let job = claim(&mut store, repo, dir.path(), target);
 
-        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
 
-        assert_eq!(ran.outcome, Outcome::Done);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.files, summary.inserted), (1, 1));
+        assert_eq!(summary.calls, u32::try_from(parts.len()).unwrap());
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.path.as_str(), stored.line_start), ("stats.py", planted));
+    }
+
+    /// A model that answers a request for the rules of an instruction file with `rules`,
+    /// and replays the review.
+    struct RulesAnswer {
+        rules: Result<String, fn() -> ModelError>,
+        review: Replay,
+    }
+
+    impl RulesAnswer {
+        fn rule() -> String {
+            json!({"rules": [{
+                "text": "Totals count every item.",
+                "line_start": 3,
+                "line_end": 3,
+                "paths": [],
+                "checkable": true,
+            }]})
+            .to_string()
+        }
+
+        fn unreachable() -> ModelError {
+            ModelError::Unreachable { url: "http://127.0.0.1:9".to_owned() }
+        }
+    }
+
+    impl Backend for RulesAnswer {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            if request.user.starts_with("<instruction-file>") {
+                return match &self.rules {
+                    Ok(content) => Ok(response(content)),
+                    Err(error) => Err(error()),
+                };
+            }
+            self.review.chat(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.review.model_id()
+        }
+    }
+
+    fn unavailable_of(summary: &ReviewSummary, source: Source) -> Vec<&str> {
+        summary
+            .context
+            .unavailable
+            .iter()
+            .filter(|missing| missing.source == source)
+            .map(|missing| missing.detail.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_job_whose_analyzer_times_out_still_reviews() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        let sleep =
+            ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|path| Path::new(path).is_file());
+        std::os::unix::fs::symlink(sleep.unwrap(), setting.bin.path().join("sleep")).unwrap();
+        let ruff = setting.bin.path().join("ruff");
+        let status = Command::new("sh")
+            .args(["-c", r#"printf '#!/bin/sh\nexec sleep 30\n' > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(&ruff)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        setting.config.analyzers.timeout = Duration::from_millis(200);
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let backend = answering(&context, |_| answer_with_finding());
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.calls, summary.inserted), (1, 1));
+        let analyzers = unavailable_of(&summary, Source::StaticAnalysis);
+        assert!(
+            analyzers.iter().any(|detail| detail
+                .starts_with("ruff was left out, because it ran past its time limit")),
+            "{analyzers:?}"
+        );
+    }
+
+    #[test]
+    fn rules_the_model_cannot_be_reached_for_retry_the_job_which_then_reviews_with_them() {
+        let (dir, second) = repo_with_bug_and_rules();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let job = claim(&mut store, repo, dir.path(), target.clone());
+        let down =
+            RulesAnswer { rules: Err(RulesAnswer::unreachable), review: Replay::new(MODEL, []) };
+
+        let first = setting.run(&mut store, &down, &job, &|| FINISHED).unwrap();
+
+        let Outcome::RetryAt(retry_at) = first.outcome else { panic!("{first:?}") };
+        assert!(first.model_unreachable);
+        let error = job_row(&store, job.id).error.unwrap();
+        assert!(error.contains("cannot connect to the model server"), "{error}");
+
+        let rules = RulesAnswer { rules: Ok(RulesAnswer::rule()), review: Replay::new(MODEL, []) };
+        let context = setting.context_with(&mut store, dir.path(), &target, &rules);
+        assert!(context.items.iter().any(|numbered| numbered.item.source() == Source::Rules));
+        let up = RulesAnswer {
+            rules: Ok(RulesAnswer::rule()),
+            review: answering(&context, |_| answer_with_finding()),
+        };
+        let job = queue::claim_next(&mut store, retry_at).unwrap().unwrap();
+
+        let second = setting.run(&mut store, &up, &job, &|| retry_at).unwrap();
+
+        assert_eq!(second.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let summary = second.review.unwrap();
+        assert_eq!((summary.calls, summary.inserted), (1, 1));
+        assert_eq!(unavailable_of(&summary, Source::Rules), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn rules_the_model_answers_badly_are_unavailable_and_the_job_reviews_without_them() {
+        let (dir, second) = repo_with_bug_and_rules();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let bad =
+            || RulesAnswer { rules: Ok("not json".to_owned()), review: Replay::new(MODEL, []) };
+        let context = setting.context_with(&mut store, dir.path(), &target, &bad());
+        let backend =
+            RulesAnswer { review: answering(&context, |_| answer_with_finding()), ..bad() };
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let summary = ran.review.unwrap();
+        let rules = unavailable_of(&summary, Source::Rules);
+        assert!(
+            matches!(&rules[..], [detail] if detail.contains("did not follow the output schema")),
+            "{rules:?}"
+        );
     }
 
     #[test]
@@ -1067,7 +1428,8 @@ mod tests {
         let gone: CommitId = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
         let job = claim(&mut store, repo, dir.path(), Target::Commit(gone));
 
-        let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
+        let ran =
+            Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
         assert_eq!(
             ran,
@@ -1091,7 +1453,8 @@ mod tests {
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
         drop(dir);
 
-        let ran = run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap();
+        let ran =
+            Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
         assert_eq!(ran.outcome, Outcome::Failed);
     }
@@ -1100,15 +1463,14 @@ mod tests {
     fn invalid_output_on_both_seeds_fails() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let files = files_of(dir.path(), &DiffSpec::Commit(second.clone()));
-        let intent = "Leave out the last item\n\nThe last item is a header.";
-        let backend = Replay::new(
-            MODEL,
-            [0, 1].map(|seed| (key(&files, Some(intent), seed), response("not json"))),
-        );
+        let setting = Setting::new();
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let messages = context.messages(&context.calls[0]);
+        let backend =
+            Replay::new(MODEL, [0, 1].map(|seed| (key(&messages, seed), response("not json"))));
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
 
-        let ran = run(&mut store, &backend, &budget(), &job, &|| FINISHED).unwrap();
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
 
         assert_eq!(ran.outcome, Outcome::Failed);
         let error = job_row(&store, job.id).error.unwrap();
@@ -1123,8 +1485,9 @@ mod tests {
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
         queue::fail(&mut store, job.id, "stopped by hand", T0).unwrap();
 
-        let error =
-            run(&mut store, &Replay::new(MODEL, []), &budget(), &job, &|| FINISHED).unwrap_err();
+        let error = Setting::new()
+            .run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED)
+            .unwrap_err();
 
         assert!(matches!(error.source, QueueError::NotRunning { .. }), "{error:?}");
     }

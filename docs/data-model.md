@@ -361,7 +361,10 @@ shares its findings and suppressions. A job records which worktree it came from.
 
 A job is unique on repository, target and `pipeline_version`. `pipeline_version` is a
 constant in the code, raised when a change to the review pipeline should cause
-already-reviewed commits to be reviewed again.
+already-reviewed commits to be reviewed again. Only jobs of the current version are
+claimed. When the engine starts, it moves every queued or running job of an older version
+to the current one, in one transaction, or cancels it, saying why in `error`, when a job of
+the current version for the same target exists.
 
 Enqueueing a job that already exists merges into the existing row instead of failing:
 
@@ -434,8 +437,8 @@ Categories in version 1: `logic`, `error_handling`, `resource_leak`, `contract`,
 
 ### Grounding
 
-Before a finding is stored, its `evidence` must be found in the source code the model was
-shown, not in the prompt text.
+Before a finding is stored, its `evidence` must be found in the diff of the model call that
+reported it, not in its context items or the rest of the prompt.
 
 - Line-number columns and diff `+`, `-` and space markers are stripped first.
 - Whitespace runs are ignored when matching.

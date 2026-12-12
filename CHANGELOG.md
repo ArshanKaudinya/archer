@@ -57,6 +57,16 @@ Linux best-effort, and Claude Code as the only agent.
   out for lack of room, any source that could not be built, and what the sources left out
   to stay within their limits. `--full` prints every item, `--prompt` the exact messages,
   and `--json` the Context JSON.
+- Reviews now read the surrounding code, notes, rules, analyzers and history: exactly the
+  context `archer context` shows, and the engine's line for each review says how many items
+  it read and the first source it could not build. A review whose rules or note search
+  the model server stopped answering for is retried later instead of done without them.
+- While the global config file cannot be read or is invalid, the engine holds reviews,
+  without failing them, until it is fixed, and says so once. A repository's config that
+  cannot be read or is invalid is ignored with a warning, so no repository can stop
+  Archer. It also shows config warnings, once
+  each per run. Jobs queued by an older version of the review pipeline are reviewed by the
+  current one.
 - A hunk too large for one model call, such as a large new file, is reviewed in runs of
   lines cut between definitions, each in a call of its own. Only a single line too long
   for a whole call is not reviewed.

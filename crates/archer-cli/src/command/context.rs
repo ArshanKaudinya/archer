@@ -81,22 +81,23 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     for warning in &loaded.warnings {
         warn(&warning.to_string());
     }
-    let config = loaded.config;
+    let config = &loaded.config;
     paths.create_data_dir()?;
     let mut store = Store::open(&paths.database())?;
     let model = &config.model;
     let reviewer = Ollama::connect(&model.url, &model.name, model.timeout);
     let embedder =
-        NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout);
+        || NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout);
     let search_path = env::var_os("PATH").unwrap_or_default();
     let home_instructions = home_instructions();
     let request = Request {
         repo: &repo,
         target: &target,
         transcript: None,
-        config: &config,
+        config,
+        config_warnings: &loaded.warnings,
         reviewer: reviewer.as_ref().map(|ollama| ollama as &dyn Backend),
-        embedder: embedder.as_ref(),
+        embedder: &embedder,
         search_path: &search_path,
         cache_dir: paths.cache_dir(),
         home_instructions: home_instructions.as_deref(),
@@ -130,7 +131,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 }
 
 /// The user's own `~/.claude/CLAUDE.md`, which coding agents read too.
-fn home_instructions() -> Option<PathBuf> {
+pub(super) fn home_instructions() -> Option<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())

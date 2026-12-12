@@ -4,19 +4,20 @@
 //! operating system releases the engine lock, the next start replaces the socket, and a
 //! review that was cut off runs again.
 
+use std::env;
 use std::io::{self, Write};
 
 use archer_core::config::{Config, ConfigWarning};
-use archer_core::engine::{self, Activity, Connect, Start};
+use archer_core::engine::{self, Activity, Connect, Setup, Start};
 use archer_core::escape;
 use archer_core::git::Repo;
 use archer_core::model::{Backend, Ollama};
 use archer_core::paths::Paths;
-use archer_core::review::Budget;
 use archer_core::time::Timestamp;
 use serde::Serialize;
 use serde_json::json;
 
+use super::context::home_instructions;
 use super::current_repo;
 use crate::output::{Failure, Output};
 
@@ -43,14 +44,18 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         warn(out, warning)?;
     }
     let model = loaded.config.model;
-    let budget = Budget { context_tokens: model.context_tokens };
     let name = model.name.clone();
     let connect: Connect = Box::new(move || {
         Ollama::connect(&model.url, &model.name, model.timeout)
             .map(|ollama| Box::new(ollama) as Box<dyn Backend>)
     });
+    let setup = Setup {
+        connect,
+        search_path: env::var_os("PATH").unwrap_or_default(),
+        home_instructions: home_instructions(),
+    };
 
-    let engine = match engine::start(&paths, connect, budget)? {
+    let engine = match engine::start(&paths, setup)? {
         Start::Started(engine) => engine,
         Start::AlreadyRunning => {
             if out.is_json() {
