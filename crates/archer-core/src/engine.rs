@@ -435,6 +435,12 @@ mod tests {
     /// Long enough for git and SQLite on a loaded machine; a passing test never waits it.
     const PATIENCE: Duration = Duration::from_secs(30);
 
+    /// Sends `event` with a wake-up deadline that a loaded machine cannot miss, unlike a
+    /// hook's few milliseconds.
+    fn send_patiently(paths: &Paths, event: Event) -> ipc::Wake {
+        ipc::send_all_within(paths, &[event], 2 * PATIENCE, PATIENCE).unwrap()
+    }
+
     fn run_git(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(args)
@@ -704,7 +710,7 @@ mod tests {
             Running::new(started(&paths, connect_to(finds_the_bug(&paths, dir.path(), &commit))));
         let ready = engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
 
-        let sent = send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap();
+        let sent = send_patiently(&paths, commit_event(dir.path(), &commit));
 
         let reviewed = engine.until(is_job_finished);
         let job = job_of(&reviewed[1]);
@@ -842,7 +848,7 @@ mod tests {
         let mut engine = past_the_first_drain(&paths, dir.path(), &commit);
 
         let sent_at = Instant::now();
-        let sent = send(&paths, &commit_event(dir.path(), &commit), SEND_DEADLINE).unwrap();
+        let sent = send_patiently(&paths, commit_event(dir.path(), &commit));
         let seen = engine.until(is_event_accepted);
         let took = sent_at.elapsed();
 
@@ -1092,10 +1098,7 @@ mod tests {
         };
         let connect: Connect = Box::new(move || Ok(Box::new(backend.clone())));
         let mut engine = Running::new(started(&paths, connect));
-        assert_eq!(
-            send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap(),
-            ipc::Wake::Woken
-        );
+        assert_eq!(send_patiently(&paths, commit_event(dir.path(), &commit)), ipc::Wake::Woken);
         let locked = Instant::now();
         while held.lock().unwrap().is_none() {
             assert!(locked.elapsed() < PATIENCE, "the model was never asked");
@@ -1127,16 +1130,13 @@ mod tests {
         let turn_end =
             Event::new(not_a_repo.path().to_owned(), EventKind::TurnEnd, Timestamp::now()).unwrap();
 
-        let sent = send(&paths, &turn_end, PATIENCE).unwrap();
+        let sent = send_patiently(&paths, turn_end);
 
         assert_eq!(sent, ipc::Wake::Woken);
         let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
         let Some(Activity::EventRejected { detail }) = seen.last() else { unreachable!() };
         assert!(detail.contains("not a directory inside a git worktree"), "{detail}");
-        assert_eq!(
-            send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap(),
-            ipc::Wake::Woken
-        );
+        assert_eq!(send_patiently(&paths, commit_event(dir.path(), &commit)), ipc::Wake::Woken);
         engine.until(|activity| matches!(activity, Activity::EventAccepted { .. }));
         engine.stop();
     }

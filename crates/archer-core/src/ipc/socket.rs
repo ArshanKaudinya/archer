@@ -117,14 +117,24 @@ pub fn send(paths: &Paths, event: &Event, deadline: Duration) -> Result<Wake, Ip
 /// event could not be spooled. The events before it stay in the spool, no engine is woken,
 /// and a running engine drains them at its next tick.
 pub fn send_all(paths: &Paths, events: &[Event], deadline: Duration) -> Result<Wake, IpcError> {
+    send_all_within(paths, events, deadline, WAKE_DEADLINE)
+}
+
+/// [`send_all`], keeping `wake_deadline` of `deadline` for the wake-up.
+pub(crate) fn send_all_within(
+    paths: &Paths,
+    events: &[Event],
+    deadline: Duration,
+    wake_deadline: Duration,
+) -> Result<Wake, IpcError> {
     let start = Instant::now();
     paths.create_state_dir()?;
     for event in events {
-        let left = deadline.saturating_sub(WAKE_DEADLINE + start.elapsed());
+        let left = deadline.saturating_sub(wake_deadline + start.elapsed());
         spool_append(&paths.spool(), event, left)?;
     }
     let left = deadline.saturating_sub(start.elapsed());
-    Ok(match connect(&paths.socket(), left.min(WAKE_DEADLINE)) {
+    Ok(match connect(&paths.socket(), left.min(wake_deadline)) {
         Ok(_) => Wake::Woken,
         Err(_) => Wake::NoAnswer,
     })
@@ -180,13 +190,18 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{Listener, SEND_DEADLINE, Wake, send, send_all};
+    use super::{Listener, SEND_DEADLINE, Wake, send, send_all_within};
     use crate::event::{Event, EventKind};
     use crate::ipc::{EngineLock, IpcError, spool_drain};
     use crate::paths::Paths;
     use crate::time::Timestamp;
 
     const PATIENT: Duration = Duration::from_secs(5);
+
+    /// Sends as a hook does, but with a wake-up deadline that a loaded machine cannot miss.
+    fn send_patiently(paths: &Paths, events: &[Event]) -> Result<Wake, IpcError> {
+        send_all_within(paths, events, 2 * PATIENT, PATIENT)
+    }
 
     fn paths_in(dir: &Path) -> Paths {
         let dir = OsString::from(dir);
@@ -225,9 +240,22 @@ mod tests {
         let paths = paths_in(dir.path());
         let (mut lock, wakeups) = engine(&paths);
 
-        let sent = send(&paths, &event(1), SEND_DEADLINE).unwrap();
+        let sent = send_patiently(&paths, &[event(1)]).unwrap();
 
         assert_eq!(sent, Wake::Woken);
+        wakeups.recv_timeout(PATIENT).unwrap();
+        assert_eq!(spooled(&mut lock, &paths), vec![event(1)]);
+    }
+
+    #[test]
+    fn a_hook_send_succeeds_and_wakes_a_running_engine_even_when_it_answers_too_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let (mut lock, wakeups) = engine(&paths);
+
+        // A loaded machine can miss the hook's few milliseconds, so either answer is right.
+        send(&paths, &event(1), SEND_DEADLINE).unwrap();
+
         wakeups.recv_timeout(PATIENT).unwrap();
         assert_eq!(spooled(&mut lock, &paths), vec![event(1)]);
     }
@@ -238,7 +266,7 @@ mod tests {
         let paths = paths_in(dir.path());
         let (mut lock, wakeups) = engine(&paths);
 
-        let sent = send_all(&paths, &[event(1), event(2), event(3)], SEND_DEADLINE).unwrap();
+        let sent = send_patiently(&paths, &[event(1), event(2), event(3)]).unwrap();
 
         assert_eq!(sent, Wake::Woken);
         wakeups.recv_timeout(PATIENT).unwrap();
@@ -312,7 +340,7 @@ mod tests {
 
         let wakeups = Listener::bind(&lock, &paths).unwrap().spawn().unwrap();
 
-        assert_eq!(send(&paths, &event(1), SEND_DEADLINE).unwrap(), Wake::Woken);
+        assert_eq!(send_patiently(&paths, &[event(1)]).unwrap(), Wake::Woken);
         wakeups.recv_timeout(PATIENT).unwrap();
         let mode = fs::metadata(paths.socket()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
