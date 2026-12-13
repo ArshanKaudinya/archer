@@ -154,8 +154,9 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   `tree-sitter-python`, `tree-sitter-go`, `tree-sitter-javascript` and
   `tree-sitter-typescript`, to parse code by its structure for the code index. `rusqlite`'s
   `array` feature lets a query take a tree's blob ids as one parameter. `rustix` puts each
-  analyzer in a process group of its own, so a time limit stops everything it started, and
-  checks that Archer's cache folders belong to you.
+  analyzer in a process group of its own, so a time limit stops everything it started, waits
+  for the analyzer without reaping it, so that the group it stops is never one whose number
+  was reused, and checks that Archer's cache folders belong to you.
 
 Events, the database schema, findings, the install manifest and file locations are
 specified in [data-model.md](data-model.md).

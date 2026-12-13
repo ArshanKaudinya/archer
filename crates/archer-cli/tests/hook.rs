@@ -114,6 +114,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.root.join("c"))
             .env("XDG_DATA_HOME", self.root.join("d"))
             .env("XDG_STATE_HOME", self.root.join("s"))
+            .env("XDG_CACHE_HOME", self.root.join("k"))
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -279,8 +280,12 @@ fn stop_input(sandbox: &Sandbox, active: bool) -> String {
     )
 }
 
-fn bash_input(sandbox: &Sandbox, command: &str) -> String {
-    timed_bash_input(sandbox, "PostToolUse", command, Some(1_200))
+/// A Bash call's hook input after `command`, which began at `started`. The hook takes a
+/// commit as the command's only if it was made while the command ran, so the running time
+/// is measured, never assumed: on a loaded machine it is long.
+fn bash_input(sandbox: &Sandbox, command: &str, started: Instant) -> String {
+    let ran_for = u64::try_from(started.elapsed().as_millis()).unwrap();
+    timed_bash_input(sandbox, "PostToolUse", command, Some(ran_for))
 }
 
 /// A Bash call's hook input as `event` delivers it, with the command's running time if given.
@@ -451,12 +456,13 @@ fn a_finding_below_the_minimum_severity_is_never_delivered() {
 #[test]
 fn a_commit_with_no_engine_running_is_tagged_and_the_hook_returns_at_once() {
     let sandbox = Sandbox::new();
+    let started = Instant::now();
     let head = sandbox.commit("Fix the refund");
 
     let start = Instant::now();
     let output = sandbox.hook(
         "post-tool-use",
-        &bash_input(&sandbox, "git add -A && git commit -m 'Fix the refund'"),
+        &bash_input(&sandbox, "git add -A && git commit -m 'Fix the refund'", started),
     );
     let elapsed = start.elapsed();
 
@@ -474,6 +480,7 @@ fn a_commit_with_no_engine_running_is_tagged_and_the_hook_returns_at_once() {
 /// The commit and turn-end events the hooks send for `transcript_path`, which is left out
 /// when `None`.
 fn events_sent_with_transcript(sandbox: &Sandbox, transcript_path: Option<&str>) -> Vec<Event> {
+    let started = Instant::now();
     sandbox.commit("Fix the refund");
     let with_transcript = |input: String| {
         let mut input: Value = serde_json::from_str(&input).unwrap();
@@ -485,7 +492,7 @@ fn events_sent_with_transcript(sandbox: &Sandbox, transcript_path: Option<&str>)
         }
         input.to_string()
     };
-    let commit = with_transcript(bash_input(sandbox, "git commit -m 'Fix the refund'"));
+    let commit = with_transcript(bash_input(sandbox, "git commit -m 'Fix the refund'", started));
     assert_silent_success(&sandbox.hook("post-tool-use", &commit));
     assert_silent_success(&sandbox.hook("stop", &with_transcript(stop_input(sandbox, false))));
     let events = sandbox.spooled();
@@ -529,6 +536,7 @@ fn an_invalid_transcript_path_is_logged_and_left_out_of_the_events() {
 #[test]
 fn commands_that_make_no_new_commit_are_ignored() {
     let sandbox = Sandbox::new();
+    let started = Instant::now();
     sandbox.commit_at("Old", Some("1600000000 +0000"));
     let edit = with(
         common(&sandbox, "PostToolUse"),
@@ -536,8 +544,8 @@ fn commands_that_make_no_new_commit_are_ignored() {
     );
 
     for input in [
-        bash_input(&sandbox, "git log --grep commit"),
-        bash_input(&sandbox, "git commit -m x"),
+        bash_input(&sandbox, "git log --grep commit", started),
+        bash_input(&sandbox, "git commit -m x", started),
         edit,
     ] {
         assert_silent_success(&sandbox.hook("post-tool-use", &input));
@@ -550,14 +558,17 @@ fn commands_that_make_no_new_commit_are_ignored() {
 #[test]
 fn a_reviewed_commit_wakes_claude_with_its_findings_on_stderr() {
     let sandbox = Sandbox::new();
+    let started = Instant::now();
     let head = sandbox.commit("Fix the refund");
     let mut store = sandbox.store();
     let ids = seed(&mut store, &sandbox, &head, true, &[refund()]);
     let earlier = seed(&mut store, &sandbox, OTHER_COMMIT, true, &[hostile()]);
     let _engine = sandbox.engine_socket();
 
-    let output =
-        sandbox.hook("post-tool-use", &bash_input(&sandbox, "git -C . commit -m 'Fix the refund'"));
+    let output = sandbox.hook(
+        "post-tool-use",
+        &bash_input(&sandbox, "git -C . commit -m 'Fix the refund'", started),
+    );
 
     assert_eq!(output.status.code(), Some(2), "log: {}", sandbox.log());
     assert_eq!(stdout(&output), "");
@@ -580,12 +591,13 @@ fn a_reviewed_commit_wakes_claude_with_its_findings_on_stderr() {
 #[test]
 fn a_reviewed_commit_with_nothing_found_exits_silently() {
     let sandbox = Sandbox::new();
+    let started = Instant::now();
     let head = sandbox.commit("Fix the refund");
     let mut store = sandbox.store();
     seed(&mut store, &sandbox, &head, true, &[]);
     let _engine = sandbox.engine_socket();
 
-    let output = sandbox.hook("post-tool-use", &bash_input(&sandbox, "git commit -m x"));
+    let output = sandbox.hook("post-tool-use", &bash_input(&sandbox, "git commit -m x", started));
 
     assert_silent_success(&output);
     assert_eq!(sandbox.log(), "");
@@ -636,6 +648,7 @@ fn an_agent_resolves_as_itself_and_cannot_overturn_a_rejection() {
             .env("XDG_CONFIG_HOME", sandbox.root.join("c"))
             .env("XDG_DATA_HOME", sandbox.root.join("d"))
             .env("XDG_STATE_HOME", sandbox.root.join("s"))
+            .env("XDG_CACHE_HOME", sandbox.root.join("k"))
             .output()
             .unwrap()
     };
@@ -734,9 +747,10 @@ fn outside_a_git_repository_every_hook_is_silent_and_logs_nothing() {
 fn the_wait_ends_as_soon_as_the_engine_stops() {
     let sandbox = Sandbox::new();
     sandbox.configure("[delivery]\nwait_secs = 60\n");
+    let started = Instant::now();
     sandbox.commit("Fix");
     let engine = sandbox.engine_socket();
-    let input = bash_input(&sandbox, "git commit -m Fix");
+    let input = bash_input(&sandbox, "git commit -m Fix", started);
 
     let start = Instant::now();
     let hook = thread::scope(|scope| {
@@ -755,6 +769,7 @@ fn the_wait_ends_as_soon_as_the_engine_stops() {
 #[test]
 fn in_a_repository_without_archer_every_hook_is_silent_and_sends_nothing() {
     let sandbox = Sandbox::without_archer();
+    let started = Instant::now();
     let head = sandbox.commit("Fix");
     let ids = seed(&mut sandbox.store(), &sandbox, &head, true, &[refund()]);
     let _engine = sandbox.engine_socket();
@@ -766,7 +781,7 @@ fn in_a_repository_without_archer_every_hook_is_silent_and_sends_nothing() {
             with(common(&sandbox, "UserPromptSubmit"), json!({ "prompt": "hi" })),
         ),
         ("session-start", with(common(&sandbox, "SessionStart"), json!({ "source": "startup" }))),
-        ("post-tool-use", bash_input(&sandbox, "git commit -m Fix")),
+        ("post-tool-use", bash_input(&sandbox, "git commit -m Fix", started)),
         (
             "post-tool-use-failure",
             timed_bash_input(&sandbox, "PostToolUseFailure", "git commit -m Fix && false", None),

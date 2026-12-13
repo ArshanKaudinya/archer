@@ -72,6 +72,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.root.join("c"))
             .env("XDG_DATA_HOME", self.root.join("d"))
             .env("XDG_STATE_HOME", self.root.join("s"))
+            .env("XDG_CACHE_HOME", self.root.join("k"))
             .env("ARCHER_MODEL_URL", &self.model_url)
             .env_remove("ARCHER_MODEL")
             .env("GIT_CEILING_DIRECTORIES", &self.root)

@@ -11,6 +11,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::io::Errno;
+use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
 /// The longest pause between checks on whether the program has finished.
 const LONGEST_POLL: Duration = Duration::from_millis(5);
 
@@ -143,16 +146,13 @@ fn stream_stopping<S: Sink>(
     let deadline = Instant::now().checked_add(time);
     let mut child = command.spawn().map_err(Failure::Spawn)?;
     let group = (stop == Stop::Group).then(|| child.id());
-    let streamed = collect(&mut child, input, deadline, stdout, stderr_bytes, group);
-    if let (Err(Failure::TimedOut), Some(group)) = (&streamed, group) {
-        // Whatever still holds the pipes open is in the group.
-        kill_group(group);
-    }
-    streamed
+    collect(&mut child, input, deadline, stdout, stderr_bytes, group)
 }
 
 /// Feeds `input` to `child`, drains its output, and waits for it until `deadline`, when it
-/// is killed, with its process `group` if it has one.
+/// is killed, with its process `group` if it has one. `child` is reaped last: until then its
+/// process ID, which is also its group's, cannot be given to another process, so the group
+/// that is killed is always its own.
 fn collect<S: Sink>(
     child: &mut Child,
     input: Option<&[u8]>,
@@ -175,13 +175,22 @@ fn collect<S: Sink>(
         Capped { captured: Captured { bytes: Vec::new(), cut: false }, limit: stderr_bytes };
     let stderr = in_background(move || drain(stderr_pipe, stderr));
 
-    let status = wait_until(child, deadline, group).map_err(Failure::Io)?;
-    let readers_deadline = match status {
-        Some(_) => deadline,
-        None => Instant::now().checked_add(GRACE_AFTER_KILL),
+    let exited = wait_until(child, deadline, group);
+    let readers_deadline = match exited {
+        Ok(true) => deadline,
+        Ok(false) | Err(_) => Instant::now().checked_add(GRACE_AFTER_KILL),
     };
-    let stdout = finish(&stdout, readers_deadline)?.map_err(Failure::Io)?;
-    let stderr = finish(&stderr, readers_deadline)?.map_err(Failure::Io)?.captured;
+    let outputs = finish(&stdout, readers_deadline)
+        .and_then(|stdout| Ok((stdout, finish(&stderr, readers_deadline)?)));
+    if let (Err(Failure::TimedOut), Some(group)) = (&outputs, group) {
+        // Whatever still holds the pipes open is in the group.
+        kill_group(group);
+    }
+    let status = child.wait().map_err(Failure::Io)?;
+    let status = exited.map_err(Failure::Io)?.then_some(status);
+    let (stdout, stderr) = outputs?;
+    let stdout = stdout.map_err(Failure::Io)?;
+    let stderr = stderr.map_err(Failure::Io)?.captured;
     if let (Some(written), Some(status)) = (written, status) {
         let written = finish(&written, deadline)?;
         // A program that stops early breaks the pipe; its exit status then says why.
@@ -229,21 +238,24 @@ fn finish<T>(receiver: &Receiver<T>, deadline: Option<Instant>) -> Result<T, Fai
     })
 }
 
-/// Waits for `child` to exit, or kills it, with its process `group` if it has one, at
-/// `deadline` and returns `None`. No deadline means waiting as long as it takes.
+/// Waits for `child` to exit, without reaping it, or kills it, with its process `group` if
+/// it has one, at `deadline`. Returns whether it exited by itself. No deadline means waiting
+/// as long as it takes.
 fn wait_until(
     child: &mut Child,
     deadline: Option<Instant>,
     group: Option<u32>,
-) -> io::Result<Option<ExitStatus>> {
+) -> io::Result<bool> {
     let Some(deadline) = deadline else {
-        return child.wait().map(Some);
+        return has_exited(child, WaitIdOptions::empty()).inspect_err(|_| {
+            let _ = child.kill();
+        });
     };
     let mut pause = Duration::from_millis(1);
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(Some(status)),
-            Ok(None) => {}
+        match has_exited(child, WaitIdOptions::NOHANG) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
             Err(error) => {
                 // The threads reading its pipes would otherwise wait for it forever.
                 let _ = child.kill();
@@ -255,13 +267,25 @@ fn wait_until(
             if let Some(group) = group {
                 kill_group(group);
             }
-            // Killing fails only when the program has just exited, which the wait reaps.
+            // Killing fails only when the program has just exited.
             let _ = child.kill();
-            child.wait()?;
-            return Ok(None);
+            return Ok(false);
         }
         thread::sleep(pause.min(left));
         pause = (pause * 2).min(LONGEST_POLL);
+    }
+}
+
+/// Whether `child` has exited, leaving it to be reaped by [`Child::wait`]. With
+/// [`WaitIdOptions::NOHANG`] it answers at once, and otherwise it waits for the exit.
+fn has_exited(child: &Child, options: WaitIdOptions) -> io::Result<bool> {
+    let options = options | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    loop {
+        match waitid(WaitId::Pid(Pid::from_child(child)), options) {
+            Ok(status) => return Ok(status.is_some()),
+            Err(Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -497,6 +521,20 @@ mod tests {
         assert!(matches!(failure, Failure::TimedOut), "{failure:?}");
         thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "a process the program started outlived it");
+    }
+
+    #[test]
+    fn what_an_exited_group_leader_left_holding_the_output_is_killed_at_the_deadline() {
+        let folder = tempfile::tempdir().expect("temporary folder");
+        let marker = folder.path().join("marker");
+        let script = format!("(sleep 3; touch '{}') & exit 0", marker.display());
+        let limits = Limits { time: Duration::from_millis(1500), ..LONG_ENOUGH };
+
+        let failure = run_as_group(&mut sh(&script), None, limits).unwrap_err();
+
+        assert!(matches!(failure, Failure::TimedOut), "{failure:?}");
+        thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "a process the program left behind outlived the deadline");
     }
 
     #[test]

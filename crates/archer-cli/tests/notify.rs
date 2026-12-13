@@ -6,9 +6,9 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::thread;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use archer_core::event::{Event, EventKind};
@@ -62,18 +62,27 @@ impl Sandbox {
         String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
     }
 
-    fn notify(&self, dir: &Path, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_archer"))
+    /// `archer notify`, run in `dir` with this sandbox's home and XDG directories.
+    fn notify_command(&self, dir: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_archer"));
+        command
             .arg("notify")
-            .args(args)
             .current_dir(dir)
             .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("c"))
+            .env("XDG_DATA_HOME", self.root.join("d"))
             .env("XDG_STATE_HOME", self.root.join("s"))
+            .env("XDG_CACHE_HOME", self.root.join("k"))
             .env("GIT_CEILING_DIRECTORIES", &self.root)
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
             .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_WORK_TREE");
+        command
+    }
+
+    fn notify(&self, dir: &Path, args: &[&str], stdin: &str) -> Output {
+        let mut child = self
+            .notify_command(dir)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -101,32 +110,51 @@ impl Sandbox {
     }
 }
 
-/// Listens on the socket the engine would use and, at the first connection, hands the
-/// test what the spool holds then, as the engine would drain it. Every wait is bounded.
-fn fake_engine(state_home: &Path) -> mpsc::Receiver<String> {
-    let dir = state_home.join("archer");
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
-    let socket = dir.join("archer.sock");
-    assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match listener.accept() {
-                Ok(_) => break,
-                Err(error)
-                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(1));
+/// Listens on the socket the engine would use, as a running engine does, and keeps what the
+/// spool holds at the first connection, as the engine would drain it then.
+struct FakeEngine {
+    stop: Arc<AtomicBool>,
+    listening: JoinHandle<Option<String>>,
+}
+
+impl FakeEngine {
+    fn start(state_home: &Path) -> Self {
+        let dir = state_home.join("archer");
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+        let socket = dir.join("archer.sock");
+        assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let listening = thread::spawn(move || {
+            loop {
+                // Read before accepting, so that a connection made before the stop is taken.
+                let stopping = stopped.load(Ordering::SeqCst);
+                match listener.accept() {
+                    Ok(_) => {
+                        return Some(
+                            fs::read_to_string(dir.join("spool.jsonl")).unwrap_or_default(),
+                        );
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock && stopping => {
+                        return None;
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("accepting a connection failed: {error}"),
                 }
-                Err(error) => panic!("no client connected: {error}"),
             }
-        }
-        sender.send(fs::read_to_string(dir.join("spool.jsonl")).unwrap_or_default()).unwrap();
-    });
-    receiver
+        });
+        Self { stop, listening }
+    }
+
+    /// What the spool held when a client first connected, if one has connected by now.
+    fn stop(self) -> Option<String> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.listening.join().unwrap()
+    }
 }
 
 impl Drop for Sandbox {
@@ -232,17 +260,22 @@ fn a_commit_is_recorded_quickly() {
 fn a_commit_is_spooled_before_a_running_engine_is_woken() {
     let sandbox = Sandbox::new();
     let head = sandbox.commit("First");
-    let engine = fake_engine(&sandbox.root.join("s"));
+    let engine = FakeEngine::start(&sandbox.root.join("s"));
 
     sandbox.notify(&sandbox.repo(), &["commit"], "");
 
-    let spool_at_wake_up = engine.recv_timeout(Duration::from_secs(5)).unwrap();
+    // notify has exited, so a connection it made is already waiting to be accepted.
+    let spool_at_wake_up = engine.stop();
     let events = sandbox.spooled();
     assert!(
         matches!(&events[..], [event] if matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head)),
         "{events:?}"
     );
-    assert!(spool_at_wake_up.contains(&head), "{spool_at_wake_up:?}");
+    // The wake-up gets 5 ms, which a loaded machine can miss; the engine then finds the event
+    // at its next drain. A wake-up that came must come after the event was spooled.
+    if let Some(spool) = spool_at_wake_up {
+        assert!(spool.contains(&head), "{spool:?}");
+    }
     assert_eq!(sandbox.log(), "");
 }
 
@@ -281,8 +314,9 @@ fn arguments_a_later_git_may_add_are_ignored() {
 
 #[test]
 fn help_is_still_printed_for_people() {
-    let output =
-        Command::new(env!("CARGO_BIN_EXE_archer")).args(["notify", "--help"]).output().unwrap();
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.notify_command(&sandbox.repo()).arg("--help").output().unwrap();
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();

@@ -15,22 +15,25 @@ use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 const COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 const MODEL: &str = "qwen2.5-coder:14b@sha256:abc";
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// A home, XDG directories and git repositories of its own for one test.
+/// A home, XDG directories and git repositories of its own for one test, removed when
+/// dropped.
 struct Sandbox {
     root: PathBuf,
+    _dir: TempDir,
 }
 
 impl Sandbox {
     fn new(name: &str) -> Sandbox {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("findings").join(name);
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("home")).unwrap();
-        Sandbox { root: fs::canonicalize(&root).unwrap() }
+        let dir = tempfile::Builder::new().prefix(&format!("archer-f-{name}-")).tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("home")).unwrap();
+        Sandbox { root, _dir: dir }
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -64,6 +67,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GIT_DIR")

@@ -74,6 +74,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.root.join("c"))
             .env("XDG_DATA_HOME", self.root.join("d"))
             .env("XDG_STATE_HOME", self.root.join("s"))
+            .env("XDG_CACHE_HOME", self.root.join("k"))
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")

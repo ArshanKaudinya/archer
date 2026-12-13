@@ -2,13 +2,24 @@
 
 use std::process::Command;
 
-fn archer() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_archer"))
+use tempfile::TempDir;
+
+/// `archer`, with a home and XDG directories in `home`, so that it never reads the user's.
+fn archer(home: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_archer"));
+    command
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("c"))
+        .env("XDG_DATA_HOME", home.path().join("d"))
+        .env("XDG_STATE_HOME", home.path().join("s"))
+        .env("XDG_CACHE_HOME", home.path().join("k"));
+    command
 }
 
 #[test]
 fn version_flag_prints_the_version() {
-    let output = archer().arg("--version").output().expect("archer should run");
+    let home = TempDir::new().unwrap();
+    let output = archer(&home).arg("--version").output().expect("archer should run");
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("version output should be UTF-8");
@@ -17,7 +28,8 @@ fn version_flag_prints_the_version() {
 
 #[test]
 fn help_flag_succeeds() {
-    let output = archer().arg("--help").output().expect("archer should run");
+    let home = TempDir::new().unwrap();
+    let output = archer(&home).arg("--help").output().expect("archer should run");
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("help output should be UTF-8");
@@ -26,7 +38,8 @@ fn help_flag_succeeds() {
 
 #[test]
 fn unknown_flag_is_rejected() {
-    let output = archer().arg("--no-such-flag").output().expect("archer should run");
+    let home = TempDir::new().unwrap();
+    let output = archer(&home).arg("--no-such-flag").output().expect("archer should run");
 
     assert!(!output.status.success());
 }
