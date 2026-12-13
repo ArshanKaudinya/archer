@@ -24,6 +24,9 @@ pub struct ChatRequest<'a> {
     pub schema: &'a serde_json::Value,
     /// How the model samples its answer.
     pub sampling: Sampling,
+    /// The most time the call may take, when that is less than the backend's own time limit;
+    /// `None` for the backend's own. It is not part of the request's identity.
+    pub time_limit: Option<Duration>,
 }
 
 /// Sampling settings for one request.
@@ -101,6 +104,12 @@ pub trait Backend: Send + Sync {
     ///
     /// Returns a [`ModelError`] saying why no answer was obtained.
     fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError>;
+
+    /// The answer to `request` the backend already holds, as a cache does, without asking
+    /// the model; `None` for a backend that holds none.
+    fn kept_answer(&self, _request: &ChatRequest<'_>) -> Option<ChatResponse> {
+        None
+    }
 
     /// The exact model that answers, as stored with each finding,
     /// for example `qwen2.5-coder:14b@sha256:…`.
@@ -312,7 +321,7 @@ mod tests {
     use serde_json::json;
 
     fn key_of(system: &str, user: &str, schema: &serde_json::Value, sampling: Sampling) -> String {
-        request_key(&ChatRequest { system, user, schema, sampling })
+        request_key(&ChatRequest { system, user, schema, sampling, time_limit: None })
     }
 
     #[test]
@@ -352,6 +361,22 @@ mod tests {
         let key = key_of("You review code.", "Review this diff.", &schema, Sampling::default());
         // If this fails, every recorded fixture is invalidated: re-record them and bump the tag.
         assert_eq!(key, "68f89317d7bc6f2020eb78fb0a67fe6bebd6e028ba05fdbb6f865dd683a0c261");
+    }
+
+    #[test]
+    fn request_key_ignores_the_time_limit() {
+        let schema = json!({});
+        let request = |time_limit| ChatRequest {
+            system: "s",
+            user: "u",
+            schema: &schema,
+            sampling: Sampling::default(),
+            time_limit,
+        };
+        assert_eq!(
+            request_key(&request(None)),
+            request_key(&request(Some(Duration::from_secs(12))))
+        );
     }
 
     #[test]

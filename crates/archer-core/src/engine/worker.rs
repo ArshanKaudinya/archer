@@ -197,7 +197,7 @@ impl Worker {
                 let _ = self.activity.send(activity);
             },
         };
-        let ran = match job::run(&mut self.store, &reviewer, &job, &Timestamp::now) {
+        let ran = match job::run(&mut self.store, &reviewer, &job, &Timestamp::now, &Instant::now) {
             Ok(ran) => ran,
             Err(error) => match self.record_when_not_busy(error)? {
                 Some(ran) => ran,
@@ -210,7 +210,7 @@ impl Worker {
             job: ran.job,
             target: job.target,
             outcome: ran.outcome,
-            summary: ran.review,
+            summary: ran.review.map(Box::new),
         });
         Ok(next)
     }

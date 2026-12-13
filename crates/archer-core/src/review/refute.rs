@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::grounding::{self, Location, MIN_EVIDENCE_CHARS};
 use super::{
-    Asked, Found, Prompt, Review, ReviewError, SYSTEM_PROMPT, SentCall, Stage, ask,
-    context_message, delimited_task, fills_window,
+    Asked, Asking, Deadline, Found, Prompt, Review, ReviewError, SYSTEM_PROMPT, SentCall, Stage,
+    ask, context_message, delimited_task, fills_window,
 };
 use crate::context::item::{Item, Source};
 use crate::context::token_ratio::TokenRatio;
@@ -116,7 +116,8 @@ const MIN_ACCUSED_CHARS: usize = 4;
 /// its refutation, to be only reported; any other is kept one severity lower, which may make
 /// it report-only. A finding whose answers were invalid or whose prompt may have been cut
 /// again is kept unchanged. A model error that would repeat ends the refutation, the remaining
-/// findings unchanged, because refutation is never essential.
+/// findings unchanged, because refutation is never essential. So does the `deadline`, and
+/// the findings it leaves unrefuted are counted in [`Review::not_refuted_in_time`].
 ///
 /// # Errors
 ///
@@ -124,6 +125,7 @@ const MIN_ACCUSED_CHARS: usize = 4;
 /// rather than deliver findings unchecked. The failed call is in [`Review::calls`].
 pub(crate) fn refute(
     backend: &dyn Backend,
+    deadline: &Deadline<'_>,
     context_tokens: u32,
     diff: &[FileDiff],
     read: &dyn Fn(&str) -> Option<Vec<u8>>,
@@ -131,7 +133,8 @@ pub(crate) fn refute(
     review: &mut Review,
 ) -> Result<(), ReviewError> {
     let sent = std::mem::take(&mut review.sent);
-    let refuter = Refuter { backend, context_tokens, diff, read };
+    let asking = Asking { backend, deadline: *deadline, context_tokens, essential_always: false };
+    let refuter = Refuter { asking, diff, read };
     let outcome = refute_sent(&refuter, &sent, refutable, review);
     review.sent = sent;
     outcome
@@ -159,9 +162,9 @@ pub(crate) fn read_from_tree(repo: &Repo, tree: &str, path: &str) -> Option<Vec<
 
 /// Where refutations are asked, and the change they are about.
 struct Refuter<'a> {
-    backend: &'a dyn Backend,
-    /// The window of every call of the review, so the model server keeps the model loaded.
-    context_tokens: u32,
+    /// The model, the job's deadline, and the window of every call of the review, so the
+    /// model server keeps the model loaded.
+    asking: Asking<'a>,
     /// The whole change.
     diff: &'a [FileDiff],
     /// Reads a file of the reviewed tree.
@@ -205,14 +208,14 @@ fn refute_sent(
     planned
         .sort_by_key(|refutation| first_of_call.iter().position(|&sent| sent == refutation.sent));
     let mut decided = BTreeMap::new();
-    'findings: for first in planned {
+    let planned_count = planned.len();
+    'findings: for (asked, first) in planned.into_iter().enumerate() {
         let evidence = evidence_lines(&review.findings[first.index].finding);
         let mut next = Some(first);
         while let Some(refutation) = next.take() {
             let stage = Stage::Refutation { chunk: sent[refutation.sent].chunk };
             let prompt = &refutation.prompt;
-            match ask(refuter.backend, stage, prompt, refuter.context_tokens, review, parse_answer)
-            {
+            match ask(&refuter.asking, stage, prompt, review, parse_answer) {
                 Ok(Asked::Answer(answer)) => {
                     let decision = decide(answer, &refutation.code, &evidence);
                     decided.insert(refutation.index, decision);
@@ -225,6 +228,10 @@ fn refute_sent(
                     });
                 }
                 Ok(Asked::Invalid { .. }) => {}
+                Ok(Asked::OutOfTime) => {
+                    review.not_refuted_in_time = planned_count - asked;
+                    break 'findings;
+                }
                 Err(ReviewError::Model(error)) if !error.may_pass() => break 'findings,
                 Err(error) => return Err(error),
             }
@@ -280,7 +287,7 @@ fn plan(
         let tokens =
             start_tokens.saturating_add(fixed).saturating_add(unmeasured.tokens(claim.len()));
         let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
-        !fills_window(tokens, ANSWER_TOKENS, refuter.context_tokens)
+        !fills_window(tokens, ANSWER_TOKENS, refuter.asking.context_tokens)
     };
     let stage = Stage::Refutation { chunk: shown.chunk };
     let content = (refuter.read)(&finding.path);
@@ -652,6 +659,7 @@ fn decide(answer: Answer, code: &ShownCode, evidence: &[String]) -> Refutation {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::context::budget::Window;
@@ -1017,7 +1025,15 @@ mod tests {
         };
         let refutable =
             Refutable { min_severity, suppressed: &|found| found.finding.title.ends_with(" at 0") };
-        let refuted = refute(backend, CONTEXT_TOKENS, &diff, &read, &refutable, &mut review);
+        let refuted = refute(
+            backend,
+            &Deadline::never(),
+            CONTEXT_TOKENS,
+            &diff,
+            &read,
+            &refutable,
+            &mut review,
+        );
         (review, refuted)
     }
 
@@ -1147,6 +1163,39 @@ mod tests {
         assert!(code.contains("\n  22  \t    return sum(item.price * item.count"), "{code}");
         assert!(code.contains("\n  42  \tline 42\n</code>\n"), "{code}");
         assert!(!code.contains("line 43"));
+    }
+
+    #[test]
+    fn findings_left_when_the_deadline_passes_are_counted_and_kept_as_they_were() {
+        let findings = vec![
+            finding(Severity::High, 0.9),
+            finding(Severity::Medium, 0.8),
+            finding(Severity::Medium, 0.7),
+        ];
+        let backend = Scripted::new(&[answer("cart.items = []", "", "unsure")]);
+        let diff = parse(DIFF).unwrap();
+        let sent = vec![sent_call(diff.clone(), &[])];
+        let mut review = Review { findings, sent, ..Review::default() };
+        let read = |_: &str| Some(cart_file().into_bytes());
+        let refutable = Refutable { min_severity: Severity::Medium, suppressed: &|_| false };
+        let (base, reads) = (Instant::now(), Mutex::new(0));
+        let clock = || {
+            let mut reads = reads.lock().unwrap();
+            *reads += 1;
+            base + Duration::from_secs(if *reads <= 3 { 0 } else { 60 })
+        };
+        let deadline = Deadline::new(Duration::from_secs(60), &clock);
+
+        refute(&backend, &deadline, CONTEXT_TOKENS, &diff, &read, &refutable, &mut review).unwrap();
+
+        assert_eq!(backend.users().len(), 1);
+        assert_eq!(review.not_refuted_in_time, 2);
+        let severities: Vec<Severity> =
+            review.findings.iter().map(|found| found.finding.severity).collect();
+        assert_eq!(severities, [Severity::Medium, Severity::Medium, Severity::Medium]);
+        let refuted: Vec<bool> =
+            review.findings.iter().map(|found| found.refutation.is_some()).collect();
+        assert_eq!(refuted, [true, false, false]);
     }
 
     #[test]
@@ -1312,7 +1361,8 @@ mod tests {
         let mut review = Review { findings: vec![found], sent, ..Review::default() };
         let refutable = Refutable { min_severity: Severity::Medium, suppressed: &|_| false };
         let read = |_: &str| file.map(|file| file.as_bytes().to_vec());
-        refute(&backend, CONTEXT_TOKENS, &diff, &read, &refutable, &mut review).unwrap();
+        refute(&backend, &Deadline::never(), CONTEXT_TOKENS, &diff, &read, &refutable, &mut review)
+            .unwrap();
         review.findings[0].refutation.as_ref().map(|refutation| refutation.verdict)
     }
 
@@ -1560,7 +1610,8 @@ mod tests {
         let mut review = Review { findings, sent, ..Review::default() };
         let refutable = Refutable { min_severity: Severity::Medium, suppressed: &|_| false };
         let read = |_: &str| Some(cart_file().into_bytes());
-        refute(backend, context_tokens, &diff, &read, &refutable, &mut review).unwrap();
+        refute(backend, &Deadline::never(), context_tokens, &diff, &read, &refutable, &mut review)
+            .unwrap();
         review
     }
 

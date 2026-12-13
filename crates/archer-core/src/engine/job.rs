@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::time::Instant;
 
 use rusqlite::{Connection, ErrorCode, params};
 
@@ -18,7 +19,8 @@ use crate::context::{self, Context, ContextError, Request};
 use crate::diff::{self, DiffError, FileDiff, SkipReason};
 use crate::escape;
 use crate::finding::{
-    self, FindingError, FindingId, Fingerprint, Gate, Origin, Report, Reported, Severity, Stored,
+    self, FindingError, FindingId, Fingerprint, Gate, Origin, Pass, Report, Reported, Severity,
+    Stored,
 };
 use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
@@ -26,8 +28,9 @@ use crate::model::{AnsweredBy, Backend, Cached, ModelError, Timings};
 use crate::queue::{self, Job, JobId, QueueError, Target};
 use crate::review::lookup::{self, Lookup};
 use crate::review::{
-    self, CallOutcome, ContextSummary, Dropped, Found, ModelCall, Recovery, Refutation,
-    RefutationVerdict, Review, ReviewError, Triage, Unfinished, refute, triage,
+    self, CallOutcome, ContextSummary, Deadline, Dropped, Found, ModelCall, NoReply, Recovery,
+    Refutation, RefutationVerdict, Review, ReviewError, SkipCause, Triage, Unfinished, refute,
+    triage,
 };
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -119,10 +122,45 @@ pub struct ReviewSummary {
     /// Passes that did not review a call: skipped because the call left out a source they
     /// require, or whose answers were invalid twice. Counted once per pass and call.
     pub passes_not_reviewed: usize,
+    /// What the job's time budget cut; left out of the JSON when it cut nothing.
+    #[serde(skip_serializing_if = "OutOfTime::is_nothing")]
+    pub out_of_time: OutOfTime,
     /// What the review read besides the diff.
     pub context: ContextSummary,
     /// Whether the change had anything to review, what it touches, and how risky it is.
     pub triage: Triage,
+}
+
+/// What a review did not do because its job's time budget ran out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct OutOfTime {
+    /// Pass calls cut: not made, or stopped at the deadline. Counted once per pass and call
+    /// of the plan, however many pieces a call was planned again in.
+    pub calls: usize,
+    /// Whether the whole-change pass was skipped or stopped.
+    pub whole_change: bool,
+    /// Findings that could be delivered and would have been refuted, delivered unrefuted at
+    /// the gate they had.
+    pub not_refuted: usize,
+}
+
+impl OutOfTime {
+    /// Whether the budget cut nothing.
+    #[must_use]
+    pub fn is_nothing(&self) -> bool {
+        *self == OutOfTime::default()
+    }
+
+    fn of(review: &Review) -> OutOfTime {
+        let cut = review.skipped.iter().filter(|skipped| skipped.cause == SkipCause::OutOfTime);
+        let (whole_change, calls): (Vec<_>, Vec<_>) =
+            cut.partition(|skipped| skipped.pass == Pass::WholeChange);
+        OutOfTime {
+            calls: calls.len(),
+            whole_change: !whole_change.is_empty(),
+            not_refuted: review.not_refuted_in_time,
+        }
+    }
 }
 
 /// The queue could not record a job's outcome. It carries the outcome, so recording can be
@@ -150,7 +188,8 @@ pub(super) enum Conclusion {
 /// Reviews what `job` targets with exactly the context [`context::assemble`] builds for it,
 /// stores the findings and records exactly one outcome for it in the queue. `clock` is read
 /// as the job starts, which bounds what its context reads, and again once the model has
-/// answered, so a long review records the time it finished.
+/// answered, so a long review records the time it finished. The time budget starts with the
+/// job too, on the `monotonic` clock, which is read around each model call.
 ///
 /// # Errors
 ///
@@ -161,11 +200,13 @@ pub(crate) fn run(
     reviewer: &Reviewer<'_>,
     job: &Job,
     clock: &dyn Fn() -> Timestamp,
+    monotonic: &dyn Fn() -> Instant,
 ) -> Result<Ran, JobError> {
+    let deadline = Deadline::new(reviewer.config.review.time_budget, monotonic);
     let started = clock();
     let finished_at = OnceCell::new();
     let finished = || *finished_at.get_or_init(clock);
-    let conclusion = match review_and_store(store, reviewer, job, started, &finished) {
+    let conclusion = match review_and_store(store, reviewer, job, started, &deadline, &finished) {
         Ok(summary) => Conclusion::Reviewed(summary),
         Err(failure) => {
             let error = one_line(&failure);
@@ -259,6 +300,7 @@ fn review_and_store(
     reviewer: &Reviewer<'_>,
     job: &Job,
     started: Timestamp,
+    deadline: &Deadline<'_>,
     finished: &dyn Fn() -> Timestamp,
 ) -> Result<ReviewSummary, Failure> {
     let repo = Repo::discover(&job.worktree)?;
@@ -283,14 +325,14 @@ fn review_and_store(
         });
     }
     let context = context_of(store, reviewer, &repo, job, started)?;
-    let (mut review, mut cache_errors) = match run_review(store, reviewer, &repo, &context, started)
-    {
-        Ok(ran) => ran,
-        Err(Unfinished { error, calls }) => {
-            keep_failed_calls(store, reviewer, job.id, &calls, finished());
-            return Err(error.into());
-        }
-    };
+    let (mut review, mut cache_errors) =
+        match run_review(store, reviewer, &repo, &context, deadline, started) {
+            Ok(ran) => ran,
+            Err(Unfinished { error, calls }) => {
+                keep_failed_calls(store, reviewer, job.id, &calls, finished());
+                return Err(error.into());
+            }
+        };
     if reviewer.config.review.refute {
         let read = |path: &str| refute::read_from_tree(&repo, &changed.head, path);
         let refuting = Refuting {
@@ -298,6 +340,7 @@ fn review_and_store(
             context_tokens: context.budget.context_tokens,
             diff: &changed.reviewed,
             read: &read,
+            deadline,
             now: started,
         };
         match run_refutation(store, reviewer, &refuting, &mut review)? {
@@ -307,6 +350,10 @@ fn review_and_store(
                 return Err(error.into());
             }
         }
+    }
+    if !OutOfTime::of(&review).is_nothing() && !review.calls.iter().any(is_answered_by_model) {
+        keep_failed_calls(store, reviewer, job.id, &review.calls, finished());
+        return Err(Failure::NoAnswerInTime);
     }
     let now = finished();
     let backend = reviewer.backend;
@@ -345,14 +392,8 @@ fn review_and_store(
                 matches!(dropped, Dropped::Truncated { recovery: Recovery::NotReviewed, .. })
             })
             .count(),
-        passes_not_reviewed: review.skipped.len()
-            + review
-                .dropped
-                .iter()
-                .filter(|dropped| {
-                    matches!(dropped, Dropped::InvalidAnswer { .. } | Dropped::Refused { .. })
-                })
-                .count(),
+        passes_not_reviewed: passes_not_reviewed(&review),
+        out_of_time: OutOfTime::of(&review),
         context: review.context.clone(),
         triage: context.triage.clone(),
         ..ReviewSummary::default()
@@ -543,8 +584,23 @@ fn report_print(report: &Report) -> Fingerprint {
     finding::fingerprint(&report.finding.path, &report.finding.evidence)
 }
 
+fn is_answered_by_model(call: &ModelCall) -> bool {
+    call.reply.as_ref().is_ok_and(|reply| matches!(reply.answered_by, AnsweredBy::Model(_)))
+}
+
 fn is_cached(call: &ModelCall) -> bool {
     call.reply.as_ref().is_ok_and(|reply| reply.answered_by == AnsweredBy::Cache)
+}
+
+/// The passes that did not review a call: skipped for a source left out, or whose answers
+/// were invalid or refused.
+fn passes_not_reviewed(review: &Review) -> usize {
+    let skipped =
+        review.skipped.iter().filter(|skipped| matches!(skipped.cause, SkipCause::LeftOut(_)));
+    let dropped = review.dropped.iter().filter(|dropped| {
+        matches!(dropped, Dropped::InvalidAnswer { .. } | Dropped::Refused { .. })
+    });
+    skipped.count() + dropped.count()
 }
 
 /// Keeps the calls of a run of job `id` whose review failed in place of the job's earlier
@@ -602,12 +658,15 @@ fn keep_calls(
             Some(AnsweredBy::Model(timings)) => timings,
             Some(AnsweredBy::Cache) | None => Timings::default(),
         };
-        let outcome = match reply.map(|reply| &reply.outcome) {
-            None => "failed",
-            Some(CallOutcome::Answered) => "answered",
-            Some(CallOutcome::Invalid { .. }) => "invalid",
-            Some(CallOutcome::Capped) => "capped",
-            Some(CallOutcome::Truncated) => "truncated",
+        let outcome = match &call.reply {
+            Err(NoReply::Failed(_)) => "failed",
+            Err(NoReply::OutOfTime { .. }) => "out_of_time",
+            Ok(reply) => match reply.outcome {
+                CallOutcome::Answered => "answered",
+                CallOutcome::Invalid { .. } => "invalid",
+                CallOutcome::Capped => "capped",
+                CallOutcome::Truncated => "truncated",
+            },
         };
         keep_call.execute(params![
             id.0,
@@ -704,15 +763,16 @@ fn note_embedder(config: &Config) -> Result<NoteEmbedder, ModelError> {
     NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout)
 }
 
-/// Reviews `context` through the call cache, unless the config turns it off, and counts the
-/// cache's reads and writes that failed. Only review calls are cached here: the rules of
-/// instruction files have their own cache. The whole-change pass's lookups read `repo` and
-/// the job's own connection, between model calls.
+/// Reviews `context` through the call cache, unless the config turns it off, within
+/// `deadline`, and counts the cache's reads and writes that failed. Only review calls are
+/// cached here: the rules of instruction files have their own cache. The whole-change pass's
+/// lookups read `repo` and the job's own connection, between model calls.
 fn run_review(
     store: &mut Store,
     reviewer: &Reviewer<'_>,
     repo: &Repo,
     context: &Context,
+    deadline: &Deadline<'_>,
     now: Timestamp,
 ) -> Result<(Review, u32), Unfinished> {
     let config = reviewer.config;
@@ -721,11 +781,11 @@ fn run_review(
     if !config.review.cache {
         let store = RefCell::new(store);
         let lookups = |lookup: &Lookup| sources.run(&mut store.borrow_mut(), lookup);
-        return Ok((review::review(reviewer.backend, context, &lookups)?, 0));
+        return Ok((review::review(reviewer.backend, context, &lookups, deadline)?, 0));
     }
     let cached = Cached::new(reviewer.backend, store, now);
     let lookups = |lookup: &Lookup| cached.with_store(|store| sources.run(store, lookup));
-    let review = review::review(&cached, context, &lookups)?;
+    let review = review::review(&cached, context, &lookups, deadline)?;
     Ok((review, cached.errors()))
 }
 
@@ -738,6 +798,7 @@ struct Refuting<'a> {
     diff: &'a [FileDiff],
     /// Reads a file of the reviewed tree.
     read: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    deadline: &'a Deadline<'a>,
     now: Timestamp,
 }
 
@@ -755,7 +816,7 @@ fn run_refutation(
     refuting: &Refuting<'_>,
     review: &mut Review,
 ) -> Result<Result<u32, ReviewError>, StoreError> {
-    let Refuting { job, context_tokens, diff, read, now } = *refuting;
+    let Refuting { job, context_tokens, diff, read, deadline, now } = *refuting;
     let prints: Vec<Fingerprint> =
         review.findings.iter().flat_map(|found| found.reports.iter().map(report_print)).collect();
     let rejected = store.read(|conn| Ok(finding::rejected_among(conn, job.repo, &prints)?))?;
@@ -766,12 +827,19 @@ fn run_refutation(
         suppressed: &suppressed,
     };
     if !reviewer.config.review.cache {
-        let refuted =
-            refute::refute(reviewer.backend, context_tokens, diff, read, &refutable, review);
+        let refuted = refute::refute(
+            reviewer.backend,
+            deadline,
+            context_tokens,
+            diff,
+            read,
+            &refutable,
+            review,
+        );
         return Ok(refuted.map(|()| 0));
     }
     let cached = Cached::new(reviewer.backend, store, now);
-    let refuted = refute::refute(&cached, context_tokens, diff, read, &refutable, review);
+    let refuted = refute::refute(&cached, deadline, context_tokens, diff, read, &refutable, review);
     Ok(refuted.map(|()| cached.errors()))
 }
 
@@ -823,6 +891,8 @@ enum Failure {
     Store(#[from] StoreError),
     #[error("the model server stopped answering while the context was read: {0}")]
     ModelOutage(ModelError),
+    #[error("the model server answered no call before the job's time budget ran out")]
+    NoAnswerInTime,
     #[error(transparent)]
     Review(#[from] ReviewError),
     #[error(transparent)]
@@ -859,7 +929,9 @@ fn kind(failure: &Failure) -> Kind {
             | GitError::GitNotFound,
         )
         // Rules or notes would be missing from a review now, and never added after.
-        | Failure::ModelOutage(_) => Kind::Transient,
+        | Failure::ModelOutage(_)
+        // A model server that answers nothing in minutes is stuck, not done reviewing.
+        | Failure::NoAnswerInTime => Kind::Transient,
 
         Failure::Review(ReviewError::Model(error)) if error.may_pass() => Kind::Transient,
 
@@ -967,7 +1039,7 @@ mod tests {
     use std::fs;
     use std::process::Command;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use serde_json::json;
@@ -1041,7 +1113,42 @@ mod tests {
                 home_instructions: None,
                 report: &|activity| self.reported.lock().unwrap().push(activity),
             };
-            run(store, &reviewer, job, clock)
+            run(store, &reviewer, job, clock, &Instant::now)
+        }
+
+        /// [`Setting::run`], its time budget on the `monotonic` clock.
+        fn run_timed(
+            &self,
+            store: &mut Store,
+            backend: &dyn Backend,
+            job: &Job,
+            monotonic: &dyn Fn() -> Instant,
+        ) -> Result<Ran, JobError> {
+            let search_path = self.search_path();
+            let reviewer = Reviewer {
+                backend,
+                config: &self.config,
+                config_warnings: &[],
+                search_path: &search_path,
+                cache_dir: self.cache.path(),
+                home_instructions: None,
+                report: &|activity| self.reported.lock().unwrap().push(activity),
+            };
+            run(store, &reviewer, job, &|| FINISHED, monotonic)
+        }
+
+        /// [`Setting::run_timed`], its time budget on `now`, in milliseconds, which the backend
+        /// may move on.
+        fn run_at(
+            &self,
+            store: &mut Store,
+            backend: &dyn Backend,
+            job: &Job,
+            now: &AtomicI64,
+        ) -> Result<Ran, JobError> {
+            let (base, zero) = (Instant::now(), now.load(Ordering::SeqCst));
+            let millis = || u64::try_from(now.load(Ordering::SeqCst) - zero).unwrap();
+            self.run_timed(store, backend, job, &|| base + Duration::from_millis(millis()))
         }
 
         /// The context of `target` in `dir`, assembled on its own rather than by a job, as
@@ -3561,5 +3668,519 @@ mod tests {
                 ("whole_change".to_owned(), None, "answered".to_owned()),
             ]
         );
+    }
+
+    /// A model that takes `step` of the job's clock, `now`, to answer each call, and keeps the
+    /// time limit each call was given.
+    struct Ticking<'a> {
+        replay: Replay,
+        now: &'a AtomicI64,
+        step: Duration,
+        limits: Mutex<Vec<Option<Duration>>>,
+    }
+
+    impl<'a> Ticking<'a> {
+        fn new(replay: Replay, now: &'a AtomicI64, step: Duration) -> Ticking<'a> {
+            Ticking { replay, now, step, limits: Mutex::default() }
+        }
+
+        fn limits(&self) -> Vec<Option<Duration>> {
+            self.limits.lock().unwrap().clone()
+        }
+    }
+
+    impl Backend for Ticking<'_> {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            self.limits.lock().unwrap().push(request.time_limit);
+            let step = i64::try_from(self.step.as_millis()).unwrap();
+            self.now.fetch_add(step, Ordering::SeqCst);
+            self.replay.chat(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
+    /// A monotonic clock read first as the job starts, and from then on at the time when
+    /// `left` of `budget` is left.
+    fn started_then_left(budget: Duration, left: Duration) -> impl Fn() -> Instant {
+        let (base, reads) = (Instant::now(), AtomicUsize::new(0));
+        move || {
+            let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+            base + if first { Duration::ZERO } else { budget.saturating_sub(left) }
+        }
+    }
+
+    const LOGIN: &str = "def login(user, password):\n    return user.password == password\n";
+    const LOGIN_BUG: &str = "return user.password == password";
+
+    /// A repository whose second commit adds a big file in parts and a login after it.
+    fn repo_with_a_big_file_and_a_login() -> (TempDir, CommitId) {
+        let dir = new_repo();
+        commit_files(dir.path(), &[("README", "stats\n")], "Start");
+        let (file, _) = big_file();
+        let files = [("stats.py", file.as_str()), ("users.py", LOGIN)];
+        let commit = commit_files(dir.path(), &files, "Add the statistics and a login");
+        (dir, commit)
+    }
+
+    #[test]
+    fn a_job_out_of_time_after_its_first_call_asked_the_riskiest_and_is_done_with_its_findings() {
+        let (dir, commit) = repo_with_a_big_file_and_a_login();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.review.time_budget = Duration::from_secs(30);
+        let target = Target::Commit(commit);
+        let context = setting.context(&mut store, dir.path(), &target);
+        assert!(context.calls.len() > 2, "{:?}", context.calls.len());
+        let replay = answering(&context, |messages| {
+            if messages.user_start.contains(LOGIN_BUG) {
+                finding_on("users.py", 2, LOGIN_BUG)
+            } else {
+                nothing()
+            }
+        });
+        let now = AtomicI64::new(FINISHED.as_millis());
+        let backend = Ticking::new(replay, &now, Duration::from_secs(25));
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let ran = setting.run_at(&mut store, &backend, &job, &now).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.calls, summary.inserted), (1, 1));
+        let passes_planned = 2 * context.calls.len();
+        let cut = OutOfTime { calls: passes_planned - 1, whole_change: true, not_refuted: 0 };
+        assert_eq!(summary.out_of_time, cut, "{:?}", summary.triage);
+        assert_eq!(summary.passes_not_reviewed, 0, "time is not counted as room");
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.path.as_str(), stored.line_start), ("users.py", 2));
+        let rows = call_rows(&store, job.id);
+        let last = i64::try_from(context.calls.len()).unwrap();
+        let first: Vec<_> = rows.iter().map(|row| (row.stage.as_str(), row.chunk)).collect();
+        assert_eq!(first, [("correctness", Some(last))], "the call with the login went first");
+        assert_eq!(job_row(&store, job.id).state, JobState::Done);
+    }
+
+    #[test]
+    fn a_call_started_near_the_deadline_may_take_only_the_time_left() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let now = AtomicI64::new(0);
+        let backend = Ticking::new(answering(&context, |_| nothing()), &now, Duration::ZERO);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let budget = setting.config.review.time_budget;
+
+        let clock = started_then_left(budget, Duration::from_secs(20));
+        let ran = setting.run_timed(&mut store, &backend, &job, &clock).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        assert_eq!(ran.review.unwrap().out_of_time, OutOfTime::default());
+        let twenty = Some(Duration::from_secs(20));
+        assert_eq!(backend.limits(), [None, twenty], "security with what is left");
+    }
+
+    #[test]
+    fn no_call_starts_with_less_time_left_than_the_floor() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.review.cache = false;
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let budget = setting.config.review.time_budget;
+        let now = AtomicI64::new(0);
+        let (under, floor) = (Duration::from_millis(9_999), Duration::from_secs(10));
+
+        for (left, limits) in [(under, vec![None]), (floor, vec![None, Some(floor)])] {
+            let backend = Ticking::new(answering(&context, |_| nothing()), &now, Duration::ZERO);
+            let job = claim(&mut store, repo, dir.path(), target.clone());
+            let ran =
+                setting.run_timed(&mut store, &backend, &job, &started_then_left(budget, left));
+
+            let summary = ran.unwrap().review.unwrap();
+            assert_eq!(backend.limits(), limits, "correctness always, {left:?} left");
+            assert_eq!(summary.out_of_time.calls, 2 - limits.len(), "{left:?} left");
+        }
+    }
+
+    /// A model that answers no call before its time limit, and so takes all of it.
+    struct Stalling<'a> {
+        now: &'a AtomicI64,
+    }
+
+    impl Backend for Stalling<'_> {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let after = request.time_limit.unwrap_or(Duration::from_secs(300));
+            self.now.fetch_add(i64::try_from(after.as_millis()).unwrap(), Ordering::SeqCst);
+            Err(ModelError::Timeout { after })
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+    }
+
+    /// A model server that never answers, as the Ollama client sees it: each call waits for
+    /// its time limit, or for the model's own, and reports the limit it waited for.
+    struct HungServer<'a> {
+        now: &'a AtomicI64,
+        model_timeout: Duration,
+    }
+
+    impl Backend for HungServer<'_> {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let after = request
+                .time_limit
+                .map_or(self.model_timeout, |limit| limit.min(self.model_timeout));
+            self.now.fetch_add(i64::try_from(after.as_millis()).unwrap(), Ordering::SeqCst);
+            Err(ModelError::Timeout { after })
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+    }
+
+    #[test]
+    fn a_hung_model_server_with_the_default_settings_fails_the_job_to_be_retried() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let now = AtomicI64::new(FINISHED.as_millis());
+        let backend = HungServer { now: &now, model_timeout: setting.config.model.timeout };
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = setting.run_at(&mut store, &backend, &job, &now).unwrap();
+
+        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{:?}", ran.outcome);
+        let outcomes: Vec<String> =
+            call_rows(&store, job.id).into_iter().map(|row| row.outcome).collect();
+        assert_eq!(outcomes, ["failed"]);
+    }
+
+    /// Replay that answers the correctness pass, and times out at once on every other call,
+    /// as a connection the system timed out early does, reporting the model's own limit.
+    struct TimingOutEarly {
+        replay: Replay,
+        model_timeout: Duration,
+    }
+
+    impl Backend for TimingOutEarly {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            if request.user.contains("\n<task pass=\"correctness\">\n") {
+                return self.replay.chat(request);
+            }
+            Err(ModelError::Timeout { after: self.model_timeout })
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
+    #[test]
+    fn a_timeout_with_time_left_fails_the_job_to_be_retried() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let replay = answering(&context, |_| nothing());
+        let backend = TimingOutEarly { replay, model_timeout: setting.config.model.timeout };
+        let now = AtomicI64::new(FINISHED.as_millis());
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let ran = setting.run_at(&mut store, &backend, &job, &now).unwrap();
+
+        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{:?}", ran.outcome);
+        let outcomes: Vec<String> =
+            call_rows(&store, job.id).into_iter().map(|row| row.outcome).collect();
+        assert_eq!(outcomes, ["answered", "failed"]);
+    }
+
+    /// Replay that answers the correctness pass at once, and no other call before its time
+    /// limit, as [`HungServer`] does.
+    struct HangingAfterCorrectness<'a> {
+        replay: Replay,
+        hung: HungServer<'a>,
+        /// How many calls the replay answered.
+        answered: AtomicUsize,
+    }
+
+    impl Backend for HangingAfterCorrectness<'_> {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            if request.user.contains("\n<task pass=\"correctness\">\n") {
+                self.answered.fetch_add(1, Ordering::SeqCst);
+                return self.replay.chat(request);
+            }
+            self.hung.chat(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
+    #[test]
+    fn a_call_the_deadline_cuts_after_an_answer_is_recorded_and_the_job_is_done() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let now = AtomicI64::new(FINISHED.as_millis());
+        let backend = HangingAfterCorrectness {
+            replay: answering(&context, |_| answer_with_finding()),
+            hung: HungServer { now: &now, model_timeout: setting.config.model.timeout },
+            answered: AtomicUsize::new(0),
+        };
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let ran = setting.run_at(&mut store, &backend, &job, &now).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.out_of_time.calls), (1, 1));
+        let rows = call_rows(&store, job.id);
+        let outcomes: Vec<&str> = rows.iter().map(|row| row.outcome.as_str()).collect();
+        assert_eq!(outcomes, ["answered", "out_of_time"]);
+        assert_eq!(
+            rows[1].detail.as_deref(),
+            Some("stopped after 240 s, when the job's time budget ran out")
+        );
+    }
+
+    #[test]
+    fn a_job_answered_only_from_the_cache_that_runs_out_of_time_fails_to_be_retried() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let now = AtomicI64::new(FINISHED.as_millis());
+        let backend = HangingAfterCorrectness {
+            replay: answering(&context, |_| answer_with_finding()),
+            hung: HungServer { now: &now, model_timeout: setting.config.model.timeout },
+            answered: AtomicUsize::new(0),
+        };
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        let first = setting.run_at(&mut store, &backend, &first, &now).unwrap();
+        assert_eq!(first.outcome, Outcome::Done);
+
+        let again = claim(&mut store, repo, dir.path(), target);
+        let ran = setting.run_at(&mut store, &backend, &again, &now).unwrap();
+
+        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{:?}", ran.outcome);
+        assert_eq!(backend.answered.load(Ordering::SeqCst), 1, "the second from the cache");
+    }
+
+    #[test]
+    fn the_riskiest_calls_correctness_pass_runs_when_reading_the_context_used_the_budget() {
+        let (dir, commit) = repo_with_a_big_file_and_a_login();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(commit);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let replay = answering(&context, |messages| {
+            if messages.user_start.contains(LOGIN_BUG) {
+                finding_on("users.py", 2, LOGIN_BUG)
+            } else {
+                nothing()
+            }
+        });
+        let now = AtomicI64::new(0);
+        let backend = Ticking::new(replay, &now, Duration::ZERO);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let budget = setting.config.review.time_budget;
+
+        let clock = started_then_left(budget, Duration::ZERO);
+        let ran = setting.run_timed(&mut store, &backend, &job, &clock).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.calls, summary.inserted), (1, 1));
+        assert_eq!(backend.limits(), [None], "with the model's own time limit");
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(stored.path, "users.py");
+    }
+
+    #[test]
+    fn calls_the_cache_can_answer_are_answered_after_the_deadline() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let replay = || answering(&context, |_| answer_with_finding());
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        setting.run(&mut store, &replay(), &first, &|| FINISHED).unwrap();
+        let budget = setting.config.review.time_budget;
+        let backend = Recorded { replay: replay(), requests: Mutex::default() };
+
+        let again = claim(&mut store, repo, dir.path(), target);
+        let clock = started_then_left(budget, Duration::ZERO);
+        let ran = setting.run_timed(&mut store, &backend, &again, &clock).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.calls, summary.cached), (2, 2));
+        assert_eq!(summary.out_of_time, OutOfTime::default());
+        assert!(backend.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn calls_are_recorded_in_plan_order_though_asked_riskiest_first() {
+        let (dir, commit) = repo_with_a_big_file_and_a_login();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(commit);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let backend =
+            Recorded { replay: answering(&context, |_| nothing()), requests: Mutex::default() };
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let asked = backend.requests.lock().unwrap();
+        assert!(asked[0].1.contains(LOGIN_BUG), "the call with the login was asked first");
+        let chunks: Vec<i64> =
+            call_rows(&store, job.id).iter().filter_map(|row| row.chunk).collect();
+        let mut in_plan_order = chunks.clone();
+        in_plan_order.sort_unstable();
+        assert_eq!(chunks, in_plan_order);
+        assert_eq!(chunks.len(), 2 * context.calls.len());
+    }
+
+    /// A model whose own time limit, a minute, is shorter than any job's time budget.
+    struct ShortTimeout;
+
+    impl Backend for ShortTimeout {
+        fn chat(&self, _: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            Err(ModelError::Timeout { after: Duration::from_secs(60) })
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+    }
+
+    #[test]
+    fn a_timeout_the_deadline_did_not_set_still_retries_the_job() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = setting.run(&mut store, &ShortTimeout, &job, &|| FINISHED).unwrap();
+
+        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{:?}", ran.outcome);
+    }
+
+    #[test]
+    fn a_deliverable_finding_not_refuted_for_time_keeps_its_gate_and_is_counted() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = refuting();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let now = AtomicI64::new(FINISHED.as_millis());
+        let replay = answering(&context, |_| answer_with_finding());
+        let backend = Ticking::new(replay, &now, Duration::from_secs(116));
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let ran = setting.run_at(&mut store, &backend, &job, &now).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let summary = ran.review.unwrap();
+        assert_eq!(summary.out_of_time, OutOfTime { not_refuted: 1, ..OutOfTime::default() });
+        assert_eq!((summary.calls, summary.refuted, summary.report_only), (2, 0, 0));
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.severity, stored.gate), (finding::Severity::High, Gate::Deliver));
+        assert!(refutation_rows(&store, job.id).is_empty());
+    }
+
+    /// Replay that answers every pass at once, and no refutation before its time limit.
+    struct StallingRefutations<'a> {
+        replay: Replay,
+        now: &'a AtomicI64,
+    }
+
+    impl Backend for StallingRefutations<'_> {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            if !is_refutation(request) {
+                return self.replay.chat(request);
+            }
+            Stalling { now: self.now }.chat(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
+    #[test]
+    fn a_refutation_the_deadline_cuts_is_recorded_and_its_finding_keeps_its_gate() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = refuting();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let now = AtomicI64::new(FINISHED.as_millis());
+        let replay = answering(&context, |_| answer_with_finding());
+        let backend = StallingRefutations { replay, now: &now };
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let ran = setting.run_at(&mut store, &backend, &job, &now).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        let summary = ran.review.unwrap();
+        assert_eq!(summary.out_of_time, OutOfTime { not_refuted: 1, ..OutOfTime::default() });
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.severity, stored.gate), (finding::Severity::High, Gate::Deliver));
+        let last = call_rows(&store, job.id).pop().unwrap();
+        assert_eq!(
+            (last.stage.as_str(), last.seed, last.outcome.as_str()),
+            ("refutation", 0, "out_of_time")
+        );
+    }
+
+    #[test]
+    fn a_forced_review_after_one_out_of_time_asks_the_model_only_what_it_did_not() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.review.time_budget = Duration::from_secs(30);
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
+        let messages = context.messages(call);
+        let tokens = u32::try_from(messages.largest_prompt_bytes() / 3).unwrap();
+        let answer = ChatResponse { prompt_tokens: tokens, ..response(&answer_with_finding()) };
+        let now = AtomicI64::new(FINISHED.as_millis());
+        let slow = Ticking::new(
+            Replay::new(MODEL, recordings(&messages, 0, &answer)),
+            &now,
+            Duration::from_secs(25),
+        );
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        let first = setting.run_at(&mut store, &slow, &first, &now).unwrap().review.unwrap();
+        assert_eq!((first.calls, first.out_of_time.calls), (1, 1));
+
+        setting.config.review.time_budget = Duration::from_secs(240);
+        let replay = Replay::new(MODEL, recordings(&messages, 0, &answer));
+        let backend = Recorded { replay, requests: Mutex::default() };
+        let again = claim(&mut store, repo, dir.path(), target);
+        let again = setting.run_at(&mut store, &backend, &again, &now).unwrap().review.unwrap();
+
+        let asked = backend.requests.lock().unwrap();
+        let [(_, user, _)] = asked.as_slice() else { panic!("{asked:?}") };
+        assert!(user.ends_with(&messages.tasks[1].text().to_owned()), "only the security pass");
+        assert_eq!((again.calls, again.cached, again.updated), (2, 1, 1));
+        assert_eq!(again.out_of_time, OutOfTime::default());
     }
 }

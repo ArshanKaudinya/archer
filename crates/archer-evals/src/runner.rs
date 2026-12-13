@@ -23,6 +23,8 @@ use crate::score::{Finding, Outcome, RunResult};
 
 const CASE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the engine may take to print its line about a job it has recorded as done.
+const JOB_LINE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(250);
 /// `sun_path` holds 104 bytes on macOS, the terminating NUL included.
 const SOCKET_PATH_MAX: usize = 103;
@@ -149,6 +151,12 @@ pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Repor
 fn progress(result: &RunResult) -> String {
     let found = result.found.iter().filter(|found| **found).count();
     let ended = match &result.outcome {
+        Outcome::Done { job_ms, out_of_time: Some(true), .. } => {
+            format!("{}, out of time", seconds(*job_ms))
+        }
+        Outcome::Done { job_ms, out_of_time: None, .. } => {
+            format!("{}, out of time unknown", seconds(*job_ms))
+        }
         Outcome::Done { job_ms, .. } => seconds(*job_ms),
         Outcome::Failed { error, .. } => format!("failed: {}", escape::for_display(error)),
         Outcome::TimedOut => "timed out".to_owned(),
@@ -172,7 +180,7 @@ struct Work {
 
 /// How a review job ended, as Archer recorded it.
 enum JobEnd {
-    Done { job_ms: u64, calls: u64 },
+    Done { job: i64, job_ms: u64, calls: u64 },
     Failed { job_ms: u64, error: String },
     TimedOut,
 }
@@ -353,8 +361,10 @@ impl Work {
             }
         }
         Ok(match self.wait_for_job(engine, &repo, &commit)? {
-            JobEnd::Done { job_ms, calls } => {
-                RunResult::done(case, run, job_ms, calls, self.findings(&repo, &commit)?)
+            JobEnd::Done { job, job_ms, calls } => {
+                let out_of_time = engine.ran_out_of_time(job)?;
+                let findings = self.findings(&repo, &commit)?;
+                RunResult::done(case, run, job_ms, calls, out_of_time, findings)
             }
             JobEnd::Failed { job_ms, error } => RunResult::failed(case, run, job_ms, error),
             JobEnd::TimedOut => RunResult::timed_out(case, run),
@@ -623,7 +633,7 @@ fn finished_job(
     let Some((id, state, created_at, updated_at, error)) = job else { return Ok(None) };
     let job_ms = u64::try_from(updated_at.saturating_sub(created_at)).unwrap_or(0);
     Ok(match state.as_str() {
-        "done" => Some(JobEnd::Done { job_ms, calls: calls(database, id)? }),
+        "done" => Some(JobEnd::Done { job: id, job_ms, calls: calls(database, id)? }),
         "failed" | "cancelled" => {
             Some(JobEnd::Failed { job_ms, error: error.unwrap_or_else(|| format!("job {state}")) })
         }
@@ -638,6 +648,22 @@ fn calls(database: &Connection, id: i64) -> rusqlite::Result<u64> {
             row.get(0)
         })?;
     Ok(u64::try_from(calls).unwrap_or(0))
+}
+
+/// Whether the engine's `job_finished` line for job `job` in `log`, one with a summary,
+/// says that the time budget cut anything, or `None` when `log` has no such line yet.
+fn reported_out_of_time(log: &str, job: i64) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct Line {
+        kind: String,
+        job: Option<i64>,
+        summary: Option<serde_json::Map<String, serde_json::Value>>,
+    }
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<Line>(line).ok())
+        .filter(|line| line.kind == "job_finished" && line.job == Some(job))
+        .find_map(|line| line.summary)
+        .map(|summary| summary.contains_key("out_of_time"))
 }
 
 /// The stdout of `output`, or why `command` failed.
@@ -704,6 +730,25 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Whether the time budget of job `job`, which Archer recorded as done, cut some of its
+    /// review, as the engine's `job_finished` line for it says. The engine prints that line
+    /// just after it records the outcome, so this waits for it, and gives `None` when it
+    /// does not come: one run's missing line is not worth the whole run's results.
+    fn ran_out_of_time(&mut self, job: i64) -> Result<Option<bool>, RunError> {
+        let deadline = Instant::now() + JOB_LINE_TIMEOUT;
+        loop {
+            self.check()?;
+            let log = fs::read(&self.log).map_err(io_error("read", &self.log))?;
+            if let Some(out_of_time) = reported_out_of_time(&String::from_utf8_lossy(&log), job) {
+                return Ok(Some(out_of_time));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(POLL);
+        }
+    }
+
     /// Fails if the engine has exited.
     fn check(&mut self) -> Result<(), RunError> {
         match self.child.try_wait() {
@@ -730,7 +775,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Stage, Work, fs, shell_quoted};
+    use super::{Stage, Work, fs, reported_out_of_time, shell_quoted};
 
     fn written_config(without: &[Stage]) -> toml::Table {
         let dir = TempDir::new().unwrap();
@@ -763,5 +808,19 @@ mod tests {
             .output();
 
         assert_eq!(String::from_utf8(output.unwrap().stdout).unwrap(), message);
+    }
+
+    #[test]
+    fn a_jobs_line_says_whether_its_time_budget_cut_anything() {
+        let log = r#"{"v": 1, "kind": "listening", "socket": "/w/archer.sock", "at": 1}
+warning: a config warning, as text
+{"v": 1, "kind": "job_finished", "job": 3, "outcome": {"state": "retry", "retry_at": 9}, "summary": null, "at": 2}
+{"v": 1, "kind": "job_finished", "job": 3, "outcome": {"state": "done"}, "summary": {"calls": 2, "out_of_time": {"calls": 3, "whole_change": false}}, "at": 3}
+{"v": 1, "kind": "job_finished", "job": 4, "outcome": {"state": "done"}, "summary": {"calls": 6}, "at": 4}
+"#;
+
+        assert_eq!(reported_out_of_time(log, 3), Some(true));
+        assert_eq!(reported_out_of_time(log, 4), Some(false));
+        assert_eq!(reported_out_of_time(log, 5), None, "not printed yet");
     }
 }

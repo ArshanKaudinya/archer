@@ -777,7 +777,13 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
     };
     let (refutations, reviews): (Vec<Value>, Vec<Value>) =
         model.reviews().into_iter().partition(is_refutation);
-    assert_eq!(reviews, expected);
+    // The review asks the calls riskiest first, and `archer context` lists them in diff order.
+    let in_any_order = |requests: &[Value]| {
+        let mut requests: Vec<String> = requests.iter().map(Value::to_string).collect();
+        requests.sort_unstable();
+        requests
+    };
+    assert_eq!(in_any_order(&reviews), in_any_order(&expected));
     let [refutation] = refutations.as_slice() else { panic!("{refutations:?}") };
     let user_start = shown["calls"][0]["user_start"].as_str().unwrap();
     assert!(refutation["messages"][1]["content"].as_str().unwrap().starts_with(user_start));

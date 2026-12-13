@@ -25,7 +25,8 @@ pub struct Ollama {
 impl Ollama {
     /// Connects to the Ollama server at `base_url` and resolves `model` to its exact digest.
     ///
-    /// `timeout` bounds each request from connecting to reading the last byte.
+    /// `timeout` bounds each request from connecting to reading the last byte, and a chat
+    /// request's own [`ChatRequest::time_limit`] can only shorten it.
     ///
     /// # Errors
     ///
@@ -58,7 +59,9 @@ impl Backend for Ollama {
             },
             keep_alive: KEEP_ALIVE,
         };
-        let reply: ChatReply = self.server.post("/api/chat", &body, &self.model)?;
+        let timeout =
+            request.time_limit.map_or(self.server.timeout, |limit| limit.min(self.server.timeout));
+        let reply: ChatReply = self.server.post("/api/chat", &body, &self.model, timeout)?;
         let stop = if reply.done_reason.as_deref() == Some(DONE_REASON_LENGTH) {
             StopReason::TokenLimit
         } else {
@@ -119,7 +122,8 @@ impl Embedder for OllamaEmbedder {
         let mut vectors = Vec::with_capacity(texts.len());
         for batch in texts.chunks(EMBED_BATCH) {
             let body = EmbedBody { model: &self.model, input: batch };
-            let reply: EmbedReply = self.server.post("/api/embed", &body, &self.model)?;
+            let reply: EmbedReply =
+                self.server.post("/api/embed", &body, &self.model, self.server.timeout)?;
             if reply.embeddings.len() != batch.len() {
                 return Err(ModelError::InvalidResponse {
                     detail: format!(
@@ -168,8 +172,8 @@ impl Server {
             .agent
             .get(self.base_url.endpoint("/api/tags"))
             .call()
-            .map_err(|error| self.request_error(error))?;
-        let tags: Tags = self.read_json(response)?;
+            .map_err(|error| self.request_error(error, self.timeout))?;
+        let tags: Tags = self.read_json(response, self.timeout)?;
         let wanted = with_default_tag(model);
         Ok(tags.models.into_iter().find(|entry| entry.name == wanted || entry.model == wanted).map(
             |installed| {
@@ -179,13 +183,14 @@ impl Server {
         ))
     }
 
-    /// Posts `body` as JSON to `path` and reads the JSON answer, reporting a 404 that says
-    /// `model` is not found as [`ModelError::ModelNotFound`].
+    /// Posts `body` as JSON to `path` within `timeout` and reads the JSON answer, reporting a
+    /// 404 that says `model` is not found as [`ModelError::ModelNotFound`].
     fn post<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
         body: &impl Serialize,
         model: &str,
+        timeout: Duration,
     ) -> Result<T, ModelError> {
         let encoded = serde_json::to_vec(body).map_err(|error| ModelError::InvalidResponse {
             detail: format!("cannot encode the request: {error}"),
@@ -193,10 +198,13 @@ impl Server {
         let response = self
             .agent
             .post(self.base_url.endpoint(path))
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header("content-type", "application/json")
             .send(&encoded[..])
-            .map_err(|error| self.request_error(error))?;
-        self.read_json(response).map_err(|error| match error {
+            .map_err(|error| self.request_error(error, timeout))?;
+        self.read_json(response, timeout).map_err(|error| match error {
             ModelError::Http { status: 404, body } if says_model_not_found(&body) => {
                 ModelError::ModelNotFound { model: model.to_owned() }
             }
@@ -207,6 +215,7 @@ impl Server {
     fn read_json<T: for<'de> Deserialize<'de>>(
         &self,
         mut response: Response<ureq::Body>,
+        timeout: Duration,
     ) -> Result<T, ModelError> {
         let status = response.status().as_u16();
         if !response.status().is_success() {
@@ -216,14 +225,18 @@ impl Server {
             let body = String::from_utf8_lossy(&prefix).into_owned();
             return Err(ModelError::Http { status, body });
         }
-        let bytes = response.body_mut().read_to_vec().map_err(|error| self.request_error(error))?;
+        let bytes = response
+            .body_mut()
+            .read_to_vec()
+            .map_err(|error| self.request_error(error, timeout))?;
         serde_json::from_slice(&bytes)
             .map_err(|error| ModelError::InvalidResponse { detail: error.to_string() })
     }
 
-    fn request_error(&self, error: ureq::Error) -> ModelError {
+    /// `error` of a request made within `timeout`, as a [`ModelError`].
+    fn request_error(&self, error: ureq::Error, timeout: Duration) -> ModelError {
         let url = self.base_url.as_str().to_owned();
-        let timeout = ModelError::Timeout { after: self.timeout };
+        let timeout = ModelError::Timeout { after: timeout };
         match error {
             ureq::Error::Timeout(_) => timeout,
             ureq::Error::Io(io) => match io.kind() {
@@ -447,6 +460,14 @@ mod tests {
     }
 
     fn chat(ollama: &Ollama, schema: &Value) -> Result<ChatResponse, ModelError> {
+        chat_within(ollama, schema, None)
+    }
+
+    fn chat_within(
+        ollama: &Ollama,
+        schema: &Value,
+        time_limit: Option<Duration>,
+    ) -> Result<ChatResponse, ModelError> {
         ollama.chat(&ChatRequest {
             system: "You review code.",
             user: "Review this diff.",
@@ -457,6 +478,7 @@ mod tests {
                 context_tokens: 4096,
                 answer_tokens: 512,
             },
+            time_limit,
         })
     }
 
@@ -666,6 +688,22 @@ mod tests {
         assert!(matches!(error, ModelError::Timeout { after } if after == timeout), "{error}");
         assert_eq!(requests.recv().unwrap().request_line, "GET /api/tags HTTP/1.1");
         assert_eq!(requests.recv().unwrap().request_line, "POST /api/chat HTTP/1.1");
+    }
+
+    #[test]
+    fn a_chats_own_time_limit_shortens_the_servers_but_never_lengthens_it() {
+        let slow = || Canned { delay: Duration::from_secs(3), ..reply(200, "{}") };
+        let (url, _requests) = serve(vec![tags_reply(), slow(), slow()]);
+        let timeout = Duration::from_millis(500);
+        let ollama = Ollama::connect(&url, "qwen2.5-coder:14b", timeout).unwrap();
+
+        let shorter = Duration::from_millis(200);
+        let error = chat_within(&ollama, &json!({}), Some(shorter)).unwrap_err();
+        assert!(matches!(error, ModelError::Timeout { after } if after == shorter), "{error}");
+
+        let longer = Duration::from_secs(60);
+        let error = chat_within(&ollama, &json!({}), Some(longer)).unwrap_err();
+        assert!(matches!(error, ModelError::Timeout { after } if after == timeout), "{error}");
     }
 
     #[test]

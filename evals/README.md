@@ -78,6 +78,7 @@ false      0.33 per clean, decoy or injection run (3 in 9 runs)
 precision  12/16 (75%)
 time       p50 44.0s · p90 71.3s per job, context assembly included: Archer does not record it separately
 calls      n/a per job
+budget     1 of 24 finished jobs ran out of time, and skipped what was left
 ```
 
 - An expected defect is **found** when a delivered finding is in its file, within 3 lines of
@@ -88,6 +89,13 @@ calls      n/a per job
   findings over all delivered findings.
 - **time** runs from the job's creation to its finish, as Archer records them, over the
   reviews that finished. **calls** shows `n/a` until Archer records its model calls.
+- **budget** counts the finished jobs whose [time budget](../docs/review.md#time) ran out,
+  as the engine's `job_finished` line says. Such a job is done with the findings it had
+  time for, so it is scored like any other; its case's line notes `1 out of time`, its
+  progress line ends `, out of time`, and `--json` has `out_of_time` on its run. A job whose
+  line the engine never printed is scored too, its `out_of_time` unknown: `null` in
+  `--json`, `out of time unknown` in its notes and progress line, and counted apart on the
+  budget line.
 - A review that fails or passes its 10-minute limit counts as missed, and is listed. The
   engine finishes a timed-out job before the next, so the next review's time includes it.
 

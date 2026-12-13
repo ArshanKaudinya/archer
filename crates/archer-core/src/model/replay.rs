@@ -203,7 +203,13 @@ mod tests {
     use crate::model::Sampling;
 
     fn request(schema: &Value) -> ChatRequest<'_> {
-        ChatRequest { system: "system", user: "user", schema, sampling: Sampling::default() }
+        ChatRequest {
+            system: "system",
+            user: "user",
+            schema,
+            sampling: Sampling::default(),
+            time_limit: None,
+        }
     }
 
     fn response(content: &str) -> ChatResponse {

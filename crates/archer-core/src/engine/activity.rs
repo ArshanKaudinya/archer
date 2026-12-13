@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::job::{Outcome, ReviewSummary};
+use super::job::{OutOfTime, Outcome, ReviewSummary};
 use crate::context::Unavailable;
 use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventKind;
@@ -108,8 +108,9 @@ pub enum Activity {
         target: Target,
         /// What the queue recorded.
         outcome: Outcome,
-        /// What the review stored; present only when the outcome is [`Outcome::Done`].
-        summary: Option<ReviewSummary>,
+        /// What the review stored; present only when the outcome is [`Outcome::Done`]. Boxed,
+        /// as it is far larger than any other activity.
+        summary: Option<Box<ReviewSummary>>,
     },
     /// Snoozed findings whose time had come were opened again.
     SnoozesReopened {
@@ -228,7 +229,7 @@ impl fmt::Display for Activity {
                 write!(f, "review   {}  {}", short(target), name(worktree))
             }
             Activity::JobFinished { target, outcome, summary, .. } => {
-                finished(f, &short(target), *outcome, summary.as_ref())
+                finished(f, &short(target), *outcome, summary.as_deref())
             }
             Activity::SnoozesReopened { count } => write!(
                 f,
@@ -355,7 +356,29 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
             write!(f, " ({} left out)", context.dropped)?;
         }
     }
+    cut_by_time(f, &summary.out_of_time)?;
     first_unavailable(f, &context.unavailable)
+}
+
+/// Writes `; out of time: ` and what the time budget cut, if it cut anything.
+fn cut_by_time(f: &mut fmt::Formatter<'_>, out_of_time: &OutOfTime) -> fmt::Result {
+    let cut: Vec<String> = [
+        (out_of_time.calls > 0).then(|| {
+            format!("{} {} cut", out_of_time.calls, plural(out_of_time.calls, "call", "calls"))
+        }),
+        out_of_time.whole_change.then(|| "whole-change pass skipped".to_owned()),
+        (out_of_time.not_refuted > 0).then(|| {
+            let findings = plural(out_of_time.not_refuted, "finding", "findings");
+            format!("{} {findings} not refuted", out_of_time.not_refuted)
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if cut.is_empty() {
+        return Ok(());
+    }
+    write!(f, "; out of time: {}", cut.join(", "))
 }
 
 /// Writes `; ` and the first of `unavailable`, cut short, if there is one.
@@ -469,14 +492,14 @@ mod tests {
             job: JobId(7),
             target: commit(SHA_A),
             outcome: Outcome::Done,
-            summary: Some(ReviewSummary {
+            summary: Some(Box::new(ReviewSummary {
                 files: 3,
                 calls: 1,
                 inserted: 2,
                 updated: 1,
                 suppressed: 1,
                 ..ReviewSummary::default()
-            }),
+            })),
         };
 
         assert_eq!(
@@ -491,14 +514,14 @@ mod tests {
             job: JobId(7),
             target: commit(SHA_A),
             outcome: Outcome::Done,
-            summary: Some(ReviewSummary {
+            summary: Some(Box::new(ReviewSummary {
                 calls: 1,
                 inserted: 2,
                 updated: 1,
                 suppressed: 1,
                 report_only: 2,
                 ..ReviewSummary::default()
-            }),
+            })),
         };
 
         assert_eq!(
@@ -546,7 +569,7 @@ mod tests {
             job: JobId(7),
             target: commit(SHA_A),
             outcome: Outcome::Done,
-            summary: Some(summary),
+            summary: Some(Box::new(summary)),
         }
         .to_string()
     }
@@ -655,7 +678,12 @@ mod tests {
             job: JobId(7),
             target: commit(SHA_A),
             outcome: Outcome::Done,
-            summary: Some(ReviewSummary { files: 1, calls: 1, inserted: 2, ..Default::default() }),
+            summary: Some(Box::new(ReviewSummary {
+                files: 1,
+                calls: 1,
+                inserted: 2,
+                ..Default::default()
+            })),
         };
         let retried = Activity::JobFinished {
             job: JobId(8),
@@ -675,6 +703,50 @@ mod tests {
             format!(
                 r#"{{"kind":"job_finished","job":8,"target":"{SHA_B}","outcome":{{"state":"retry","retry_at":1765532405000}},"summary":null}}"#
             )
+        );
+    }
+
+    #[test]
+    fn a_review_cut_by_its_time_budget_says_what_was_not_done_in_its_line_and_json() {
+        let cut = |calls, whole_change, not_refuted| ReviewSummary {
+            files: 2,
+            calls: 4,
+            inserted: 1,
+            out_of_time: OutOfTime { calls, whole_change, not_refuted },
+            ..summary_with_context(9, 0, &["semgrep was left out"])
+        };
+        let both = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Done,
+            summary: Some(Box::new(cut(3, true, 2))),
+        };
+
+        assert_eq!(
+            finished_with(cut(1, false, 0)),
+            "found    1 new  in 9fceb02 (4 calls) with 9 items; out of time: 1 call cut; \
+             static_analysis: semgrep was left out"
+        );
+        assert_eq!(
+            finished_with(cut(0, true, 0)),
+            "found    1 new  in 9fceb02 (4 calls) with 9 items; out of time: whole-change pass \
+             skipped; static_analysis: semgrep was left out"
+        );
+        assert_eq!(
+            both.to_string(),
+            "found    1 new  in 9fceb02 (4 calls) with 9 items; out of time: 3 calls cut, \
+             whole-change pass skipped, 2 findings not refuted; static_analysis: semgrep was left \
+             out"
+        );
+        assert_eq!(
+            finished_with(cut(0, false, 1)),
+            "found    1 new  in 9fceb02 (4 calls) with 9 items; out of time: 1 finding not \
+             refuted; static_analysis: semgrep was left out"
+        );
+        let json: serde_json::Value = serde_json::to_value(&both).unwrap();
+        assert_eq!(
+            json["summary"]["out_of_time"],
+            serde_json::json!({"calls": 3, "whole_change": true, "not_refuted": 2})
         );
     }
 

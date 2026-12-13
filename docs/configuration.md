@@ -43,6 +43,7 @@ timeout_secs = 120
 [review]
 cache = true
 refute = true
+time_budget_secs = 240
 ```
 
 ## Precedence
@@ -76,9 +77,10 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed | No: it chooses a model |
 | `instructions.extra` | `[]` | At most 32 patterns in `.gitignore` syntax | More instruction files for the reviewer to read | Yes, and its list replaces yours: the files are read as data, like every instruction file |
 | `analyzers.disabled` | `[]` | Names of analyzers: `ruff`, `gitleaks`, `semgrep`, `eslint`, `tsc` or `clippy` | Analyzers never to run | Only to add to your list, never to take one off it: turning an analyzer off only makes Archer run less |
-| `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks | Only to lower yours: the lower of the two applies, so a repository cannot keep its tools running longer than you allow |
+| `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep its tools running longer than you allow |
 | `review.cache` | `true` | `true` or `false` | Answer a review call the model has answered before from the [call cache](review.md#the-call-cache), so a retried or repeated review makes no call twice. Turn it off to have the model answer every call, as when measuring prompts | No: turning it off can only make your reviews take longer, and, as with `analyzers.timeout_secs`, a repository may not do that |
 | `review.refute` | `true` | `true` or `false` | Give each finding that could reach your agent a second call, which must show how it fails or quote the code that prevents it (see [review.md](review.md#refutation)). Turn it off to measure what it adds, as `archer-evals --without refutation` does | No: it decides whether findings are checked before they reach your agent |
+| `review.time_budget_secs` | `240` | 30 to 86400 | How long one review may take, from when it starts running, reading its context included. What it has not done by then is skipped, the riskiest files first having been reviewed, and reported. The correctness pass of the riskiest call always runs, so the worst case is reading the context, plus that call, plus what is left of the budget (see [review.md](review.md#time)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot hold up your reviews longer than you allow |
 
 How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
 described in [context.md](context.md). Whether eslint, tsc and clippy may run in a
@@ -118,21 +120,23 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
     model or redirect your code to another server (the environment variables work too);
   - the `[context]` table, because `context.github_issues` turns on the network;
   - `notes.embed_model`, because it chooses a model;
-  - the `[review]` table, because `review.cache = false` can make your reviews take longer,
-    and `review.refute` decides whether findings are checked before they reach your agent.
+  - `review.cache`, because `review.cache = false` can make your reviews take longer;
+  - `review.refute`, because it decides whether findings are checked before they reach
+    your agent.
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
   It can only adjust the `[delivery]` settings, `notes.dir` and `instructions.extra`,
-  lower the analyzers' time limit, and turn analyzers off. It cannot raise the time limit
-  above yours or the default, lower `delivery.min_severity` below yours or the default,
-  turn back on an analyzer your global file turns off, or trust its own repository.
+  lower the analyzers' time limit and the review's time budget, and turn analyzers off. It
+  cannot raise either time limit above yours or the default, which is ignored with a
+  warning, lower `delivery.min_severity` below yours or the default, turn back on an
+  analyzer your global file turns off, or trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   ignores the file instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your
   dotfiles.
 - **Size is capped.** Anything other than a regular file, or a file larger than 64 KiB, is
   refused. Archer never reads more than 64 KiB of it.
-- An unknown table, or an unknown key in `[delivery]`, `[notes]`, `[instructions]` or
-  `[analyzers]`, makes the whole file ignored, as does any other error in it.
+- An unknown table, or an unknown key in `[delivery]`, `[notes]`, `[instructions]`,
+  `[analyzers]` or `[review]`, makes the whole file ignored, as does any other error in it.
 - **It can never stop Archer.** A file that cannot be read or is invalid is ignored with a
   warning, and `archer context` lists it under "Unavailable".
 - Text from the file is shown in errors and warnings with control characters escaped, so it

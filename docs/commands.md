@@ -218,7 +218,8 @@ review reads the rules of instruction files or searches notes by meaning, the jo
 retried later rather than reviewed without them.
 
 Each review reads exactly the context that [`archer context`](#archer-context) shows for
-its target: the same items, in the same model calls, with the same messages.
+its target: the same items, in the same model calls, with the same messages. It asks the
+calls that hold the riskiest files first, where `archer context` lists them in diff order.
 
 ```text
 archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
@@ -234,9 +235,18 @@ because they are below `delivery.min_severity` (`2 new (1 report only)`; see
 [review.md](review.md#gate)), how many model calls it made, how many of them the
 call cache answered (`2 calls, 2 cached`) and how many reads or writes of that cache failed
 (`1 cache error`), how many context items it read, the diff included, and how many it left
-out of every call for lack of room. After
+out of every call for lack of room. When the review ran out of its
+[time budget](review.md#time), `; out of time:` follows with what it did not do:
+`3 calls cut`, the calls not made and those the deadline stopped, counting one per pass
+and call of the plan however many pieces the call was planned again in,
+`whole-change pass skipped`, and `2 findings not refuted`, which are delivered at the gate
+they had (see [review.md](review.md#refutation)). After
 a `;` comes the first source it could not build, as `archer context` lists it under
 "Unavailable", cut to 120 characters; `archer context` shows the rest.
+
+```text
+10:41:02Z found    1 new  in 4abc2bb (6 calls) with 31 items; out of time: 3 calls cut, whole-change pass skipped, 1 finding not refuted
+```
 
 A change with nothing to review is not reviewed, and its line says why instead:
 `skipped  nothing to review in 3c697c4: only prose changed`. The reasons read
@@ -312,8 +322,11 @@ once per pass and call, because the call left out a source the pass requires or 
 answered invalidly twice (see [review.md](review.md#passes)), and once for the
 [whole-change pass](review.md#whole-change-pass) when its plan or answer was invalid twice, the
 model server refused it in a way asking again would repeat, or the window had no room for its
-diff; the `context` the review
-read; and its `triage`:
+diff; `out_of_time`, only when the review's [time budget](review.md#time) ran out, with the
+pass `calls` it did not make or that the deadline stopped, once per pass and call, and
+whether the `whole_change` pass was skipped, and the findings `not_refuted`, as
+`"out_of_time": {"calls": 3, "whole_change": true, "not_refuted": 1}`;
+the `context` the review read; and its `triage`:
 
 ```json
 {"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}

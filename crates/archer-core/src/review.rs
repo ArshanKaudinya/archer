@@ -14,9 +14,11 @@ pub use refute::{Refutation, RefutationVerdict};
 pub use triage::{NothingToReview, Risk, Tag, Triage};
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +42,13 @@ const MAX_FINDINGS: usize = 5;
 pub(crate) const ANSWER_TOKENS: u32 = 2048;
 /// At temperature 0 the same seed repeats the same answer, so the retry needs another one.
 const SEEDS: [u64; 2] = [0, 1];
+/// The least time left in which a review starts a model call. A 14B model takes about this
+/// long to write even a short finding, so a call started with less would most likely be cut
+/// at the deadline, having held the model server for nothing.
+const CALL_FLOOR: Duration = Duration::from_secs(10);
+/// How close to the deadline a call must time out to have been cut by it: the time to
+/// return the error and read the clock.
+const DEADLINE_SLACK: Duration = Duration::from_secs(1);
 
 /// How much the model may read and write per call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +66,11 @@ pub struct Review {
     /// Findings left out, and why.
     pub dropped: Vec<Dropped>,
     /// The passes a call did not run, because the sources they require that applied to it were
-    /// left out of it.
+    /// left out of it, or because the job's time ran out.
     pub skipped: Vec<Skipped>,
+    /// Findings planned to be refuted that were not, because the job's time ran out. Each
+    /// keeps its gate, as when its refutation's answers are invalid.
+    pub not_refuted_in_time: usize,
     /// What the review read besides the diff, in brief.
     pub context: ContextSummary,
     /// Every model call, in the order made, retries and those the call cache answered
@@ -101,9 +113,20 @@ pub struct ModelCall {
     pub stage: Stage,
     /// The seed it was asked with.
     pub seed: u64,
-    /// The answer, or why the model gave none, as the model backend said; escape it before
-    /// printing it.
-    pub reply: Result<Reply, String>,
+    /// The answer, or why there was none.
+    pub reply: Result<Reply, NoReply>,
+}
+
+/// Why a model call has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoReply {
+    /// The model backend failed, as it said; escape it before printing it.
+    Failed(String),
+    /// The job's time budget ran out before the model answered, `after` the call started.
+    OutOfTime {
+        /// How long the call ran.
+        after: Duration,
+    },
 }
 
 /// What a model call was for.
@@ -191,7 +214,11 @@ impl ModelCall {
     /// What went wrong, in a few words, or `None` when the answer was used.
     pub(crate) fn detail(&self) -> Option<String> {
         match &self.reply {
-            Err(detail) => Some(detail.clone()),
+            Err(NoReply::Failed(detail)) => Some(detail.clone()),
+            Err(NoReply::OutOfTime { after }) => Some(format!(
+                "stopped after {} s, when the job's time budget ran out",
+                after.as_secs()
+            )),
             Ok(reply) => match &reply.outcome {
                 CallOutcome::Answered => None,
                 CallOutcome::Invalid { detail } => Some(detail.clone()),
@@ -250,9 +277,81 @@ pub struct Skipped {
     pub pass: Pass,
     /// The files of the call's diff, with control characters escaped.
     pub paths: Vec<String>,
-    /// A source it requires that applied to the call but was left out of it; the diff for
-    /// a whole-change pass whose window has no room for any of it.
-    pub missing: Source,
+    /// Why.
+    pub cause: SkipCause,
+}
+
+/// Why a call did not run a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipCause {
+    /// A source it requires applied to the call but was left out of it for room; the diff
+    /// for a whole-change pass whose window has no room for any of it.
+    LeftOut(Source),
+    /// The job's time budget ran out before the pass was asked, or while it was.
+    OutOfTime,
+}
+
+/// When a review's time runs out, on a monotonic clock, so that a sleeping machine or a step
+/// of the wall clock neither skips work nor stretches a call.
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline<'a> {
+    started: Instant,
+    /// `None` for no budget.
+    budget: Option<Duration>,
+    clock: &'a dyn Fn() -> Instant,
+}
+
+/// How long a model call may take.
+enum CallTime {
+    /// The model's own time limit.
+    Unlimited,
+    Within(Duration),
+    /// Less than [`CALL_FLOOR`] is left, so only a kept answer is used.
+    TooLittle,
+}
+
+impl<'a> Deadline<'a> {
+    /// The end of `budget`, from now on `clock`.
+    pub(crate) fn new(budget: Duration, clock: &'a dyn Fn() -> Instant) -> Deadline<'a> {
+        Deadline { started: clock(), budget: Some(budget), clock }
+    }
+
+    /// A deadline that never comes, for tests that are not about time.
+    #[cfg(test)]
+    pub(crate) fn never() -> Deadline<'static> {
+        Deadline { started: Instant::now(), budget: None, clock: &Instant::now }
+    }
+
+    /// The same clock, with no budget.
+    fn without_budget(self) -> Deadline<'a> {
+        Deadline { budget: None, ..self }
+    }
+
+    fn now(&self) -> Instant {
+        (self.clock)()
+    }
+
+    /// How long since `began`.
+    fn since(&self, began: Instant) -> Duration {
+        self.now().saturating_duration_since(began)
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        Some(self.budget?.saturating_sub(self.since(self.started)))
+    }
+
+    fn call_time(&self) -> CallTime {
+        match self.remaining() {
+            None => CallTime::Unlimited,
+            Some(left) if left >= CALL_FLOOR => CallTime::Within(left),
+            Some(_) => CallTime::TooLittle,
+        }
+    }
+
+    /// Whether the deadline has come, give or take [`DEADLINE_SLACK`].
+    fn has_passed(&self) -> bool {
+        self.remaining().is_some_and(|left| left < DEADLINE_SLACK)
+    }
 }
 
 /// What a review read, as counts and the context's own lists.
@@ -374,12 +473,16 @@ pub struct Unfinished {
 /// Reviews the change in `context`: for each of its calls, one model call per pass that
 /// applies to it, in the order of [`PASSES`], with exactly the messages
 /// [`Context::messages`] gives, keeping only the findings whose evidence is in the diff that
-/// call shows. The passes and their tasks are the context's, chosen by its triage. A call
-/// whose prompt the model server may have cut is reported as [`Dropped::Truncated`] and asked
-/// again smaller, once, with every pass. A risky or cross-file change then gets the
-/// whole-change pass, whose lookups `lookups` answers. Then the findings of every call and
-/// pass about the same defect are merged into one, and each finding gathers the context's
-/// analyzer warnings on its lines.
+/// call shows. The calls are asked most valuable first, as [`by_value`] orders them. The
+/// passes and their tasks are the context's, chosen by its triage. A call whose prompt the
+/// model server may have cut is reported as [`Dropped::Truncated`] and asked again smaller,
+/// once, with every pass. A risky or cross-file change then gets the whole-change pass,
+/// whose lookups `lookups` answers. Then the findings of every call and pass about the same
+/// defect are merged into one, and each finding gathers the context's analyzer warnings on
+/// its lines.
+///
+/// No model call outlives `deadline`. A pass not asked, or cut, because the time ran out is
+/// recorded as [`SkipCause::OutOfTime`], and the review goes on to record the rest.
 ///
 /// # Errors
 ///
@@ -391,31 +494,88 @@ pub(crate) fn review(
     backend: &dyn Backend,
     context: &Context,
     lookups: &dyn Fn(&lookup::Lookup) -> Item,
+    deadline: &Deadline<'_>,
 ) -> Result<Review, Unfinished> {
     let mut review = Review { context: ContextSummary::of(context), ..Review::default() };
     let budget = Budget { context_tokens: context.budget.context_tokens };
     let mut ratio = context.budget.ratio;
-    for (call, chunk) in context.calls.iter().zip(1..) {
+    let mut by_call: Vec<Review> = vec![Review::default(); context.calls.len()];
+    for (asked, index) in by_value(&context.calls).into_iter().enumerate() {
+        let asking = Asking {
+            backend,
+            deadline: *deadline,
+            context_tokens: budget.context_tokens,
+            essential_always: asked == 0,
+        };
+        let call = &context.calls[index];
         let planned = Planned {
-            chunk,
+            chunk: u32::try_from(index + 1).unwrap_or(u32::MAX),
             files: call.files(),
             kept: &context.kept(call),
             applying: &applying(context, call),
             top_level: &context.top_level,
         };
-        match review_call(backend, &planned, &context.tasks, &budget, &mut review) {
+        let reviewed = review_call(&asking, &planned, &context.tasks, &mut by_call[index]);
+        match reviewed {
             Ok(measured) => ratio = measured.map_or(ratio, |measured| ratio.stricter(measured)),
-            Err(error) => return Err(Unfinished { error, calls: review.calls }),
+            Err(error) => {
+                for part in by_call {
+                    append(&mut review, part);
+                }
+                return Err(Unfinished { error, calls: review.calls });
+            }
         }
+    }
+    // In the plan's order, so that what is recorded, and what the whole-change pass and
+    // refutation read, does not depend on the order the calls were asked in.
+    for part in by_call {
+        append(&mut review, part);
     }
     if whole_change::runs(&context.triage) {
         let change = whole_change::Change::of(context, window(&budget, ratio));
-        if let Err(error) = whole_change::review_change(backend, &change, lookups, &mut review) {
+        let asked = whole_change::review_change(backend, deadline, &change, lookups, &mut review);
+        if let Err(error) = asked {
             return Err(Unfinished { error, calls: review.calls });
         }
     }
     review.findings = merge::merge(std::mem::take(&mut review.findings), &context.warnings);
     Ok(review)
+}
+
+/// Adds what one call of the plan found, read and cost to `review`.
+fn append(review: &mut Review, part: Review) {
+    let Review {
+        findings,
+        dropped,
+        skipped,
+        not_refuted_in_time: _,
+        context: _,
+        calls,
+        whole_prompt_bytes,
+        whole_prompt_tokens,
+        sent,
+    } = part;
+    review.findings.extend(findings);
+    review.dropped.extend(dropped);
+    review.skipped.extend(skipped);
+    review.calls.extend(calls);
+    review.sent.extend(sent);
+    review.whole_prompt_bytes += whole_prompt_bytes;
+    review.whole_prompt_tokens += whole_prompt_tokens;
+}
+
+/// The indexes of `calls`, the most valuable first: those holding the riskiest file, by
+/// triage's risk of each file, then those with the most changed lines, then in the plan's
+/// order.
+fn by_value(calls: &[crate::context::Call]) -> Vec<usize> {
+    let value = |call: &crate::context::Call| {
+        let changed: usize =
+            call.files().iter().map(|file| triage::changed_lines(file).count()).sum();
+        Reverse((call.risk(), changed))
+    };
+    let mut order: Vec<usize> = (0..calls.len()).collect();
+    order.sort_by_key(|&index| value(&calls[index]));
+    order
 }
 
 /// Every item besides the diff that applies to `call`, read by it or left out of it, in
@@ -451,21 +611,20 @@ struct Planned<'a> {
 /// prompt showed, and every pass is asked again on the smaller calls, once. Returns that
 /// ratio, when a prompt was cut.
 fn review_call(
-    backend: &dyn Backend,
+    asking: &Asking<'_>,
     planned: &Planned<'_>,
     tasks: &[Task],
-    budget: &Budget,
     review: &mut Review,
 ) -> Result<Option<TokenRatio>, ReviewError> {
+    let budget = Budget { context_tokens: asking.context_tokens };
     let Planned { chunk, files, kept, applying, top_level } = *planned;
-    let asking = Asking { backend, chunk, context_tokens: budget.context_tokens };
     let sources: Vec<Source> = applying.iter().map(Item::source).collect();
-    let Some(cut) = review_passes(&asking, files, kept, &sources, tasks, review)? else {
+    let Some(cut) = review_passes(asking, chunk, files, kept, &sources, tasks, review)? else {
         return Ok(None);
     };
     review.dropped.push(truncated(files, cut.prompt_tokens, Recovery::RetriedSmaller));
     let ratio = TokenRatio::clamped(cut.bytes, u64::from(cut.prompt_tokens));
-    let plan = plan_calls(files, applying, &window(budget, ratio), top_level, tasks);
+    let plan = plan_calls(files, applying, &window(&budget, ratio), top_level, tasks);
     let unplanned = plan.too_large.iter().chain(plan.crowded.iter().map(|crowded| &crowded.path));
     for path in unplanned {
         review.dropped.push(Dropped::Truncated {
@@ -478,7 +637,9 @@ fn review_call(
         let kept: Vec<&Item> = call.packed.kept.iter().map(|&index| &applying[index]).collect();
         let left_out = call.packed.dropped.iter().map(|dropped| &applying[dropped.item]);
         let sources: Vec<Source> = kept.iter().copied().chain(left_out).map(Item::source).collect();
-        if let Some(cut) = review_passes(&asking, &call.files, &kept, &sources, tasks, review)? {
+        if let Some(cut) =
+            review_passes(asking, chunk, &call.files, &kept, &sources, tasks, review)?
+        {
             review.dropped.push(truncated(&call.files, cut.prompt_tokens, Recovery::NotReviewed));
         }
     }
@@ -488,10 +649,12 @@ fn review_call(
 /// Asks the model about one call, pass after pass so that the model server reuses the
 /// prompt they share, and keeps the findings grounded in the call's diff. A pass that does
 /// not run because the call left out the items it requires, of the `applying` sources, is
-/// recorded as skipped. Returns the first prompt that was cut, and then keeps none of the
-/// call's findings and asks no later pass.
+/// recorded as skipped, and so is each pass not asked, or cut, because the time ran out; the
+/// passes answered before still count. Returns the first prompt that was cut, and then keeps
+/// none of the call's findings and asks no later pass.
 fn review_passes(
     asking: &Asking<'_>,
+    chunk: u32,
     files: &[FileDiff],
     kept: &[&Item],
     applying: &[Source],
@@ -499,37 +662,49 @@ fn review_passes(
     review: &mut Review,
 ) -> Result<Option<Cut>, ReviewError> {
     let messages = call_messages(files, kept, tasks);
+    let paths = || display_paths(files);
     let mut answers = Vec::with_capacity(messages.tasks.len());
     let mut measured = None;
-    for (task, prompt) in messages.tasks.iter().zip(messages.prompts()) {
+    for (index, (task, prompt)) in messages.tasks.iter().zip(messages.prompts()).enumerate() {
         let definition = task.definition;
-        let stage = Stage::Pass { pass: definition.pass, chunk: asking.chunk };
+        let stage = Stage::Pass { pass: definition.pass, chunk };
         let parse = |content: &str| parse_answer(content, definition);
-        match ask(asking.backend, stage, &prompt, asking.context_tokens, review, parse)? {
+        let asking = if definition.essential && asking.essential_always {
+            Asking { deadline: asking.deadline.without_budget(), ..*asking }
+        } else {
+            *asking
+        };
+        match ask(&asking, stage, &prompt, review, parse)? {
             Asked::Answer(claims) => answers.push((definition, Ok(claims))),
             Asked::Cut(cut) => return Ok(Some(cut)),
             Asked::Invalid { detail } if definition.essential => {
                 return Err(ReviewError::InvalidOutput { pass: definition.pass, detail });
             }
             Asked::Invalid { detail } => answers.push((definition, Err(detail))),
+            Asked::OutOfTime => {
+                for task in &messages.tasks[index..] {
+                    skip_for_time(task.pass(), paths(), review);
+                }
+                break;
+            }
         }
         let read = review.calls.last().and_then(|call| call.reply.as_ref().ok());
         measured = measured.or(read.map(|reply| (reply.prompt_tokens, prompt.bytes())));
     }
     if let Some((prompt_tokens, bytes)) = measured {
         review.sent.push(SentCall {
-            chunk: asking.chunk,
+            chunk,
             files: files.to_vec(),
             kept: kept.iter().map(|&item| item.clone()).collect(),
             prompt_tokens,
             prompt_bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
         });
     }
-    let paths = || display_paths(files);
     let read: Vec<Source> = kept.iter().map(|item| item.source()).collect();
     for task in tasks.iter().filter(|task| !task.runs_reading(&read)) {
         if let Some(&missing) = task.requires.iter().find(|source| applying.contains(source)) {
-            review.skipped.push(Skipped { pass: task.pass(), paths: paths(), missing });
+            let cause = SkipCause::LeftOut(missing);
+            review.skipped.push(Skipped { pass: task.pass(), paths: paths(), cause });
         }
     }
     for (definition, answer) in answers {
@@ -543,6 +718,23 @@ fn review_passes(
         }
     }
     Ok(None)
+}
+
+/// Records `pass` as skipped for time on `paths`, once per call of the plan: `review` holds
+/// one call's, so a piece of a call planned again smaller adds its paths to its call's.
+fn skip_for_time(pass: Pass, paths: Vec<String>, review: &mut Review) {
+    let cut = review
+        .skipped
+        .iter_mut()
+        .find(|skipped| skipped.pass == pass && skipped.cause == SkipCause::OutOfTime);
+    match cut {
+        Some(cut) => {
+            let new: Vec<String> =
+                paths.into_iter().filter(|path| !cut.paths.contains(path)).collect();
+            cut.paths.extend(new);
+        }
+        None => review.skipped.push(Skipped { pass, paths, cause: SkipCause::OutOfTime }),
+    }
 }
 
 fn truncated(files: &[FileDiff], prompt_tokens: u32, recovery: Recovery) -> Dropped {
@@ -597,6 +789,7 @@ pub(crate) fn capped_request(
         user: &prompt.user,
         schema: prompt.schema,
         sampling: Sampling { temperature: 0.0, seed, context_tokens, answer_tokens },
+        time_limit: None,
     }
 }
 
@@ -955,6 +1148,8 @@ enum Asked<T> {
         /// What was wrong with each, escaped.
         detail: String,
     },
+    /// The time ran out before the model was asked, or while it answered.
+    OutOfTime,
 }
 
 /// A prompt the model server may have cut.
@@ -965,34 +1160,59 @@ struct Cut {
     bytes: u64,
 }
 
-/// Where and how the passes of one call of the plan are asked.
+/// Where and how the model is asked.
+#[derive(Clone, Copy)]
 struct Asking<'a> {
     backend: &'a dyn Backend,
-    /// The number of the call in the plan.
-    chunk: u32,
+    deadline: Deadline<'a>,
     /// The window of every call.
     context_tokens: u32,
+    /// Whether the pass the review cannot do without is asked whatever time is left, as it is
+    /// on the riskiest call, so that a review done has always run it there.
+    essential_always: bool,
 }
 
 /// Asks the model `prompt` for `stage`, and reads its answer with `parse`, retrying once with
-/// another seed if the answer is invalid, and records each call in `review`.
+/// another seed if the answer is invalid, and records each call in `review`. A call starts
+/// only with [`CALL_FLOOR`] or more left before the deadline, unless the backend keeps its
+/// answer, and may take no longer than what is left; one the deadline cuts is recorded with
+/// how long it ran, and not asked again.
 fn ask<T>(
-    backend: &dyn Backend,
+    asking: &Asking<'_>,
     stage: Stage,
     prompt: &Prompt,
-    context_tokens: u32,
     review: &mut Review,
     parse: impl Fn(&str) -> Result<T, String>,
 ) -> Result<Asked<T>, ReviewError> {
+    let context_tokens = asking.context_tokens;
     let bytes = u64::try_from(prompt.bytes()).unwrap_or(u64::MAX);
     let answer_tokens = stage.answer_tokens();
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
         let request = capped_request(prompt, seed, context_tokens, answer_tokens);
-        let response = match backend.chat(&request) {
+        let began = asking.deadline.now();
+        let answer = match asking.deadline.call_time() {
+            CallTime::Unlimited => asking.backend.chat(&request),
+            CallTime::Within(left) => {
+                asking.backend.chat(&ChatRequest { time_limit: Some(left), ..request })
+            }
+            CallTime::TooLittle => match asking.backend.kept_answer(&request) {
+                Some(kept) => Ok(kept),
+                None => return Ok(Asked::OutOfTime),
+            },
+        };
+        let response = match answer {
             Ok(response) => response,
+            // Only the clock tells a cut from a model that timed out on its own.
+            Err(ModelError::Timeout { .. }) if asking.deadline.has_passed() => {
+                let after = asking.deadline.since(began);
+                let reply = Err(NoReply::OutOfTime { after });
+                review.calls.push(ModelCall { stage, seed, reply });
+                return Ok(Asked::OutOfTime);
+            }
             Err(error) => {
-                review.calls.push(ModelCall { stage, seed, reply: Err(error.to_string()) });
+                let reply = Err(NoReply::Failed(error.to_string()));
+                review.calls.push(ModelCall { stage, seed, reply });
                 return Err(error.into());
             }
         };
@@ -1319,8 +1539,14 @@ index 1111111..2222222 100644
         };
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
-        review_call(backend, &planned, &untagged(passes), &budget, &mut review)?;
+        review_call(&asking(backend, &budget), &planned, &untagged(passes), &mut review)?;
         Ok(review)
+    }
+
+    /// Asks `backend` with no deadline, in calls of `budget`.
+    fn asking<'a>(backend: &'a dyn Backend, budget: &Budget) -> Asking<'a> {
+        let context_tokens = budget.context_tokens;
+        Asking { backend, deadline: Deadline::never(), context_tokens, essential_always: false }
     }
 
     fn review_one_call(diff: &str, answers: &[String]) -> Result<Review, ReviewError> {
@@ -1360,6 +1586,52 @@ index 1111111..2222222 100644
             body: BODY.to_owned(),
             evidence: evidence.to_owned(),
         }
+    }
+
+    /// A new file at `path` of `lines` added lines.
+    fn added(path: &str, lines: usize) -> FileDiff {
+        let mut diff = format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n\
+             @@ -0,0 +1,{lines} @@\n"
+        );
+        for line in 1..=lines {
+            let _ = writeln!(diff, "+line {line}");
+        }
+        parse(&diff).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_pass_skipped_for_time_on_two_pieces_of_a_call_is_one_skip_with_both_paths() {
+        let mut review = Review::default();
+        let paths = |paths: &[&str]| paths.iter().map(|&path| path.to_owned()).collect();
+
+        skip_for_time(Pass::Security, paths(&["a.py"]), &mut review);
+        skip_for_time(Pass::Correctness, paths(&["b.py"]), &mut review);
+        skip_for_time(Pass::Security, paths(&["a.py", "b.py"]), &mut review);
+
+        let cut = |pass, files| Skipped { pass, paths: paths(files), cause: SkipCause::OutOfTime };
+        assert_eq!(
+            review.skipped,
+            [cut(Pass::Security, &["a.py", "b.py"]), cut(Pass::Correctness, &["b.py"])]
+        );
+    }
+
+    #[test]
+    fn calls_are_asked_riskiest_first_then_by_changed_lines_then_in_plan_order() {
+        let call = |files: &[(&str, usize)], risk| {
+            let files = files.iter().map(|&(path, lines)| added(path, lines)).collect();
+            crate::context::Call::reviewing(files, Risk(risk))
+        };
+        let calls = [
+            call(&[("a.py", 3)], 0),
+            call(&[("b.py", 4), ("c.py", 4)], 0),
+            call(&[("auth.py", 2)], 1),
+            call(&[("d.py", 8)], 0),
+            call(&[("public.rs", 1), ("e.py", 1)], 2),
+            call(&[("f.py", 3)], 0),
+        ];
+
+        assert_eq!(by_value(&calls), [4, 2, 1, 3, 0, 5]);
     }
 
     fn findings(review: &Review) -> Vec<&NewFinding> {
@@ -1675,13 +1947,17 @@ index 1111111..2222222 100644
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
         let backend = Replay::new("model@sha256:test", []);
 
-        let result =
-            review_call(&backend, &planned, &untagged(&CORRECTNESS_ONLY), &budget, &mut review);
+        let result = review_call(
+            &asking(&backend, &budget),
+            &planned,
+            &untagged(&CORRECTNESS_ONLY),
+            &mut review,
+        );
 
         assert!(matches!(result, Err(ReviewError::Model(ModelError::NoRecording { .. }))));
         let [failed] = review.calls.as_slice() else { panic!("{:?}", review.calls) };
         assert_eq!(failed.stage, Stage::Pass { pass: Pass::Correctness, chunk: 2 });
-        let Err(detail) = &failed.reply else { panic!("{failed:?}") };
+        let Err(NoReply::Failed(detail)) = &failed.reply else { panic!("{failed:?}") };
         assert!(detail.starts_with("no recorded model response"), "{detail}");
         assert_eq!(failed.detail().as_ref(), Some(detail));
     }
@@ -1870,7 +2146,7 @@ index 1111111..2222222 100644
         let planned = Planned { chunk: 1, files, kept: &[], applying, top_level: &TopLevel::new() };
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
-        review_call(backend, &planned, tasks, &budget, &mut review).unwrap();
+        review_call(&asking(backend, &budget), &planned, tasks, &mut review).unwrap();
         review
     }
 
@@ -1894,7 +2170,7 @@ index 1111111..2222222 100644
             [Skipped {
                 pass: Pass::Intent,
                 paths: vec!["payments/refund.py".to_owned()],
-                missing: Source::Intent,
+                cause: SkipCause::LeftOut(Source::Intent),
             }]
         );
         assert_eq!(none_applies.requests().len(), 1);
@@ -2131,10 +2407,14 @@ index 1111111..2222222 100644
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
         let mut review = Review::default();
 
-        let ratio =
-            review_call(&server, &planned, &untagged(&CORRECTNESS_ONLY), &budget, &mut review)
-                .unwrap()
-                .unwrap();
+        let ratio = review_call(
+            &asking(&server, &budget),
+            &planned,
+            &untagged(&CORRECTNESS_ONLY),
+            &mut review,
+        )
+        .unwrap()
+        .unwrap();
 
         let first = &server.users.lock().unwrap()[0];
         let bytes = u64::try_from(SYSTEM_PROMPT.len() + first.len()).unwrap();
@@ -2191,7 +2471,8 @@ index 1111111..2222222 100644
 
         let mut review = Review::default();
         let budget = Budget { context_tokens: 2 * CONTEXT_TOKENS };
-        review_call(&server, &planned, &untagged(&with_long), &budget, &mut review).unwrap();
+        review_call(&asking(&server, &budget), &planned, &untagged(&with_long), &mut review)
+            .unwrap();
 
         assert!(matches!(
             review.dropped.as_slice(),
@@ -2234,7 +2515,8 @@ index 1111111..2222222 100644
 
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
-        review_call(&server, &planned, &untagged(&WITH_OPTIONAL), &budget, &mut review).unwrap();
+        review_call(&asking(&server, &budget), &planned, &untagged(&WITH_OPTIONAL), &mut review)
+            .unwrap();
 
         assert!(matches!(
             review.dropped.as_slice(),
@@ -2709,7 +2991,7 @@ index 1111111..2222222 100644
 
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
-        review_call(&model, &planned, &tasks, &budget, &mut review).unwrap();
+        review_call(&asking(&model, &budget), &planned, &tasks, &mut review).unwrap();
 
         assert_eq!(passes_of(&tasks), [Pass::Correctness, Pass::Security]);
         let requests = model.requests();
@@ -2817,9 +3099,9 @@ index 1111111..2222222 100644
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
 
         let mut review = Review::default();
-        review_call(&model, &planned, &tasks, &budget, &mut review).unwrap();
+        review_call(&asking(&model, &budget), &planned, &tasks, &mut review).unwrap();
         let mut dropped = Review::default();
-        review_call(&ungrounded, &planned, &tasks, &budget, &mut dropped).unwrap();
+        review_call(&asking(&ungrounded, &budget), &planned, &tasks, &mut dropped).unwrap();
 
         let [found] = review.findings.as_slice() else { panic!("{review:?}") };
         assert_eq!(
@@ -3164,7 +3446,7 @@ index 1111111..2222222 100644
                 top_level: &TopLevel::new(),
             };
             let mut review = Review::default();
-            review_call(model, &planned, &tasks, &budget, &mut review).unwrap();
+            review_call(&asking(model, &budget), &planned, &tasks, &mut review).unwrap();
             review
         };
         let with_note = Passes::new(|_| r#"{"findings": []}"#);
@@ -3200,7 +3482,7 @@ index 1111111..2222222 100644
 
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
-        review_call(&model, &planned, &tasks, &budget, &mut review).unwrap();
+        review_call(&asking(&model, &budget), &planned, &tasks, &mut review).unwrap();
 
         assert_eq!(passes_of(&tasks), [Pass::Correctness, Pass::Security, Pass::Intent]);
         let requests = model.requests();
@@ -3247,7 +3529,7 @@ index 1111111..2222222 100644
         for (answer, category) in answers {
             let model = Passes::new(answer);
             let mut review = Review::default();
-            review_call(&model, &planned, &tasks, &budget, &mut review).unwrap();
+            review_call(&asking(&model, &budget), &planned, &tasks, &mut review).unwrap();
 
             let [found] = review.findings.as_slice() else { panic!("{category}: {review:?}") };
             assert_eq!(
@@ -3276,7 +3558,7 @@ index 1111111..2222222 100644
             [Skipped {
                 pass: Pass::Intent,
                 paths: vec!["payments/refund.py".to_owned()],
-                missing: Source::Intent,
+                cause: SkipCause::LeftOut(Source::Intent),
             }]
         );
     }

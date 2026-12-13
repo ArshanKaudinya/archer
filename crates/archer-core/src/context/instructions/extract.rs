@@ -238,6 +238,7 @@ fn request<'a>(user: &'a str, seed: u64, budget: &Budget) -> ChatRequest<'a> {
             // A piece's rules have no fixed size, so only the window bounds them.
             answer_tokens: budget.context_tokens,
         },
+        time_limit: None,
     }
 }
 

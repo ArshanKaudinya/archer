@@ -2,8 +2,8 @@
 
 The review engine turns a change and its [context](context.md) into findings an agent can
 act on. It makes a few narrow model calls rather than one big prompt. Every finding has to
-quote the diff, and serious ones must survive a check that tries to refute them, before an
-agent sees them. This page is the design. [architecture.md](architecture.md) shows where the
+quote the diff, and serious ones get a check that tries to refute them before an agent sees
+them, unless the review's [time budget](#time) runs out first. This page is the design. [architecture.md](architecture.md) shows where the
 engine sits.
 
 ## The pipeline
@@ -18,8 +18,10 @@ engine sits.
 7. **Refutation**: one call per finding argues the case and has to show its work.
 8. **Store**: findings, what each pass reported, and what was discarded and why.
 
-The job has a time budget. When the budget runs out, the steps not yet done are skipped and
-reported, in the order above, so the most valuable work runs first.
+The job has a [time budget](#time). The steps run in the order above, and the calls of the
+plan riskiest first, so the most valuable work runs first; the correctness pass of the
+riskiest call always runs. When the budget runs out, the steps not yet done are skipped and
+reported, and the job is done with the findings it has.
 
 Every model call is cached on its exact request. A job that stops part-way, or a review that
 is retried, only pays for the calls it has not made yet.
@@ -186,7 +188,8 @@ answer, so a model stuck repeating whitespace stops quickly.
 
 **Failure.** A `correctness` call that gives an invalid answer twice fails the job, as
 before. Any other pass that does so is recorded as not reviewed for that call, and the job
-goes on.
+goes on. A pass the job's [time budget](#time) leaves no time for, or stops, is recorded as
+skipped for time, with the files of its call, and the job goes on to record the rest.
 
 ## Merge
 
@@ -335,6 +338,7 @@ server that a later try may reach:
 | a prompt reaches into the answer's room | goes on; counted in `truncated`; not asked again smaller |
 | the model server answers with an error that asking again would repeat: an HTTP status other than 429 or 5xx, such as a server that rejects the plan's `oneOf` schema, or an answer it cannot read | goes on; counted in `passes_not_reviewed`, and the call is in `model_calls` as `failed` |
 | the model server cannot be reached, breaks the connection, times out, answers 429 or 5xx, or lacks the model | fails, as a pass would, and the job is retried, losing the passes' findings of this try; the run's `model_calls`, the whole-change calls included, are kept as for any failed run |
+| the job's [time budget](#time) leaves no time for a call, or stops one | goes on; recorded as skipped for time, and the job's summary says `whole_change` in `out_of_time` |
 
 Each call's prompt version starts at 1 and is pinned in the hash test with the passes'. A
 finding stores the answer's, kept in `ANSWER`; nothing stores the plan's, so it is kept only
@@ -383,7 +387,10 @@ merged again, so the call would be spent on a finding never delivered, or on one
 what is stored. So is a finding whose refutation has no call to reuse, or does not fit
 beside it (below). Of the rest, at most 5 per job are refuted, the most severe first, then
 the most confident. The setting `review.refute = false` in your global config turns it off;
-the eval runner's `--without refutation` does, to measure what it adds.
+the eval runner's `--without refutation` does, to measure what it adds. A finding the
+job's [time budget](#time) leaves no time to refute is delivered unrefuted at the gate it
+had, as one whose refutation's answers were invalid is: a review that ran out of time
+still delivers what it found, and says how many findings went unrefuted.
 
 **The prompt.** The call sends the same system message and the same start of the user
 message as a call of the plan that the model read whole: the first whose diff holds the
@@ -498,6 +505,7 @@ unchecked because the model server went away:
 | an answer breaks the schema twice, or a prompt reaches into the answer's room | goes on; that finding is kept unchanged |
 | the model server answers with an error that asking again would repeat: an HTTP status other than 429 or 5xx, or an answer it cannot read | goes on; refutation ends, the remaining findings are kept unchanged, and the call is in `model_calls` as `failed` |
 | the model server cannot be reached, breaks the connection, times out, answers 429 or 5xx, or lacks the model | fails, and the job is retried, storing no finding of this try; the run's `model_calls`, the refutations included, are kept as for any failed run, and the call cache answers the calls already made |
+| the job's [time budget](#time) leaves no time for a refutation, or for its retry with fewer lines, or stops one | goes on; refutation ends, the remaining findings are kept unchanged at their gate, a stopped call is in `model_calls` as `out_of_time`, and the job's summary counts them as `not_refuted` in `out_of_time` |
 
 **The answer's cap is 768 tokens,** not a pass's 2,048, which leaves the claim and the 40
 lines room beside the prompt they reuse. The cap holds by construction: the schema bounds
@@ -584,8 +592,8 @@ Schema version 3:
   (a pass, `whole_change_plan` or `refutation`), the chunk (for a refutation, the call whose
   prompt it reuses; none for the whole-change pass), the seed, whether the cache answered, tokens, the time Ollama reports for loading,
   reading and writing, and the outcome: `answered`, `invalid`, `capped` (cut off at the
-  answer cap), `truncated` (the prompt reached into the answer's room) or `failed` (a model
-  error), with a short detail when it is not `answered`, stored raw and escaped when
+  answer cap), `truncated` (the prompt reached into the answer's room), `failed` (a model
+  error) or `out_of_time` (the job's [time budget](#time) stopped it), with a short detail when it is not `answered`, stored raw and escaped when
   printed. This is where "the pass did not run" and "the prompt was cut" show up. The
   review collects them as it runs, and the job writes them after the model has answered,
   in the transaction that stores the findings, or, when the review fails, in one of their
@@ -675,7 +683,58 @@ Targets on the default 14B model on an Apple M2 Max, measured by the eval runner
 review alone, without context assembly:
 
 - p50 under 90 seconds and p90 under 3 minutes, for a typical 1 to 3-file commit;
-- the job's time budget (default 4 minutes) bounds the worst case.
+- the job's time budget (default 4 minutes) bounds the rest, past one call (below).
+
+**The budget.** `review.time_budget_secs`, 240 by default and at least 30 (see
+[configuration.md](configuration.md)), counts from when the job starts running, so reading
+its context counts too, within the context's own limits. It bounds how long one job holds
+the model server while the agent, and every job behind it, waits. It is measured on a
+monotonic clock, so a machine that sleeps, or a wall clock that is set, neither skips work
+nor stretches a call.
+
+- **One call always runs.** The correctness pass of the riskiest call is asked whatever
+  the budget says, with the model's own time limit, so a review that is `done` has always
+  run its essential pass on the riskiest call, even when reading the context used the whole
+  budget, as a first run that extracts rules, runs analyzers and indexes may. So the true
+  worst case is reading the context, plus that call, up to `model.timeout_secs` for each of
+  its two seeds, plus what is left of the budget.
+- **No other call outlives it.** A model call may take the model's own time limit,
+  `model.timeout_secs`, or the time left, whichever is shorter.
+- **The clock tells a cut from a fault.** A call that times out is cut by the deadline only
+  when the clock shows the deadline has come, give or take a second. Such a call is in
+  `model_calls` as `out_of_time`, with how long it ran, and is not asked again. Any other
+  timeout, such as a connection the system timed out early, or a server that took the
+  model's own time limit, fails the job to be retried, as before.
+- **No call starts with less than 10 seconds left,** unless the call cache holds its
+  answer, which costs no model time and is used even after the deadline. A 14B model takes
+  about that long to write even a short finding, so a call started later would most likely
+  be stopped, having held the model server for nothing.
+- **The most valuable work first.** The steps keep the order of [the pipeline](#the-pipeline),
+  and the calls of the plan are asked by value: the call holding the riskiest file first,
+  then the one with the most changed lines, then in the plan's order. A file's risk is
+  triage's risk of its own change, without the point for size: one for a risky tag, one for
+  a changed public signature. `archer context` still lists the calls in diff order, and the
+  review records its calls, what it dropped and what it skipped in that order, and the
+  whole-change pass and refutation read the findings in that order, so what a review finds,
+  stores and prints never depends on the order the calls were asked in.
+- **Out of time.** The steps not yet done are skipped and recorded: each pass of each call
+  not asked, or stopped, as a pass skipped for time with its call's files, once per pass and
+  call of the plan, like a pass skipped for room, and the whole-change pass likewise. A
+  finding that would have been refuted is kept at its gate, unrefuted. The job is `done`
+  with the findings it has, and not retried. Its summary counts what time cut in
+  `out_of_time`, and the engine's line says so, as `out of time: 3 calls cut` (see
+  [commands.md](commands.md#archer)).
+- **Out of time with no answer is a fault.** A job that ran out of time without one answer
+  from the model server, a cached answer not counting, has met a stuck server, not a slow
+  review: it fails, keeps its calls as any failed run does, and is retried.
+- **A later review pays only for the rest.** Every call that was answered is in the
+  [call cache](#the-call-cache), so `archer review --force` of the same commit asks the
+  model only for the calls not made.
+
+**Decision: ordering calls keeps the pipeline version.** A pipeline version goes up only
+when the same commit can get other findings given enough time. With time to spare, a job
+asks the same calls, with the same prompts, as before, and grounding, merging and
+refutation do not depend on their order, so the version stays.
 
 What keeps it there:
 - passes after the first read only their own instructions, because the prompt prefix is

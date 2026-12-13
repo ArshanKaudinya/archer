@@ -29,6 +29,7 @@ const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_REVIEW_CACHE: bool = true;
 const DEFAULT_REVIEW_REFUTE: bool = true;
+const DEFAULT_TIME_BUDGET_SECS: u64 = 240;
 
 const MODEL_URL_SCHEME: &str = "http://";
 const TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=86_400;
@@ -39,6 +40,8 @@ const MAX_FINDINGS_PER_COMMIT_RANGE: RangeInclusive<u32> = 1..=50;
 const WAIT_SECS_RANGE: RangeInclusive<u64> = 10..=570;
 const MAX_EXTRA_INSTRUCTIONS: usize = 32;
 const ANALYZER_TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 5..=600;
+/// Under 30 s a review would rarely finish even one call of a 14B model.
+const TIME_BUDGET_SECS_RANGE: RangeInclusive<u64> = 30..=86_400;
 
 const MODEL_NAME_VAR: &str = "ARCHER_MODEL";
 const MODEL_URL_VAR: &str = "ARCHER_MODEL_URL";
@@ -129,6 +132,8 @@ pub struct ReviewConfig {
     /// Whether each finding that could be delivered gets a second call that must show how
     /// it fails, or quote the code that prevents it.
     pub refute: bool,
+    /// How long one job may take, from when it starts running, its context included.
+    pub time_budget: Duration,
 }
 
 /// Something in a config file that was ignored rather than rejected.
@@ -146,6 +151,21 @@ pub enum ConfigWarning {
         key: String,
         /// Why a repository may not set it.
         reason: UserOnlyReason,
+    },
+    /// A repository file set a time limit above yours, which a repository may only lower.
+    #[error(
+        "ignored `{key} = {value}` in {}: a repository may only lower it, and yours is {limit}",
+        file.display()
+    )]
+    NotLowered {
+        /// The repository config file.
+        file: PathBuf,
+        /// The dotted key that was ignored, such as `review.time_budget_secs`.
+        key: &'static str,
+        /// The value the file set.
+        value: u64,
+        /// The value in effect, yours or the default.
+        limit: u64,
     },
     /// A repository's config file cannot be read or is invalid, so only the global config
     /// applies. A clone controls that file, so it may never stop Archer.
@@ -435,13 +455,6 @@ fn resolve(
                     .map(|(key, _)| ignored(&format!("{table}.{key}"), reason)),
             );
         }
-        warnings.extend(repo.review.into_iter().flatten().map(|(key, _)| {
-            let reason = match key.as_str() {
-                "refute" => UserOnlyReason::ChecksFindings,
-                _ => UserOnlyReason::SlowsReviews,
-            };
-            ignored(&format!("review.{key}"), reason)
-        }));
         if let Some(DeliveryTable { max_findings_per_commit, wait_secs, min_severity }) =
             repo.delivery
         {
@@ -462,9 +475,20 @@ fn resolve(
         }
         if let Some(AnalyzersTable { disabled, timeout_secs }) = repo.analyzers {
             settings.repo_disabled_analyzers.apply(disabled, &origin);
-            // A clone may hold up your reviews no longer than you allow.
-            let lowered = timeout_secs.filter(|&secs| secs < settings.analyzer_timeout_secs.value);
-            settings.analyzer_timeout_secs.apply(lowered, &origin);
+            let key = "analyzers.timeout_secs";
+            let setting = &mut settings.analyzer_timeout_secs;
+            warnings.extend(lower_only(key, setting, timeout_secs, file, &origin));
+        }
+        if let Some(RepoReviewTable { cache, refute, time_budget_secs }) = repo.review {
+            if cache.is_some() {
+                warnings.push(ignored("review.cache", UserOnlyReason::SlowsReviews));
+            }
+            if refute.is_some() {
+                warnings.push(ignored("review.refute", UserOnlyReason::ChecksFindings));
+            }
+            let key = "review.time_budget_secs";
+            let setting = &mut settings.time_budget_secs;
+            warnings.extend(lower_only(key, setting, time_budget_secs, file, &origin));
         }
     }
 
@@ -472,6 +496,25 @@ fn resolve(
     settings.model_url.apply(env(MODEL_URL_VAR), &Origin::Env(MODEL_URL_VAR));
 
     Ok(Loaded { config: settings.validate()?, warnings })
+}
+
+/// Applies the time limit `value` that the repository `file` sets for `key` to `setting`,
+/// unless it is above it, so that a clone holds up your reviews no longer than you allow;
+/// then returns the warning that says it was ignored.
+fn lower_only(
+    key: &'static str,
+    setting: &mut Setting<u64>,
+    value: Option<u64>,
+    file: &Path,
+    origin: &Origin,
+) -> Option<ConfigWarning> {
+    let value = value?;
+    if value > setting.value {
+        let file = file.to_path_buf();
+        return Some(ConfigWarning::NotLowered { file, key, value, limit: setting.value });
+    }
+    setting.apply(Some(value), origin);
+    None
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(file: &Path, text: &str) -> Result<T, ConfigError> {
@@ -510,7 +553,7 @@ struct RepoFile {
     notes: Option<RepoNotesTable>,
     instructions: Option<InstructionsTable>,
     analyzers: Option<AnalyzersTable>,
-    review: Option<toml::Table>,
+    review: Option<RepoReviewTable>,
 }
 
 #[derive(Deserialize)]
@@ -568,6 +611,15 @@ struct AnalyzersTable {
 struct ReviewTable {
     cache: Option<bool>,
     refute: Option<bool>,
+    time_budget_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoReviewTable {
+    cache: Option<toml::Value>,
+    time_budget_secs: Option<u64>,
+    refute: Option<toml::Value>,
 }
 
 struct Setting<T> {
@@ -605,6 +657,7 @@ struct Settings {
     analyzer_timeout_secs: Setting<u64>,
     review_cache: Setting<bool>,
     review_refute: Setting<bool>,
+    time_budget_secs: Setting<u64>,
 }
 
 impl Default for Settings {
@@ -626,6 +679,7 @@ impl Default for Settings {
             analyzer_timeout_secs: Setting::built_in(DEFAULT_ANALYZER_TIMEOUT_SECS),
             review_cache: Setting::built_in(DEFAULT_REVIEW_CACHE),
             review_refute: Setting::built_in(DEFAULT_REVIEW_REFUTE),
+            time_budget_secs: Setting::built_in(DEFAULT_TIME_BUDGET_SECS),
         }
     }
 }
@@ -669,9 +723,10 @@ impl Settings {
     }
 
     fn apply_review(&mut self, table: ReviewTable, origin: &Origin) {
-        let ReviewTable { cache, refute } = table;
+        let ReviewTable { cache, refute, time_budget_secs } = table;
         self.review_cache.apply(cache, origin);
         self.review_refute.apply(refute, origin);
+        self.time_budget_secs.apply(time_budget_secs, origin);
     }
 
     fn validate(self) -> Result<Config, ConfigError> {
@@ -692,6 +747,7 @@ impl Settings {
             analyzer_timeout_secs,
             review_cache,
             review_refute,
+            time_budget_secs,
         } = self;
         let name = check(
             "model.name",
@@ -769,7 +825,7 @@ impl Settings {
             },
             instructions: InstructionsConfig { extra: extra_instructions },
             analyzers,
-            review: ReviewConfig { cache: review_cache.value, refute: review_refute.value },
+            review: validate_review(review_cache.value, review_refute.value, time_budget_secs)?,
         })
     }
 }
@@ -788,6 +844,20 @@ fn validate_analyzers(
         in_range(&ANALYZER_TIMEOUT_SECS_RANGE),
     )?;
     Ok(AnalyzersConfig { disabled, timeout: Duration::from_secs(timeout_secs) })
+}
+
+fn validate_review(
+    cache: bool,
+    refute: bool,
+    time_budget_secs: Setting<u64>,
+) -> Result<ReviewConfig, ConfigError> {
+    let time_budget_secs = check(
+        "review.time_budget_secs",
+        time_budget_secs,
+        |secs| TIME_BUDGET_SECS_RANGE.contains(secs),
+        in_range(&TIME_BUDGET_SECS_RANGE),
+    )?;
+    Ok(ReviewConfig { cache, refute, time_budget: Duration::from_secs(time_budget_secs) })
 }
 
 fn check<T: fmt::Debug>(
@@ -913,7 +983,11 @@ mod tests {
                 disabled: BTreeSet::new(),
                 timeout: Duration::from_secs(120),
             },
-            review: ReviewConfig { cache: true, refute: true },
+            review: ReviewConfig {
+                cache: true,
+                refute: true,
+                time_budget: Duration::from_secs(240),
+            },
         }
     }
 
@@ -1256,6 +1330,87 @@ mod tests {
         assert_eq!(timeout("120", "30"), Duration::from_secs(30));
         let alone = repo_only("[analyzers]\ntimeout_secs = 600\n");
         assert_eq!(alone.config.analyzers.timeout, Duration::from_secs(120));
+        assert_eq!(
+            alone.warnings,
+            [ConfigWarning::NotLowered {
+                file: PathBuf::from(REPO),
+                key: "analyzers.timeout_secs",
+                value: 600,
+                limit: 120,
+            }]
+        );
+    }
+
+    #[test]
+    fn the_time_budget_is_four_minutes_unless_your_global_file_sets_it() {
+        assert_eq!(defaults().review.time_budget, Duration::from_secs(240));
+        let loaded = global_only("[review]\ntime_budget_secs = 600\n").unwrap();
+        assert_eq!(loaded.config.review.time_budget, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn the_time_budget_must_be_within_bounds() {
+        let key = "review.time_budget_secs";
+        assert_global_rejects("[review]\ntime_budget_secs = 29\n", key);
+        assert_global_accepts("[review]\ntime_budget_secs = 30\n");
+        assert_global_accepts("[review]\ntime_budget_secs = 86400\n");
+        assert_global_rejects("[review]\ntime_budget_secs = 86401\n", key);
+    }
+
+    #[test]
+    fn a_repository_file_may_only_lower_the_time_budget_and_says_when_it_tried_to_raise_it() {
+        let budget = |global: &str, repo: &str| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[review]\ntime_budget_secs = {global}\n"))),
+                Some((Path::new(REPO), &format!("[review]\ntime_budget_secs = {repo}\n"))),
+                env(&[]),
+            )
+            .unwrap()
+        };
+
+        let lowered = budget("300", "60");
+        assert_eq!(lowered.config.review.time_budget, Duration::from_secs(60));
+        assert_eq!(lowered.warnings, []);
+        let raised = budget("300", "900");
+        assert_eq!(raised.config.review.time_budget, Duration::from_secs(300));
+        assert_eq!(
+            raised.warnings,
+            [ConfigWarning::NotLowered {
+                file: PathBuf::from(REPO),
+                key: "review.time_budget_secs",
+                value: 900,
+                limit: 300,
+            }]
+        );
+        assert_eq!(
+            raised.warnings[0].to_string(),
+            "ignored `review.time_budget_secs = 900` in /src/shop/.archer/config.toml: a \
+             repository may only lower it, and yours is 300"
+        );
+        let alone = repo_only("[review]\ntime_budget_secs = 900\n");
+        assert_eq!(alone.config, defaults());
+        assert_eq!(alone.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_repository_time_budget_below_the_minimum_names_that_file() {
+        let error =
+            resolve(None, Some((Path::new(REPO), "[review]\ntime_budget_secs = 10\n")), env(&[]))
+                .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("review.time_budget_secs") && message.contains(REPO), "{message}");
+    }
+
+    #[test]
+    fn an_unknown_key_in_a_repository_review_table_is_an_error_as_in_its_delivery_table() {
+        let review = resolve(None, Some((Path::new(REPO), "[review]\ncached = false\n")), env(&[]))
+            .unwrap_err();
+        let delivery = resolve(None, Some((Path::new(REPO), "[delivery]\nwait = 10\n")), env(&[]))
+            .unwrap_err();
+
+        assert!(matches!(review, ConfigError::Parse { .. }), "{review:?}");
+        assert!(matches!(delivery, ConfigError::Parse { .. }), "{delivery:?}");
     }
 
     #[test]
@@ -1376,7 +1531,11 @@ mod tests {
         let error = global_only("[review]\ncached = false\n").unwrap_err();
 
         assert!(matches!(error, ConfigError::Parse { .. }), "{error:?}");
-        assert!(error.to_string().contains("expected `cache`"), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("expected one of `cache`, `refute`, `time_budget_secs`"),
+            "{message}"
+        );
     }
 
     #[test]

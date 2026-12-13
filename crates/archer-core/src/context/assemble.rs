@@ -40,7 +40,7 @@ use crate::glob::{Glob, GlobList};
 use crate::index;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Target};
-use crate::review::{self, Budget, Messages, Task, TopLevel, Triage, triage};
+use crate::review::{self, Budget, Messages, Risk, Task, TopLevel, Triage, triage};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 use crate::trust;
@@ -276,12 +276,26 @@ pub struct Call {
     pub dropped: Vec<DroppedItem>,
     #[serde(skip)]
     files: Vec<FileDiff>,
+    /// The risk of its riskiest file, by what that file's change touches.
+    #[serde(skip)]
+    risk: Risk,
 }
 
 impl Call {
     /// Its piece of the diff, against which its findings are grounded.
     pub(crate) fn files(&self) -> &[FileDiff] {
         &self.files
+    }
+
+    /// The risk of its riskiest file, as [`triage::file_risk`] scores the whole file.
+    pub(crate) fn risk(&self) -> Risk {
+        self.risk
+    }
+
+    /// A call that reviews `files`, whose riskiest is `risk`, and reads nothing else.
+    #[cfg(test)]
+    pub(crate) fn reviewing(files: Vec<FileDiff>, risk: Risk) -> Call {
+        Call { items: Vec::new(), tokens: 0, dropped: Vec::new(), files, risk }
     }
 }
 
@@ -508,7 +522,8 @@ fn assemble_within(
     let tasks = review::tasks(&files, &triage.tags, &items, intent_has_request);
     let plan = review::plan_calls(&files, &items, &window, &top_level, &tasks);
     record_unplanned(&plan, &mut missing);
-    let (numbered, calls) = numbered(&files, items, plan, &tasks, window.ratio);
+    let (numbered, mut calls) = numbered(&files, items, plan, &tasks, window.ratio);
+    score_risks(&mut calls, &files, &changed_symbols);
     context.items = numbered;
     context.calls = calls;
     context.top_level = top_level;
@@ -518,6 +533,17 @@ fn assemble_within(
     context.notes = loaded.notes;
     (context.unavailable, context.left_out) = missing.sorted();
     Ok(context)
+}
+
+/// Gives each of `calls` the risk of its riskiest file, scored on the whole file of `files`
+/// with the change's `symbols`, so that a piece of a file is as risky as the file.
+fn score_risks(calls: &mut [Call], files: &[FileDiff], symbols: &[code::TouchedSymbol]) {
+    let risks: HashMap<&str, Risk> =
+        files.iter().map(|file| (file.path(), triage::file_risk(file, symbols))).collect();
+    for call in calls {
+        let pieces = call.files.iter().filter_map(|piece| risks.get(piece.path()));
+        call.risk = pieces.copied().max().unwrap_or_default();
+    }
 }
 
 /// The lines of the top-level definitions of each changed file after the change. A file
@@ -1440,6 +1466,7 @@ fn numbered(
                     })
                     .collect(),
                 files: call.files,
+                risk: Risk::default(),
             }
         })
         .collect();
@@ -1946,6 +1973,7 @@ mod tests {
                 context_tokens: WINDOW,
                 answer_tokens: WINDOW,
             },
+            time_limit: None,
         };
         let answer = json!({"rules": [{
             "text": "No unwrap outside tests.",

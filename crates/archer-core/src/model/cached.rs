@@ -75,6 +75,10 @@ impl Backend for Cached<'_> {
         Ok(response)
     }
 
+    fn kept_answer(&self, request: &ChatRequest<'_>) -> Option<ChatResponse> {
+        self.lock().answer(&cache_key(request, self.model.model_id()), self.now)
+    }
+
     fn model_id(&self) -> &str {
         self.model.model_id()
     }
@@ -241,7 +245,13 @@ mod tests {
     }
 
     fn request(schema: &Value) -> ChatRequest<'_> {
-        ChatRequest { system: "system", user: "user", schema, sampling: Sampling::default() }
+        ChatRequest {
+            system: "system",
+            user: "user",
+            schema,
+            sampling: Sampling::default(),
+            time_limit: None,
+        }
     }
 
     /// Asks `model` through the cache in `store` at `now`, and returns the answer and how

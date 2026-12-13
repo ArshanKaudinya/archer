@@ -383,12 +383,12 @@ CREATE TABLE model_calls (
     chunk         INTEGER CHECK (chunk >= 1),  -- null for whole_change_plan and whole_change, which read the whole job
     seed          INTEGER NOT NULL,
     cached        INTEGER NOT NULL CHECK (cached IN (0, 1)),
-    prompt_tokens INTEGER,               -- null when the call failed before the server answered
+    prompt_tokens INTEGER,               -- null when the server never answered: the call failed or ran out of time
     output_tokens INTEGER,
     load_ms       INTEGER,               -- null when cached, or when the server did not say
     read_ms       INTEGER,
     write_ms      INTEGER,
-    outcome       TEXT    NOT NULL CHECK (outcome IN ('answered', 'invalid', 'capped', 'truncated', 'failed')),
+    outcome       TEXT    NOT NULL CHECK (outcome IN ('answered', 'invalid', 'capped', 'truncated', 'failed', 'out_of_time')),
     detail        TEXT,
     at            INTEGER NOT NULL
 );

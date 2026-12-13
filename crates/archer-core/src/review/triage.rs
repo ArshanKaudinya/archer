@@ -580,9 +580,34 @@ pub(crate) fn skip<'f>(
 /// indexed languages are `symbols`.
 pub(crate) fn assess(files: &[FileDiff], symbols: &[TouchedSymbol]) -> Triage {
     let edited: Vec<&FileDiff> = files.iter().filter(|file| !file.hunks.is_empty()).collect();
+    let tags = tags(files, &symbols.iter().collect::<Vec<_>>());
+    let changed_line_count: usize = edited.iter().map(|file| changed_lines(file).count()).sum();
+    let large = changed_line_count > LARGE_CHANGE_LINES || edited.len() > LARGE_CHANGE_FILES;
+    let risk = Risk(u8::from(large) + touched_risk(&tags));
+    Triage { skip: None, tags, risk }
+}
+
+/// How risky the change to `file` is by what it touches, as [`assess`] scores a change but
+/// without its size: a point for a risky tag and one for a changed public signature. Of the
+/// change's `symbols`, only those in `file` count.
+pub(crate) fn file_risk(file: &FileDiff, symbols: &[TouchedSymbol]) -> Risk {
+    let own: Vec<&TouchedSymbol> =
+        symbols.iter().filter(|touched| touched.path == file.path()).collect();
+    Risk(touched_risk(&tags(std::slice::from_ref(file), &own)))
+}
+
+/// The points of risk `tags` give: one for any risky tag, one for a changed public signature.
+fn touched_risk(tags: &BTreeSet<Tag>) -> u8 {
+    let risky = RISKY_TAGS.iter().any(|tag| tags.contains(tag));
+    u8::from(risky) + u8::from(tags.contains(&Tag::PublicApi))
+}
+
+/// What the change `files`, whose symbols in indexed languages are `symbols`, touches.
+fn tags(files: &[FileDiff], symbols: &[&TouchedSymbol]) -> BTreeSet<Tag> {
+    let edited = files.iter().filter(|file| !file.hunks.is_empty());
     let mut tags = BTreeSet::new();
     let mut code_lines: Vec<&str> = Vec::new();
-    for file in edited.iter().filter(|file| !is_prose(file.path())) {
+    for file in edited.filter(|file| !is_prose(file.path())) {
         for rule in &RULES {
             if rule.files.iter().any(|pattern| file_matches(file.path(), pattern)) {
                 tags.insert(rule.tag);
@@ -610,13 +635,7 @@ pub(crate) fn assess(files: &[FileDiff], symbols: &[TouchedSymbol]) -> Triage {
     if symbols.iter().any(|touched| changes_public_api(touched, files)) {
         tags.insert(Tag::PublicApi);
     }
-
-    let changed_line_count: usize = edited.iter().map(|file| changed_lines(file).count()).sum();
-    let large = changed_line_count > LARGE_CHANGE_LINES || edited.len() > LARGE_CHANGE_FILES;
-    let risky = RISKY_TAGS.iter().any(|tag| tags.contains(tag));
-    let public = tags.contains(&Tag::PublicApi);
-    let risk = Risk(u8::from(large) + u8::from(risky) + u8::from(public));
-    Triage { skip: None, tags, risk }
+    tags
 }
 
 /// Whether every change in `hunk` only adds or removes blank lines, or whitespace at the end
@@ -663,7 +682,8 @@ fn file_matches(path: &str, pattern: &str) -> bool {
     }
 }
 
-fn changed_lines(file: &FileDiff) -> impl Iterator<Item = &Line> {
+/// The added and removed lines of `file`.
+pub(super) fn changed_lines(file: &FileDiff) -> impl Iterator<Item = &Line> {
     file.hunks.iter().flat_map(|hunk| &hunk.lines).filter(|line| line.kind != LineKind::Context)
 }
 

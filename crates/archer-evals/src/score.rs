@@ -58,8 +58,18 @@ impl Judged {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Outcome {
-    Done { job_ms: u64, calls: u64, findings: Vec<Judged> },
-    Failed { job_ms: u64, error: String },
+    /// `out_of_time` when the job's time budget cut some of its review; `None` when the
+    /// engine did not say.
+    Done {
+        job_ms: u64,
+        calls: u64,
+        out_of_time: Option<bool>,
+        findings: Vec<Judged>,
+    },
+    Failed {
+        job_ms: u64,
+        error: String,
+    },
     TimedOut,
 }
 
@@ -81,6 +91,7 @@ impl RunResult {
         run: u32,
         job_ms: u64,
         calls: u64,
+        out_of_time: Option<bool>,
         findings: Vec<Finding>,
     ) -> Self {
         let judged: Vec<Judged> = findings
@@ -107,7 +118,7 @@ impl RunResult {
             kind: case.kind,
             run,
             found,
-            outcome: Outcome::Done { job_ms, calls, findings: judged },
+            outcome: Outcome::Done { job_ms, calls, out_of_time, findings: judged },
         }
     }
 
@@ -159,6 +170,10 @@ pub(crate) struct Totals {
     pub(crate) p90_ms: Option<u64>,
     /// Over runs that finished; `None` when none did.
     pub(crate) calls_per_job: Option<f64>,
+    /// Runs that finished, but whose job's time budget cut some of the review.
+    pub(crate) out_of_time: usize,
+    /// Runs that finished whose engine never said whether time cut their review.
+    pub(crate) out_of_time_unknown: usize,
     pub(crate) failed: usize,
     pub(crate) timed_out: usize,
 }
@@ -176,6 +191,8 @@ impl Totals {
             p50_ms: None,
             p90_ms: None,
             calls_per_job: None,
+            out_of_time: 0,
+            out_of_time_unknown: 0,
             failed: 0,
             timed_out: 0,
         };
@@ -193,9 +210,13 @@ impl Totals {
             totals.true_delivered += judged.iter().filter(|judged| judged.is_true()).count();
             totals.delivered += judged.iter().filter(|judged| judged.delivered).count();
             match &result.outcome {
-                Outcome::Done { job_ms, calls: job_calls, .. } => {
+                Outcome::Done { job_ms, calls: job_calls, out_of_time, .. } => {
                     times.push(*job_ms);
                     calls.push(*job_calls);
+                    match out_of_time {
+                        Some(cut) => totals.out_of_time += usize::from(*cut),
+                        None => totals.out_of_time_unknown += 1,
+                    }
                 }
                 Outcome::Failed { .. } => totals.failed += 1,
                 Outcome::TimedOut => totals.timed_out += 1,
@@ -259,7 +280,7 @@ mod tests {
     }
 
     fn found(findings: Vec<Finding>) -> Vec<bool> {
-        RunResult::done(&bug_case(), 1, 1_000, 0, findings).found
+        RunResult::done(&bug_case(), 1, 1_000, 0, Some(false), findings).found
     }
 
     #[test]
@@ -269,6 +290,7 @@ mod tests {
             1,
             1_000,
             0,
+            Some(false),
             vec![finding("payments/refund.py", (15, 15), "Refund can exceed the captured amount")],
         );
 
@@ -291,6 +313,7 @@ mod tests {
             1,
             1_000,
             0,
+            Some(false),
             vec![finding("payments/refund.py", (15, 15), "Wrong comparison")],
         );
 
@@ -309,6 +332,7 @@ mod tests {
             1,
             1_000,
             0,
+            Some(false),
             vec![
                 report_only("Refund can exceed the captured amount"),
                 report_only("Unused import"),
@@ -358,12 +382,13 @@ mod tests {
                 1,
                 30_000,
                 2,
+                Some(false),
                 vec![true_finding.clone(), false_finding.clone()],
             ),
-            RunResult::done(&bug_case(), 2, 10_000, 2, Vec::new()),
+            RunResult::done(&bug_case(), 2, 10_000, 2, Some(true), Vec::new()),
             RunResult::timed_out(&bug_case(), 3),
-            RunResult::done(&clean_case(), 1, 20_000, 3, vec![false_finding.clone()]),
-            RunResult::done(&clean_case(), 2, 40_000, 5, Vec::new()),
+            RunResult::done(&clean_case(), 1, 20_000, 3, Some(false), vec![false_finding.clone()]),
+            RunResult::done(&clean_case(), 2, 40_000, 5, None, Vec::new()),
             RunResult::failed(&clean_case(), 3, 1_000, "gone".to_owned()),
         ];
 
@@ -382,6 +407,8 @@ mod tests {
                 p50_ms: Some(20_000),
                 p90_ms: Some(40_000),
                 calls_per_job: Some(3.0),
+                out_of_time: 1,
+                out_of_time_unknown: 1,
                 failed: 1,
                 timed_out: 1,
             }
@@ -391,8 +418,8 @@ mod tests {
     #[test]
     fn calls_per_job_is_the_mean_over_the_runs_that_finished() {
         let results = [
-            RunResult::done(&clean_case(), 1, 1_000, 3, Vec::new()),
-            RunResult::done(&clean_case(), 2, 1_000, 4, Vec::new()),
+            RunResult::done(&clean_case(), 1, 1_000, 3, Some(false), Vec::new()),
+            RunResult::done(&clean_case(), 2, 1_000, 4, Some(false), Vec::new()),
         ];
 
         assert_eq!(Totals::of(&results).calls_per_job, Some(3.5));

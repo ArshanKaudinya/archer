@@ -11,9 +11,9 @@ use super::lookup::{Lookup, parse_plan};
 use super::passes::{Changes, Definition};
 use super::triage::{Risk, Tag, Triage};
 use super::{
-    Asked, Dropped, Found, Prompt, Recovery, Review, ReviewError, SYSTEM_PROMPT, Skipped, Stage,
-    ask, context_message, delimited_task, display_paths, keep_grounded, parse_answer, render_item,
-    rendered_bytes, truncated,
+    Asked, Asking, Deadline, Dropped, Found, Prompt, Recovery, Review, ReviewError, SYSTEM_PROMPT,
+    SkipCause, Skipped, Stage, ask, context_message, delimited_task, display_paths, keep_grounded,
+    parse_answer, render_item, rendered_bytes, truncated,
 };
 use crate::context::Context;
 use crate::context::budget::{self, Chunk, Window};
@@ -100,9 +100,10 @@ impl Change {
 /// `review` beside the other passes' findings, which they read.
 ///
 /// The pass never fails a review it can be left out of. A change with no diff is passed
-/// over. One whose diff finds no room is recorded in `review.skipped`. A plan or answer
-/// invalid twice, a prompt that may have been cut, or a model error that asking again would
-/// repeat is recorded in `review.dropped`, and the review goes on.
+/// over. One whose diff finds no room, or that `deadline` leaves no time for, is recorded in
+/// `review.skipped`. A plan or answer invalid twice, a prompt that may have been cut, or a
+/// model error that asking again would repeat is recorded in `review.dropped`, and the
+/// review goes on.
 ///
 /// # Errors
 ///
@@ -110,6 +111,7 @@ impl Change {
 /// busy, or lacks the model: a later retry of the job may succeed.
 pub(super) fn review_change(
     backend: &dyn Backend,
+    deadline: &Deadline<'_>,
     change: &Change,
     lookups: &dyn Fn(&Lookup) -> Item,
     review: &mut Review,
@@ -119,8 +121,15 @@ pub(super) fn review_change(
     }
     let Some(start) = start(change, &review.findings) else {
         let paths = display_paths(&change.files);
-        review.skipped.push(Skipped { pass: Pass::WholeChange, paths, missing: Source::Diff });
+        let cause = SkipCause::LeftOut(Source::Diff);
+        review.skipped.push(Skipped { pass: Pass::WholeChange, paths, cause });
         return Ok(());
+    };
+    let asking = Asking {
+        backend,
+        deadline: *deadline,
+        context_tokens: start.context_tokens,
+        essential_always: false,
     };
     let plan = Prompt {
         system: SYSTEM_PROMPT,
@@ -131,7 +140,7 @@ pub(super) fn review_change(
         ),
         schema: &PLAN_SCHEMA,
     };
-    let Some(planned) = asked(backend, Stage::WholeChangePlan, &plan, &start, review, parse_plan)?
+    let Some(planned) = asked(&asking, Stage::WholeChangePlan, &plan, &start, review, parse_plan)?
     else {
         return Ok(());
     };
@@ -145,17 +154,17 @@ pub(super) fn review_change(
     user.push_str(&delimited_task(Stage::WholeChange.name(), ANSWER.instructions));
     let answer = Prompt { system: SYSTEM_PROMPT, user, schema: ANSWER.schema };
     let parse = |content: &str| parse_answer(content, &ANSWER);
-    if let Some(claims) = asked(backend, Stage::WholeChange, &answer, &start, review, parse)? {
+    if let Some(claims) = asked(&asking, Stage::WholeChange, &answer, &start, review, parse)? {
         keep_grounded(&ANSWER, claims, &start.shown, review);
     }
     Ok(())
 }
 
 /// The model's answer to `prompt` for `stage`, read with `parse`, or `None` when there is none
-/// to use, recorded in `review.dropped`. Every call is recorded in `review.calls`, one that
-/// failed included.
+/// to use, recorded in `review.dropped`, or in `review.skipped` when the time ran out. Every
+/// call is recorded in `review.calls`, one that failed included.
 fn asked<T>(
-    backend: &dyn Backend,
+    asking: &Asking<'_>,
     stage: Stage,
     prompt: &Prompt,
     start: &Start,
@@ -163,8 +172,13 @@ fn asked<T>(
     parse: impl Fn(&str) -> Result<T, String>,
 ) -> Result<Option<T>, ReviewError> {
     let paths = || display_paths(&start.shown);
-    let dropped = match ask(backend, stage, prompt, start.context_tokens, review, parse) {
+    let dropped = match ask(asking, stage, prompt, review, parse) {
         Ok(Asked::Answer(answer)) => return Ok(Some(answer)),
+        Ok(Asked::OutOfTime) => {
+            let cause = SkipCause::OutOfTime;
+            review.skipped.push(Skipped { pass: Pass::WholeChange, paths: paths(), cause });
+            return Ok(None);
+        }
         Ok(Asked::Cut(cut)) => truncated(&start.shown, cut.prompt_tokens, Recovery::NotReviewed),
         Ok(Asked::Invalid { detail }) => {
             Dropped::InvalidAnswer { pass: Pass::WholeChange, paths: paths(), detail }
@@ -335,7 +349,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::lookup::MAX_LOOKUPS;
-    use super::super::{Budget, Report, merge, window};
+    use super::super::{Budget, NoReply, Report, merge, window};
     use super::*;
     use crate::context::token_ratio::TokenRatio;
     use crate::diff::parse;
@@ -437,7 +451,7 @@ mod tests {
 
     fn run(backend: &dyn Backend, change: &Change, review: &mut Review) {
         let lookups = |_: &Lookup| lookup_item("find_references charge", "not found: none");
-        review_change(backend, change, &lookups, review).unwrap();
+        review_change(backend, &Deadline::never(), change, &lookups, review).unwrap();
     }
 
     fn triage(risk: u8, tags: &[Tag]) -> Triage {
@@ -468,8 +482,14 @@ mod tests {
         };
         let mut review = Review::default();
 
-        review_change(&model, &change(&[CHARGE, CHECKOUT], Vec::new()), &lookups, &mut review)
-            .unwrap();
+        review_change(
+            &model,
+            &Deadline::never(),
+            &change(&[CHARGE, CHECKOUT], Vec::new()),
+            &lookups,
+            &mut review,
+        )
+        .unwrap();
 
         assert_eq!(
             *asked.lock().unwrap(),
@@ -525,7 +545,14 @@ mod tests {
         };
         let mut review = Review::default();
 
-        review_change(&model, &change(&[CHARGE], Vec::new()), &lookups, &mut review).unwrap();
+        review_change(
+            &model,
+            &Deadline::never(),
+            &change(&[CHARGE], Vec::new()),
+            &lookups,
+            &mut review,
+        )
+        .unwrap();
 
         assert!(review.findings.is_empty());
         let dropped: Vec<(&str, &str)> = review
@@ -724,7 +751,7 @@ mod tests {
             [Skipped {
                 pass: Pass::WholeChange,
                 paths: vec!["billing/charge.py".to_owned(), "shop/checkout.py".to_owned()],
-                missing: Source::Diff,
+                cause: SkipCause::LeftOut(Source::Diff),
             }]
         );
     }
@@ -785,7 +812,8 @@ mod tests {
         let [plan, answer] = &review.calls[..] else { panic!("{:?}", review.calls) };
         assert_eq!((plan.stage, plan.detail()), (Stage::WholeChangePlan, None));
         assert_eq!(answer.stage, Stage::WholeChange);
-        assert!(answer.reply.as_ref().is_err_and(|error| error.contains("400")), "{answer:?}");
+        let Err(NoReply::Failed(error)) = &answer.reply else { panic!("{answer:?}") };
+        assert!(error.contains("400"), "{error}");
     }
 
     #[test]
@@ -796,7 +824,13 @@ mod tests {
         let mut review = Review::default();
         let lookups = |_: &Lookup| lookup_item("t", "x");
 
-        let result = review_change(&model, &change(&[CHARGE], Vec::new()), &lookups, &mut review);
+        let result = review_change(
+            &model,
+            &Deadline::never(),
+            &change(&[CHARGE], Vec::new()),
+            &lookups,
+            &mut review,
+        );
 
         assert!(matches!(result, Err(ReviewError::Model(ModelError::Unreachable { .. }))));
         let stages: Vec<Stage> = review.calls.iter().map(|call| call.stage).collect();

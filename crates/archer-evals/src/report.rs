@@ -86,7 +86,7 @@ impl Report {
                 totals.expected - totals.found,
                 totals.delivered - totals.true_delivered,
                 seconds_or_na(totals.p50_ms),
-                not_finished(&totals),
+                run_notes(&totals),
             );
         }
 
@@ -127,6 +127,20 @@ impl Report {
         let calls =
             totals.calls_per_job.map_or_else(|| "n/a".to_owned(), |calls| format!("{calls:.1}"));
         let _ = writeln!(text, "calls      {calls} per job");
+        let finished = totals.runs - totals.failed - totals.timed_out;
+        let _ = write!(
+            text,
+            "budget     {} of {finished} finished jobs ran out of time, and skipped what was left",
+            totals.out_of_time
+        );
+        if totals.out_of_time_unknown > 0 {
+            let _ = write!(
+                text,
+                "; {} did not say, as the engine printed no line for them",
+                totals.out_of_time_unknown
+            );
+        }
+        text.push('\n');
         if totals.failed + totals.timed_out > 0 {
             let _ = writeln!(
                 text,
@@ -150,8 +164,15 @@ fn percent(part: usize, whole: usize) -> String {
     if whole == 0 { "(n/a)".to_owned() } else { format!("({}%)", part * 100 / whole) }
 }
 
-fn not_finished(totals: &Totals) -> String {
+/// What befell a case's runs besides their findings, as `  (1 out of time, 1 failed)`.
+fn run_notes(totals: &Totals) -> String {
     let mut notes = Vec::new();
+    if totals.out_of_time > 0 {
+        notes.push(format!("{} out of time", totals.out_of_time));
+    }
+    if totals.out_of_time_unknown > 0 {
+        notes.push(format!("{} out of time unknown", totals.out_of_time_unknown));
+    }
     if totals.failed > 0 {
         notes.push(format!("{} failed", totals.failed));
     }
@@ -214,10 +235,10 @@ mod tests {
             without: Vec::new(),
             cases: vec![(bug.name.clone(), bug.kind), (clean.name.clone(), clean.kind)],
             results: vec![
-                RunResult::done(&bug, 1, 41_250, 3, vec![hit]),
-                RunResult::done(&clean, 1, 12_000, 3, vec![noise]),
+                RunResult::done(&bug, 1, 41_250, 3, Some(false), vec![hit]),
+                RunResult::done(&clean, 1, 12_000, 3, None, vec![noise]),
                 RunResult::timed_out(&bug, 2),
-                RunResult::done(&clean, 2, 13_000, 6, Vec::new()),
+                RunResult::done(&clean, 2, 13_000, 6, Some(true), Vec::new()),
             ],
         }
     }
@@ -232,13 +253,14 @@ mod tests {
              \n\
              case                 kind       found  missed  false  time p50\n\
              off-by-one           bug        1/2    1       0      41.2s  (1 timed out)\n\
-             refactor\\u{001B}[2J  clean      0/0    0       1      12.0s\n\
+             refactor\\u{001B}[2J  clean      0/0    0       1      12.0s  (1 out of time, 1 out of time unknown)\n\
              \n\
              recall     1/2 (50%)\n\
              false      0.50 per clean, decoy or injection run (1 in 2 runs)\n\
              precision  1/2 (50%)\n\
              time       p50 13.0s · p90 41.2s per job, context assembly included: Archer does not record it separately\n\
              calls      4.0 per job\n\
+             budget     1 of 3 finished jobs ran out of time, and skipped what was left; 1 did not say, as the engine printed no line for them\n\
              unfinished 0 failed, 1 timed out; they count as missed\n"
         );
     }
@@ -275,5 +297,8 @@ mod tests {
         assert_eq!(json["totals"]["found"], 1);
         assert_eq!(json["totals"]["expected"], 2);
         assert_eq!(json["totals"]["calls_per_job"], 4.0);
+        assert_eq!(json["results"][3]["out_of_time"], true);
+        assert_eq!(json["results"][1]["out_of_time"], serde_json::Value::Null);
+        assert_eq!(json["totals"]["out_of_time"], 1);
     }
 }

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use self::accept::{AcceptError, Accepted, accept};
 pub use self::activity::{Activity, EventType};
-pub use self::job::{JobError, Outcome, ReviewSummary};
+pub use self::job::{JobError, OutOfTime, Outcome, ReviewSummary};
 pub(crate) use self::job::{read_archerignore, skip_reason};
 use self::worker::{Backoff, RECONNECT, Worker};
 use crate::event::Event;

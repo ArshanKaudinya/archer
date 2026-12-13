@@ -103,6 +103,11 @@ embedding search is used only for prose.
 7. **Refutation.** A second call must show a failing input, or quote the code that prevents
    the defect, before a deliverable finding is kept or dropped.
 
+A job has a time budget, 4 minutes by default. The calls of the plan are asked riskiest
+first, and no model call outlives the budget but the riskiest call's correctness pass, which
+always runs; what it leaves no time for is skipped and reported, and the job is done with
+what it found.
+
 ### Findings store
 
 Each finding has a fingerprint that does not depend on line numbers, and a lifecycle: open,
@@ -207,6 +212,14 @@ built the context engine that every review reads. Against the design above:
   gets one more call that must show how it fails or quote the code after the change that
   prevents it: a refuted finding is stored but only reported, with the quote, and one the
   model cannot settle is kept one severity lower and gated again. The `review.refute` setting turns this off.
+  The job's time budget, `review.time_budget_secs`, counts from when it starts, on a
+  monotonic clock: the calls are asked riskiest file first, then most changed lines, and
+  recorded in the plan's order. The riskiest call's correctness pass always runs; every
+  other model call may take only the time left, and none starts with under 10 seconds left
+  unless the call cache answers it. A timeout is a cut only when the clock shows the
+  deadline came. What the budget cuts is recorded as skipped for time and counted in the
+  job's summary, and the job is done, unless the model server answered none of its calls,
+  which is retried. A finding the budget leaves unrefuted keeps its gate.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the
