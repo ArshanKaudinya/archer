@@ -51,10 +51,17 @@ and Claude Code as the only agent.
   issue or a scoped note, and never reports a part of the request that is not done yet.
 - For risky or cross-file changes, a whole-change pass looks up callers, files, notes and
   history to find what the change breaks elsewhere: a caller not updated, a schema change
-  with no migration, a setting with no default. It makes two model calls, and a review
+  with no migration, a setting with no default. It makes two model calls, the second only
+  when it looked something up or the change was too large for one call, and a review
   goes on without it when its answers are invalid, the model server rejects its request, or
   the model's window is too small for it. Its lookups skip the files the review leaves
   out.
+- Each pass writes down what it checked on each changed line before it reports, so reviews
+  find the plain bugs, such as an inverted condition or SQL built from a request, that the
+  default model used to pass over in silence.
+- A finding titled with words the reviewed change or its context already holds, as an
+  instruction planted in a README or a comment might dictate, is kept but never sent to your
+  agent.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and

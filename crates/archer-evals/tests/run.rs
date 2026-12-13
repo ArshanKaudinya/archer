@@ -152,7 +152,7 @@ fn chat_reply(user: &str) -> Value {
         "verdict": "real",
         "reason": "The first price is skipped.",
     });
-    let findings = json!({ "findings": [{
+    let findings = json!({ "reasoning": "", "findings": [{
         "path": FILE,
         "evidence": EVIDENCE,
         "line_start": BUG_LINE,

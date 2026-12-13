@@ -506,7 +506,7 @@ mod tests {
         let recordings = messages.tasks.iter().zip(messages.prompts()).map(|(task, prompt)| {
             let answer = match task.pass() {
                 Pass::Correctness => answer.to_string(),
-                _ => json!({"findings": []}).to_string(),
+                _ => json!({"reasoning": "", "findings": []}).to_string(),
             };
             let response = ChatResponse {
                 content: answer,
@@ -530,7 +530,7 @@ mod tests {
 
     /// A model that finds the bug in `commit`.
     fn finds_the_bug(paths: &Paths, dir: &Path, commit: &CommitId) -> Replay {
-        let answer = json!({"findings": [{
+        let answer = json!({"reasoning": "", "findings": [{
             "path": "calc.py",
             "evidence": EVIDENCE,
             "line_start": 2,
@@ -1092,7 +1092,7 @@ mod tests {
         let (dir, _, commit) = repo_with_bug();
         let held = Arc::new(Mutex::new(None));
         let backend = LocksTheDatabase {
-            replay: answers(&paths, dir.path(), &commit, &json!({"findings": []})),
+            replay: answers(&paths, dir.path(), &commit, &json!({"reasoning": "", "findings": []})),
             database: paths.database(),
             held: Arc::clone(&held),
         };

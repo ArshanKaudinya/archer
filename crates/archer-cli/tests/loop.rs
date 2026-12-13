@@ -442,7 +442,7 @@ fn chat_reply(chat: &Value) -> Value {
             "verdict": "real",
             "reason": "The first price is never added.",
         }),
-        Some(pass) if pass != "correctness" => json!({ "findings": [] }),
+        Some(pass) if pass != "correctness" => json!({ "reasoning": "", "findings": [] }),
         _ => bug(),
     };
     json!({
@@ -456,7 +456,7 @@ fn chat_reply(chat: &Value) -> Value {
 }
 
 fn bug() -> Value {
-    json!({ "findings": [{
+    json!({ "reasoning": "", "findings": [{
         "path": FILE,
         "evidence": EVIDENCE,
         "line_start": BUG_LINE,

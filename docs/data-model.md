@@ -688,9 +688,12 @@ Model output must match this shape exactly. An unknown field, a missing field, a
 out of range, more than 5 findings or a category the pass does not report rejects the whole
 response, and the pass is retried once. Each pass has its own schema
 (`prompts/<pass>.schema.json`); `correctness` reports `logic` and `error_handling`.
+`reasoning`, at most 800 characters, comes first so that the model looks before it decides;
+it is checked to be text and then dropped.
 
 ```json
 {
+  "reasoning": "Line 88 compares amount with order.total; a partly captured order passes it with more than was captured.",
   "findings": [
     {
       "path": "payments/refund.py",

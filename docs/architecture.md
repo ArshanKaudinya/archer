@@ -97,7 +97,7 @@ embedding search is used only for prose.
    is reference material, so a finding about a line shown only as context is dropped.
 4. **Merge.** Findings of different passes about the same lines become one.
 5. **Whole-change pass.** For risky or cross-file changes: the model plans up to 4 lookups,
-   then answers.
+   then answers, unless it planned none and one call already read the whole diff.
 6. **Gate.** Per-repository thresholds decide what is delivered and what only goes in the
    report.
 7. **Refutation.** A second call must show a failing input, or quote the code that prevents
@@ -201,7 +201,8 @@ it into findings worth an agent's time. Against the design above:
   A risky or cross-file change then gets the whole-change pass: the model reads the whole
   diff and plans up to 4 lookups, which Archer answers from the reviewed commit, the code
   index, the notes and the line history, and a second call reports what the change breaks
-  elsewhere, grounded in the whole diff. The lookups borrow the job's database connection
+  elsewhere, grounded in the whole diff. With no lookup to answer, and the whole diff read
+  by one call of the passes, the second call is not made. The lookups borrow the job's database connection
   from the call cache between model calls.
   The findings of every call and pass about the same lines are merged into one, which
   mentions the analyzers' warnings on its lines. A job records every model call it made,
@@ -209,7 +210,8 @@ it into findings worth an agent's time. Against the design above:
   it discarded, and plans a run of it again with the bytes per token it planned with first.
   The gate stores each finding as `deliver` or `report` by
   `delivery.min_severity`, after merging, so by its merged severity, and only `deliver`
-  findings reach an agent. Then each finding that would be delivered, at most 5 per job,
+  findings reach an agent; a finding whose title the diff or a context item already holds
+  word for word, as a planted instruction would dictate, is only reported. Then each finding that would be delivered, at most 5 per job,
   gets one more call that must show how it fails or quote the code after the change that
   prevents it: a refuted finding is stored but only reported, with the quote, and one the
   model cannot settle is kept one severity lower and gated again. The `review.refute` setting turns this off.

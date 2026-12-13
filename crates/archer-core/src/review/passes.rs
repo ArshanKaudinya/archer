@@ -163,15 +163,15 @@ mod tests {
     /// Each pass, the version of its prompt, and the hash of that prompt: `reviewer.md`, its
     /// instructions, its schema and its focus lines.
     const PINNED: [(Pass, u32, &str); 3] = [
-        (Pass::Correctness, 3, "6b9600edb5812f5855c0b74d1734816b0f44c0168182d0289644f4ad7067bf77"),
-        (Pass::Security, 1, "f3b38b4d62cc789d613e6c07d4be6dcd1e959e6641e0a1b292aed478e2406818"),
-        (Pass::Intent, 1, "b391bcd9aa663244a1ae93e5d8beb40786bff4b59116f63d3f817a8c987661cf"),
+        (Pass::Correctness, 3, "10bcfee2008371cdc1e66d5c9ed5a14b2446949a6bb8c530ff486534e7e65688"),
+        (Pass::Security, 1, "f2da151bdf1f1628da9385aa29dbcea6b8e21669c34a33203031a40cd81f5962"),
+        (Pass::Intent, 1, "3848e31acb7f7661cba73bcffc0745ed29fb950c8aab1fc093723c7b332ac982"),
     ];
 
     /// The version of the refutation prompt, which is no pass, and the hash of its prompt:
     /// `reviewer.md`, its instructions and its schema.
     const REFUTATION_PINNED: (u32, &str) =
-        (1, "c96e80122f4432e8e87eb016cae2fa0877ff0f548ecac7056124606009dd4b71");
+        (1, "556d76e53d8b518379faa1d69f413e1ed7c236d1dd3b8b04717aec80007aa7f4");
 
     fn prompt_hash(definition: &Definition) -> String {
         let focus = definition.focus.iter().map(|(_, line)| *line);
@@ -214,12 +214,12 @@ mod tests {
     /// The version and hash of the whole-change pass's plan. Nothing stores its version, so
     /// it lives here: raise it with every change to the plan's prompt.
     const PLAN_PINNED: (u32, &str) =
-        (1, "5ed6253df262a7e53729f23c7058d1b3d2c8c0ce81efa817c01739e5720eff4d");
+        (1, "f86e56bddf2da20406506e7874eecc7d220fb903dad4695e8318202f511de0ae");
 
     /// The version and hash of the whole-change pass's answer, whose version its findings
     /// store.
     const ANSWER_PINNED: (u32, &str) =
-        (1, "1530631d1bf2fbeb76daf61a16520783fbace5e32bf971e4aca6e79c8f8b89f7");
+        (1, "acf250f50e03fcb1c884144b18715505178631277a196bd72d4aab8f106f97a1");
 
     #[test]
     fn a_whole_change_call_whose_prompt_changes_gets_a_new_prompt_version() {

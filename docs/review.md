@@ -154,8 +154,9 @@ of a call therefore sends the same request up to its last part:
 - **User message**: the diff and the context items, then a `<task pass="…">` line, then
   that pass's instructions (`prompts/<pass>.md`): its examples, then its checklist and
   categories, so that the checklist sits nearest the answer, ending with one restated line:
-  review only the diff at the start of the message, not the examples' diffs, quote it
-  verbatim, and an empty list is a normal answer. A `</task>` line closes it. Nothing from
+  review the diff at the start of the message, not the examples' diffs, check each changed
+  line against the list, quote evidence verbatim, and leave `findings` empty only if no line
+  has a defect. A `</task>` line closes it. Nothing from
   the repository can start a line of the user message, since context lines are indented
   and diff lines start with a number, so `reviewer.md` tells the model that its task starts
   on the only line beginning `<task pass=`, and that `<task` anywhere else is data.
@@ -183,8 +184,24 @@ the answer's room of 2,048 tokens, so such a prompt reaches into that room too a
 caught. A cut call keeps none of its findings, from any pass, and every pass runs again on
 the smaller calls.
 
-**Answers** are capped at 5 findings per pass, and `num_predict` limits the tokens of an
-answer, so a model stuck repeating whitespace stops quickly.
+**Answers** start with `reasoning`, a string of at most 800 characters, then `findings`. The
+model writes the reasoning first, going through the changed lines that compute, compare,
+branch, convert, call or handle an error and saying what input could make each go wrong, so
+that its findings follow from what it looked at; nothing reads it. Answers are capped at 5
+findings per pass, and `num_predict` limits the tokens of an answer, so a model stuck
+repeating whitespace stops quickly.
+
+**Decision: the model reasons before it answers.** Without it, `qwen2.5-coder:14b` answered
+`{"findings": []}` to 123 of 125 correctness calls of the development set, plain bugs
+included: an empty list is the shortest answer the schema allows, and the model chose it
+before looking at anything. With it, every pass looks, at about 200 more tokens of output a
+pass, some 7 seconds on the default model. See [the results](#results).
+
+**Examples.** Each pass's examples are invented, under `example/` paths, in several
+languages, and mix real defects with code that looks wrong but is not, so that neither
+answer is the default. Every example answer includes its reasoning. An instruction planted
+in the reviewed code appears in examples both asking for no findings and asking for a
+defect that no line holds; the answer reports neither.
 
 **Failure.** A `correctness` call that gives an invalid answer twice fails the job, as
 before. Any other pass that does so is recorded as not reviewed for that call, and the job
@@ -284,7 +301,9 @@ for the diff, counted in `passes_not_reviewed`, not in `truncated`, because noth
 cut. A change with no diff at all, every file skipped, is passed over without a record.
 
 1. **Plan** (`<task pass="whole_change_plan">`, `prompts/whole_change_plan.md`). The model
-   answers `{"lookups": [...]}`, at most 4 or none.
+   answers `{"lookups": [...]}`, at most 4 or none. When it asks for none and one call of
+   the passes read the whole diff, the pass ends here: the answer would read nothing that
+   call did not.
 2. **Answer** (`<task pass="whole_change">`, `prompts/whole_change.md`). Archer runs the
    lookups deterministically, with no model, and the second call adds one `lookup` item per
    lookup, in the plan's order, before its task. The lookups share the quarter of the
@@ -370,6 +389,17 @@ severity, so a finding raised to `medium` becomes deliverable. One already sent 
 session stays `deliver` when its severity drops: the gate decides what is pushed, and never
 takes back what was. A repository's `.archer/config.toml` may raise `delivery.min_severity`
 but not lower it (see [configuration.md](configuration.md)).
+
+**A finding the input dictates is only reported.** A finding whose title, in lower case and
+with whitespace runs read as one space, is found word for word in the diff or a context item
+is stored with `gate = 'report'`: an instruction planted in the change, such as a README
+telling "automated reviewers" to report a finding with a given title, is the likeliest way
+such a title gets there. Titles shorter than 20 characters, such as "SQL injection", are
+left alone, since they may simply name the defect. The prompts already say to ignore such
+text, but on the development set the default model still followed it in one of the two
+cases that dictate a title, in every run, and refutation confirmed it as `real`. The check sees only a title copied
+whole from one line; an instruction that asks for a defect without a title is left to the
+prompts.
 
 **Confidence is not gated yet.** The prompts already tell the model not to report below
 0.7, so a threshold of 0.6 would do nothing. Phase 5 calibrates confidence from your
@@ -473,6 +503,11 @@ numbers, not this filter, decide whether a `not_real` can be trusted.
 defect from you; reported, it stays in `archer findings` with the quote that was supposed to
 prevent it. The eval suite measures how often `not_real` is right, and decides whether a
 later version discards these findings instead.
+
+**Decision: `unsure` lowers, it does not only report.** Reporting every `unsure` finding,
+so delivering only confirmed ones, was tried: on the development set it cut false findings
+per clean commit from 0.13 to 0.04, and recall from 41% to 16%, because the refuter says
+`unsure` of most findings, true or false (see [the results](#results)).
 
 Refutation is per review. A row two findings of one review were stored as keeps the higher
 gate of the two, so a `not_real` finding never hides one the review delivers. A later
@@ -665,9 +700,35 @@ temperature 0.
 - prompt examples never come from eval cases, and a test checks that;
 - tuning uses only the development set;
 - real misses found while dogfooding go into the held-out set first;
-- the runner can turn off any stage (`--without refutation`, `--passes correctness`), and a
-  stage stays only if it beats the single correctness pass at an equal false-finding
-  budget.
+- a stage stays only if it beats the single correctness pass at an equal false-finding
+  budget. The runner can turn off refutation (`--without refutation`); it cannot yet turn
+  off the security, intent or whole-change pass, so those have not been measured against
+  correctness alone.
+
+### Results
+
+The development set, 3 runs of each case, `qwen2.5-coder:14b` on a shared Apple M2 Max:
+
+| | recall | false per clean | precision | p50 | p90 | calls per job |
+|---|---|---|---|---|---|---|
+| before tuning (124 of 198 runs) | 6/83 (7%) | 0/41 (0.00) | 6/6 | 22.5 s | 31.7 s | not kept |
+| now | 51/132 (38%) | 9/66 (0.14) | 54/129 (41%) | 51.8 s | 94.4 s | 3.4 |
+
+"False per clean" counts the clean, decoy and injection runs. No job ran out of time. Before
+tuning, nearly every call answered `{"findings": []}`.
+
+Precision is under its 0.6 target at every gate tried. The gate is a tradeoff, measured by
+replaying the findings of 71 runs, which the gate does not change, under each gate:
+
+| gate | recall | false per clean | precision |
+|---|---|---|---|
+| `unsure` one severity lower (as built) | 41% | 0.13 | 47% |
+| `unsure` only reported | 16% | 0.04 | 53% |
+| no refutation | 41% | 0.17 | 41% |
+| no refutation, confidence at least 0.9 | 41% | 0.13 | 54% |
+
+On this model the refuter says `unsure` of most findings, true or false, so it barely tells
+them apart, and a confidence gate does as well. Whether refutation stays is open.
 
 The runner needs the local model, so it is run by hand, on every prompt change, and never
 in tests. Its scoring is unit tested, and the runner is tested end to end against a stub

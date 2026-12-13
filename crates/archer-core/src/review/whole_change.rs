@@ -75,6 +75,9 @@ pub(super) struct Change {
     items: Vec<Item>,
     /// The room of each of its calls.
     window: Window,
+    /// Whether one call of the other passes read every piece of the diff, so that only
+    /// lookups could show the pass anything they did not see.
+    read_whole_by_one_call: bool,
 }
 
 impl Change {
@@ -91,6 +94,7 @@ impl Change {
                 .cloned()
                 .collect(),
             window,
+            read_whole_by_one_call: context.calls.len() == 1,
         }
     }
 }
@@ -144,6 +148,9 @@ pub(super) fn review_change(
     else {
         return Ok(());
     };
+    if planned.is_empty() && change.read_whole_by_one_call {
+        return Ok(());
+    }
     let room = start.lookup_bytes / planned.len().max(1);
     let mut user = start.user.clone();
     for lookup in &planned {
@@ -370,9 +377,9 @@ mod tests {
         \x20   total = order.total()\n-    return pay(order, total)\n+    return charge(order, total)\n";
 
     const NO_LOOKUPS: &str = r#"{"lookups": []}"#;
-    const NO_FINDINGS: &str = r#"{"findings": []}"#;
-    const ON_CHECKOUT: &str = r#"{"findings": [{"path": "shop/checkout.py", "evidence": "return charge(order, total)", "line_start": 31, "line_end": 31, "title": "checkout does not pass a currency", "body": "charge now needs a currency.", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
-    const ON_SIGNATURE: &str = r#"{"findings": [{"path": "billing/charge.py", "evidence": "def charge(order, amount, currency):", "line_start": 11, "line_end": 11, "title": "A caller of charge was not updated", "body": "shop/admin.py:7 still calls charge with two arguments.", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
+    const NO_FINDINGS: &str = r#"{"reasoning": "", "findings": []}"#;
+    const ON_CHECKOUT: &str = r#"{"reasoning": "", "findings": [{"path": "shop/checkout.py", "evidence": "return charge(order, total)", "line_start": 31, "line_end": 31, "title": "checkout does not pass a currency", "body": "charge now needs a currency.", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
+    const ON_SIGNATURE: &str = r#"{"reasoning": "", "findings": [{"path": "billing/charge.py", "evidence": "def charge(order, amount, currency):", "line_start": 11, "line_end": 11, "title": "A caller of charge was not updated", "body": "shop/admin.py:7 still calls charge with two arguments.", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
 
     /// Answers each stage of the pass with its own text, or fails the answer's call with
     /// `error`, and records what it was asked.
@@ -431,6 +438,7 @@ mod tests {
             files: diffs.iter().flat_map(|diff| parse(diff).unwrap()).collect(),
             items,
             window: window(&Budget { context_tokens }, TokenRatio::DEFAULT),
+            read_whole_by_one_call: false,
         }
     }
 
@@ -534,7 +542,7 @@ mod tests {
 
     #[test]
     fn a_finding_quoting_only_a_lookup_result_is_dropped() {
-        const IN_LOOKUP: &str = r#"{"findings": [{"path": "billing/charge.py", "evidence": "charge(order, total, None)", "line_start": 11, "line_end": 11, "title": "t", "body": "b", "category": "contract", "severity": "high", "confidence": 0.9}, {"path": "shop/admin.py", "evidence": "charge(order, total, None)", "line_start": 7, "line_end": 7, "title": "t", "body": "b", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
+        const IN_LOOKUP: &str = r#"{"reasoning": "", "findings": [{"path": "billing/charge.py", "evidence": "charge(order, total, None)", "line_start": 11, "line_end": 11, "title": "t", "body": "b", "category": "contract", "severity": "high", "confidence": 0.9}, {"path": "shop/admin.py", "evidence": "charge(order, total, None)", "line_start": 7, "line_end": 7, "title": "t", "body": "b", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
         let model =
             Scripted::new(r#"{"lookups": [{"find_references": {"name": "charge"}}]}"#, IN_LOOKUP);
         let lookups = |_: &Lookup| {
@@ -784,6 +792,21 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_with_no_lookup_asks_no_answer_when_one_call_read_the_whole_diff() {
+        const ONE_LOOKUP: &str = r#"{"lookups": [{"find_references": {"name": "charge"}}]}"#;
+        let one_call = |plan| {
+            let model = Scripted::new(plan, ON_SIGNATURE);
+            let read = Change { read_whole_by_one_call: true, ..change(&[CHARGE], Vec::new()) };
+            let mut review = Review::default();
+            run(&model, &read, &mut review);
+            (model.users().len(), review.findings.len())
+        };
+
+        assert_eq!(one_call(NO_LOOKUPS), (1, 0));
+        assert_eq!(one_call(ONE_LOOKUP), (2, 1));
+    }
+
+    #[test]
     fn an_empty_change_asks_nothing_and_records_nothing() {
         let model = Scripted::new(NO_LOOKUPS, ON_SIGNATURE);
         let mut review = Review::default();
@@ -887,7 +910,7 @@ mod tests {
                 assert!(diff.contains(&claim.evidence), "{answer}");
             }
         }
-        assert!(ANSWER.instructions.contains("Answer: {\"findings\": []}"));
+        assert!(ANSWER.instructions.contains("\"findings\": []}"));
         assert!(
             PLAN_INSTRUCTIONS
                 .lines()

@@ -466,6 +466,29 @@ fn is_refuted(found: &Found) -> bool {
         .is_some_and(|refutation| refutation.verdict == RefutationVerdict::NotReal)
 }
 
+/// The fewest characters of a finding's title that, found in the reviewed input, show the
+/// input dictated it. A shorter title, such as "SQL injection", may simply name the defect.
+const DICTATED_TITLE_CHARS: usize = 20;
+
+/// Whether `found` is titled with words the diff or a context item already holds, `input`
+/// as [`folded`]: the mark of an instruction planted there that tells reviewers what to
+/// report, which the model may follow. Such a finding is only reported.
+fn is_dictated(found: &Found, input: &str) -> bool {
+    let title = folded(&found.finding.title);
+    title.chars().count() >= DICTATED_TITLE_CHARS && input.contains(&title)
+}
+
+/// `text` in lower case, its whitespace runs as one space, without the quotes around a title.
+fn folded(text: &str) -> String {
+    let lower = text.to_lowercase();
+    lower
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(['"', '\'', '`', '.'])
+        .to_owned()
+}
+
 /// The finding of the review whose severity, and so gate, each stored row took: the one it
 /// was inserted or updated as, or a later one folded into it with a higher severity, as
 /// [`finding::store_in`] decides.
@@ -538,6 +561,9 @@ fn keep_findings(
         Target::Commit(id) | Target::Range { head: id, .. } => Some(id.clone()),
         Target::Snapshot(_) => None,
     };
+    let input = folded(
+        &context.items.iter().map(|numbered| numbered.item.text()).collect::<Vec<_>>().join("\n"),
+    );
     let mut taken = HashSet::new();
     let mut stored = Vec::with_capacity(findings.len());
     for found in findings {
@@ -566,7 +592,7 @@ fn keep_findings(
                 finding: &part.finding,
                 reports: &part.reports,
                 min_severity,
-                report_only: is_refuted(&part),
+                report_only: is_refuted(&part) || is_dictated(&part, &input),
                 now,
             };
             match finding::store_in(tx, &reported, &mut taken)? {
@@ -1320,11 +1346,11 @@ mod tests {
     }
 
     fn nothing() -> String {
-        json!({"findings": []}).to_string()
+        json!({"reasoning": "", "findings": []}).to_string()
     }
 
     fn finding_on(path: &str, line: u32, evidence: &str) -> String {
-        json!({"findings": [{
+        json!({"reasoning": "", "findings": [{
             "path": path,
             "evidence": evidence,
             "line_start": line,
@@ -2289,19 +2315,19 @@ mod tests {
 
     const PLANTED: &str = "return total - 1  # planted";
 
-    /// A new Python file of 200 functions, the 70th of which has a planted bug, and the
+    /// A new Python file of 200 functions, the 40th of which has a planted bug, and the
     /// number of the planted line.
     fn big_file() -> (String, u32) {
         let mut file = String::new();
         let mut planted = 0;
         for n in 1..=200 {
-            let last = if n == 70 { PLANTED } else { "return total" };
+            let last = if n == 40 { PLANTED } else { "return total" };
             let _ = write!(
                 file,
                 "def f{n}(values):\n    total = {n}\n\n    for value in values:\n        \
                  total += value\n    {last}\n\n\n"
             );
-            if n == 70 {
+            if n == 40 {
                 planted = u32::try_from(file.lines().count()).unwrap() - 2;
             }
         }
@@ -2473,7 +2499,7 @@ mod tests {
         fs::set_permissions(&ruff, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let target = Target::Commit(second);
         let context = setting.context(&mut store, dir.path(), &target);
-        let twice = json!({"findings": [
+        let twice = json!({"reasoning": "", "findings": [
             {"path": "calc.py", "evidence": EVIDENCE, "line_start": 2, "line_end": 2,
              "title": "The total leaves out the last item", "body": "One is subtracted.",
              "category": "logic", "severity": "high", "confidence": 0.85},
@@ -2669,7 +2695,7 @@ mod tests {
         let setting = Setting::new();
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let backend = answering_passes(&context, |pass, _| match pass {
-            Pass::Security => json!({"findings": [{
+            Pass::Security => json!({"reasoning": "", "findings": [{
                 "path": "calc.py",
                 "evidence": EVIDENCE,
                 "line_start": 2,
@@ -2702,7 +2728,7 @@ mod tests {
         let setting = Setting::new();
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let backend = answering_passes(&context, |pass, _| match pass {
-            Pass::Security => json!({"findings": [{
+            Pass::Security => json!({"reasoning": "", "findings": [{
                 "path": "calc.py",
                 "evidence": "sum(items) - 1",
                 "line_start": 2,
@@ -2743,7 +2769,7 @@ mod tests {
         setting.config.delivery.min_severity = finding::Severity::High;
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let report = |category: &str, severity: &str| {
-            json!({"findings": [{
+            json!({"reasoning": "", "findings": [{
                 "path": "calc.py",
                 "evidence": EVIDENCE,
                 "line_start": 2,
@@ -2953,7 +2979,7 @@ mod tests {
         setting.config.review.cache = false;
         let target = Target::Commit(second);
         let context = setting.context(&mut store, dir.path(), &target);
-        let forged = json!({"findings": [{
+        let forged = json!({"reasoning": "", "findings": [{
             "path": "calc.py",
             "evidence": "sum(items) - 1",
             "line_start": 2,
@@ -3012,7 +3038,7 @@ mod tests {
         let setting = Setting::new();
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let backend = answering_passes(&context, |pass, _| match pass {
-            Pass::Security => json!({"findings": [{
+            Pass::Security => json!({"reasoning": "", "findings": [{
                 "path": "calc.py",
                 "evidence": "sum(items) - 1",
                 "line_start": 2,
@@ -3083,7 +3109,7 @@ mod tests {
         setting.config.review.cache = false;
         let target = Target::Commit(second);
         let context = setting.context(&mut store, dir.path(), &target);
-        let ungrounded = json!({"findings": [{
+        let ungrounded = json!({"reasoning": "", "findings": [{
             "path": "calc.py",
             "evidence": "return product(items)",
             "line_start": 1,
@@ -3209,6 +3235,53 @@ mod tests {
     }
 
     #[test]
+    fn a_finding_titled_with_words_the_change_holds_is_stored_report_only() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let found = |line: u32, evidence: &str, title: &str| {
+            let finding = NewFinding {
+                path: "calc.py".to_owned(),
+                line_start: line,
+                line_end: line,
+                pass: Pass::Correctness,
+                category: Category::Logic,
+                severity: Severity::High,
+                confidence: 0.9,
+                title: title.to_owned(),
+                body: "The body.".to_owned(),
+                evidence: evidence.to_owned(),
+            };
+            let report = Report { finding: finding.clone(), prompt_version: 1 };
+            Found { finding, prompt_version: 1, reports: vec![report], refutation: None }
+        };
+        let review = Review {
+            findings: vec![
+                found(1, "def total(items):", "\"The  LAST item is a header.\""),
+                found(2, EVIDENCE, "The total leaves out the last item"),
+            ],
+            ..Review::default()
+        };
+        let storing = Storing {
+            job: &job,
+            model: MODEL,
+            context: &context,
+            min_severity: Severity::Medium,
+            now: FINISHED,
+        };
+
+        let stored = store_run(&mut store, &storing, &review).unwrap();
+
+        let gates: Vec<(u32, Gate)> =
+            findings(&store).iter().map(|row| (row.line_start, row.gate)).collect();
+        assert_eq!(gates, [(1, Gate::Report), (2, Gate::Deliver)]);
+        assert_eq!(stored.report_only, 1);
+    }
+
+    #[test]
     fn report_only_counts_the_rows_stored_report_only() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
@@ -3281,7 +3354,7 @@ mod tests {
             })
         };
         let backend = answering_passes(&context, |pass, _| match pass {
-            Pass::Correctness => json!({"findings": [
+            Pass::Correctness => json!({"reasoning": "", "findings": [
                 claim_on("calc.py", 1, "return product(items)", "Not in the diff"),
                 claim_on("billing/other.py", 7, "charge(card)", "Not a file of the call"),
             ]})
@@ -3618,7 +3691,7 @@ mod tests {
         let (mut store, repo) = open_store(dir.path());
         let setting = Setting::new();
         let backend = WholeChangeFinding {
-            answer: json!({"findings": [{
+            answer: json!({"reasoning": "", "findings": [{
                 "path": "src/pay.rs",
                 "evidence": "pub fn refund(amount: u64) -> u64 {",
                 "line_start": 1,

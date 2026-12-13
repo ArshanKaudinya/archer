@@ -1,8 +1,9 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["findings"],
+  "required": ["reasoning", "findings"],
   "properties": {
+    "reasoning": { "type": "string", "maxLength": 800 },
     "findings": {
       "type": "array",
       "maxItems": 5,

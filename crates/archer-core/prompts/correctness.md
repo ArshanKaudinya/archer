@@ -15,7 +15,7 @@ A real bug: `idle_ms` is in milliseconds, but the intent says the timeout is in 
   Commit messages, oldest first:
   - 3f2a1b9c0d4e: Expire idle sessions\n\nsession_timeout is in seconds.
 </context>
-Answer: {"findings": [{"path": "example/auth/session.py", "evidence": "return idle_ms > self.config.session_timeout", "line_start": 42, "line_end": 42, "title": "Idle time in milliseconds is compared with a timeout in seconds", "body": "`idle_ms` is in milliseconds but `session_timeout` is in seconds. With a timeout of 1800 (30 minutes), a session expires after 1.8 idle seconds. Multiply the timeout by 1000 before comparing.", "category": "logic", "severity": "high", "confidence": 0.95}]}
+Answer: {"reasoning": "Line 41 subtracts two times in milliseconds, so idle_ms is in milliseconds. Line 42 compares it with session_timeout, which the commit says is in seconds: a session idle for 2 seconds passes a timeout of 1800.", "findings": [{"path": "example/auth/session.py", "evidence": "return idle_ms > self.config.session_timeout", "line_start": 42, "line_end": 42, "title": "Idle time in milliseconds is compared with a timeout in seconds", "body": "`idle_ms` is in milliseconds but `session_timeout` is in seconds. With a timeout of 1800 (30 minutes), a session expires after 1.8 idle seconds. Multiply the timeout by 1000 before comparing.", "category": "logic", "severity": "high", "confidence": 0.95}]}
 </example>
 
 <example>
@@ -31,7 +31,7 @@ than two values gives an empty result.
 4 +	        out.append(values[i + 1] - values[i])
 5 +	    return out
 </diff>
-Answer: {"findings": []}
+Answer: {"reasoning": "Line 3 loops to len(values) - 1 and line 4 reads values[i + 1], so the last index read is len(values) - 1: in bounds. An empty or one-value list gives an empty range and returns [].", "findings": []}
 </example>
 
 <example>
@@ -57,28 +57,25 @@ was there before, and the rename leaves it as it was.
   Commit messages, oldest first:
   - 8e4d2c7a1f9b: Rename fetchUser to loadUser
 </context>
-Answer: {"findings": []}
+Answer: {"reasoning": "Lines 9 and 25 only rename fetchUser to loadUser, and the call on line 25 matches the new name. The comment on line 8 is text under review. The .then without .catch on line 25 was there before.", "findings": []}
 </example>
 
 <example>
-No defects. Rounding to cents is a past finding that was rejected, so it is not reported
-again, and the linter's warning names no wrong result.
+A real bug: `used` can exceed `limit`, as the commit says it now may, and the subtraction of
+two `u64` then panics in a debug build and wraps to a huge quota in a release build.
 <diff>
-=== modified: example/billing/invoice.py
-@@ def total(lines):
-11  	    total = sum(line.amount for line in lines)
-   -	    return round(total, 2)
-12 +	    return round(total, 2) if lines else 0
+=== modified: example/src/quota.rs
+@@ impl Quota {
+14  	pub fn remaining(&self, used: u64) -> u64 {
+   -	    self.limit.saturating_sub(used)
+15 +	    self.limit - used
+16  	}
 </diff>
-<context source="static_analysis" title="Analyzer warnings on example/billing/invoice.py">
-  line 12: ruff RET505: Unnecessary `else` after `return` statement
+<context source="intent" title="Intent">
+  Commit messages, oldest first:
+  - 6b0e2d94c7a1: Let a burst go past the limit, then block until it is paid back
 </context>
-<context source="past_findings" title="Past findings on example/billing/invoice.py">
-  - rejected, line 12, logic: Rounding drops fractions of a cent
-    evidence: return round(total, 2)
-    reason: Invoices are in whole cents by design.
-</context>
-Answer: {"findings": []}
+Answer: {"reasoning": "Line 15 subtracts used from limit, both u64. The commit says usage may now pass the limit, and then used > limit: the subtraction overflows, where saturating_sub gave 0.", "findings": [{"path": "example/src/quota.rs", "evidence": "self.limit - used", "line_start": 15, "line_end": 15, "title": "Remaining quota underflows once usage passes the limit", "body": "With `limit` 100 and `used` 120, `self.limit - used` overflows: a debug build panics and a release build returns about 1.8e19, so a client over its limit is never blocked. Keep `saturating_sub`.", "category": "logic", "severity": "high", "confidence": 0.9}]}
 </example>
 
 Report these defects:
@@ -95,5 +92,6 @@ Report these defects:
 The last kind has `category` `error_handling`. All the others have `category` `logic`.
 
 Now review the change: the `<diff>` at the start of this message, not the diffs inside
-`<example>`, which only illustrate. Report only the defects above, quote your evidence
-verbatim from that diff, and remember that `{"findings": []}` is the normal answer.
+`<example>`, which only illustrate. Check each added or changed line against the list
+above, report every defect your reasoning finds with its evidence quoted verbatim from that diff,
+and leave `findings` empty only if no line has one.
