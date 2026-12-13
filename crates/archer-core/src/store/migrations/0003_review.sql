@@ -53,14 +53,15 @@ CREATE TABLE finding_reports (
 );
 CREATE INDEX finding_reports_by_job ON finding_reports (job_id);
 
--- The refutation of a finding that was kept.
+-- The refutation of a stored finding, by the review whose finding set its severity.
 CREATE TABLE refutations (
-    finding_id    INTEGER NOT NULL REFERENCES findings (id),
-    job_id        INTEGER NOT NULL REFERENCES jobs (id),
-    verdict       TEXT    NOT NULL CHECK (verdict IN ('real', 'unsure')),
-    failing_input TEXT    NOT NULL,
-    trace         TEXT    NOT NULL,
-    reason        TEXT    NOT NULL,
+    finding_id      INTEGER NOT NULL REFERENCES findings (id),
+    job_id          INTEGER NOT NULL REFERENCES jobs (id),
+    verdict         TEXT    NOT NULL CHECK (verdict IN ('real', 'not_real', 'unsure')),
+    failing_input   TEXT    NOT NULL,
+    trace           TEXT    NOT NULL,
+    preventing_code TEXT    NOT NULL,
+    reason          TEXT    NOT NULL,
     PRIMARY KEY (finding_id, job_id)
 );
 
@@ -78,8 +79,7 @@ CREATE TABLE discarded (
     title      TEXT    NOT NULL,
     body       TEXT    NOT NULL,
     evidence   TEXT    NOT NULL,
-    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path', 'refuted')),
-    detail     TEXT,                     -- for refuted: the quoted code that prevents it, and why
+    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path')),
     created_at INTEGER NOT NULL
 );
 CREATE INDEX discarded_by_job ON discarded (job_id);

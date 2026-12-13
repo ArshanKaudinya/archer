@@ -28,6 +28,7 @@ const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_REVIEW_CACHE: bool = true;
+const DEFAULT_REVIEW_REFUTE: bool = true;
 
 const MODEL_URL_SCHEME: &str = "http://";
 const TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=86_400;
@@ -125,6 +126,9 @@ pub struct AnalyzersConfig {
 pub struct ReviewConfig {
     /// Whether a review call the model answered before is answered from the call cache.
     pub cache: bool,
+    /// Whether each finding that could be delivered gets a second call that must show how
+    /// it fails, or quote the code that prevents it.
+    pub refute: bool,
 }
 
 /// Something in a config file that was ignored rather than rejected.
@@ -163,6 +167,8 @@ pub enum UserOnlyReason {
     TurnsOnTheNetwork,
     /// It can make your reviews take longer.
     SlowsReviews,
+    /// It decides whether findings are checked before they reach your agent.
+    ChecksFindings,
 }
 
 impl fmt::Display for UserOnlyReason {
@@ -171,6 +177,9 @@ impl fmt::Display for UserOnlyReason {
             Self::ChoosesAModel => "chooses a model or where your code is sent",
             Self::TurnsOnTheNetwork => "turns on the network",
             Self::SlowsReviews => "can make your reviews take longer",
+            Self::ChecksFindings => {
+                "decides whether findings are checked before they reach your agent"
+            }
         })
     }
 }
@@ -419,7 +428,6 @@ fn resolve(
         for (table, keys, reason) in [
             ("model", repo.model, UserOnlyReason::ChoosesAModel),
             ("context", repo.context, UserOnlyReason::TurnsOnTheNetwork),
-            ("review", repo.review, UserOnlyReason::SlowsReviews),
         ] {
             warnings.extend(
                 keys.into_iter()
@@ -427,6 +435,13 @@ fn resolve(
                     .map(|(key, _)| ignored(&format!("{table}.{key}"), reason)),
             );
         }
+        warnings.extend(repo.review.into_iter().flatten().map(|(key, _)| {
+            let reason = match key.as_str() {
+                "refute" => UserOnlyReason::ChecksFindings,
+                _ => UserOnlyReason::SlowsReviews,
+            };
+            ignored(&format!("review.{key}"), reason)
+        }));
         if let Some(DeliveryTable { max_findings_per_commit, wait_secs, min_severity }) =
             repo.delivery
         {
@@ -552,6 +567,7 @@ struct AnalyzersTable {
 #[serde(deny_unknown_fields)]
 struct ReviewTable {
     cache: Option<bool>,
+    refute: Option<bool>,
 }
 
 struct Setting<T> {
@@ -588,6 +604,7 @@ struct Settings {
     repo_disabled_analyzers: Setting<Vec<String>>,
     analyzer_timeout_secs: Setting<u64>,
     review_cache: Setting<bool>,
+    review_refute: Setting<bool>,
 }
 
 impl Default for Settings {
@@ -608,6 +625,7 @@ impl Default for Settings {
             repo_disabled_analyzers: Setting::built_in(Vec::new()),
             analyzer_timeout_secs: Setting::built_in(DEFAULT_ANALYZER_TIMEOUT_SECS),
             review_cache: Setting::built_in(DEFAULT_REVIEW_CACHE),
+            review_refute: Setting::built_in(DEFAULT_REVIEW_REFUTE),
         }
     }
 }
@@ -651,8 +669,9 @@ impl Settings {
     }
 
     fn apply_review(&mut self, table: ReviewTable, origin: &Origin) {
-        let ReviewTable { cache } = table;
+        let ReviewTable { cache, refute } = table;
         self.review_cache.apply(cache, origin);
+        self.review_refute.apply(refute, origin);
     }
 
     fn validate(self) -> Result<Config, ConfigError> {
@@ -672,6 +691,7 @@ impl Settings {
             repo_disabled_analyzers,
             analyzer_timeout_secs,
             review_cache,
+            review_refute,
         } = self;
         let name = check(
             "model.name",
@@ -749,7 +769,7 @@ impl Settings {
             },
             instructions: InstructionsConfig { extra: extra_instructions },
             analyzers,
-            review: ReviewConfig { cache: review_cache.value },
+            review: ReviewConfig { cache: review_cache.value, refute: review_refute.value },
         })
     }
 }
@@ -893,7 +913,7 @@ mod tests {
                 disabled: BTreeSet::new(),
                 timeout: Duration::from_secs(120),
             },
-            review: ReviewConfig { cache: true },
+            review: ReviewConfig { cache: true, refute: true },
         }
     }
 
@@ -1325,6 +1345,29 @@ mod tests {
             loaded.warnings[0].to_string(),
             "ignored `review.cache` in /src/shop/.archer/config.toml: it can make your reviews \
              take longer, so it is read only from your global config"
+        );
+    }
+
+    #[test]
+    fn the_global_file_turns_refutation_off() {
+        let loaded = global_only("[review]\nrefute = false\n").unwrap();
+
+        assert_eq!(loaded.warnings, []);
+        assert!(!loaded.config.review.refute);
+        assert!(defaults().review.refute);
+    }
+
+    #[test]
+    fn the_refutation_setting_in_a_repository_file_is_ignored_with_a_warning() {
+        let loaded = repo_only("[review]\nrefute = false\n");
+
+        assert_eq!(loaded.config, defaults());
+        assert_eq!(loaded.warnings, [ignored("review.refute", UserOnlyReason::ChecksFindings)]);
+        assert_eq!(
+            loaded.warnings[0].to_string(),
+            "ignored `review.refute` in /src/shop/.archer/config.toml: it decides whether \
+             findings are checked before they reach your agent, so it is read only from your \
+             global config"
         );
     }
 

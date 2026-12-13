@@ -26,6 +26,7 @@ measures the code it was built from.
 | `--case <name>` | every case | Runs only this case; repeat it for several |
 | `--runs <n>` | `3` | Reviews of each case. Results vary slightly even at temperature 0 |
 | `--model <name>` | Archer's default | The model to review with |
+| `--without refutation` | | Reviews without [refutation](../docs/review.md#refutation), by writing `review.refute = false` into Archer's config, to measure what it adds. The report's first line ends `· without refutation`, and its JSON lists it under `without` |
 | `--work <dir>` | `target/evals/<unix time>` | A new or empty folder for the repositories and Archer's home |
 | `--json` | | One JSON object with every run's raw result and the totals |
 

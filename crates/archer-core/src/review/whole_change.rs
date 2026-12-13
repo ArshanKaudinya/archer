@@ -591,6 +591,7 @@ mod tests {
                 finding: correctness,
                 prompt_version: 3,
                 reports: vec![report],
+                refutation: None,
             }],
             ..Review::default()
         };

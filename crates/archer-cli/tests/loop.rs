@@ -433,20 +433,27 @@ fn answer(stream: TcpStream, chats: &Mutex<Vec<Value>>) {
 }
 
 /// Ollama's answer to `chat`: the bug for the correctness pass, following
-/// `prompts/correctness.schema.json`, and no finding for any other.
+/// `prompts/correctness.schema.json`, a failing input for a refutation, and no finding for any
+/// other pass.
 fn chat_reply(chat: &Value) -> Value {
     let task = chat["messages"][1]["content"].as_str().and_then(|user| {
         let (_, task) = user.rsplit_once("\n<task pass=\"")?;
         task.split_once('"').map(|(pass, _)| pass)
     });
-    let findings = if task.is_some_and(|pass| pass != "correctness") {
-        json!({ "findings": [] })
-    } else {
-        bug()
+    let answer = match task {
+        Some("refutation") => json!({
+            "failing_input": "total([5])",
+            "trace": "The slice starts at 1, so the only price is skipped and 0 is returned.",
+            "preventing_code": "",
+            "verdict": "real",
+            "reason": "The first price is never added.",
+        }),
+        Some(pass) if pass != "correctness" => json!({ "findings": [] }),
+        _ => bug(),
     };
     json!({
         "model": MODEL,
-        "message": { "role": "assistant", "content": findings.to_string() },
+        "message": { "role": "assistant", "content": answer.to_string() },
         "done": true,
         "done_reason": "stop",
         "prompt_eval_count": 900,
@@ -770,8 +777,19 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
         })
         .collect();
     assert!(expected.len() >= 2, "{shown}");
-    assert_eq!(model.reviews(), expected);
-    assert_eq!(finished["summary"]["calls"], expected.len(), "{finished}");
+    let is_refutation = |chat: &Value| {
+        let user = chat["messages"][1]["content"].as_str().unwrap();
+        user.contains("\n<task pass=\"refutation\">\n")
+    };
+    let (refutations, reviews): (Vec<Value>, Vec<Value>) =
+        model.reviews().into_iter().partition(is_refutation);
+    assert_eq!(reviews, expected);
+    let [refutation] = refutations.as_slice() else { panic!("{refutations:?}") };
+    let user_start = shown["calls"][0]["user_start"].as_str().unwrap();
+    assert!(refutation["messages"][1]["content"].as_str().unwrap().starts_with(user_start));
+    assert_eq!(refutation["messages"][0], expected[0]["messages"][0]);
+    assert_eq!(refutation["options"]["num_ctx"], CONTEXT_TOKENS);
+    assert_eq!(finished["summary"]["calls"], expected.len() + 1, "{finished}");
     let first_user = expected[0]["messages"][1]["content"].as_str().unwrap();
     assert!(first_user.contains("<context source=\"intent\" title=\"Intent\">"), "{first_user}");
     let context = &finished["summary"]["context"];

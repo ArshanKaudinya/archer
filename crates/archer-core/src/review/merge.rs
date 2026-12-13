@@ -266,6 +266,7 @@ mod tests {
             finding: finding.clone(),
             prompt_version,
             reports: vec![Report { finding, prompt_version }],
+            refutation: None,
         }
     }
 

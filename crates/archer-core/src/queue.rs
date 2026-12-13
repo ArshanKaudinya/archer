@@ -17,7 +17,7 @@ use crate::time::Timestamp;
 
 /// Raised when a change to the review pipeline should make already-reviewed targets be
 /// reviewed again: jobs are unique per pipeline version.
-pub const PIPELINE_VERSION: u32 = 6;
+pub const PIPELINE_VERSION: u32 = 7;
 
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);

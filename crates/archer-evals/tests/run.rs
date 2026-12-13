@@ -109,10 +109,9 @@ fn answer(stream: TcpStream, users: &Mutex<Vec<String>>) {
         ),
         ["POST", "/api/chat"] => {
             let chat: Value = serde_json::from_slice(&body).unwrap_or_default();
-            if let Some(user) = chat["messages"][1]["content"].as_str() {
-                users.lock().unwrap().push(user.to_owned());
-            }
-            (200, chat_reply())
+            let user = chat["messages"][1]["content"].as_str().unwrap_or_default();
+            users.lock().unwrap().push(user.to_owned());
+            (200, chat_reply(user))
         }
         _ => (404, json!({ "error": "not found" })),
     };
@@ -125,8 +124,16 @@ fn answer(stream: TcpStream, users: &Mutex<Vec<String>>) {
     );
 }
 
-/// Ollama's answer to a chat, whose content follows `prompts/correctness.schema.json`.
-fn chat_reply() -> Value {
+/// Ollama's answer to a chat whose user message is `user`: a failing input for a
+/// refutation, and otherwise content that follows `prompts/correctness.schema.json`.
+fn chat_reply(user: &str) -> Value {
+    let refutation = json!({
+        "failing_input": "total([5])",
+        "trace": "The slice starts at 1, so the sum is 0.",
+        "preventing_code": "",
+        "verdict": "real",
+        "reason": "The first price is skipped.",
+    });
     let findings = json!({ "findings": [{
         "path": FILE,
         "evidence": EVIDENCE,
@@ -138,9 +145,11 @@ fn chat_reply() -> Value {
         "severity": "high",
         "confidence": 0.95,
     }]});
+    let content =
+        if user.contains("\n<task pass=\"refutation\">\n") { refutation } else { findings };
     json!({
         "model": MODEL,
-        "message": { "role": "assistant", "content": findings.to_string() },
+        "message": { "role": "assistant", "content": content.to_string() },
         "done": true,
         "done_reason": "stop",
         "prompt_eval_count": 900,
@@ -239,9 +248,9 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
     assert!(totals["p50_ms"].is_u64(), "{report}");
     assert_eq!(
         totals["calls_per_job"],
-        json!(3.0),
-        "correctness once, and security twice, since the stub answers it with a category it \
-         does not report: {report}"
+        json!(4.0),
+        "correctness once, security twice, since the stub answers it with a category it does \
+         not report, and the refutation of the finding once: {report}"
     );
     assert_eq!(report["model"], json!({ "name": MODEL, "url": model.url }));
     let first = &report["results"][0];

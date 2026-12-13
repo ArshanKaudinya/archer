@@ -5,10 +5,12 @@ mod grounding;
 pub(crate) mod lookup;
 mod merge;
 pub(crate) mod passes;
+pub(crate) mod refute;
 pub(crate) mod triage;
 mod whole_change;
 
 pub(crate) use chunking::TopLevel;
+pub use refute::{Refutation, RefutationVerdict};
 pub use triage::{NothingToReview, Risk, Tag, Triage};
 
 use std::borrow::Cow;
@@ -35,7 +37,7 @@ use passes::{Definition, PASSES};
 const SYSTEM_PROMPT: &str = include_str!("../prompts/reviewer.md");
 
 const MAX_FINDINGS: usize = 5;
-const ANSWER_TOKENS: u32 = 2048;
+pub(crate) const ANSWER_TOKENS: u32 = 2048;
 /// At temperature 0 the same seed repeats the same answer, so the retry needs another one.
 const SEEDS: [u64; 2] = [0, 1];
 
@@ -70,6 +72,26 @@ pub struct Review {
     /// because its count is not that of its bytes, and so is a cached answer, which was
     /// measured when the model gave it.
     pub whole_prompt_tokens: u64,
+    /// The calls of the plan whose prompt the model read whole, in the order asked: a call
+    /// planned again smaller, because its prompt was cut, is here as the calls that replaced
+    /// it.
+    pub(crate) sent: Vec<SentCall>,
+}
+
+/// A call of the plan whose prompt the model read whole, which a refutation may reuse up to
+/// its task.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SentCall {
+    /// Its number in the plan, from 1.
+    pub(crate) chunk: u32,
+    /// Its piece of the diff.
+    pub(crate) files: Vec<FileDiff>,
+    /// The items besides the diff it read, in prompt order.
+    pub(crate) kept: Vec<Item>,
+    /// The tokens the model read of its first pass's prompt.
+    pub(crate) prompt_tokens: u32,
+    /// The bytes of that prompt's two messages.
+    pub(crate) prompt_bytes: u64,
 }
 
 /// One model call of a review, made now or answered by the call cache.
@@ -99,6 +121,11 @@ pub enum Stage {
     WholeChangePlan,
     /// The whole-change pass answering with its findings, given the lookups' results.
     WholeChange,
+    /// Refuting one finding, reusing the prompt of a call of the plan up to its task.
+    Refutation {
+        /// The number of that call in the plan, from 1.
+        chunk: u32,
+    },
 }
 
 impl Stage {
@@ -108,15 +135,24 @@ impl Stage {
             Stage::Pass { pass, .. } => pass.as_str(),
             Stage::WholeChangePlan => "whole_change_plan",
             Stage::WholeChange => Pass::WholeChange.as_str(),
+            Stage::Refutation { .. } => "refutation",
         }
     }
 
-    /// The number of the call of the plan it reviews, or `None` for a stage about the whole
-    /// job.
+    /// The number of the call of the plan it reviews, or whose prompt it reuses, or `None` for
+    /// a stage about the whole job.
     pub(crate) fn chunk(self) -> Option<u32> {
         match self {
-            Stage::Pass { chunk, .. } => Some(chunk),
+            Stage::Pass { chunk, .. } | Stage::Refutation { chunk } => Some(chunk),
             Stage::WholeChangePlan | Stage::WholeChange => None,
+        }
+    }
+
+    /// The most tokens an answer to a call of this stage may take.
+    fn answer_tokens(self) -> u32 {
+        match self {
+            Stage::Pass { .. } | Stage::WholeChangePlan | Stage::WholeChange => ANSWER_TOKENS,
+            Stage::Refutation { .. } => refute::ANSWER_TOKENS,
         }
     }
 }
@@ -159,19 +195,19 @@ impl ModelCall {
             Ok(reply) => match &reply.outcome {
                 CallOutcome::Answered => None,
                 CallOutcome::Invalid { detail } => Some(detail.clone()),
-                CallOutcome::Capped => Some(capped()),
+                CallOutcome::Capped => Some(capped(self.stage.answer_tokens())),
                 CallOutcome::Truncated => Some(format!(
-                    "the prompt of {} tokens reached into the {ANSWER_TOKENS} tokens kept for \
-                     the answer",
-                    reply.prompt_tokens
+                    "the prompt of {} tokens reached into the {} tokens kept for the answer",
+                    reply.prompt_tokens,
+                    self.stage.answer_tokens()
                 )),
             },
         }
     }
 }
 
-fn capped() -> String {
-    format!("cut off at the {ANSWER_TOKENS}-token answer cap")
+fn capped(answer_tokens: u32) -> String {
+    format!("cut off at the {answer_tokens}-token answer cap")
 }
 
 /// A finding a review kept.
@@ -183,6 +219,9 @@ pub struct Found {
     pub prompt_version: u32,
     /// What each pass and call that found it reported, the one whose wording it uses first.
     pub reports: Vec<Report>,
+    /// What refuting it concluded, when it was refuted and kept. Its severity is then the one
+    /// after refutation.
+    pub refutation: Option<Refutation>,
 }
 
 impl Found {
@@ -192,6 +231,7 @@ impl Found {
             finding: report.finding.clone(),
             prompt_version: report.prompt_version,
             reports: vec![report],
+            refutation: None,
         }
     }
 }
@@ -460,6 +500,7 @@ fn review_passes(
 ) -> Result<Option<Cut>, ReviewError> {
     let messages = call_messages(files, kept, tasks);
     let mut answers = Vec::with_capacity(messages.tasks.len());
+    let mut measured = None;
     for (task, prompt) in messages.tasks.iter().zip(messages.prompts()) {
         let definition = task.definition;
         let stage = Stage::Pass { pass: definition.pass, chunk: asking.chunk };
@@ -472,6 +513,17 @@ fn review_passes(
             }
             Asked::Invalid { detail } => answers.push((definition, Err(detail))),
         }
+        let read = review.calls.last().and_then(|call| call.reply.as_ref().ok());
+        measured = measured.or(read.map(|reply| (reply.prompt_tokens, prompt.bytes())));
+    }
+    if let Some((prompt_tokens, bytes)) = measured {
+        review.sent.push(SentCall {
+            chunk: asking.chunk,
+            files: files.to_vec(),
+            kept: kept.iter().map(|&item| item.clone()).collect(),
+            prompt_tokens,
+            prompt_bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
+        });
     }
     let paths = || display_paths(files);
     let read: Vec<Source> = kept.iter().map(|item| item.source()).collect();
@@ -533,13 +585,18 @@ fn keep_grounded(
     }
 }
 
-/// The request for one pass of a call, with `seed`.
-pub(crate) fn request(prompt: &Prompt, seed: u64, context_tokens: u32) -> ChatRequest<'_> {
+/// The request of `prompt` with `seed`, whose answer may take `answer_tokens`.
+pub(crate) fn capped_request(
+    prompt: &Prompt,
+    seed: u64,
+    context_tokens: u32,
+    answer_tokens: u32,
+) -> ChatRequest<'_> {
     ChatRequest {
         system: prompt.system,
         user: &prompt.user,
         schema: prompt.schema,
-        sampling: Sampling { temperature: 0.0, seed, context_tokens, answer_tokens: ANSWER_TOKENS },
+        sampling: Sampling { temperature: 0.0, seed, context_tokens, answer_tokens },
     }
 }
 
@@ -928,9 +985,11 @@ fn ask<T>(
     parse: impl Fn(&str) -> Result<T, String>,
 ) -> Result<Asked<T>, ReviewError> {
     let bytes = u64::try_from(prompt.bytes()).unwrap_or(u64::MAX);
+    let answer_tokens = stage.answer_tokens();
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
-        let response = match backend.chat(&request(prompt, seed, context_tokens)) {
+        let request = capped_request(prompt, seed, context_tokens, answer_tokens);
+        let response = match backend.chat(&request) {
             Ok(response) => response,
             Err(error) => {
                 review.calls.push(ModelCall { stage, seed, reply: Err(error.to_string()) });
@@ -947,7 +1006,7 @@ fn ask<T>(
                 outcome,
             }),
         };
-        if fills_window(response.prompt_tokens, context_tokens) {
+        if fills_window(response.prompt_tokens, answer_tokens, context_tokens) {
             review.calls.push(answered(CallOutcome::Truncated));
             return Ok(Asked::Cut(Cut { prompt_tokens: response.prompt_tokens, bytes }));
         }
@@ -956,7 +1015,7 @@ fn ask<T>(
             review.whole_prompt_tokens += u64::from(response.prompt_tokens);
         }
         let (outcome, answer) = match response.stop {
-            StopReason::TokenLimit => (CallOutcome::Capped, Err(capped())),
+            StopReason::TokenLimit => (CallOutcome::Capped, Err(capped(answer_tokens))),
             StopReason::Finished => match parse(&response.content) {
                 Ok(answer) => (CallOutcome::Answered, Ok(answer)),
                 Err(problem) => (CallOutcome::Invalid { detail: problem.clone() }, Err(problem)),
@@ -971,14 +1030,15 @@ fn ask<T>(
     Ok(Asked::Invalid { detail: escape::for_display(&problems.join("; ")).into_owned() })
 }
 
-/// Whether a prompt of `prompt_tokens` reached into the room kept for the answer. Ollama cuts
+/// Whether a prompt of `prompt_tokens` reached into the `answer_tokens` kept for the answer,
+/// in a window of `context_tokens`. Ollama cuts
 /// a prompt longer than the window down to it, and shifts out the start of a prompt to make
 /// room for an answer that outgrows the window, so either way the instructions may be lost.
 /// To fit the window it may also drop the system message, but never the last one, so the
 /// prompt it reads is then still the window less the system prompt, which is shorter than
 /// the answer's room: such a prompt reaches into that room too.
-fn fills_window(prompt_tokens: u32, context_tokens: u32) -> bool {
-    u64::from(prompt_tokens) + u64::from(ANSWER_TOKENS) >= u64::from(context_tokens)
+fn fills_window(prompt_tokens: u32, answer_tokens: u32, context_tokens: u32) -> bool {
+    u64::from(prompt_tokens) + u64::from(answer_tokens) >= u64::from(context_tokens)
 }
 
 fn parse_answer(content: &str, definition: &Definition) -> Result<Vec<Claim>, String> {
@@ -1233,7 +1293,10 @@ index 1111111..2222222 100644
         let prompts = call_messages(&files, context, &untagged(&CORRECTNESS_ONLY)).prompts();
         let [prompt] = prompts.as_slice() else { panic!("one pass") };
         let recordings = SEEDS.into_iter().zip(responses).map(|(seed, response)| {
-            (request_key(&request(prompt, seed, CONTEXT_TOKENS)), response.clone())
+            (
+                request_key(&capped_request(prompt, seed, CONTEXT_TOKENS, ANSWER_TOKENS)),
+                response.clone(),
+            )
         });
         let backend = Replay::new("model@sha256:test", recordings);
         review_on(&backend, &files, context, &CORRECTNESS_ONLY)
@@ -1325,6 +1388,7 @@ index 1111111..2222222 100644
                 finding: finding.clone(),
                 prompt_version: CORRECTNESS.prompt_version,
                 reports: vec![Report { finding, prompt_version: CORRECTNESS.prompt_version }],
+                refutation: None,
             }]
         );
         assert!(review.dropped.is_empty() && review.skipped.is_empty());
@@ -1584,6 +1648,7 @@ index 1111111..2222222 100644
                 calls: vec![answered(Pass::Correctness, 0, CallOutcome::Answered)],
                 whole_prompt_bytes: review.whole_prompt_bytes,
                 whole_prompt_tokens: u64::from(PROMPT_TOKENS),
+                sent: review.sent.clone(),
                 ..Review::default()
             }
         );
@@ -1853,7 +1918,10 @@ index 1111111..2222222 100644
             let files = parse(REFUND_DIFF).unwrap();
             let prompts = call_messages(&files, &[], &untagged(&CORRECTNESS_ONLY)).prompts();
             let recordings = SEEDS.into_iter().zip(answers).map(|(seed, content)| {
-                (request_key(&request(&prompts[0], seed, CONTEXT_TOKENS)), response(content))
+                (
+                    request_key(&capped_request(&prompts[0], seed, CONTEXT_TOKENS, ANSWER_TOKENS)),
+                    response(content),
+                )
             });
             Counting {
                 replay: Replay::new("model@sha256:test", recordings),
@@ -2039,6 +2107,12 @@ index 1111111..2222222 100644
             (u64::try_from(retry_bytes).unwrap(), u64::from(tokens_of(retry_bytes))),
             "the cut prompt is not measured as a whole one"
         );
+        let [sent] = review.sent.as_slice() else { panic!("{:?}", review.sent) };
+        assert_eq!(
+            (sent.chunk, sent.kept.len() < 3, sent.prompt_tokens, sent.prompt_bytes),
+            (1, true, tokens_of(retry_bytes), u64::try_from(retry_bytes).unwrap()),
+            "a refutation may reuse only the smaller call the model read whole"
+        );
     }
 
     #[test]
@@ -2095,6 +2169,7 @@ index 1111111..2222222 100644
         assert!(review.findings.is_empty());
         assert_eq!(users.len(), 2, "asked once more, then given up");
         assert_eq!((review.whole_prompt_bytes, review.whole_prompt_tokens), (0, 0));
+        assert!(review.sent.is_empty(), "no call was read whole");
     }
 
     #[test]
@@ -2181,9 +2256,9 @@ index 1111111..2222222 100644
     fn a_prompt_that_reaches_into_the_room_for_the_answer_may_have_been_cut() {
         let limit = CONTEXT_TOKENS - ANSWER_TOKENS;
 
-        assert!(!fills_window(limit - 1, CONTEXT_TOKENS));
-        assert!(fills_window(limit, CONTEXT_TOKENS));
-        assert!(fills_window(CONTEXT_TOKENS, CONTEXT_TOKENS));
+        assert!(!fills_window(limit - 1, ANSWER_TOKENS, CONTEXT_TOKENS));
+        assert!(fills_window(limit, ANSWER_TOKENS, CONTEXT_TOKENS));
+        assert!(fills_window(CONTEXT_TOKENS, ANSWER_TOKENS, CONTEXT_TOKENS));
     }
 
     #[test]
@@ -2197,7 +2272,7 @@ index 1111111..2222222 100644
              as cut, so shorten reviewer.md"
         );
         let without_system = CONTEXT_TOKENS - u32::try_from(system_tokens).unwrap();
-        assert!(fills_window(without_system, CONTEXT_TOKENS));
+        assert!(fills_window(without_system, ANSWER_TOKENS, CONTEXT_TOKENS));
     }
 
     #[test]
@@ -2205,7 +2280,7 @@ index 1111111..2222222 100644
         let prompt =
             Prompt { system: SYSTEM_PROMPT, user: "user".to_owned(), schema: CORRECTNESS.schema };
 
-        let request = request(&prompt, 1, 16_384);
+        let request = capped_request(&prompt, 1, 16_384, ANSWER_TOKENS);
 
         assert_eq!(request.system, include_str!("../prompts/reviewer.md"));
         assert_eq!(request.user, "user");

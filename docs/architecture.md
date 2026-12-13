@@ -202,7 +202,10 @@ built the context engine that every review reads. Against the design above:
   it discarded, and plans a run of it again with the bytes per token it planned with first.
   The gate stores each finding as `deliver` or `report` by
   `delivery.min_severity`, after merging, so by its merged severity, and only `deliver`
-  findings reach an agent. Refutation is not built.
+  findings reach an agent. Then each finding that would be delivered, at most 5 per job,
+  gets one more call that must show how it fails or quote the code after the change that
+  prevents it: a refuted finding is stored but only reported, with the quote, and one the
+  model cannot settle is kept one severity lower and gated again. The `review.refute` setting turns this off.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the

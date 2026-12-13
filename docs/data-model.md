@@ -417,14 +417,15 @@ CREATE TABLE finding_reports (
 );
 CREATE INDEX finding_reports_by_job ON finding_reports (job_id);
 
--- The refutation of a finding that was kept.
+-- The refutation of a stored finding, by the review whose finding set its severity.
 CREATE TABLE refutations (
-    finding_id    INTEGER NOT NULL REFERENCES findings (id),
-    job_id        INTEGER NOT NULL REFERENCES jobs (id),
-    verdict       TEXT    NOT NULL CHECK (verdict IN ('real', 'unsure')),
-    failing_input TEXT    NOT NULL,
-    trace         TEXT    NOT NULL,
-    reason        TEXT    NOT NULL,
+    finding_id      INTEGER NOT NULL REFERENCES findings (id),
+    job_id          INTEGER NOT NULL REFERENCES jobs (id),
+    verdict         TEXT    NOT NULL CHECK (verdict IN ('real', 'not_real', 'unsure')),
+    failing_input   TEXT    NOT NULL,
+    trace           TEXT    NOT NULL,
+    preventing_code TEXT    NOT NULL,
+    reason          TEXT    NOT NULL,
     PRIMARY KEY (finding_id, job_id)
 );
 
@@ -442,8 +443,7 @@ CREATE TABLE discarded (
     title      TEXT    NOT NULL,
     body       TEXT    NOT NULL,
     evidence   TEXT    NOT NULL,
-    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path', 'refuted')),
-    detail     TEXT,                     -- for refuted: the quoted code that prevents it, and why
+    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path')),
     created_at INTEGER NOT NULL
 );
 CREATE INDEX discarded_by_job ON discarded (job_id);
@@ -479,13 +479,15 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   stays so when a hook reports the same target again.
 - `model_calls.chunk` is the number of the call in the job's plan, from 1; a call planned
   again smaller, because its prompt was cut, keeps the number of the call it replaces. It is
-  null for `whole_change_plan` and `whole_change`, which read the whole job, not one chunk.
+  null for `whole_change_plan` and `whole_change`, which read the whole job, not one chunk;
+  a `refutation`'s is the call whose prompt it reuses.
   Its token counts are null when the call failed before the server answered, and its times
   when the cache answered or the server did not say. `detail` is null for an `answered`
   call; it is stored as the model server or the schema check said it, and escaped only when
   printed, like the text of `discarded`. `at` is when the job recorded the call, once the
   review ended.
-- A job's `model_calls`, `discarded` and `finding_reports` rows always describe one run.
+- A job's `model_calls`, `discarded`, `finding_reports` and `refutations` rows always
+  describe one run.
   A run that reviews writes them, its findings and their `finding_fingerprints` in one
   transaction, all or nothing, which first deletes the job's rows of earlier runs; every
   finding and report is validated before the first write, and a refusal rolls it all back.
@@ -509,6 +511,10 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   claimed, one about a file its call did not show with the path it gave. A run keeps each
   distinct candidate once, since two seeds or two overlapping calls may drop the same one;
   the `dropped` count of the job's summary counts every one, so it may exceed the rows.
+- `refutations` holds, for each finding a job stored, the refutation of the finding of its
+  review whose severity, and so gate, the row took: the one it was stored as, or one folded
+  into it with a higher severity. Its text is as the model wrote it; `preventing_code` is
+  empty when it quoted none. A `not_real` finding is stored with `gate = 'report'`.
 - `jobs.token_ratio` is the bytes per token the job planned with, kept the first time it is
   planned and used by every later run of it, so it plans the same calls. A forced review
   clears it, whether the job ended `done`, `failed` or `cancelled`; see
@@ -762,8 +768,10 @@ a finding worded by another pass than last time is still the same.
   matched again by another; that one takes the remaining matches, or a new row. When it
   quotes the same code as the row, at another place, its fingerprint is that row's, which
   can have only one live row: the row keeps its lines, takes the higher severity and
-  confidence of the two and its gate again from that severity, never taking back a
-  delivered finding, and keeps the other's reports.
+  confidence of the two, keeps the higher gate of the two, so a report-only finding, such
+  as one refuted `not_real`, never hides one the review delivers, and keeps the other's
+  reports. The other's gate is `report` when it is report-only, and otherwise comes from
+  its own severity.
 
 ### Lifecycle
 

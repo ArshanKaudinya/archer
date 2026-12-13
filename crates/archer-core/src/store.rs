@@ -1006,15 +1006,16 @@ mod tests {
                  VALUES ({job}, 'correctness', 0, 0, 0, 'answered', 0)"
             ),
             format!(
-                "INSERT INTO refutations (finding_id, job_id, verdict, failing_input, trace, reason)
-                 VALUES ({finding}, {job}, 'not_real', '', '', '')"
+                "INSERT INTO refutations (finding_id, job_id, verdict, failing_input, trace,
+                                          preventing_code, reason)
+                 VALUES ({finding}, {job}, 'refuted', '', '', '', '')"
             ),
             format!(
                 "INSERT INTO discarded (job_id, pass, path, line_start, line_end, category,
                                         severity, confidence, title, body, evidence, reason,
                                         created_at)
                  VALUES ({job}, 'correctness', 'a.py', 1, 1, 'logic', 'high', 0.9, 't', 'b',
-                         'e', 'merged', 0)"
+                         'e', 'refuted', 0)"
             ),
         ];
 

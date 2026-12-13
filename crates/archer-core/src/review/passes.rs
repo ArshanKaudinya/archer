@@ -158,6 +158,7 @@ pub(super) static INTENT_SCHEMA: LazyLock<Value> =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review::refute;
 
     /// Each pass, the version of its prompt, and the hash of that prompt: `reviewer.md`, its
     /// instructions, its schema and its focus lines.
@@ -166,6 +167,11 @@ mod tests {
         (Pass::Security, 1, "f3b38b4d62cc789d613e6c07d4be6dcd1e959e6641e0a1b292aed478e2406818"),
         (Pass::Intent, 1, "b391bcd9aa663244a1ae93e5d8beb40786bff4b59116f63d3f817a8c987661cf"),
     ];
+
+    /// The version of the refutation prompt, which is no pass, and the hash of its prompt:
+    /// `reviewer.md`, its instructions and its schema.
+    const REFUTATION_PINNED: (u32, &str) =
+        (1, "c96e80122f4432e8e87eb016cae2fa0877ff0f548ecac7056124606009dd4b71");
 
     fn prompt_hash(definition: &Definition) -> String {
         let focus = definition.focus.iter().map(|(_, line)| *line);
@@ -233,6 +239,18 @@ mod tests {
             "the prompt of the whole_change call changed: raise its prompt_version in \
              review/whole_change.rs past {version}, then pin the new version here with the hash \
              {actual}"
+        );
+    }
+
+    #[test]
+    fn a_refutation_prompt_that_changes_gets_a_new_prompt_version() {
+        let (version, pinned) = REFUTATION_PINNED;
+        let actual = hash_of(refute::INSTRUCTIONS, &refute::SCHEMA, std::iter::empty());
+
+        assert!(
+            actual == pinned,
+            "the refutation prompt changed: raise the version in REFUTATION_PINNED in \
+             review/passes.rs past {version}, and pin the hash {actual} with it"
         );
     }
 }

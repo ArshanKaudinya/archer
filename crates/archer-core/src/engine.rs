@@ -509,7 +509,15 @@ mod tests {
                 stop: StopReason::Finished,
                 answered_by: AnsweredBy::Model(Timings::default()),
             };
-            (request_key(&review::request(&prompt, 0, config.model.context_tokens)), response)
+            (
+                request_key(&review::capped_request(
+                    &prompt,
+                    0,
+                    config.model.context_tokens,
+                    review::ANSWER_TOKENS,
+                )),
+                response,
+            )
         });
         Replay::new(MODEL, recordings)
     }
@@ -583,12 +591,13 @@ mod tests {
     }
 
     /// Archer's files in `home`, with notes never searched by meaning, so that no test
-    /// reaches a model server.
+    /// reaches a model server, and findings not refuted, which the replays do not answer.
     fn paths_in(home: &Path) -> Paths {
         let home = OsString::from(home);
         let paths = Paths::from_vars(move |name| (name == "HOME").then(|| home.clone())).unwrap();
         fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
-        fs::write(paths.config_file(), "[notes]\nembed_model = \"\"\n").unwrap();
+        let config = "[notes]\nembed_model = \"\"\n[review]\nrefute = false\n";
+        fs::write(paths.config_file(), config).unwrap();
         paths
     }
 

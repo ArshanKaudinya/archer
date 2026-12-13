@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::case::{Kind, Set};
+use crate::runner::Stage;
 use crate::score::{RunResult, Totals};
 
 /// The model that reviewed, as `archer status` reported it.
@@ -22,6 +23,8 @@ pub(crate) struct Report {
     pub(crate) set: Set,
     pub(crate) model: Model,
     pub(crate) runs_per_case: u32,
+    /// The stages of the review the run left out.
+    pub(crate) without: Vec<Stage>,
     /// The cases, in the order they ran.
     pub(crate) cases: Vec<(String, Kind)>,
     pub(crate) results: Vec<RunResult>,
@@ -45,6 +48,7 @@ impl Report {
             "set": self.set,
             "model": self.model,
             "runs_per_case": self.runs_per_case,
+            "without": self.without,
             "results": self.results,
             "cases": cases,
             "totals": Totals::of(&self.results),
@@ -53,9 +57,13 @@ impl Report {
 
     pub(crate) fn text(&self) -> String {
         let mut text = String::new();
+        let mut without = String::new();
+        for stage in &self.without {
+            let _ = write!(without, " · without {}", stage.as_str());
+        }
         let _ = writeln!(
             text,
-            "{} · {} cases × {} runs · {} at {}\n",
+            "{} · {} cases × {} runs · {} at {}{without}\n",
             self.set.as_str(),
             self.cases.len(),
             self.runs_per_case,
@@ -159,6 +167,7 @@ mod tests {
 
     use super::{Model, Report};
     use crate::case::{Case, Expect, Kind, Lines, Set};
+    use crate::runner::Stage;
     use crate::score::{Finding, RunResult};
 
     fn case(name: &str, kind: Kind) -> Case {
@@ -202,6 +211,7 @@ mod tests {
                 url: "http://127.0.0.1:11434".to_owned(),
             },
             runs_per_case: 2,
+            without: Vec::new(),
             cases: vec![(bug.name.clone(), bug.kind), (clean.name.clone(), clean.kind)],
             results: vec![
                 RunResult::done(&bug, 1, 41_250, 3, vec![hit]),
@@ -231,6 +241,23 @@ mod tests {
              calls      4.0 per job\n\
              unfinished 0 failed, 1 timed out; they count as missed\n"
         );
+    }
+
+    #[test]
+    fn a_run_without_a_stage_says_so_in_text_and_json() {
+        let without = Report { without: vec![Stage::Refutation], ..report() };
+
+        let text = without.text();
+        let json = without.json();
+
+        let first = text.lines().next().unwrap();
+        assert_eq!(
+            first,
+            "dev · 2 cases × 2 runs · qwen2.5-coder:14b at http://127.0.0.1:11434 · without \
+             refutation"
+        );
+        assert_eq!(json["without"], serde_json::json!(["refutation"]));
+        assert_eq!(report().json()["without"], serde_json::json!([]));
     }
 
     #[test]

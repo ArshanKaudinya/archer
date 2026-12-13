@@ -599,7 +599,7 @@ pub fn store(
     min_severity: Severity,
     now: Timestamp,
 ) -> Result<Stored, FindingError> {
-    let reported = Reported { origin, finding, reports, min_severity, now };
+    let reported = Reported { origin, finding, reports, min_severity, report_only: false, now };
     store.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut HashSet::new())?))?
 }
 
@@ -625,6 +625,9 @@ pub(crate) struct Reported<'a> {
     pub(crate) finding: &'a NewFinding,
     pub(crate) reports: &'a [Report],
     pub(crate) min_severity: Severity,
+    /// Whether it is only reported whatever its severity, as one a refutation found code
+    /// that prevents.
+    pub(crate) report_only: bool,
     pub(crate) now: Timestamp,
 }
 
@@ -646,14 +649,16 @@ pub(crate) struct Reported<'a> {
 /// A refusal is returned before this finding writes anything, but after what earlier calls
 /// in `tx` wrote: the caller must roll `tx` back, as [`Store::write_unless_refused`] does.
 ///
-/// The `gate` is `deliver` when the severity is at least `min_severity`, and stays `deliver`
-/// on a finding already delivered to a session.
+/// The `gate` is `deliver` when the severity is at least `min_severity` and the finding is not
+/// `report_only`, and stays `deliver` on a finding already delivered to a session. A row
+/// another finding is folded into keeps the higher gate of the two, so a report-only finding
+/// never hides one the review delivers.
 pub(crate) fn store_in(
     tx: &Connection,
     reported: &Reported<'_>,
     taken: &mut HashSet<FindingId>,
 ) -> rusqlite::Result<Result<Stored, FindingError>> {
-    let Reported { origin, finding, reports, min_severity, now } = *reported;
+    let Reported { origin, finding, reports, min_severity, report_only, now } = *reported;
     if let Err(refusal) = validate_reported(finding, reports) {
         return Ok(Err(refusal));
     }
@@ -683,7 +688,8 @@ pub(crate) fn store_in(
             && finding.line_start <= row.line_end
     };
     let chosen = free.clone().find(on_its_lines).or_else(|| free.next());
-    let gate = Gate::for_severity(finding.severity, min_severity);
+    let gate =
+        if report_only { Gate::Report } else { Gate::for_severity(finding.severity, min_severity) };
     let commit = origin.commit.as_ref().map(CommitId::as_str);
     let stored = if let Some(row) = chosen {
         tx.execute(
@@ -712,8 +718,9 @@ pub(crate) fn store_in(
         tx.execute(
             "UPDATE findings
              SET severity = ?2, confidence = max(confidence, ?3), updated_at = ?4,
-                 gate = CASE WHEN EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
-                             THEN ?5 ELSE ?6 END
+                 gate = CASE WHEN ?5 = ?6
+                               OR EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
+                             THEN ?5 ELSE gate END
              WHERE id = ?1",
             params![
                 holder.id.0,
@@ -721,7 +728,7 @@ pub(crate) fn store_in(
                 finding.confidence,
                 now.as_millis(),
                 Gate::Deliver.as_str(),
-                Gate::for_severity(severity, min_severity).as_str(),
+                gate.as_str(),
             ],
         )?;
         Stored::Folded(holder.id)
@@ -1956,7 +1963,8 @@ mod tests {
         db.write(|tx| {
             let mut stored = Vec::new();
             for (finding, reports) in findings {
-                let reported = Reported { origin, finding, reports, min_severity, now };
+                let reported =
+                    Reported { origin, finding, reports, min_severity, report_only: false, now };
                 stored.push(store_in(tx, &reported, &mut taken)?.unwrap());
             }
             Ok(stored)
@@ -2056,6 +2064,75 @@ mod tests {
         assert_eq!((row.severity, row.gate), (Severity::High, Gate::Deliver));
         assert!((row.confidence - 0.9).abs() < f64::EPSILON, "{}", row.confidence);
         assert_eq!((row.line_start, row.line_end), (10, 10), "the first finding's lines");
+    }
+
+    /// The gate of the row after each of `findings` is stored in one review at `medium`, each
+    /// report-only or not, all quoting the same code at another line.
+    fn gates_after(findings: &[(Severity, bool)]) -> Vec<String> {
+        let (mut db, origin) = setup();
+        let mut taken = HashSet::new();
+        let mut gates = Vec::new();
+        db.write(|tx| {
+            for (line, &(severity, report_only)) in (10..).step_by(10).zip(findings) {
+                let finding = NewFinding {
+                    line_start: line,
+                    line_end: line,
+                    severity,
+                    ..quoting("if amount <= order.total:")
+                };
+                let reported = Reported {
+                    origin: &origin,
+                    finding: &finding,
+                    reports: &[],
+                    min_severity: Severity::Medium,
+                    report_only,
+                    now: T0,
+                };
+                let (Stored::Inserted(id) | Stored::Folded(id)) =
+                    store_in(tx, &reported, &mut taken)?.unwrap()
+                else {
+                    panic!("neither inserted nor folded")
+                };
+                let gate: String =
+                    tx.query_row("SELECT gate FROM findings WHERE id = ?1", [id.0], |row| {
+                        row.get(0)
+                    })?;
+                gates.push(gate);
+            }
+            Ok(())
+        })
+        .unwrap();
+        gates
+    }
+
+    #[test]
+    fn a_report_only_finding_is_reported() {
+        assert_eq!(gates_after(&[(Severity::High, true)]), ["report"]);
+    }
+
+    #[test]
+    fn a_report_only_finding_folded_into_a_delivered_row_does_not_lower_its_gate() {
+        assert_eq!(
+            gates_after(&[(Severity::Medium, false), (Severity::High, true)]),
+            ["deliver", "deliver"]
+        );
+    }
+
+    #[test]
+    fn a_fold_leaves_the_row_the_higher_gate_of_the_two() {
+        assert_eq!(
+            gates_after(&[(Severity::High, true), (Severity::Medium, false)]),
+            ["report", "deliver"]
+        );
+        assert_eq!(
+            gates_after(&[(Severity::Low, false), (Severity::High, true)]),
+            ["report", "report"],
+            "a report-only finding stops the raise its severity would make"
+        );
+        assert_eq!(
+            gates_after(&[(Severity::Low, false), (Severity::High, false)]),
+            ["report", "deliver"]
+        );
     }
 
     #[test]

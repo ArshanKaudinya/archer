@@ -368,8 +368,8 @@ takes back what was. A repository's `.archer/config.toml` may raise `delivery.mi
 but not lower it (see [configuration.md](configuration.md)).
 
 **Built:** the threshold, each finding's stored `gate`, delivery of `deliver` findings only,
-and the count of report-only findings in each review's summary. The cap of 5 on refutation
-comes with refutation.
+the count of report-only findings in each review's summary, and the cap of 5 on
+refutation.
 
 **Confidence is not gated yet.** The prompts already tell the model not to report below
 0.7, so a threshold of 0.6 would do nothing. Phase 5 calibrates confidence from your
@@ -377,28 +377,149 @@ verdicts, and only then gates on it.
 
 ## Refutation
 
-A finding that passes the gate gets one more call. That call reuses its chunk's prompt
-prefix, and adds the claim, the 40 lines around the evidence, and the definitions it calls.
+A finding that passes the gate gets one more call. A finding with a report that quotes a
+finding you rejected is left out: storing it suppresses that report and stores the rest
+merged again, so the call would be spent on a finding never delivered, or on one other than
+what is stored. So is a finding whose refutation has no call to reuse, or does not fit
+beside it (below). Of the rest, at most 5 per job are refuted, the most severe first, then
+the most confident. The setting `review.refute = false` in your global config turns it off;
+the eval runner's `--without refutation` does, to measure what it adds.
 
-The claim is framed as another reviewer's hypothesis, without its severity or confidence,
-and the prompt says both outcomes are common. The answer must give, before its verdict:
+**The prompt.** The call sends the same system message and the same start of the user
+message as a call of the plan that the model read whole: the first whose diff holds the
+finding's evidence, or else the first with its file. A call whose prompt the model server
+may have cut is never reused; when it was planned again smaller, the smaller calls are. Only
+the task differs: `<task pass="refutation">`, from `prompts/refutation.md`, which holds:
+
+- the claim, framed as another reviewer's hypothesis, without its severity or confidence:
+  its path, lines, title, body and evidence, every line indented and escaped;
+- the 40 lines of the file around the evidence, numbered as in the diff, each escaped, cut
+  at 240 bytes and indented like a context item. They are read from the reviewed commit
+  through git, never from the worktree, and left out when the file is not a regular file
+  there, as a deleted file's is not, or is larger than 1 MiB;
+- the instructions, which say both outcomes are common, and three examples under
+  `example/` paths: a real defect confirmed, a false alarm refuted by the guard two lines
+  above it, quoted, and a case the code shown cannot settle.
+
+**Fitting it.** The reused call's first pass measured how many tokens the model read of its
+prompt. The refutation's tokens are estimated at the bytes per token it showed, for the
+start it reuses and for the fixed text of its task, and at the fewest Archer assumes, 1.5,
+for the claim and the lines of the file, which hold any code. A call packed full at 8,192
+or 16,384 tokens so leaves room for the 40 lines of a file of short lines. They are shrunk
+to 20, then 10, around the evidence, and left out when even 10 do not fit beside the 768
+tokens kept for the answer. A finding whose claim alone does not fit is not refuted, and
+takes none of the 5 places. The estimate is not a guarantee: a refutation whose prompt the
+model server may have cut is asked once more with the next fewer lines, or none after 10,
+and when that is cut too, its finding is kept unchanged.
+
+**What is cached.** The refutations that reuse one call are asked one after another, in
+order of severity among them. Ollama keeps the prompt it read last and reuses the longest
+start a new prompt shares with it, so each of them after the first reads only its own task.
+The first rereads the call's prompt unless that call was the last asked. Archer's call
+cache keeps every answer by its request, so a job run again asks none of them again.
+
+The answer must give, in this order, before its verdict:
 
 - `failing_input`: a concrete input or situation that goes wrong;
 - `trace`: the steps from that input to the failure;
 - `preventing_code`: if the model says the defect cannot happen, the code that prevents it,
-  quoted verbatim.
+  as whole lines after the change;
+
+then the `verdict`, `real`, `not_real` or `unsure`, and a one-sentence `reason`.
 
 Then code, not the model, decides:
 
 | Verdict | Kept when | Effect |
 | --- | --- | --- |
-| `real` | `failing_input` is not empty | delivered |
-| `not_real` | `preventing_code` is found in the prompt, as grounding matches quotes | discarded, with the reason stored |
-| `unsure` | anything else, including a `not_real` whose quote is not found | kept, one severity lower, then gated again |
+| `real` | `failing_input` is not empty once trimmed | stands as it was |
+| `not_real` | `preventing_code` quotes code the prompt shows after the change (below) | kept at its severity, but only reported: stored with `gate = 'report'` |
+| `unsure` | anything else, including a `real` without a failing input and a `not_real` whose quote does not count | kept one severity lower (`low` stays `low`), then gated again, so it may become report-only |
+
+A quote must be code where it stands, not text found anywhere. Its lines, blank lines and
+comments left out, must be whole lines shown after the change that follow one another, in
+order, in one place, whitespace runs read as one space, and together hold at least 8
+characters besides spaces. The places are:
+
+- each hunk of the finding's own file in the call's diff, its unchanged and added lines;
+- the 40 lines of that file;
+- each window of lines under one path in the call's `callers` items, read from the
+  reviewed commit.
+
+A quote can so only come from the finding's file and its callers: a line of another
+changed file, such as a common `return None`, never counts, nor two lines from two places
+put together. The sources are listed once, in `review/refute.rs`. Every other item is prose,
+such as the intent, notes, rules and past findings, so a commit message that says a guard
+exists does not count; changed symbols show signatures before the change too, and
+definitions only signatures.
+
+Some lines never count wherever they are shown, so the model cannot answer with the code the
+claim accuses or with code the change took away:
+
+- one of the finding's own lines, in the diff, the 40 lines or a caller, and any line with
+  the same text;
+- a line with the same text as one the commit removed from the finding's file, so a removed
+  guard does not count because an identical line survives elsewhere;
+- a line that shares text with a line of the evidence of at least 4 characters besides
+  spaces; shorter lines of evidence, such as a lone `}`, are in most code and are ignored.
+
+Comments are left out on a best-effort basis: a line starting with `#`, `//`, `/*`, `*` or
+`--`. A docstring or the inside of a block comment is not recognized, so the eval suite's
+numbers, not this filter, decide whether a `not_real` can be trusted.
+
+**Decision: `not_real` reports, it does not discard.** A wrong `not_real` would hide a real
+defect from you; reported, it stays in `archer findings` with the quote that was supposed to
+prevent it. The eval suite measures how often `not_real` is right, and decides whether a
+later version discards these findings instead.
+
+Refutation is per review. A row two findings of one review were stored as keeps the higher
+gate of the two, so a `not_real` finding never hides one the review delivers. A later
+review that reports the same finding again without a `not_real` verdict, because it was
+not refuted, was refuted otherwise, or refutation is off, decides its gate again and can
+deliver it.
+
+Every finding refuted stores a `refutations` row with the verdict, the failing input, the
+trace, the quoted code and the reason (see [Data](#data)); the job's summary counts the
+`not_real` findings as `refuted`, and its `report_only` counts the rows stored with
+`gate = 'report'`. Refutation runs after the
+review and before the findings are stored, in the same transaction as the review's other
+rows. Each call is recorded in `model_calls` with the stage `refutation` and the chunk of
+the call whose prompt it reuses, and goes through the call cache like a pass's.
+
+**Whole-change findings** are refuted like any other, but they are grounded in the whole
+diff, and their refutation sees one call's piece of it and none of the pass's lookups. They
+so lean toward `unsure`, and one about a file no call showed is not refuted. The eval suite
+measures how much.
+
+Refutation never fails a job that can complete without it, but it does not deliver findings
+unchecked because the model server went away:
+
+| What happens | What the job does |
+| --- | --- |
+| an answer breaks the schema twice, or a prompt reaches into the answer's room | goes on; that finding is kept unchanged |
+| the model server answers with an error that asking again would repeat: an HTTP status other than 429 or 5xx, or an answer it cannot read | goes on; refutation ends, the remaining findings are kept unchanged, and the call is in `model_calls` as `failed` |
+| the model server cannot be reached, breaks the connection, times out, answers 429 or 5xx, or lacks the model | fails, and the job is retried, storing no finding of this try; the run's `model_calls`, the refutations included, are kept as for any failed run, and the call cache answers the calls already made |
+
+**The answer's cap is 768 tokens,** not a pass's 2,048, which leaves the claim and the 40
+lines room beside the prompt they reuse. The cap holds by construction: the schema bounds
+each field, `failing_input` to 120 characters, `trace` to 320, `preventing_code` to 200 and
+`reason` to 120, the model server applies the bounds while sampling, and an answer over
+them is invalid. A test pins that the longest answer takes at most three quarters of the cap
+at the fewest bytes per token Archer assumes, 1.5, leaving the rest for escapes and spaces.
+The prompt asks for brevity too.
+
+**Its prompt version** is pinned beside the passes' in `review/passes.rs`, next to a hash of
+`reviewer.md`, its instructions and its schema, so an edit without a new version fails the
+test. No row stores it.
+
+**Decision: no definitions of its own.** The design added the definitions the evidence
+calls. The prefix already holds the call's `definitions` and `callers` items, and a lookup
+of its own would make the prompt differ from the pass's before the task, so the model server
+could not reuse its reading of the change.
 
 **Measured, not assumed.** The eval suite reports what share of planted bugs refutation
-removes and what share of false findings. It stays only if it removes at least 30% of false
-findings while losing at most 5% of true ones. Otherwise it is turned off by default.
+removes from delivery and what share of false findings. It stays only if it removes at
+least 30% of false findings while losing at most 5% of true ones. Otherwise it is turned off
+by default.
 
 ## The call cache
 
@@ -460,8 +581,8 @@ Schema version 3:
 
 - `call_cache`: one row per answered request.
 - `model_calls`: one row per call a job made or found in the cache. It records the stage
-  (a pass, `whole_change_plan` or `refutation`), the chunk (none for the whole-change
-  pass), the seed, whether the cache answered, tokens, the time Ollama reports for loading,
+  (a pass, `whole_change_plan` or `refutation`), the chunk (for a refutation, the call whose
+  prompt it reuses; none for the whole-change pass), the seed, whether the cache answered, tokens, the time Ollama reports for loading,
   reading and writing, and the outcome: `answered`, `invalid`, `capped` (cut off at the
   answer cap), `truncated` (the prompt reached into the answer's room) or `failed` (a model
   error), with a short detail when it is not `answered`, stored raw and escaped when
@@ -470,7 +591,7 @@ Schema version 3:
   in the transaction that stores the findings, or, when the review fails, in one of their
   own, since that is when they matter most; if even that fails, the engine logs
   `calls_not_kept`. A job's rows always describe one run: a run that reviews replaces the
-  job's `model_calls`, `discarded` and `finding_reports` rows, all or nothing; a run that
+  job's `model_calls`, `discarded`, `finding_reports` and `refutations` rows, all or nothing; a run that
   fails writes its `model_calls` only when no run of the job ended `done` before, and otherwise
   leaves every table as it is, its error recorded on the job. A job forced again and
   answered by the cache has rows with `cached = 1`.
@@ -484,18 +605,21 @@ Schema version 3:
   another pass than last time is still the same finding. A report that quotes a rejected
   finding is taken out of its merged finding, which the other reports still store; see
   [Storing a finding](data-model.md#storing-a-finding).
-- `refutations`: one row per finding and job that was refuted and kept: the verdict (`real`
-  or `unsure`), the failing input, the trace and the reason.
-- `discarded`: each candidate that did not become a finding: ungrounded, about a file not
-  in the diff, or refuted `not_real`. Each row keeps the whole candidate as the model
-  stated it, its pass, location, category, severity, confidence, title, body and evidence,
-  and the reason. A run keeps each distinct candidate once, so the job's `dropped` count
+- `refutations`: one row per stored finding and job that was refuted: the verdict (`real`,
+  `not_real` or `unsure`), the failing input, the trace, the quoted code and the reason, as
+  the model wrote them. A row two findings of a job were stored as keeps the refutation of
+  the one whose severity it took, so the refutation always explains its severity and gate.
+- `discarded`: each candidate that did not become a finding: ungrounded, or about a file
+  not in the diff. Each row keeps the whole candidate as the model stated it, its pass,
+  location, category, severity, confidence, title, body and evidence, and the reason. A run
+  keeps each distinct candidate once, so the job's `dropped` count
   may exceed its rows. Phase 5's miss diagnosis needs these. An invalid answer has no candidates;
   its `model_calls` row and cached raw text record it.
 - `jobs` gains `triage` (JSON: tags, risk, the passes run and skipped, and why) and
   `token_ratio` (the ratio the job planned with).
 - `findings` gains `gate` (`deliver` or `report`). Its `severity` and `confidence` are the
-  values after merge and refutation; each report keeps the raw ones.
+  values after merge and refutation; each report keeps the raw ones. A finding refuted
+  `not_real` has `gate = 'report'`.
 
 `Pass` gains `security`, `intent` and `whole_change`.
 [data-model.md](data-model.md) holds the exact schema.

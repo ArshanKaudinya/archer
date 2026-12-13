@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Parser;
 
 use crate::case::Set;
-use crate::runner::Settings;
+use crate::runner::{Settings, Stage};
 
 /// Measures how well Archer reviews, on the cases in `evals/cases/`.
 ///
@@ -33,6 +33,9 @@ struct Cli {
     /// The model to review with, instead of Archer's default.
     #[arg(long)]
     model: Option<String>,
+    /// Review without this stage, to measure what it adds. Repeat it for several.
+    #[arg(long, value_enum, value_name = "STAGE")]
+    without: Vec<Stage>,
     /// A new or empty folder for the repositories and Archer's home
     /// [default: target/evals/<unix time>].
     #[arg(long)]
@@ -62,7 +65,8 @@ fn run(cli: Cli) -> Result<(), String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         PathBuf::from("target/evals").join(now.as_secs().to_string())
     });
-    let settings = Settings { runs: cli.runs, model: cli.model, work: cwd.join(work) };
+    let settings =
+        Settings { runs: cli.runs, model: cli.model, work: cwd.join(work), without: cli.without };
     let report = runner::run(cli.set, &cases, &settings).map_err(|error| error.to_string())?;
     if cli.json {
         println!("{}", report.json());
