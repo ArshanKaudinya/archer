@@ -5,13 +5,15 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::{Value, json};
 
 const MODEL: &str = "qwen2.5-coder:14b";
@@ -32,8 +34,12 @@ lines = [3, 3]
 keywords = ["first price"]
 "#;
 
+/// How long a busy machine may need for the runner and its engine to get somewhere.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// An Ollama server on 127.0.0.1 that has [`MODEL`], answers every chat with one finding on
-/// the planted line, and keeps the user message of each chat. It stops when dropped.
+/// the planted line, or with [`StubModel::stalling`] never answers one, and keeps the user
+/// message of each chat. It stops when dropped.
 struct StubModel {
     url: String,
     stop: Arc<AtomicBool>,
@@ -42,6 +48,14 @@ struct StubModel {
 
 impl StubModel {
     fn start() -> Self {
+        Self::serving(false)
+    }
+
+    fn stalling() -> Self {
+        Self::serving(true)
+    }
+
+    fn serving(stall_chats: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -49,12 +63,15 @@ impl StubModel {
         let users = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&users);
         thread::spawn(move || {
+            let mut stalled = Vec::new();
             for stream in listener.incoming() {
                 if stopped.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Ok(stream) = stream {
-                    answer(stream, &heard);
+                if let Ok(stream) = stream
+                    && let Some(chat) = answer(stream, &heard, stall_chats)
+                {
+                    stalled.push(chat);
                 }
             }
         });
@@ -74,20 +91,19 @@ impl Drop for StubModel {
     }
 }
 
-/// Reads one request from `stream` and answers it as Ollama would, then closes it.
-fn answer(stream: TcpStream, users: &Mutex<Vec<String>>) {
+/// Reads one request from `stream` and answers it as Ollama would, then closes it, or
+/// returns it unanswered when it is a chat and `stall_chats` holds.
+fn answer(stream: TcpStream, users: &Mutex<Vec<String>>, stall_chats: bool) -> Option<TcpStream> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let Ok(clone) = stream.try_clone() else { return };
+    let clone = stream.try_clone().ok()?;
     let mut reader = BufReader::new(clone);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
-        return;
-    }
+    reader.read_line(&mut request_line).ok()?;
     let mut content_length = 0;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header).is_err() || header.is_empty() {
-            return;
+            return None;
         }
         if header == "\r\n" {
             break;
@@ -99,9 +115,7 @@ fn answer(stream: TcpStream, users: &Mutex<Vec<String>>) {
         }
     }
     let mut body = vec![0; content_length];
-    if reader.read_exact(&mut body).is_err() {
-        return;
-    }
+    reader.read_exact(&mut body).ok()?;
     let (status, reply) = match request_line.split_whitespace().take(2).collect::<Vec<_>>()[..] {
         ["GET", "/api/tags"] => (
             200,
@@ -111,6 +125,9 @@ fn answer(stream: TcpStream, users: &Mutex<Vec<String>>) {
             let chat: Value = serde_json::from_slice(&body).unwrap_or_default();
             let user = chat["messages"][1]["content"].as_str().unwrap_or_default();
             users.lock().unwrap().push(user.to_owned());
+            if stall_chats {
+                return Some(stream);
+            }
             (200, chat_reply(user))
         }
         _ => (404, json!({ "error": "not found" })),
@@ -122,6 +139,7 @@ fn answer(stream: TcpStream, users: &Mutex<Vec<String>>) {
         "HTTP/1.1 {status} Stub\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
         reply.len()
     );
+    None
 }
 
 /// Ollama's answer to a chat whose user message is `user`: a failing input for a
@@ -180,7 +198,12 @@ fn archer_evals_on(
     args: &[&str],
     model_url: &str,
 ) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_archer-evals"))
+    archer_evals_command(root, case_toml, args, model_url).output().unwrap()
+}
+
+fn archer_evals_command(root: &Path, case_toml: &str, args: &[&str], model_url: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_archer-evals"));
+    command
         .args(args)
         .current_dir(checkout(root, case_toml))
         .env("HOME", root.join("home"))
@@ -189,9 +212,8 @@ fn archer_evals_on(
         .env("XDG_STATE_HOME", root.join("home/s"))
         .env("XDG_CACHE_HOME", root.join("home/k"))
         .env("ARCHER_MODEL_URL", model_url)
-        .env_remove("ARCHER_MODEL")
-        .output()
-        .unwrap()
+        .env_remove("ARCHER_MODEL");
+    command
 }
 
 /// Whether an engine runs with the work folder's home, as `archer status` sees it.
@@ -292,6 +314,76 @@ fn a_cases_request_reaches_the_model_through_claude_codes_commit_hook() {
         "a request runs the intent pass: {users:#?}"
     );
     assert!(!engine_running(&work), "the runner left the engine running");
+}
+
+/// Who a signal is sent to: the runner alone, as `kill <pid>` does, or its whole process
+/// group, as a terminal's Ctrl-C does.
+#[derive(Clone, Copy)]
+enum Recipient {
+    Runner,
+    Group,
+}
+
+/// Starts the runner in a process group of its own against a model that never answers,
+/// sends `signal` to `recipient` once the engine is reviewing, and asserts that the runner
+/// ends by the signal and leaves no engine running. The runner's stderr goes to a file, not
+/// a pipe: a process another test spawns at the same moment may inherit the pipe and hold
+/// it open.
+fn assert_signal_stops_the_engine(signal: Signal, recipient: Recipient) {
+    let model = StubModel::stalling();
+    let root = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(root.path()).unwrap();
+    let work = root.join("w");
+    let stderr = root.join("stderr.txt");
+    let mut runner = archer_evals_command(
+        &root,
+        CASE,
+        &["--case", "total", "--runs", "1", "--work", work.to_str().unwrap()],
+        &model.url,
+    )
+    .process_group(0)
+    .stdout(Stdio::null())
+    .stderr(fs::File::create(&stderr).unwrap())
+    .spawn()
+    .unwrap();
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while model.users().is_empty() {
+        if let Some(status) = runner.try_wait().unwrap() {
+            let stderr = fs::read_to_string(&stderr).unwrap();
+            panic!("the runner ended ({status}) before its engine asked the model: {stderr}");
+        }
+        assert!(Instant::now() < deadline, "the engine never asked the model");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let pid = Pid::from_child(&runner);
+    match recipient {
+        Recipient::Runner => kill_process(pid, signal).unwrap(),
+        Recipient::Group => kill_process_group(pid, signal).unwrap(),
+    }
+
+    let status = runner.wait().unwrap();
+    assert_eq!(status.signal(), Some(signal.as_raw()), "{}", fs::read_to_string(&stderr).unwrap());
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while engine_running(&work) {
+        assert!(Instant::now() < deadline, "the runner left the engine running");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn ctrl_c_sent_to_the_runner_alone_stops_its_engine() {
+    assert_signal_stops_the_engine(Signal::INT, Recipient::Runner);
+}
+
+#[test]
+fn sigterm_sent_to_the_runner_alone_stops_its_engine() {
+    assert_signal_stops_the_engine(Signal::TERM, Recipient::Runner);
+}
+
+#[test]
+fn ctrl_c_sent_to_the_runners_process_group_stops_its_engine() {
+    assert_signal_stops_the_engine(Signal::INT, Recipient::Group);
 }
 
 #[test]

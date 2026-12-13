@@ -6,20 +6,27 @@ mod report;
 mod runner;
 mod score;
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{ExitCode, ExitStatus};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use rustix::process::{Signal, getpid, kill_process};
 
 use crate::case::Set;
-use crate::runner::{Settings, Stage};
+use crate::runner::{GUARD_ENGINE, Settings, Stage};
 
 /// Measures how well Archer reviews, on the cases in `evals/cases/`.
 ///
 /// Run it from the root of the Archer repository, with the local model server running.
 #[derive(Debug, Parser)]
-#[command(name = "archer-evals", long_about = None)]
+#[command(
+    name = "archer-evals",
+    long_about = None,
+    args_conflicts_with_subcommands = true,
+    disable_help_subcommand = true
+)]
 struct Cli {
     /// The set of cases to run. Tune prompts on `dev` only.
     #[arg(long, value_enum, default_value_t = Set::Dev)]
@@ -43,10 +50,29 @@ struct Cli {
     /// Print one JSON object with every run and the totals.
     #[arg(long)]
     json: bool,
+    #[command(subcommand)]
+    internal: Option<Internal>,
+}
+
+/// What the runner starts `archer-evals` itself for.
+#[derive(Debug, Subcommand)]
+enum Internal {
+    /// Runs the engine and stops it when the runner ends.
+    #[command(name = GUARD_ENGINE, hide = true)]
+    GuardEngine { archer: PathBuf },
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Some(Internal::GuardEngine { archer }) = cli.internal.take() {
+        return match runner::guard_engine(&archer) {
+            Ok(status) => ended_as(status),
+            Err(error) => {
+                eprintln!("archer-evals: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -54,6 +80,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Ends as the engine did, by the same signal or with the same code, so that the runner
+/// reports how the engine itself ended.
+fn ended_as(status: ExitStatus) -> ExitCode {
+    if let Some(signal) = status.signal().and_then(Signal::from_named_raw) {
+        let _ = kill_process(getpid(), signal);
+    }
+    status.code().and_then(|code| u8::try_from(code).ok()).map_or(ExitCode::FAILURE, ExitCode::from)
 }
 
 fn run(cli: Cli) -> Result<(), String> {

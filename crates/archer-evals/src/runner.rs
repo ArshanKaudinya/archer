@@ -5,7 +5,8 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use archer_core::time::Timestamp;
 
 use archer_core::escape;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rustix::process::{Pid, Signal, kill_process};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,6 +25,8 @@ use crate::score::{Finding, Outcome, RunResult};
 
 const CASE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the engine may take to end once asked to stop, before it is killed.
+const ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the engine may take to print its line about a job it has recorded as done.
 const JOB_LINE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(250);
@@ -697,28 +701,33 @@ fn check_version(command: &str, version: u32) -> Result<(), RunError> {
     }
 }
 
-/// The running engine, killed and reaped when dropped, on every path out of [`run`].
+/// The running engine, under a guard that stops it once the runner ends: when this is
+/// dropped, on every path out of [`run`], or when a signal ends the runner first.
 struct Engine {
-    child: Child,
+    guard: Child,
     log: PathBuf,
 }
 
 impl Engine {
-    /// Starts `archer --json`, writing what it prints to the work folder, and waits until
-    /// it listens. The engine opens its database before it listens, so it exists from then.
+    /// Starts `archer --json` under [`guard_engine`], writing what it prints to the work
+    /// folder, and waits until it listens. The engine opens its database before it listens,
+    /// so it exists from then.
     fn start(work: &Work) -> Result<Self, RunError> {
         let log = work.engine_log();
         let stdout = File::create(&log).map_err(io_error("create", &log))?;
         let stderr = stdout.try_clone().map_err(io_error("open", &log))?;
-        let child = work
-            .isolated(&mut Command::new(&work.archer))
-            .arg("--json")
+        let own = std::env::current_exe().map_err(RunError::OwnPath)?;
+        let guard = work
+            .isolated(&mut Command::new(&own))
+            .arg(GUARD_ENGINE)
+            .arg(&work.archer)
             .current_dir(work.home())
+            .stdin(Stdio::piped())
             .stdout(stdout)
             .stderr(stderr)
             .spawn()
-            .map_err(io_error("run", &work.archer))?;
-        let mut engine = Self { child, log };
+            .map_err(io_error("run", &own))?;
+        let mut engine = Self { guard, log };
         let deadline = Instant::now() + ENGINE_START_TIMEOUT;
         while !work.socket().exists() {
             engine.check()?;
@@ -751,7 +760,7 @@ impl Engine {
 
     /// Fails if the engine has exited.
     fn check(&mut self) -> Result<(), RunError> {
-        match self.child.try_wait() {
+        match self.guard.try_wait() {
             Ok(None) => Ok(()),
             Ok(Some(status)) => {
                 Err(RunError::EngineExited { status: status.to_string(), log: self.log.clone() })
@@ -763,8 +772,59 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Closing the guard's stdin is what tells it to stop the engine.
+        drop(self.guard.stdin.take());
+        let _ = self.guard.wait();
+    }
+}
+
+/// The hidden command of `archer-evals` that runs [`guard_engine`].
+pub(crate) const GUARD_ENGINE: &str = "guard-engine";
+
+/// Runs the engine, `archer --json`, until it exits or stdin closes, and then stops it.
+/// The runner holds the other end of stdin, and the system closes it however the runner
+/// ends, a signal included: the runner has no handler that could stop the engine itself.
+/// Returns how the engine ended.
+pub(crate) fn guard_engine(archer: &Path) -> Result<ExitStatus, RunError> {
+    let mut engine = Command::new(archer)
+        .arg("--json")
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(io_error("run", archer))?;
+    let (closed, stdin_closed) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        let _ = closed.send(());
+    });
+    loop {
+        if let Some(status) = engine.try_wait().map_err(io_error("watch the engine", archer))? {
+            return Ok(status);
+        }
+        match stdin_closed.recv_timeout(POLL) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                return stop(&mut engine).map_err(io_error("stop the engine", archer));
+            }
+        }
+    }
+}
+
+/// Stops `engine` as Archer's users do, and kills it if it has not ended within
+/// [`ENGINE_STOP_TIMEOUT`]. `archer` has no handler for SIGINT or SIGTERM, so either ends it
+/// at once; SIGTERM, because a shell starts a background job, so the runner and the engine
+/// too, with SIGINT ignored. `engine` is not reaped yet, so its pid is still its own.
+fn stop(engine: &mut Child) -> io::Result<ExitStatus> {
+    let _ = kill_process(Pid::from_child(engine), Signal::TERM);
+    let deadline = Instant::now() + ENGINE_STOP_TIMEOUT;
+    loop {
+        if let Some(status) = engine.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            engine.kill()?;
+            return engine.wait();
+        }
+        thread::sleep(POLL);
     }
 }
 
