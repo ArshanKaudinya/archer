@@ -64,7 +64,11 @@ git hooks / agent hooks / CLI
 
 The diagram shows the whole design. Phase 1 built the path from the git and Claude Code
 hooks, through the job queue, one review pass and the findings store, back to Claude Code
-and to you. Phase 2 built the context engine, with its notes and code index. [docs/architecture.md](docs/architecture.md) explains each part.
+and to you. Phase 2 built the context engine, with its notes and code index. Phase 3 built
+the review engine: triage, correctness, security and intent passes, a whole-change pass for
+risky changes, merging, a delivery gate, refutation and a time budget per review.
+[docs/architecture.md](docs/architecture.md) explains each part, and
+[docs/review.md](docs/review.md) the review engine.
 
 ## Requirements
 
@@ -329,8 +333,8 @@ path.
 | --- | --- | --- |
 | M1 · Core loop | Engine, job queue, git hooks, findings store, Claude Code adapter | Done |
 | M2 · Context engine | Symbols, callers, tests, static analysis, notes, context budgeting | Done |
-| M3 · Review engine | Triage, specialist passes, refutation, caching | Next |
-| M4 · Delivery | MCP server, Cursor / Codex / Gemini adapters, LSP, live terminal | Planned |
+| M3 · Review engine | Triage, specialist passes, refutation, caching | Built; being measured |
+| M4 · Delivery | MCP server, Cursor / Codex / Gemini adapters, LSP, live terminal | Next |
 | M5 · Learning | Finding lifecycle, suppressions, stats, self-tuning, bug memory | Planned |
 | M6 · v0.1 | `archer doctor`, packaging, docs | Planned |
 
@@ -340,11 +344,13 @@ path.
 | --- | --- |
 | [docs/commands.md](docs/commands.md) | Every command: what it does, what it prints, its JSON and exit status |
 | [docs/context.md](docs/context.md) | What the reviewer reads, notes, `archer trust`, what it costs, and troubleshooting |
+| [docs/review.md](docs/review.md) | How a review turns a change into findings: triage, passes, merging, the gate, refutation and the time budget |
 | [docs/agents.md](docs/agents.md) | How findings reach Claude Code, the hooks `archer init` installs, and how Claude answers |
 | [docs/configuration.md](docs/configuration.md) | Every setting, its default, and how the global and repository files layer |
 | [docs/data-model.md](docs/data-model.md) | Where Archer keeps its files, and the events, database, findings and install manifest |
 | [docs/architecture.md](docs/architecture.md) | What Archer is meant to become, how its parts fit, and what is built |
 | [docs/development.md](docs/development.md) | Toolchain, everyday commands, workspace layout and code conventions |
+| [evals/README.md](evals/README.md) | The eval suite: its cases, how to run it against your model, and how it scores |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose and make a change |
 | [CHANGELOG.md](CHANGELOG.md) | What changed, for users |
 

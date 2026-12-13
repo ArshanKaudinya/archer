@@ -1,7 +1,7 @@
 # Architecture
 
-This document describes what Archer is meant to become. Phase 1, the core loop, and
-Phase 2, the context engine, are built: [What is built](#what-is-built) says which parts of
+This document describes what Archer is meant to become. Phase 1, the core loop, Phase 2,
+the context engine, and Phase 3, the review engine, are built: [What is built](#what-is-built) says which parts of
 the design exist and lists the modules, and the [roadmap](#roadmap) says what comes next.
 Back to the [README](../README.md).
 
@@ -174,7 +174,8 @@ How the code is built and tested is in [development.md](development.md).
 ## What is built
 
 Phase 1 built the loop from a commit to a finding in front of Claude Code or you. Phase 2
-built the context engine that every review reads. Against the design above:
+built the context engine that every review reads. Phase 3 built the review engine that turns
+it into findings worth an agent's time. Against the design above:
 
 - **Triggers and the job queue:** built, with the git hooks, Claude Code's hooks and
   `archer review` as triggers, and queued commits joined into one range.

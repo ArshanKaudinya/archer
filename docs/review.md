@@ -193,7 +193,7 @@ skipped for time, with the files of its call, and the job goes on to record the 
 
 ## Merge
 
-Merging is built. It runs once, after grounding of every call and pass, on corrected line
+Merging runs once, after grounding of every call and pass, on corrected line
 numbers, and before anything is stored. Two findings merge when they are in the same file, their line
 ranges overlap, and they have the same category or overlapping evidence: one quote contains
 the other, or both quote the same whole line of at least 8 characters, with whitespace runs
@@ -240,7 +240,7 @@ recipe becomes `archer-finding-v2`, and migration 3 recomputes the stored finger
 
 ## Whole-change pass
 
-Built. It runs once per job, after every call's passes and before the merge.
+It runs once per job, after every call's passes and before the merge.
 
 **When it runs:** the risk is 2 or more, or the change has the `cross_file` tag. A small
 change confined to one file skips it.
@@ -370,10 +370,6 @@ severity, so a finding raised to `medium` becomes deliverable. One already sent 
 session stays `deliver` when its severity drops: the gate decides what is pushed, and never
 takes back what was. A repository's `.archer/config.toml` may raise `delivery.min_severity`
 but not lower it (see [configuration.md](configuration.md)).
-
-**Built:** the threshold, each finding's stored `gate`, delivery of `deliver` findings only,
-the count of report-only findings in each review's summary, and the cap of 5 on
-refutation.
 
 **Confidence is not gated yet.** The prompts already tell the model not to report below
 0.7, so a threshold of 0.6 would do nothing. Phase 5 calibrates confidence from your

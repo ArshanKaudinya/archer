@@ -7,9 +7,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-The first working version, built from source: the core loop, and the context engine that
-gives the reviewer the code, rules and notes around each change. It supports macOS, with
-Linux best-effort, and Claude Code as the only agent.
+The first working version, built from source: the core loop, the context engine that
+gives the reviewer the code, rules and notes around each change, and the review engine that
+turns them into findings worth an agent's time. It supports macOS, with Linux best-effort,
+and Claude Code as the only agent.
 
 ### Added
 
@@ -44,18 +45,16 @@ Linux best-effort, and Claude Code as the only agent.
 - A security pass looks for injection, missing authorization, unsafe file and URL handling,
   exposed secrets and insecure settings. It runs when a change touches a file that is
   neither a test nor prose, and looks first at what triage found the change touches, such
-  as auth, SQL or shell commands. A commit reviewed before it no longer counts as already
-  reviewed.
+  as auth, SQL or shell commands.
 - An intent pass reports code that contradicts what you asked your agent for, or a decision
   recorded in your notes. It runs when the review has your request to the agent, a linked
-  issue or a scoped note, and never reports a part of the request that is not done yet. A
-  commit reviewed before it no longer counts as already reviewed.
+  issue or a scoped note, and never reports a part of the request that is not done yet.
 - For risky or cross-file changes, a whole-change pass looks up callers, files, notes and
   history to find what the change breaks elsewhere: a caller not updated, a schema change
   with no migration, a setting with no default. It makes two model calls, and a review
   goes on without it when its answers are invalid, the model server rejects its request, or
   the model's window is too small for it. Its lookups skip the files the review leaves
-  out. A commit reviewed before it no longer counts as already reviewed.
+  out.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and
@@ -80,7 +79,7 @@ Linux best-effort, and Claude Code as the only agent.
 - A review that is retried, or run again on an unchanged commit, reuses the model's earlier answers. The `review.cache` setting turns this off, and the engine's line for a review, and its `job_finished` JSON, say how many calls the cache answered.
 - Commits that queue up while a review runs are reviewed together as one range, so reviews keep up with a fast agent. The engine says `joined   3 commits into 4abc2bb..3c697c4`, the hook of the range's last commit wakes Claude with the range's findings, and `archer review` counts each commit as reviewed.
 - The `delivery.min_severity` setting, `medium` by default. Low-severity findings are kept in `archer findings`, marked `report only`, but not pushed into your agent's session; a repository may raise the setting but not lower it. `archer findings --json` and `archer show --json` carry each finding's `gate`, and the engine's line for a review, and its `job_finished` JSON, count the findings kept as report-only.
-- Each finding that would reach your agent is checked by a second call that must show how it fails or quote what prevents it. A finding refuted with consecutive whole lines of code after the change that the model was shown in the finding's file or a caller, never a comment, prose, a removed line or the accused code, is kept but only reported, with the quote, until the eval suite shows such verdicts can be trusted; one it cannot settle is kept one severity lower, so it may become report-only. The `review.refute` setting turns this off, `archer-evals --without refutation` measures what it adds, the `job_finished` JSON counts the findings `refuted`, and a commit reviewed before it no longer counts as already reviewed.
+- Each finding that would reach your agent is checked by a second call that must show how it fails or quote what prevents it. A finding refuted with consecutive whole lines of code after the change that the model was shown in the finding's file or a caller, never a comment, prose, a removed line or the accused code, is kept but only reported, with the quote, until the eval suite shows such verdicts can be trusted; one it cannot settle is kept one severity lower, so it may become report-only. The `review.refute` setting turns this off, `archer-evals --without refutation` measures what it adds, and the `job_finished` JSON counts the findings `refuted`.
 - Each review records its model calls, each pass's own report of each finding and the findings it discarded, for Archer to learn from later. A finding you rejected stays suppressed when a later review words it from another pass, as long as one of the passes quotes code it was ever reported under, and a rejection no longer hides another pass's finding merged with it. The engine warns, as `calls_not_kept`, when a failed review's calls could not be recorded either.
 - Findings of different passes, or of overlapping calls, about the same lines are merged into one. An analyzer warning on its lines is mentioned in it, and raises its confidence when the warning is of the finding's kind, such as a security rule on a security finding. The `job_finished` JSON counts the findings `merged`.
 - Each review has a time budget, 4 minutes by default, spent on the riskiest files first: the riskiest call's correctness pass always runs, no other model call outlives the budget, and what was not done in time is skipped and the review is done with the findings it has; a finding it had no time to refute is delivered unrefuted at its gate. A review that runs out of time without one answer from the model server is retried, as a stuck server is a fault. The engine's line for a review says what it could not do in time, as `out of time: 3 calls cut`, and so does its `job_finished` JSON, as `out_of_time`; a forced review of the same commit asks the model only for what was not done. The `review.time_budget_secs` setting changes it, and a repository may lower it but not raise it. `archer-evals` reports how many jobs ran out of time.
@@ -94,11 +93,11 @@ Linux best-effort, and Claude Code as the only agent.
 - An invalid global config holds reviews until you fix it, instead of failing them.
 - An invalid repository config is ignored with a warning, so no repository can stop Archer.
 - A review the model server stops answering part way through is retried later, not done without its context.
-- Reviews queued before an upgrade run with the current review pipeline.
-- A repository's file with an unknown key in `[review]` is ignored with a warning, as for an unknown key in its `[delivery]`, `[notes]`, `[instructions]` or `[analyzers]`; before, only its `[review]` table was ignored.
+- Reviews queued before an upgrade run with the current review pipeline, and a commit reviewed by an older pipeline no longer counts as already reviewed.
+- A repository's file with an unknown key in any table it may set, `[review]` included, is ignored with a warning.
 - `archer context --json` says where the bytes per token came from as `budget.ratio`, `default`, `measured` or `planned`, in place of the `budget.measured` true or false. `bytes_per_token` is shown rounded to 3 decimals, in text and JSON alike.
 - Findings of the same defect from different passes now share a fingerprint, so rejecting one suppresses all.
-- The reviewer's instructions are split into rules shared by every pass and each pass's own instructions, at the end of the user message, so later passes reuse the model's reading of the change. A pass reports at most 5 findings, `archer context --prompt` shows the shared messages and each pass's task (its JSON is now version 2, with `user_start` in place of `user`), the `job_finished` JSON counts `passes_not_reviewed`, and a commit reviewed with the old instructions no longer counts as already reviewed.
+- The reviewer's instructions are split into rules shared by every pass and each pass's own instructions, at the end of the user message, so later passes reuse the model's reading of the change. A pass reports at most 5 findings, `archer context --prompt` shows the shared messages and each pass's task (its JSON is now version 2, with `user_start` in place of `user`), and the `job_finished` JSON counts `passes_not_reviewed`.
 
 ### Fixed
 
