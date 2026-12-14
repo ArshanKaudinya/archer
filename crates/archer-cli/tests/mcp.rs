@@ -3,11 +3,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use archer_core::agent::Agent;
 use archer_core::event::{Event, EventKind, ReviewTarget};
@@ -209,7 +212,7 @@ fn an_agent_client_initializes_lists_the_tools_and_calls_one_on_stdout_alone() {
     let repo = sandbox.git_repo();
     let messages = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {},
+            "protocolVersion": "2025-11-25", "capabilities": {},
             "clientInfo": { "name": "test-client", "version": "1.0" } } }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
@@ -242,6 +245,71 @@ fn an_agent_client_initializes_lists_the_tools_and_calls_one_on_stdout_alone() {
 }
 
 #[test]
+fn a_server_discover_probe_is_answered_at_once_and_the_client_falls_back_to_initialize() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.git_repo();
+    let mut server = sandbox
+        .command(env!("CARGO_BIN_EXE_archer"), &repo)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let stdout = BufReader::new(server.stdout.take().unwrap());
+    let (lines, responses) = mpsc::channel();
+    thread::spawn(move || {
+        for line in stdout.lines() {
+            if lines.send(line.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut send_and_await_the_answer = move |message: Value| -> Value {
+        writeln!(stdin, "{message}").unwrap();
+        let line = responses
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the server answers while stdin is still open");
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let probe = send_and_await_the_answer(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "server/discover",
+        "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } } }));
+    let initialized = send_and_await_the_answer(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0" } } }));
+    drop(send_and_await_the_answer);
+    let status = server.wait().unwrap();
+
+    assert_eq!(probe["id"], json!(1), "{probe}");
+    assert_eq!(probe["error"]["code"], json!(-32601), "{probe}");
+    assert_eq!(initialized["id"], json!(2), "{initialized}");
+    assert_eq!(initialized["result"]["protocolVersion"], json!("2025-11-25"), "{initialized}");
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn arguments_a_tool_cannot_take_come_back_as_a_tool_error_the_agent_reads() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.git_repo();
+
+    let answer = call_tool(&sandbox, &repo, &[], "get_finding", &json!({ "id": "forty-three" }));
+
+    assert_eq!(
+        answer,
+        (
+            "Invalid arguments for get_finding: invalid type: string \"forty-three\", expected \
+             a JSON number"
+                .to_owned(),
+            true
+        )
+    );
+}
+
+#[test]
 fn json_is_a_usage_error_for_the_mcp_server() {
     let sandbox = Sandbox::new();
     let repo = sandbox.git_repo();
@@ -262,7 +330,7 @@ fn a_server_started_for_codex_records_codexs_verdict() {
     let id_number: i64 = id.to_string().parse().unwrap();
     let messages = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {},
+            "protocolVersion": "2025-11-25", "capabilities": {},
             "clientInfo": { "name": "claude-code", "version": "1.0" } } }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
@@ -334,7 +402,7 @@ fn call_tools(
 ) -> Vec<(String, bool)> {
     let mut messages = vec![
         json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {},
+            "protocolVersion": "2025-11-25", "capabilities": {},
             "clientInfo": { "name": "claude-code", "version": "1.0" } } }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     ];
@@ -549,7 +617,7 @@ fn propose_note_is_not_offered_without_an_agent() {
     let repo = sandbox.git_repo();
     let input = [
         json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
-                "params": { "protocolVersion": "2025-06-18" } }),
+                "params": { "protocolVersion": "2025-11-25" } }),
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": "propose_note", "arguments": { "type": "gotcha", "text": "Retries double." } } }),
     ]

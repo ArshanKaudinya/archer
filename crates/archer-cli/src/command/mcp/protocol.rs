@@ -49,18 +49,20 @@ pub(super) enum Version {
     V2024_11_05,
     V2025_03_26,
     V2025_06_18,
+    V2025_11_25,
 }
 
 impl Version {
     /// Every version this server speaks, newest first.
-    const SUPPORTED: [Version; 3] =
-        [Version::V2025_06_18, Version::V2025_03_26, Version::V2024_11_05];
+    const SUPPORTED: [Version; 4] =
+        [Version::V2025_11_25, Version::V2025_06_18, Version::V2025_03_26, Version::V2024_11_05];
 
     const fn as_str(self) -> &'static str {
         match self {
             Version::V2024_11_05 => "2024-11-05",
             Version::V2025_03_26 => "2025-03-26",
             Version::V2025_06_18 => "2025-06-18",
+            Version::V2025_11_25 => "2025-11-25",
         }
     }
 
@@ -251,7 +253,7 @@ fn dispatch(
         ("initialize", Session::Initialized(_)) => {
             Err(RpcError::new(ErrorCode::InvalidRequest, "the session is already initialized"))
         }
-        (_, Session::AwaitingInitialize) => Err(RpcError::new(
+        ("tools/list" | "tools/call", Session::AwaitingInitialize) => Err(RpcError::new(
             ErrorCode::InvalidRequest,
             "the session is not initialized; send initialize first",
         )),
@@ -261,7 +263,9 @@ fn dispatch(
             Ok(json!({ "tools": tools }))
         }
         ("tools/call", Session::Initialized(_)) => call(params, workspace),
-        (method, Session::Initialized(_)) => Err(RpcError::new(
+        // A client of the stateless revision probes `server/discover` first and falls back to
+        // `initialize` on any error, so an unknown method is refused whatever the session.
+        (method, _) => Err(RpcError::new(
             ErrorCode::MethodNotFound,
             format!("there is no method `{}`", escape::for_display(method)),
         )),
@@ -315,12 +319,16 @@ fn call(params: Option<Value>, workspace: &Workspace) -> Result<Value, RpcError>
             ),
         )
     })?;
-    let outcome = tool.call(params.arguments.unwrap_or_default(), workspace).map_err(|error| {
-        RpcError::new(
-            ErrorCode::InvalidParams,
-            format!("invalid arguments for {}: {}", tool.name(), escape::for_display(&error.0)),
-        )
-    })?;
+    // Arguments a tool cannot take are a result the model reads and can correct, in every
+    // version, as 2025-11-25 requires; older clients read an `isError` result as well.
+    let outcome =
+        tool.call(params.arguments.unwrap_or_default(), workspace).unwrap_or_else(|error| {
+            Outcome::Failed(format!(
+                "Invalid arguments for {}: {}",
+                tool.name(),
+                escape::for_display(&error.0)
+            ))
+        });
     let (text, is_error) = match outcome {
         Outcome::Answered(text) => (text, false),
         Outcome::Failed(text) => (text, true),
@@ -343,7 +351,7 @@ mod tests {
     use super::{MAX_LINE_BYTES, serve};
     use crate::command::mcp::tools::Workspace;
 
-    const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+    const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
 
     /// A workspace outside any repository, whose database does not exist.
     fn nowhere() -> Workspace {
@@ -388,6 +396,12 @@ mod tests {
         response["error"]["code"].as_i64().unwrap_or_else(|| panic!("not an error: {response}"))
     }
 
+    /// The text of a tool's result that is an error the agent reads.
+    fn tool_error_text(response: &Value) -> &str {
+        assert_eq!(response["result"]["isError"], json!(true), "{response}");
+        response["result"]["content"][0]["text"].as_str().unwrap()
+    }
+
     #[test]
     fn initialize_with_a_supported_version_speaks_that_version() {
         let responses = exchange(&[
@@ -407,12 +421,27 @@ mod tests {
     }
 
     #[test]
-    fn initialize_with_an_unsupported_version_speaks_the_newest() {
-        let responses = exchange(&[
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{}}}"#,
-        ]);
+    fn initialize_with_2025_11_25_speaks_2025_11_25() {
+        let responses = exchange(&[INITIALIZE]);
 
-        assert_eq!(responses[0]["result"]["protocolVersion"], json!("2025-06-18"));
+        assert_eq!(responses[0]["result"]["protocolVersion"], json!("2025-11-25"));
+    }
+
+    #[test]
+    fn initialize_with_an_unsupported_version_speaks_the_newest() {
+        for requested in ["1999-01-01", "2026-07-28"] {
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                  "params": { "protocolVersion": requested, "capabilities": {} } })
+            .to_string();
+
+            let responses = exchange(&[&request]);
+
+            assert_eq!(
+                responses[0]["result"]["protocolVersion"],
+                json!("2025-11-25"),
+                "{requested}"
+            );
+        }
     }
 
     #[test]
@@ -461,6 +490,28 @@ mod tests {
         assert_eq!(error_code(&responses[0]), -32600);
         assert_eq!(error_code(&responses[1]), -32600);
         assert!(responses[0]["error"]["message"].as_str().unwrap().contains("initialize"));
+    }
+
+    #[test]
+    fn server_discover_before_initialize_is_method_not_found_and_the_session_can_then_initialize() {
+        let responses = exchange(&[
+            r#"{"jsonrpc":"2.0","id":"probe","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+            INITIALIZE,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ]);
+
+        assert_eq!(responses.len(), 3, "{responses:?}");
+        assert_eq!(error_code(&responses[0]), -32601);
+        assert_eq!(responses[0]["id"], json!("probe"));
+        assert_eq!(responses[1]["result"]["protocolVersion"], json!("2025-11-25"));
+        assert!(responses[2]["result"]["tools"].is_array(), "{}", responses[2]);
+    }
+
+    #[test]
+    fn an_unknown_method_before_initialize_is_method_not_found() {
+        let responses = exchange(&[r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#]);
+
+        assert_eq!(error_code(&responses[0]), -32601);
     }
 
     #[test]
@@ -548,8 +599,72 @@ mod tests {
         }
     }
 
+    /// Checks that `schema`, at `at`, and every schema inside it use only JSON Schema 2020-12
+    /// keywords, the dialect of a schema without `$schema`, with values of the right kind.
+    fn assert_json_schema_2020_12(schema: &Value, at: &str) {
+        const KEYWORDS: [&str; 14] = [
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "items",
+            "enum",
+            "minItems",
+            "maxItems",
+            "minLength",
+            "maxLength",
+            "minimum",
+            "maximum",
+            "description",
+            "title",
+        ];
+        const TYPES: [&str; 7] =
+            ["object", "array", "string", "integer", "number", "boolean", "null"];
+        let object = schema.as_object().unwrap_or_else(|| panic!("{at} is not a schema"));
+        for (keyword, value) in object {
+            assert!(KEYWORDS.contains(&keyword.as_str()), "{at} uses `{keyword}`");
+            match keyword.as_str() {
+                "type" => assert!(TYPES.contains(&value.as_str().unwrap()), "{at}: {value}"),
+                "properties" => {
+                    for (name, property) in value.as_object().unwrap() {
+                        assert_json_schema_2020_12(property, &format!("{at}.{name}"));
+                    }
+                }
+                "items" => assert_json_schema_2020_12(value, &format!("{at}[]")),
+                "required" => {
+                    for name in value.as_array().unwrap() {
+                        let name = name.as_str().unwrap();
+                        assert!(object["properties"].get(name).is_some(), "{at} requires {name}");
+                    }
+                }
+                "additionalProperties" => assert_eq!(value, &json!(false), "{at}"),
+                "enum" => assert!(!value.as_array().unwrap().is_empty(), "{at}"),
+                "minItems" | "maxItems" | "minLength" | "maxLength" => {
+                    assert!(value.is_u64(), "{at}.{keyword}: {value}");
+                }
+                "minimum" | "maximum" => assert!(value.is_number(), "{at}.{keyword}: {value}"),
+                _ => assert!(value.is_string(), "{at}.{keyword}: {value}"),
+            }
+        }
+    }
+
     #[test]
-    fn a_control_character_in_a_reason_is_invalid_params_that_names_the_class() {
+    fn every_input_schema_is_a_closed_json_schema_2020_12_object() {
+        let responses =
+            exchange_for_codex(&[INITIALIZE, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#]);
+
+        let tools = responses[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        for tool in tools {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], json!("object"), "{tool}");
+            assert_eq!(schema["additionalProperties"], json!(false), "{tool}");
+            assert_json_schema_2020_12(schema, tool["name"].as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_control_character_in_a_reason_is_a_tool_error_that_names_the_class() {
         let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": { "name": "resolve_finding",
                                           "arguments": { "id": 1, "verdict": "fixed",
@@ -558,13 +673,10 @@ mod tests {
 
         let responses = exchange_for_codex(&[INITIALIZE, &request]);
 
-        assert_eq!(error_code(&responses[1]), -32602);
         assert_eq!(
-            responses[1]["error"]["message"],
-            json!(
-                "invalid arguments for resolve_finding: `reason` must not contain control \
-                 characters (U+0000 to U+001F and U+007F to U+009F) other than newline and tab"
-            )
+            tool_error_text(&responses[1]),
+            "Invalid arguments for resolve_finding: `reason` must not contain control \
+             characters (U+0000 to U+001F and U+007F to U+009F) other than newline and tab"
         );
     }
 
@@ -606,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn propose_note_arguments_that_break_its_schema_are_invalid_params() {
+    fn propose_note_arguments_that_break_its_schema_are_tool_errors() {
         let call = |arguments: &Value| {
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": { "name": "propose_note", "arguments": arguments } })
@@ -623,7 +735,11 @@ mod tests {
         for case in &cases {
             let responses = exchange_for_codex(&[INITIALIZE, &call(case)]);
 
-            assert_eq!(error_code(&responses[1]), -32602, "{case}");
+            assert!(
+                tool_error_text(&responses[1]).starts_with("Invalid arguments for propose_note: "),
+                "{case}: {}",
+                responses[1]
+            );
         }
     }
 
@@ -649,10 +765,9 @@ mod tests {
         ] {
             let responses = exchange(&[INITIALIZE, &call(&arguments)]);
 
-            assert_eq!(error_code(&responses[1]), -32602, "{arguments}");
             assert_eq!(
-                responses[1]["error"]["message"],
-                json!(format!("invalid arguments for request_review: {message}")),
+                tool_error_text(&responses[1]),
+                format!("Invalid arguments for request_review: {message}"),
                 "{arguments}"
             );
         }
@@ -675,10 +790,9 @@ mod tests {
         ] {
             let responses = exchange(&[INITIALIZE, &call(&arguments)]);
 
-            assert_eq!(error_code(&responses[1]), -32602, "{arguments}");
             assert_eq!(
-                responses[1]["error"]["message"],
-                json!(format!("invalid arguments for search_notes: {message}")),
+                tool_error_text(&responses[1]),
+                format!("Invalid arguments for search_notes: {message}"),
                 "{arguments}"
             );
         }
@@ -719,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_finding_arguments_that_break_its_schema_are_invalid_params() {
+    fn resolve_finding_arguments_that_break_its_schema_are_tool_errors() {
         let call = |arguments: &Value| {
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": { "name": "resolve_finding", "arguments": arguments } })
@@ -744,7 +858,12 @@ mod tests {
         for case in &cases {
             let responses = exchange_for_codex(&[INITIALIZE, &call(case)]);
 
-            assert_eq!(error_code(&responses[1]), -32602, "{case}");
+            assert!(
+                tool_error_text(&responses[1])
+                    .starts_with("Invalid arguments for resolve_finding: "),
+                "{case}: {}",
+                responses[1]
+            );
         }
     }
 
@@ -799,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn arguments_that_break_a_tools_schema_are_invalid_params() {
+    fn arguments_that_break_a_tools_schema_are_tool_errors() {
         let call = |name: &str, arguments: &str| {
             format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
@@ -820,15 +939,52 @@ mod tests {
             call("list_findings", r#"{"limit":2.5}"#),
             call("list_findings", r#"{"limit":null}"#),
             call("get_finding", r#"{"id":43,"extra":true}"#),
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#
-                .to_owned(),
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[]}"#.to_owned(),
         ];
 
         for case in &cases {
             let responses = exchange(&[INITIALIZE, case]);
 
-            assert_eq!(error_code(&responses[1]), -32602, "{case}");
+            assert!(
+                tool_error_text(&responses[1]).starts_with("Invalid arguments for "),
+                "{case}: {}",
+                responses[1]
+            );
+        }
+    }
+
+    #[test]
+    fn arguments_that_break_a_tools_schema_are_tool_errors_in_every_version() {
+        for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let initialize = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                     "params": { "protocolVersion": version } })
+            .to_string();
+
+            let responses = exchange(&[
+                &initialize,
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_finding","arguments":{"id":"43"}}}"#,
+            ]);
+
+            assert_eq!(responses[0]["result"]["protocolVersion"], json!(version));
+            assert_eq!(
+                tool_error_text(&responses[1]),
+                "Invalid arguments for get_finding: invalid type: string \"43\", expected a \
+                 JSON number",
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tools_call_without_a_name_or_with_params_that_are_not_an_object_is_invalid_params() {
+        let responses = exchange(&[
+            INITIALIZE,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_finding","arguments":"43"}}"#,
+        ]);
+
+        for response in &responses[1..] {
+            assert_eq!(error_code(response), -32602, "{response}");
         }
     }
 
@@ -856,17 +1012,30 @@ mod tests {
     const INITIALIZE_2025_03_26: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
 
     #[test]
-    fn a_batch_is_refused_before_initialize_and_in_a_2025_06_18_session() {
-        let responses = exchange(&[
-            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
-            INITIALIZE,
-            r#"[{"jsonrpc":"2.0","id":2,"method":"ping"}]"#,
-        ]);
+    fn a_batch_is_refused_before_initialize() {
+        let responses = exchange(&[r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#]);
 
         assert_eq!(error_code(&responses[0]), -32600);
         assert_eq!(responses[0]["id"], Value::Null);
-        assert_eq!(error_code(&responses[2]), -32600);
-        assert_eq!(responses[2]["id"], Value::Null);
+    }
+
+    #[test]
+    fn a_batch_is_refused_in_a_2025_11_25_session() {
+        let responses = exchange(&[INITIALIZE, r#"[{"jsonrpc":"2.0","id":2,"method":"ping"}]"#]);
+
+        assert_eq!(error_code(&responses[1]), -32600);
+        assert_eq!(responses[1]["id"], Value::Null);
+    }
+
+    #[test]
+    fn a_batch_is_refused_in_a_2025_06_18_session() {
+        let responses = exchange(&[
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"[{"jsonrpc":"2.0","id":2,"method":"ping"}]"#,
+        ]);
+
+        assert_eq!(error_code(&responses[1]), -32600);
+        assert_eq!(responses[1]["id"], Value::Null);
     }
 
     #[test]

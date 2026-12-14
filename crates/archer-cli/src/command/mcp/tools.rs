@@ -729,7 +729,7 @@ mod tests {
     }
 
     fn call(workspace: &Workspace, name: &str, arguments: &Value) -> Value {
-        call_in("2025-06-18", workspace, name, arguments)
+        call_in("2025-11-25", workspace, name, arguments)
     }
 
     fn text(result: &Value) -> &str {
@@ -1094,7 +1094,7 @@ mod tests {
         let fixture = Fixture::new();
         let ids = fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
 
-        for version in ["2024-11-05", "2025-03-26", "2025-06-18"] {
+        for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
             let listed = call_in(version, &fixture.shop(), "list_findings", &json!({}));
             let shown = call_in(version, &fixture.shop(), "get_finding", &json!({ "id": ids[0] }));
 

@@ -307,6 +307,30 @@ settings by hand for now. Registering it with each agent is a later step of the
 | `resolve_finding` | `id`; `verdict`, `accepted`, `rejected` or `fixed`; `reason`, why | What `archer resolve` prints, such as `Rejected #43.`; offered only with `--agent` |
 | `propose_note` | `type`, `invariant`, `decision`, `convention` or `gotcha`; `text`, at most 8 KiB of UTF-8; `scope`, a list of paths or globs | The path of the proposal, which no review reads and which is not committed; offered only with `--agent` |
 
+Arguments a tool cannot take, such as a missing `id`, an `id` that is not a whole number,
+an unknown verdict or a `reason` that is too long, are an error the agent reads, in every
+protocol version: a result marked `isError` whose text names the argument and what is
+wrong with it, so that the model can correct the call. Protocol version 2025-11-25 requires
+this; the older versions also allowed it, and their clients read such a result like any
+other. A tool the server does not offer is still a protocol error, `-32602`, and so is a
+`tools/call` without a tool's name or with arguments that are not an object.
+
+Each tool's input schema is a JSON Schema 2020-12 object, the dialect a schema without
+`$schema` has in 2025-11-25: `type` `object`, its `properties`, the `required` ones, and
+`additionalProperties: false`, with whole numbers as `integer`.
+
+The server speaks the protocol versions that start with `initialize`, 2025-11-25 the
+newest (see [commands.md](commands.md#archer-mcp)). It does not speak 2026-07-28, the
+stateless revision, and this is a decision, not a gap. A client of that revision asks
+`server/discover` first and, by the specification's rules for backward compatibility,
+falls back to `initialize` on any error; the server answers `server/discover`, like every
+method it does not know, at once with `-32601`, before `initialize` as after it, so such a
+client starts a 2025-11-25 session straight away. Speaking 2026-07-28 would mean
+answering `server/discover`, reading the protocol version from each request's `_meta`,
+marking every result with a `resultType`, making `tools/list` cacheable, and refusing an
+unsupported version with error `-32022`; nothing a tools-only server on stdin and stdout
+offers today needs it.
+
 Which findings the tools see:
 
 - Like the hooks, the tools work on the worktree the server was started in.
@@ -346,7 +370,8 @@ How an agent records a verdict:
   refuses is an error the agent reads, in the command's words, such as
   `#43 is fixed, which is final.`
 - A `reason` is at most 2,000 characters, with no control characters but newline and tab.
-  Breaking either rule, or the tool's input schema, is a protocol error, as for every tool.
+  Breaking either rule, or the tool's input schema, is an error the agent reads, as for
+  every tool.
   The schema states only the length: some clients and model providers accept only part of
   JSON Schema, such as no `pattern`, and may drop a server whose tool they cannot read, so
   the server checks the characters itself.
@@ -366,7 +391,7 @@ How an agent asks for a review:
   same code, in the server's worktree: `rev` is resolved before anything is sent, so a name
   git does not know is an error the agent reads, and a commit or range already reviewed is
   not sent again, which the answer says, pointing to `list_findings`. There is no `--force`.
-  Giving both `rev` and `uncommitted`, or neither, is a protocol error.
+  Giving both `rev` and `uncommitted`, or neither, is an error the agent reads.
 - It answers within a couple of seconds, once the request is saved, in the command's words. When no engine
   answers, the request waits for Archer's next start, and the answer says so. The findings
   arrive later, through the agent's hooks or `list_findings`, as the tool's description

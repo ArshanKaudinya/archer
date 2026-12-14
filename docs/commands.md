@@ -883,11 +883,19 @@ which writes a proposed note that no review reads until you accept it; [agents.m
   with an agent.
 - Messages are JSON-RPC 2.0, one per line. Stdout carries responses and nothing else;
   errors that stop the server go to stderr.
-- It speaks protocol versions `2025-06-18`, `2025-03-26` and `2024-11-05`, and answers a
-  client that asks for another with the newest. What differs between them: tools have a
-  `title` only in `2025-06-18`, and a JSON-RPC batch, an array of messages, is answered
-  with an array of responses in the two older versions, which require batches, and refused
-  in `2025-06-18`, which dropped them, and before `initialize`.
+- It speaks protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`,
+  and answers a client that asks for another with the newest, `2025-11-25`. What differs
+  between them: tools have a `title` only from `2025-06-18`, and a JSON-RPC batch, an
+  array of messages, is answered with an array of responses in the two oldest versions,
+  which require batches, and refused in `2025-06-18` and `2025-11-25`, which have none,
+  and before `initialize`. It does not speak the stateless `2026-07-28`, whose clients fall
+  back to `initialize`; [agents.md](agents.md#mcp-server) says why.
+- A method it does not know, such as `server/discover`, is answered at once with
+  `-32601`, before `initialize` as after it. `tools/list` and `tools/call` before
+  `initialize` are refused with `-32600`, and `ping` is answered at any time.
+- Arguments a tool cannot take are a tool result with `isError: true` whose text says
+  what is wrong, in every version, so the agent can correct them. An unknown tool is a
+  protocol error, `-32602`.
 - Results are text alone, with no `structuredContent` and no `outputSchema`, in every
   version.
 - A malformed message gets a JSON-RPC error and the server goes on. A line over 1 MiB,
