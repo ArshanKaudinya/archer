@@ -181,7 +181,7 @@ specified in [data-model.md](data-model.md).
 Settings and their safe layering are specified in [configuration.md](configuration.md).
 The commands are described in [commands.md](commands.md).
 What the reviewer reads besides the diff, and how it is gathered, is in [context.md](context.md).
-How findings reach agents, and the Claude Code hooks, are described in [agents.md](agents.md).
+How findings reach agents, and the Claude Code and Codex hooks, are described in [agents.md](agents.md).
 How the code is built and tested is in [development.md](development.md).
 
 ## What is built
@@ -190,8 +190,8 @@ Phase 1 built the loop from a commit to a finding in front of Claude Code or you
 built the context engine that every review reads. Phase 3 built the review engine that turns
 it into findings worth an agent's time. Against the design above:
 
-- **Triggers and the job queue:** built, with the git hooks, Claude Code's hooks and
-  `archer review` as triggers, and queued commits joined into one range.
+- **Triggers and the job queue:** built, with the git hooks, Claude Code's and Codex's
+  hooks and `archer review` as triggers, and queued commits joined into one range.
 - **Context engine:** every source in the table above, read from the code under review and
   packed into the model calls of the review by `context::assemble`, and shown by
   `archer context`. Lockfiles, vendored, binary and generated files, and files matched by
@@ -243,7 +243,7 @@ it into findings worth an agent's time. Against the design above:
   which is retried. A finding the budget leaves unrefuted keeps its gate.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
-- **Delivery:** Claude Code's hooks, the CLI, SARIF export with `archer export`, the MCP
+- **Delivery:** Claude Code's and Codex's hooks, the CLI, SARIF export with `archer export`, the MCP
   server with `list_findings`, `get_finding`, `request_review`, `search_notes` and, for the
   agent named by its `--agent`, `resolve_finding` and `propose_note`, and a desktop notification
   for a review that stores a new critical finding that is delivered: one per review, shown
@@ -274,9 +274,14 @@ it into findings worth an agent's time. Against the design above:
   terminal. Without a terminal, or with `--json`, it prints what `archer findings` prints.
   `archer init` registers the MCP server with Claude Code through `claude mcp add`, in
   local scope for the worktree, and offers a block of instructions for Claude in the
-  worktree's `CLAUDE.local.md`. The MCP server's registration with the other agents, their
-  hooks, editor extensions, and the live terminal's view of what is being reviewed, what
-  was sent and what the agent said are not built.
+  worktree's `CLAUDE.local.md`. `archer init --codex` adds Codex's hooks to
+  `$CODEX_HOME/hooks.json`, registers the MCP server through `codex mcp add`, and offers
+  a block in `$CODEX_HOME/AGENTS.md`, once for every repository, recorded in a user-level
+  manifest in the state directory. One editor of agents' JSON hook settings serves both
+  agents, keyed by each agent's schema, and one runner of an agent's command-line program
+  serves both registrations. Cursor's and Gemini CLI's hooks and registration, editor
+  extensions, and the live terminal's view of what is being reviewed, what was sent and
+  what the agent said are not built.
 - **Learning:** not built.
 
 The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them. The crate
@@ -299,7 +304,7 @@ expose; every other module and item is private to the crate, marked (private) be
 | `git` | Typed access to git, through the `git` command |
 | `glob` | Matching paths against patterns in `.gitignore` syntax (private) |
 | `index` | The code index: definitions, references and imports of every supported file, keyed by git blob (private) |
-| `install` | What `archer init` adds and `archer uninstall` removes, and the install manifest |
+| `install` | What `archer init` adds and `archer uninstall` removes, for the repository and, with `--codex`, for Codex; the install manifests |
 | `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
 | `model` | The Ollama client, the call cache that answers a review call made before, and the replay backends that tests use |
 | `number` | Printing numbers, such as `16,384` |

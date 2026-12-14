@@ -1,10 +1,13 @@
-//! `archer hook`: run by a coding agent's hooks to report its work and deliver findings.
+//! `archer hook`: run by a coding agent's hooks, Claude Code's or Codex's, to report its work
+//! and deliver findings.
 //!
 //! A hook must never disrupt the agent. A real failure is written to the log, and the hook
 //! exits 0 without output; so does anything that is normal for a session, such as working
 //! outside a git repository. Only a delivery, or the note that a session has had its rounds,
 //! prints, and only a commit's delivery exits 2, which wakes Claude Code through an
-//! `asyncRewake` hook. See docs/agents.md.
+//! `asyncRewake` hook. Codex cannot be woken that way, so its commit hook never waits, and
+//! its `Stop` hook waits a little for the reviews of the session's commits instead. The
+//! agents' hooks differ only in what they read and print. See docs/agents.md.
 //!
 //! A hook acts only in a repository where Archer is installed, so that a session that
 //! moves into another repository does not enrol it.
@@ -22,7 +25,7 @@ use archer_core::config::Config;
 use archer_core::deliver::{self, Batch, Claim, Encoding, Push};
 use archer_core::event::{Event, EventKind};
 use archer_core::git::{CommitId, GitError, NotARepositoryReason, Repo};
-use archer_core::install::{self, ClaudeEvent};
+use archer_core::install::{self, CODEX_STOP_HOOK_MAX_WAIT, HookEvent};
 use archer_core::ipc::{self, SEND_DEADLINE, Wake};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, Job, JobState, QueueError, Target};
@@ -34,11 +37,11 @@ use serde_json::{Value, json};
 use super::{log_failure, open_existing_store};
 use crate::output::{Failure, Message, Output};
 
-/// Claude Code sends a few kilobytes; a Bash result is cut to about 30,000 characters.
+/// An agent sends a few kilobytes; Claude Code cuts a Bash result to about 30,000 characters.
 const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The longest a Bash command may run in Claude Code, used when the input does not say how
-/// long the command ran.
+/// long the command ran, as Codex's never does.
 const MAX_BASH_DURATION: Duration = Duration::from_secs(10 * 60);
 
 /// Allows for git storing whole seconds and for the moment between the command and the hook.
@@ -59,12 +62,34 @@ pub(crate) struct Args {
     args: Vec<String>,
 }
 
-/// `archer hook claude <post-tool-use|…>`, listing every event Archer handles.
+/// The agents whose hooks Archer installs, in the order `--help` lists them.
+const HOOKED_AGENTS: [Agent; 2] = [Agent::Claude, Agent::Codex];
+
+/// `archer hook claude <post-tool-use|…>`, and a line for each other agent, listing every
+/// event Archer handles.
 fn usage() -> String {
-    format!("archer hook claude <{}>", ClaudeEvent::ALL.map(ClaudeEvent::argument).join("|"))
+    HOOKED_AGENTS
+        .map(|agent| format!("archer hook {agent} <{}>", arguments(agent).join("|")))
+        .join("\n       ")
 }
 
-/// The fields of Claude Code's hook input that every event uses.
+/// The command-line names of the events Archer handles for `agent`.
+fn arguments(agent: Agent) -> Vec<&'static str> {
+    install::hook_events(agent).iter().map(|event| event.argument()).collect()
+}
+
+/// The agent's name as its user knows it.
+fn product(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "Claude Code",
+        Agent::Codex => "Codex",
+        Agent::Cursor => "Cursor",
+        Agent::Gemini => "Gemini CLI",
+    }
+}
+
+/// The fields of an agent's hook input that every event uses. Claude Code and Codex name
+/// them alike.
 #[derive(Debug, Deserialize)]
 struct Session {
     #[serde(rename = "session_id")]
@@ -134,56 +159,73 @@ pub(crate) fn run(args: Args, out: &mut Output) -> ExitCode {
 
 /// Reads `hook`'s arguments: an agent, then one of its events. Arguments after those are
 /// ignored, because a later agent may pass more.
-fn parse(args: &[String]) -> Result<ClaudeEvent, Message> {
-    let expected = ClaudeEvent::ALL.map(ClaudeEvent::argument).join(", ");
-    match args {
-        [] => Err(Message("no agent given; expected `claude`".to_owned())),
-        [agent, rest @ ..] => match (agent.parse::<Agent>(), rest) {
-            (Ok(Agent::Claude), [event, ..]) => ClaudeEvent::ALL
-                .into_iter()
-                .find(|known| known.argument() == event)
-                .ok_or_else(|| {
-                    Message(format!(
-                        "`{event}` is not a Claude Code hook Archer handles; expected one of \
-                         {expected}"
-                    ))
-                }),
-            (Ok(Agent::Claude), []) => {
-                Err(Message(format!("no Claude Code hook given; expected one of {expected}")))
-            }
-            (Ok(agent), _) => Err(Message(format!("Archer has no hooks for {agent} yet"))),
-            (Err(error), _) => Err(Message(error.to_string())),
-        },
+fn parse(args: &[String]) -> Result<(Agent, HookEvent), Message> {
+    let [agent, rest @ ..] = args else {
+        return Err(Message("no agent given; expected `claude` or `codex`".to_owned()));
+    };
+    let agent = agent.parse::<Agent>().map_err(|error| Message(error.to_string()))?;
+    let events = install::hook_events(agent);
+    if events.is_empty() {
+        return Err(Message(format!("Archer has no hooks for {agent} yet")));
     }
+    let expected = arguments(agent).join(", ");
+    let name = product(agent);
+    let [event, ..] = rest else {
+        return Err(Message(format!("no {name} hook given; expected one of {expected}")));
+    };
+    let event =
+        events.iter().copied().find(|known| known.argument() == event).ok_or_else(|| {
+            Message(format!(
+                "`{event}` is not a {name} hook Archer handles; expected one of {expected}"
+            ))
+        })?;
+    Ok((agent, event))
 }
 
-fn handle(hook: &Hook<'_>, event: ClaudeEvent, out: &mut Output) -> Result<Outcome, Failure> {
+fn handle(
+    hook: &Hook<'_>,
+    (agent, event): (Agent, HookEvent),
+    out: &mut Output,
+) -> Result<Outcome, Failure> {
     let input = read_stdin()?;
-    match event {
-        ClaudeEvent::PostToolUse | ClaudeEvent::PostToolUseFailure => {
-            tool_use(hook, &serde_json::from_slice(&input)?)
+    match (agent, event) {
+        (_, HookEvent::PostToolUse | HookEvent::PostToolUseFailure) => {
+            tool_use(hook, agent, &serde_json::from_slice(&input)?)
         }
-        ClaudeEvent::Stop => stop(hook, &serde_json::from_slice(&input)?, out),
-        ClaudeEvent::UserPromptSubmit | ClaudeEvent::SessionStart => {
+        (_, HookEvent::Stop) => stop(hook, agent, &serde_json::from_slice(&input)?, out),
+        (Agent::Codex, HookEvent::UserPromptSubmit) => {
+            let session: Session = serde_json::from_slice(&input)?;
+            start_rounds_over_in_current_store(hook.paths, agent, &session.id)?;
+            Ok(Outcome::Done)
+        }
+        (Agent::Codex, HookEvent::SessionStart) => {
+            let session: Session = serde_json::from_slice(&input)?;
+            if let Some(repo) = worktree_of(&session.cwd)? {
+                let delivery = Delivery { agent, session: &session.id, push: Push::Unprompted };
+                deliver_unseen(hook.paths, &repo, delivery, Encoding::Plain, out, |text| {
+                    Reply::Text(text.to_owned())
+                })?;
+            }
+            Ok(Outcome::Done)
+        }
+        (_, HookEvent::UserPromptSubmit | HookEvent::SessionStart) => {
             let session: Session = serde_json::from_slice(&input)?;
             let Some(repo) = worktree_of(&session.cwd)? else {
-                if event == ClaudeEvent::UserPromptSubmit {
-                    start_rounds_over(&session.id)?;
+                if event == HookEvent::UserPromptSubmit {
+                    start_rounds_over(agent, &session.id)?;
                 }
                 return Ok(Outcome::Done);
             };
-            let push = if event == ClaudeEvent::UserPromptSubmit {
-                Push::Prompt
-            } else {
-                Push::Unprompted
-            };
-            deliver_unseen(hook.paths, &repo, &session.id, push, out, |text| {
-                json!({
+            let push =
+                if event == HookEvent::UserPromptSubmit { Push::Prompt } else { Push::Unprompted };
+            let delivery = Delivery { agent, session: &session.id, push };
+            deliver_unseen(hook.paths, &repo, delivery, Encoding::JsonString, out, |text| {
+                Reply::Json(json!({
                     "hookSpecificOutput": {
                         "hookEventName": event.hook_event_name(),
                         "additionalContext": text,
                     }
-                })
+                }))
             })?;
             Ok(Outcome::Done)
         }
@@ -191,9 +233,10 @@ fn handle(hook: &Hook<'_>, event: ClaudeEvent, out: &mut Output) -> Result<Outco
 }
 
 /// After a Bash command that ran `git commit`, whether it then succeeded or failed: tags
-/// the new commit as Claude's, waits for its review while the engine runs, and wakes
-/// Claude with what the review found.
-fn tool_use(hook: &Hook<'_>, input: &ToolUse) -> Result<Outcome, Failure> {
+/// the new commit as `agent`'s. Claude Code can be woken later, so for Claude the hook then
+/// waits for the commit's review while the engine runs, and wakes Claude with what the
+/// review found.
+fn tool_use(hook: &Hook<'_>, agent: Agent, input: &ToolUse) -> Result<Outcome, Failure> {
     let paths = hook.paths;
     let command = input.tool_input.get("command").and_then(Value::as_str);
     if input.tool_name != "Bash" || !command.is_some_and(deliver::runs_git_commit) {
@@ -210,9 +253,9 @@ fn tool_use(hook: &Hook<'_>, input: &ToolUse) -> Result<Outcome, Failure> {
     }
 
     let event = Event::new(repo.worktree().to_owned(), EventKind::Commit(head.clone()), now)?;
-    let event = claude_event(hook, event, session)?;
+    let event = agent_event(hook, agent, event, session)?;
     let wake = ipc::send(paths, &event, SEND_DEADLINE)?;
-    if !engine_runs(wake, &paths.socket()) {
+    if !wakes_later(agent) || !engine_runs(wake, &paths.socket()) {
         return Ok(Outcome::Done);
     }
 
@@ -228,17 +271,12 @@ fn tool_use(hook: &Hook<'_>, input: &ToolUse) -> Result<Outcome, Failure> {
         Target::Commit(_) | Target::Snapshot(_) => Batch::Commit(&head),
     };
     let findings = deliver::pending_from_job(&store, &job)?;
-    let selected = deliver::select(
-        &findings,
-        delivery.max_findings_per_commit,
-        batch,
-        Agent::Claude,
-        Encoding::Plain,
-    );
+    let selected =
+        deliver::select(&findings, delivery.max_findings_per_commit, batch, agent, Encoding::Plain);
     let claimed = deliver::claim(
         &mut store,
         selected,
-        Agent::Claude,
+        agent,
         Some(&session.id),
         Push::Wake,
         delivery.max_rounds,
@@ -247,11 +285,17 @@ fn tool_use(hook: &Hook<'_>, input: &ToolUse) -> Result<Outcome, Failure> {
     let Claim::Findings(claimed) = claimed else {
         return Ok(Outcome::Done);
     };
-    let Some(text) = deliver::message(&claimed, findings.len(), batch, Agent::Claude) else {
+    let Some(text) = deliver::message(&claimed, findings.len(), batch, agent) else {
         return Ok(Outcome::Done);
     };
     writeln!(io::stderr().lock(), "{text}")?;
     Ok(Outcome::Wake)
+}
+
+/// Whether a hook that finishes after `agent`'s tool call can still wake it: only Claude
+/// Code's, through `asyncRewake`.
+fn wakes_later(agent: Agent) -> bool {
+    agent == Agent::Claude
 }
 
 /// Whether a commit made at `committed_ms` was made by a command that ran for `duration`
@@ -347,40 +391,88 @@ fn is_busy(failure: &(dyn Error + 'static)) -> bool {
         )
 }
 
-/// At the end of Claude's turn: reports the turn's end, and unless Claude is already
-/// continuing because of a stop hook, keeps it working on findings it has not seen.
-fn stop(hook: &Hook<'_>, input: &Stop, out: &mut Output) -> Result<Outcome, Failure> {
+/// At the end of the agent's turn: reports the turn's end, and unless the agent is already
+/// continuing because of a stop hook, keeps it working on findings it has not seen. Codex,
+/// which a later hook cannot wake, first waits a little for the review of the session's
+/// last commit.
+fn stop(hook: &Hook<'_>, agent: Agent, input: &Stop, out: &mut Output) -> Result<Outcome, Failure> {
     let session = &input.session;
     let Some(repo) = worktree_of(&session.cwd)? else {
         return Ok(Outcome::Done);
     };
-    if let Err(failure) = report_turn_end(hook, &repo, session) {
+    if let Err(failure) = report_turn_end(hook, agent, &repo, session) {
         hook.log(failure.as_ref());
     }
-    if !input.stop_hook_active {
-        deliver_unseen(
-            hook.paths,
-            &repo,
-            &session.id,
-            Push::Unprompted,
-            out,
-            |text| json!({ "decision": "block", "reason": text }),
-        )?;
+    if input.stop_hook_active {
+        return Ok(Outcome::Done);
     }
+    if !wakes_later(agent) {
+        wait_for_session_commit(hook.paths, &repo, agent, &session.id)?;
+    }
+    let delivery = Delivery { agent, session: &session.id, push: Push::Unprompted };
+    deliver_unseen(hook.paths, &repo, delivery, Encoding::JsonString, out, |text| {
+        Reply::Json(json!({ "decision": "block", "reason": text }))
+    })?;
     Ok(Outcome::Done)
 }
 
-fn report_turn_end(hook: &Hook<'_>, repo: &Repo, session: &Session) -> Result<(), Failure> {
-    let event = Event::new(repo.worktree().to_owned(), EventKind::TurnEnd, Timestamp::now())?;
-    ipc::send(hook.paths, &claude_event(hook, event, session)?, SEND_DEADLINE)?;
+/// Waits, while the engine runs, for the review of `HEAD` when it is a commit `agent` made
+/// in `session` and its review has not finished: at most `delivery.wait_secs`, and never
+/// longer than [`CODEX_STOP_HOOK_MAX_WAIT`], within the hook's time limit. A commit the
+/// session made before `HEAD` was joined into `HEAD`'s review if it was still waiting.
+fn wait_for_session_commit(
+    paths: &Paths,
+    repo: &Repo,
+    agent: Agent,
+    session: &str,
+) -> Result<(), Failure> {
+    if !engine_listening(&paths.socket()) {
+        return Ok(());
+    }
+    let head = match repo.resolve_commit("HEAD") {
+        Ok(head) => head,
+        Err(GitError::UnknownRevision { .. }) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(store) = open_existing_store()? else {
+        return Ok(());
+    };
+    let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
+        return Ok(());
+    };
+    let Some(job) = queue::find_review(&store, repo_id, &Target::Commit(head.clone()))? else {
+        return Ok(());
+    };
+    let finished = matches!(job.state, JobState::Done | JobState::Failed | JobState::Cancelled);
+    if finished || !job.is_from_session(agent, session) {
+        return Ok(());
+    }
+    let wait = Config::load(paths, Some(repo.worktree()))?.config.delivery.wait;
+    wait_for_review(paths, repo, &head, wait.min(CODEX_STOP_HOOK_MAX_WAIT))?;
     Ok(())
 }
 
-/// `event`, from Claude's `session`, with the session's transcript when Claude Code reported
+fn report_turn_end(
+    hook: &Hook<'_>,
+    agent: Agent,
+    repo: &Repo,
+    session: &Session,
+) -> Result<(), Failure> {
+    let event = Event::new(repo.worktree().to_owned(), EventKind::TurnEnd, Timestamp::now())?;
+    ipc::send(hook.paths, &agent_event(hook, agent, event, session)?, SEND_DEADLINE)?;
+    Ok(())
+}
+
+/// `event`, from `agent`'s `session`, with the session's transcript when the agent reported
 /// a valid one. An invalid transcript is logged and left out rather than losing the event.
 /// Only the path is read, never the file, so the hook stays within its budget.
-fn claude_event(hook: &Hook<'_>, event: Event, session: &Session) -> Result<Event, Failure> {
-    let event = event.with_agent(Agent::Claude).with_session(session.id.clone())?;
+fn agent_event(
+    hook: &Hook<'_>,
+    agent: Agent,
+    event: Event,
+    session: &Session,
+) -> Result<Event, Failure> {
+    let event = event.with_agent(agent).with_session(session.id.clone())?;
     let Some(transcript) = session.transcript_path.as_str() else {
         return Ok(event);
     };
@@ -393,72 +485,109 @@ fn claude_event(hook: &Hook<'_>, event: Event, session: &Session) -> Result<Even
     }
 }
 
-/// Starts the rounds of Claude's session over for your prompt, wherever Claude works, because
-/// a session's rounds count across repositories. Without a database there are none.
-fn start_rounds_over(session_id: &str) -> Result<(), Failure> {
+/// Starts the rounds of `agent`'s session over for your prompt, wherever it works, because a
+/// session's rounds count across repositories. Without a database there are none.
+fn start_rounds_over(agent: Agent, session_id: &str) -> Result<(), Failure> {
     if let Some(mut store) = open_existing_store()? {
-        deliver::start_rounds_over(&mut store, Agent::Claude, Some(session_id), Timestamp::now())?;
+        deliver::start_rounds_over(&mut store, agent, Some(session_id), Timestamp::now())?;
     }
     Ok(())
 }
 
+/// Starts the rounds of `agent`'s session over, as [`start_rounds_over`] does, but only in a
+/// database that already exists at the current schema. Codex runs this hook in every
+/// project, so it must never create the database or migrate it.
+fn start_rounds_over_in_current_store(
+    paths: &Paths,
+    agent: Agent,
+    session_id: &str,
+) -> Result<(), Failure> {
+    let database = paths.database();
+    if let Ok(false) = database.try_exists() {
+        return Ok(());
+    }
+    match Store::open_read_only(&database) {
+        Ok(_) => {}
+        Err(StoreError::SchemaTooOld { .. }) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let mut store = Store::open(&database)?;
+    deliver::start_rounds_over(&mut store, agent, Some(session_id), Timestamp::now())?;
+    Ok(())
+}
+
+/// Whose session a hook delivers to, and when.
+#[derive(Debug, Clone, Copy)]
+struct Delivery<'a> {
+    agent: Agent,
+    session: &'a str,
+    push: Push,
+}
+
+/// What a hook prints for the agent.
+enum Reply {
+    /// One line of JSON, which the agent parses.
+    Json(Value),
+    /// Plain text, which the agent adds to the session as it is.
+    Text(String),
+}
+
 /// Claims the findings of `repo`'s worktree that the session has not seen, and prints the
-/// output that `findings_output` makes of their message. Once the session has had its
-/// rounds, prints instead, once, a note to you as Claude Code's `systemMessage`, which lets
-/// Claude stop or start without findings. Without a database there are none.
+/// reply that `findings_reply` makes of their message, sized as sent in `encoding`. Once the
+/// session has had its rounds, prints instead, once, a note to you as the agent's
+/// `systemMessage`, which lets the agent stop or start without findings. Without a database
+/// there are none.
 fn deliver_unseen(
     paths: &Paths,
     repo: &Repo,
-    session_id: &str,
-    push: Push,
+    delivery: Delivery<'_>,
+    encoding: Encoding,
     out: &mut Output,
-    findings_output: impl FnOnce(&str) -> Value,
+    findings_reply: impl FnOnce(&str) -> Reply,
 ) -> Result<(), Failure> {
+    let Delivery { agent, session, push } = delivery;
     let Some(mut store) = open_existing_store()? else {
         return Ok(());
     };
     let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
         if push == Push::Prompt {
-            deliver::start_rounds_over(
-                &mut store,
-                Agent::Claude,
-                Some(session_id),
-                Timestamp::now(),
-            )?;
+            deliver::start_rounds_over(&mut store, agent, Some(session), Timestamp::now())?;
         }
         return Ok(());
     };
     let findings = deliver::pending(&store, repo_id, repo.worktree())?;
-    let delivery = Config::load(paths, Some(repo.worktree()))?.config.delivery;
-    let limit = delivery.max_findings_per_commit;
-    let selected =
-        deliver::select(&findings, limit, Batch::Unseen, Agent::Claude, Encoding::JsonString);
+    let config = Config::load(paths, Some(repo.worktree()))?.config.delivery;
+    let limit = config.max_findings_per_commit;
+    let selected = deliver::select(&findings, limit, Batch::Unseen, agent, encoding);
     let claimed = deliver::claim(
         &mut store,
         selected,
-        Agent::Claude,
-        Some(session_id),
+        agent,
+        Some(session),
         push,
-        delivery.max_rounds,
+        config.max_rounds,
         Timestamp::now(),
     )?;
-    match claimed {
+    let reply = match claimed {
         Claim::Findings(claimed) => {
-            let message = deliver::message(&claimed, findings.len(), Batch::Unseen, Agent::Claude);
-            if let Some(text) = message {
-                out.foreign_json(&findings_output(&text))?;
-            }
+            deliver::message(&claimed, findings.len(), Batch::Unseen, agent)
+                .map(|text| findings_reply(&text))
         }
         Claim::Limited { rounds } => {
-            out.foreign_json(&json!({ "systemMessage": deliver::rounds_note(rounds) }))?;
+            Some(Reply::Json(json!({ "systemMessage": deliver::rounds_note(rounds) })))
         }
-        Claim::Withheld => {}
+        Claim::Withheld => None,
+    };
+    match reply {
+        Some(Reply::Json(value)) => out.foreign_json(&value)?,
+        Some(Reply::Text(text)) => out.line(text)?,
+        None => {}
     }
     Ok(())
 }
 
-/// The worktree Claude is working in, or `None` when it works outside one or Archer is not
-/// installed in it, both of which are normal.
+/// The worktree the agent is working in, or `None` when it works outside one or Archer is
+/// not installed in it, both of which are normal.
 fn worktree_of(cwd: &Path) -> Result<Option<Repo>, Failure> {
     match Repo::discover(cwd) {
         Ok(repo) => installed(repo),
@@ -515,7 +644,10 @@ mod tests {
     use archer_core::ipc::Wake;
     use archer_core::time::Timestamp;
 
-    use super::{ClaudeEvent, Stop, ToolUse, engine_runs, made_during, parse, usage};
+    use archer_core::agent::Agent;
+    use archer_core::install::HookEvent;
+
+    use super::{Stop, ToolUse, engine_runs, made_during, parse, usage};
 
     #[test]
     fn an_engine_too_busy_to_answer_the_wake_up_still_counts_as_running() {
@@ -535,25 +667,44 @@ mod tests {
     }
 
     #[test]
-    fn usage_lists_every_claude_event() {
+    fn usage_lists_every_event_of_each_agent() {
         assert_eq!(
             usage(),
             "archer hook claude <post-tool-use|post-tool-use-failure|stop|user-prompt-submit|\
+             session-start>\n       archer hook codex <post-tool-use|stop|user-prompt-submit|\
              session-start>"
         );
     }
 
-    fn parse_words(args: &str) -> Result<ClaudeEvent, String> {
+    fn parse_words(args: &str) -> Result<(Agent, HookEvent), String> {
         let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
         parse(&args).map_err(|error| error.0)
     }
 
     #[test]
     fn each_claude_event_is_read_and_extra_arguments_are_ignored() {
-        for event in ClaudeEvent::ALL {
-            assert_eq!(parse_words(&format!("claude {}", event.argument())), Ok(event));
+        for &event in archer_core::install::hook_events(Agent::Claude) {
+            assert_eq!(
+                parse_words(&format!("claude {}", event.argument())),
+                Ok((Agent::Claude, event))
+            );
         }
-        assert_eq!(parse_words("claude stop --future-flag"), Ok(ClaudeEvent::Stop));
+        assert_eq!(parse_words("claude stop --future-flag"), Ok((Agent::Claude, HookEvent::Stop)));
+    }
+
+    #[test]
+    fn each_codex_event_is_read() {
+        for event in [
+            HookEvent::PostToolUse,
+            HookEvent::Stop,
+            HookEvent::UserPromptSubmit,
+            HookEvent::SessionStart,
+        ] {
+            assert_eq!(
+                parse_words(&format!("codex {}", event.argument())),
+                Ok((Agent::Codex, event))
+            );
+        }
     }
 
     #[test]
@@ -562,7 +713,9 @@ mod tests {
             ("", "no agent given"),
             ("claude", "no Claude Code hook given"),
             ("claude Stop", "`Stop` is not a Claude Code hook Archer handles"),
-            ("codex stop", "Archer has no hooks for codex yet"),
+            ("codex", "no Codex hook given"),
+            ("codex post-tool-use-failure", "`post-tool-use-failure` is not a Codex hook"),
+            ("cursor stop", "Archer has no hooks for cursor yet"),
             ("aider stop", "`aider` is not a valid agent"),
         ] {
             let error = parse_words(args).unwrap_err();

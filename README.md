@@ -11,10 +11,10 @@ real ones. Your code never leaves your computer.
 
 > **Status: the core loop and the context engine work from source.** Archer reviews each
 > commit with one correctness pass, gives the reviewer the code, rules and notes around the
-> change, and delivers findings to Claude Code. There are no releases or packages yet.
-> Coming next: more review passes, an MCP server and other agents (Codex, Cursor, Gemini
-> CLI), a live terminal screen, learning from your verdicts, and packaging. See the
-> [roadmap](#roadmap).
+> change, and delivers findings to Claude Code and, with `archer init --codex`, Codex. There
+> are no releases or packages yet. Coming next: more review passes, other agents (Cursor,
+> Gemini CLI), more of the live terminal screen, learning from your verdicts, and
+> packaging. See the [roadmap](#roadmap).
 
 ## What it does
 
@@ -31,6 +31,9 @@ Today:
 - **Closes the loop with Claude Code.** Claude's own commits are reviewed first, and their
   findings wake Claude as soon as the review is done. Claude checks each one, fixes the real
   ones, and records its verdict with `archer resolve`.
+- **Works with Codex too.** `archer init --codex` adds Archer's hooks, MCP server and
+  instructions to Codex, once for every repository where Archer is installed; see
+  [agents.md](docs/agents.md#codex).
 - **Lets you work through findings from the keyboard.** `archer ui` lists this
   repository's findings to act on, shows each in full, and accepts, rejects, marks fixed or
   snoozes one with a key.
@@ -51,7 +54,7 @@ Today:
 Planned:
 
 - **More passes:** specialist passes for contracts and tests.
-- **More agents:** an MCP server, and adapters for Codex, Cursor and Gemini CLI.
+- **More agents:** adapters for Cursor and Gemini CLI.
 - **More of the live terminal:** what is being reviewed, what was sent, and what the agent
   said, beside the findings `archer ui` shows.
 - **Learning:** accepted, rejected and missed findings build a memory per repository, so

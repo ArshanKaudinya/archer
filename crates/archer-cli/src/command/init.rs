@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use archer_core::context::analyzers::Analyzer;
 use archer_core::escape;
 use archer_core::git::Repo;
-use archer_core::install::{self, Change, Entry, Instructions, Notice, Report, WorktreeId};
+use archer_core::install::{
+    self, Change, CodexHome, Entry, InstallError, Instructions, Notice, Report, UserChange,
+    WorktreeId,
+};
+use archer_core::paths::Paths;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
@@ -38,18 +42,45 @@ const MAX_PACKAGE_JSON_BYTES: u64 = 1 << 20;
 /// Arguments of `archer init`.
 #[derive(Debug, Clone, Copy, clap::Args)]
 pub(crate) struct Args {
-    /// Add Archer's instructions for Claude Code to CLAUDE.local.md without asking.
-    #[arg(long, conflicts_with = "no_instructions")]
-    instructions: bool,
-    /// Leave Archer's instructions for Claude Code out without asking.
-    #[arg(long)]
-    no_instructions: bool,
-    /// Leave Claude Code's MCP servers alone: register no Archer server, and run no `claude`.
+    #[command(flatten)]
+    instructions: InstructionsFlags,
+    /// Leave the agents' MCP servers alone: register no Archer server, and run no `claude` or
+    /// `codex`.
     #[arg(long)]
     no_mcp: bool,
+    /// Also give Codex Archer's hooks, MCP server and instructions, in Codex's own folder, for
+    /// every repository where Archer is installed.
+    #[arg(long)]
+    codex: bool,
 }
 
-/// The question `init` asks, on a terminal, before it writes Archer's instructions.
+/// Whether to add Archer's instructions for each agent set up, when the user says so in
+/// advance.
+#[derive(Debug, Clone, Copy, clap::Args)]
+struct InstructionsFlags {
+    /// Add Archer's instructions for each agent set up without asking.
+    #[arg(long, conflicts_with = "no_instructions")]
+    instructions: bool,
+    /// Leave Archer's instructions for each agent set up out without asking.
+    #[arg(long)]
+    no_instructions: bool,
+}
+
+impl InstructionsFlags {
+    /// What the flags decide, if anything.
+    fn chosen(self) -> Option<Instructions> {
+        if self.instructions {
+            Some(Instructions::Add)
+        } else if self.no_instructions {
+            Some(Instructions::Decline)
+        } else {
+            None
+        }
+    }
+}
+
+/// The question `init` asks, on a terminal, before it writes Archer's instructions for
+/// Claude Code.
 const INSTRUCTIONS_QUESTION: &str =
     "Add Archer's instructions for Claude Code to CLAUDE.local.md? [y/N] ";
 
@@ -59,19 +90,100 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     })?;
     let repo = required_repo()?;
     let untrusted_tools = untrusted_tools(&repo)?;
-    let instructions = instructions(args, &repo, out.is_json())?;
     let search_path = std::env::var_os("PATH").unwrap_or_default();
+    // Everything about Codex that can fail without changing anything is checked before the
+    // repository changes.
+    let codex = if args.codex {
+        let paths = Paths::from_env()?;
+        let home = CodexHome::from_env()?;
+        install::check_codex(&paths, &home)?;
+        Some((paths, home))
+    } else {
+        None
+    };
+    let offer_codex = !args.codex
+        && install::codex_on_path(&repo, &search_path)
+        && Paths::from_env().is_ok_and(|paths| !install::codex_installed(&paths).unwrap_or(true));
+    let instructions = ask(
+        args.instructions,
+        out.is_json(),
+        || install::would_add_instructions(&repo),
+        INSTRUCTIONS_QUESTION,
+    )?;
+    let codex_instructions = match &codex {
+        Some((_, home)) => ask(
+            args.instructions,
+            out.is_json(),
+            || install::would_add_codex_instructions(home),
+            &format!(
+                "Add Archer's instructions for Codex to {}? [y/N] ",
+                escape::for_display(&home.instructions_file().to_string_lossy())
+            ),
+        )?,
+        None => Instructions::Unasked,
+    };
     let mcp = (!args.no_mcp).then_some(search_path.as_os_str());
     let mut report = install::init(&repo, &archer, mcp, instructions)?;
     if !archer_on_path(Some(&search_path)) {
         report.notice(Notice::ArcherNotOnPath);
     }
+    if offer_codex {
+        report.notice(Notice::CodexNotSetUp);
+    }
+    let codex_report = match &codex {
+        Some((paths, home)) => {
+            match install::init_codex(paths, home, &repo, &archer, mcp, codex_instructions) {
+                Ok(codex_report) => Some((home, codex_report)),
+                Err(error) => {
+                    show(out, &repo, &report, None, &untrusted_tools)?;
+                    return Err(Message(format!(
+                        "Archer is set up in this repository, as reported, but not in Codex: \
+                         {error}"
+                    ))
+                    .into());
+                }
+            }
+        }
+        None => None,
+    };
+    let codex_report = codex_report.as_ref().map(|(home, report)| (*home, report));
+    show(out, &repo, &report, codex_report, &untrusted_tools)
+}
 
+/// Prints what `init` did in `repo`, and in Codex if it was asked to, as text or JSON.
+fn show(
+    out: &mut Output,
+    repo: &Repo,
+    report: &Report<Change>,
+    codex: Option<(&CodexHome, &Report<UserChange>)>,
+    untrusted_tools: &[Analyzer],
+) -> Result<(), Failure> {
     if out.is_json() {
         let names = untrusted_tools.iter().map(|tool| tool.as_str()).collect();
-        let init_report = InitReport { install: &report, untrusted_tools: names };
+        let install = Combined::new(Some(report), codex.map(|(_, report)| report));
+        let init_report = InitReport { install, untrusted_tools: names };
         return Ok(out.json(&Envelope::new(INIT_REPORT_VERSION, init_report))?);
     }
+    let ready = print_repository(report, repo, out)?;
+    if let Some((home, codex_report)) = codex {
+        print_codex(codex_report, home, out)?;
+    }
+    if ready {
+        out.line("Next: run `archer` in a terminal and commit as usual.")?;
+    }
+    if let Some(hint) = trust_hint(untrusted_tools) {
+        out.line(hint)?;
+    }
+    Ok(())
+}
+
+/// The lines that say what `init` added to `repo`, then what it has to say; and whether
+/// Archer's git hooks are now in place, new or updated.
+fn print_repository(
+    report: &Report<Change>,
+    repo: &Repo,
+    out: &mut Output,
+) -> Result<bool, Failure> {
     let entries = report.entries();
     let mut ready = false;
     for entry in entries {
@@ -90,15 +202,11 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
             Entry::Change(Change::ClaudeHooks { worktree, .. }) => {
                 out.line(format_args!(
                     "Added Archer's hooks to {}.",
-                    worktree_file_shown(worktree, &repo, install::claude_settings)
+                    worktree_file_shown(worktree, repo, install::claude_settings)
                 ))?;
             }
             Entry::Change(Change::Excluded { line, .. }) => {
-                out.line(format_args!(
-                    "Added {} to {}.",
-                    line.as_str(),
-                    exclude_file_shown(&repo)
-                ))?;
+                out.line(format_args!("Added {} to {}.", line.as_str(), exclude_file_shown(repo)))?;
             }
             Entry::Change(Change::McpServer { .. }) => {
                 out.line("Registered Archer's MCP server with Claude Code.")?;
@@ -106,7 +214,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
             Entry::Change(Change::ClaudeInstructions { worktree, .. }) => {
                 out.line(format_args!(
                     "Added Archer's instructions for Claude Code to {}.",
-                    worktree_file_shown(worktree, &repo, install::claude_instructions)
+                    worktree_file_shown(worktree, repo, install::claude_instructions)
                 ))?;
             }
             Entry::Notice(notice) => {
@@ -115,31 +223,51 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
             }
         }
     }
-    if ready {
-        out.line("Next: run `archer` in a terminal and commit as usual.")?;
-    }
-    if let Some(hint) = trust_hint(&untrusted_tools) {
-        out.line(hint)?;
+    Ok(ready)
+}
+
+/// The lines that say what `init --codex` added to Codex, then what it has to say.
+fn print_codex(
+    report: &Report<UserChange>,
+    home: &CodexHome,
+    out: &mut Output,
+) -> Result<(), Failure> {
+    for entry in report.entries() {
+        match entry {
+            Entry::Change(UserChange::CodexHooks { .. }) => {
+                out.line(format_args!("Added Archer's hooks to {}.", shown(&home.hooks_file())))?;
+            }
+            Entry::Change(UserChange::CodexMcpServer { .. }) => {
+                out.line("Registered Archer's MCP server with Codex.")?;
+            }
+            Entry::Change(UserChange::CodexInstructions { .. }) => out.line(format_args!(
+                "Added Archer's instructions for Codex to {}.",
+                shown(&home.instructions_file())
+            ))?,
+            Entry::Notice(notice) => out.line(notice)?,
+        }
     }
     Ok(())
 }
 
-/// Whether to add Archer's instructions for Claude Code: as a flag says, or else as the user
-/// answers on a terminal, asked only when there is something to write. Without a flag or a
-/// terminal, or with `--json`, nobody is asked.
-fn instructions(args: Args, repo: &Repo, json: bool) -> Result<Instructions, Failure> {
-    if args.instructions {
-        return Ok(Instructions::Add);
-    }
-    if args.no_instructions {
-        return Ok(Instructions::Decline);
+/// Whether to add an agent's instructions: as a flag says, or else as the user answers
+/// `question` on a terminal, asked only when `would_write` says there is something to
+/// write. Without a flag or a terminal, or with `--json`, nobody is asked.
+fn ask(
+    flags: InstructionsFlags,
+    json: bool,
+    would_write: impl FnOnce() -> Result<bool, InstallError>,
+    question: &str,
+) -> Result<Instructions, Failure> {
+    if let Some(chosen) = flags.chosen() {
+        return Ok(chosen);
     }
     let can_ask = !json && io::stdin().is_terminal() && io::stdout().is_terminal();
-    if !can_ask || !install::would_add_instructions(repo)? {
+    if !can_ask || !would_write()? {
         return Ok(Instructions::Unasked);
     }
     let mut stdout = io::stdout().lock();
-    stdout.write_all(INSTRUCTIONS_QUESTION.as_bytes())?;
+    stdout.write_all(question.as_bytes())?;
     stdout.flush()?;
     let mut answer = String::new();
     io::stdin().lock().read_line(&mut answer)?;
@@ -153,13 +281,50 @@ fn instructions(args: Args, repo: &Repo, json: bool) -> Result<Instructions, Fai
 /// The version of [`InitReport`].
 const INIT_REPORT_VERSION: u32 = 1;
 
-/// What `archer init --json` prints: the install report, and the tools Archer would run once
-/// the repository is trusted.
+/// What `archer init --json` prints: the install reports, and the tools Archer would run
+/// once the repository is trusted.
 #[derive(Serialize)]
 struct InitReport<'a> {
     #[serde(flatten)]
-    install: &'a Report<Change>,
+    install: Combined<'a, Change, UserChange>,
     untrusted_tools: Vec<&'static str>,
+}
+
+/// What `--json` prints of a report of the repository's changes and one of the user
+/// level's, as one: `{"changes": […], "notices": […]}`, the repository's first.
+#[derive(Serialize)]
+pub(super) struct Combined<'a, R, U> {
+    changes: Vec<Side<'a, R, U>>,
+    notices: Vec<&'a Notice>,
+}
+
+/// A change of the repository or of the user level.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Side<'a, R, U> {
+    Repository(&'a R),
+    User(&'a U),
+}
+
+impl<'a, R: Clone, U: Clone> Combined<'a, R, U> {
+    pub(super) fn new(repository: Option<&'a Report<R>>, user: Option<&'a Report<U>>) -> Self {
+        let mut combined = Self { changes: Vec::new(), notices: Vec::new() };
+        let mut notices = Vec::new();
+        for entry in repository.map(Report::entries).unwrap_or_default() {
+            match entry {
+                Entry::Change(change) => combined.changes.push(Side::Repository(change)),
+                Entry::Notice(notice) => combined.notices.push(notice),
+            }
+        }
+        for entry in user.map(Report::entries).unwrap_or_default() {
+            match entry {
+                Entry::Change(change) => combined.changes.push(Side::User(change)),
+                Entry::Notice(notice) => notices.push(notice),
+            }
+        }
+        combined.notices.extend(notices);
+        combined
+    }
 }
 
 /// The tools set up in `repo`'s worktree that Archer would run if the repository were
@@ -265,8 +430,12 @@ pub(super) fn exclude_file_shown(repo: &Repo) -> String {
 
 /// `path`, relative to `repo`'s worktree when it is inside it.
 fn shown_from(repo: &Repo, path: &Path) -> String {
-    let shown = path.strip_prefix(repo.worktree()).unwrap_or(path);
-    escape::for_display(&shown.to_string_lossy()).into_owned()
+    shown(path.strip_prefix(repo.worktree()).unwrap_or(path))
+}
+
+/// `path` as it is, escaped.
+pub(super) fn shown(path: &Path) -> String {
+    escape::for_display(&path.to_string_lossy()).into_owned()
 }
 
 #[cfg(test)]

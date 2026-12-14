@@ -7,33 +7,21 @@
 //! becomes a notice with the command to run by hand, never an error.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::path::Path;
 
-use super::super::hook::single_quoted;
+use super::super::agent_cli::{self, AgentCli, Program, Trouble};
 use super::super::manifest::Manifest;
 use super::super::{
-    Change, Claude, InstallError, Notice, PerWorktree, Report, Undo, Undone, Unverified,
-    WorktreeId, recorded,
+    Change, InstallError, Notice, PerWorktree, Report, Undo, Undone, Unverified, WorktreeId,
+    recorded, repository_folders,
 };
 use crate::agent::Agent;
 use crate::git::Repo;
-use crate::process::{self, Failure, Limits};
-use crate::truncate;
+
+const PROGRAM: &str = "claude";
 
 /// The server's name in Claude Code, which its tools are named after: `mcp__archer__…`.
 const NAME: &str = "archer";
-
-/// How long one `claude` command may run. Claude Code starts in about a second, and `get`
-/// also starts the server to check it, which answers at once.
-pub(in crate::install) const TIME_LIMIT: Duration = Duration::from_secs(10);
-
-/// More than `claude mcp get` prints for one server.
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
-
-/// How much of what a failing `claude` said a notice keeps.
-const MAX_DETAIL_BYTES: usize = 300;
 
 /// Registers the server that runs `archer mcp --agent claude` for `repo`'s worktree, unless
 /// Claude Code has a server of that name already. A server Archer registered for an `archer`
@@ -46,27 +34,27 @@ const MAX_DETAIL_BYTES: usize = 300;
 /// [`InstallError::Git`] when the worktree cannot be named, and [`InstallError::Io`] when
 /// the manifest cannot be saved. Nothing about `claude` itself is an error.
 pub(in crate::install) fn register(
-    manifest: &mut Manifest,
+    manifest: &mut Manifest<Change>,
     repo: &Repo,
     archer: &Path,
-    claude: Claude<'_>,
+    claude: AgentCli<'_>,
     report: &mut Report<Change>,
 ) -> Result<(), InstallError> {
     let dir = repo.worktree();
     let add = add_arguments(archer);
-    let Some(program) = Program::find(repo, dir, claude) else {
-        report.notice(Trouble::NotFound.notice(dir, &[&add]));
+    let Some(program) = find(repo, dir, claude) else {
+        report.notice(notice(Trouble::NotFound, dir, &[&add]));
         return Ok(());
     };
     let command = archer.to_string_lossy().into_owned();
     let id = WorktreeId::of(repo)?;
     let previous = recorded(manifest.changes(), PerWorktree::McpServer, &id);
-    match program.get(dir) {
+    match get(&program, dir) {
         // Claude Code tells a server it does not have from any other failure only in words,
         // so `add` is left to say what is wrong, if anything is.
         Err(Trouble::Failed(_)) => {}
         Err(trouble) => {
-            report.notice(trouble.notice(dir, &[&add]));
+            report.notice(notice(trouble, dir, &[&add]));
             return Ok(());
         }
         Ok(server) if server.runs_archer(&command) => {
@@ -85,7 +73,7 @@ pub(in crate::install) fn register(
         {
             let remove = remove_arguments();
             if let Err(trouble) = program.change(dir, &remove) {
-                report.notice(trouble.notice(dir, &[&remove, &add]));
+                report.notice(notice(trouble, dir, &[&remove, &add]));
                 return Ok(());
             }
         }
@@ -98,7 +86,7 @@ pub(in crate::install) fn register(
     manifest.put(previous.map(|(index, _)| index), change.clone())?;
     match program.change(dir, &add) {
         Ok(()) => report.change(change),
-        Err(trouble) => report.notice(trouble.notice(dir, &[&add])),
+        Err(trouble) => report.notice(notice(trouble, dir, &[&add])),
     }
     Ok(())
 }
@@ -110,7 +98,7 @@ pub(in crate::install) fn unregister(
     repo: &Repo,
     dir: &Path,
     command: &str,
-    claude: Claude<'_>,
+    claude: AgentCli<'_>,
 ) -> Undo<()> {
     let remove = remove_arguments();
     let by_hand = |trouble: Trouble| {
@@ -125,10 +113,10 @@ pub(in crate::install) fn unregister(
             because,
         })
     };
-    let Some(program) = Program::find(repo, dir, claude) else {
+    let Some(program) = find(repo, dir, claude) else {
         return by_hand(Trouble::NotFound);
     };
-    match program.get(dir) {
+    match get(&program, dir) {
         Err(trouble) => by_hand(trouble),
         Ok(server) if !server.runs_archer(command) => {
             Undo::Kept(Notice::McpServerChanged { dir: dir.to_owned(), command: server.shown() })
@@ -165,82 +153,19 @@ fn server_arguments() -> [&'static str; 3] {
     ["mcp", "--agent", Agent::Claude.as_str()]
 }
 
-/// A `claude` found on `PATH`, and the `PATH` it runs with.
-struct Program {
-    path: PathBuf,
-    /// The folders Archer searched, so that the program finds what it runs, such as `node`,
-    /// where Archer found it, never in the repository.
-    search_path: OsString,
-    time_limit: Duration,
+/// The `claude` on `cli`'s search path outside the repository, its main worktree and the
+/// worktree at `dir`, where a repository could plant one.
+fn find(repo: &Repo, dir: &Path, cli: AgentCli<'_>) -> Option<Program> {
+    let mut outside = repository_folders(Some(repo));
+    outside.push(dir);
+    Program::find(PROGRAM, cli, &outside)
 }
 
-impl Program {
-    /// The `claude` in the folders of `claude.search_path` that are outside the repository,
-    /// its main worktree and the worktree at `dir`, where a repository could plant one.
-    fn find(repo: &Repo, dir: &Path, claude: Claude<'_>) -> Option<Self> {
-        let common = repo.common_dir();
-        let main_worktree = common.parent().filter(|_| common.ends_with(".git"));
-        let mut outside = vec![dir, repo.worktree(), common];
-        outside.extend(main_worktree);
-        let folders = process::search_folders(claude.search_path, &outside);
-        let path = process::find_in("claude", &folders)?;
-        // Only a folder whose name holds the separator cannot be joined, and it cannot be
-        // on a `PATH` either.
-        let search_path = std::env::join_paths(&folders).unwrap_or_default();
-        Some(Self { path, search_path, time_limit: claude.time_limit })
-    }
-
-    /// The server Claude Code has named `archer` for the worktree at `dir`, of any scope. It
-    /// fails for a name Claude Code does not know as for any other trouble.
-    fn get(&self, dir: &Path) -> Result<Server, Trouble> {
-        let ran = self.run(dir, &["mcp", "get", NAME].map(OsString::from))?;
-        if ran.succeeded {
-            Ok(Server::parse(&ran.output))
-        } else {
-            Err(Trouble::Failed(ran.detail))
-        }
-    }
-
-    /// Runs `claude` with `arguments`, which change Claude Code's servers, and says why it
-    /// failed if it did.
-    fn change(&self, dir: &Path, arguments: &[OsString]) -> Result<(), Trouble> {
-        let ran = self.run(dir, arguments)?;
-        if ran.succeeded { Ok(()) } else { Err(Trouble::Failed(ran.detail)) }
-    }
-
-    /// Runs `claude` with `arguments` in `dir`, with no input, and stops it with everything
-    /// it started once it has run for its time limit.
-    fn run(&self, dir: &Path, arguments: &[OsString]) -> Result<Ran, Trouble> {
-        let mut command = Command::new(&self.path);
-        command
-            .args(arguments)
-            .current_dir(dir)
-            .env("PATH", &self.search_path)
-            .stdin(Stdio::null());
-        let limits = Limits {
-            time: self.time_limit,
-            stdout_bytes: MAX_OUTPUT_BYTES,
-            stderr_bytes: MAX_OUTPUT_BYTES,
-        };
-        let finished = match process::run_as_group(&mut command, None, limits) {
-            Ok(finished) => finished,
-            Err(Failure::TimedOut) => return Err(Trouble::TimedOut),
-            Err(Failure::Spawn(error) | Failure::Io(error)) => {
-                return Err(Trouble::Failed(error.to_string()));
-            }
-        };
-        let stdout = String::from_utf8_lossy(&finished.stdout.bytes).into_owned();
-        let stderr = String::from_utf8_lossy(&finished.stderr.bytes);
-        let first_line = |text: &str| {
-            text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned)
-        };
-        let detail = first_line(&stderr)
-            .or_else(|| first_line(&stdout))
-            .unwrap_or_else(|| finished.status.to_string());
-        let detail = truncate::to_bytes(&detail, MAX_DETAIL_BYTES).to_owned();
-        let output = format!("{stdout}\n{stderr}");
-        Ok(Ran { succeeded: finished.status.success(), output, detail })
-    }
+/// The server Claude Code has named `archer` for the worktree at `dir`, of any scope. It
+/// fails for a name Claude Code does not know as for any other trouble.
+fn get(program: &Program, dir: &Path) -> Result<Server, Trouble> {
+    let ran = program.run(dir, &["mcp", "get", NAME].map(OsString::from))?;
+    if ran.succeeded { Ok(Server::parse(&ran.output)) } else { Err(Trouble::Failed(ran.detail)) }
 }
 
 /// An MCP server as `claude mcp get` shows it.
@@ -279,54 +204,21 @@ impl Server {
     }
 }
 
-/// Why a `claude` command did not do its job.
-#[derive(Debug, PartialEq, Eq)]
-enum Trouble {
-    NotFound,
-    TimedOut,
-    Failed(String),
-}
-
-impl Trouble {
-    /// The notice that says so, and that the user should run `claude` with each of `steps`,
-    /// in turn, in `dir`.
-    fn notice(self, dir: &Path, steps: &[&[OsString]]) -> Notice {
-        let dir = dir.to_owned();
-        let command =
-            steps.iter().map(|arguments| by_hand(arguments)).collect::<Vec<_>>().join(" && ");
-        match self {
-            Self::NotFound => Notice::ClaudeNotFound { dir, command },
-            Self::TimedOut => Notice::ClaudeTimedOut { dir, command },
-            Self::Failed(detail) => Notice::ClaudeFailed { dir, command, detail },
-        }
+/// The notice that says `trouble` kept `claude` from its job, and that the user should run
+/// `claude` with each of `steps`, in turn, in `dir`.
+fn notice(trouble: Trouble, dir: &Path, steps: &[&[OsString]]) -> Notice {
+    let dir = dir.to_owned();
+    let command = steps.iter().map(|arguments| by_hand(arguments)).collect::<Vec<_>>().join(" && ");
+    match trouble {
+        Trouble::NotFound => Notice::ClaudeNotFound { dir, command },
+        Trouble::TimedOut => Notice::ClaudeTimedOut { dir, command },
+        Trouble::Failed(detail) => Notice::ClaudeFailed { dir, command, detail },
     }
 }
 
-/// What a `claude` command that exited printed.
-struct Ran {
-    succeeded: bool,
-    /// Its stdout, then its stderr, so that a field is found on either.
-    output: String,
-    /// The first line it printed on stderr, or else on stdout, or else its exit status.
-    detail: String,
-}
-
-/// The command line that runs `claude` with `arguments`, each quoted where a shell needs it.
+/// The command line that runs `claude` with `arguments`.
 fn by_hand(arguments: &[OsString]) -> String {
-    let mut line = String::from("claude");
-    for argument in arguments {
-        line.push(' ');
-        let plain = !argument.is_empty()
-            && argument.as_encoded_bytes().iter().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':')
-            });
-        if plain {
-            line.push_str(&argument.to_string_lossy());
-        } else {
-            line.push_str(&String::from_utf8_lossy(&single_quoted(argument.as_encoded_bytes())));
-        }
-    }
-    line
+    agent_cli::by_hand(PROGRAM, arguments)
 }
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ Every command:
 
 | Command | What it does |
 | --- | --- |
-| [`archer init`](#archer-init) | Installs the git hooks and the Claude Code hooks in this repository, registers Archer's MCP server with Claude Code, and offers Archer's instructions for Claude Code |
+| [`archer init`](#archer-init) | Installs the git hooks and the Claude Code hooks in this repository, registers Archer's MCP server with Claude Code, and offers Archer's instructions for Claude Code; with `--codex`, does the same for Codex, once for every repository |
 | [`archer`](#archer) | Runs the engine that reviews commits |
 | [`archer status`](#archer-status) | Says whether the engine, the model and the queue are working |
 | [`archer findings`](#archer-findings) | Lists the findings of this repository |
@@ -44,7 +44,7 @@ Every command:
 | [`archer review`](#archer-review) | Asks for a review of a commit, a range or your uncommitted changes |
 | [`archer context`](#archer-context) | Shows what a review would read, without reviewing |
 | [`archer trust`](#archer-trust) | Lets Archer run this repository's own tools, which run its code |
-| [`archer uninstall`](#archer-uninstall) | Removes everything `archer init` added |
+| [`archer uninstall`](#archer-uninstall) | Removes everything `archer init` added; with `--codex`, what `archer init --codex` added to Codex too |
 | [`archer mcp`](#archer-mcp) | Serves this worktree's findings and notes to coding agents over MCP, and takes their verdicts, notes and review requests |
 | [`archer lsp`](#archer-lsp) | Shows this worktree's findings in your editor, as a language server |
 | [`archer notify`, `archer hook`](#plumbing) | Run by the hooks, not by you |
@@ -67,7 +67,7 @@ shell reads an unquoted `#` as the start of a comment. Ids are shared by all rep
 ## `archer init`
 
 ```text
-archer init [--instructions | --no-instructions] [--no-mcp] [--json]
+archer init [--codex] [--instructions | --no-instructions] [--no-mcp] [--json]
 ```
 
 Makes the repository report its commits to Archer by installing two git hooks,
@@ -117,6 +117,34 @@ pasted, is never recorded, on any path, so `archer uninstall` leaves it; with
 [agents.md](agents.md#instructions-for-claude-code) shows the block and how the rest of
 the file is kept. A `CLAUDE.local.md` it creates is kept out of git like the settings
 file.
+
+With `--codex`, it then does the same for Codex, outside the repository, once for every
+repository where Archer is installed: it adds Archer's hooks to `$CODEX_HOME/hooks.json`
+(`~/.codex/hooks.json` by default), registers Archer's MCP server with
+`codex mcp add archer -- <this archer> mcp --agent codex` unless `--no-mcp` is given, and
+offers Archer's instructions for Codex in `$CODEX_HOME/AGENTS.md`, asking a second
+question on a terminal, which `--instructions` and `--no-instructions` answer too. A
+`hooks.json` or user-level manifest it cannot use, or a `CODEX_HOME` that is not an
+absolute path, stops `init` before it changes anything; if Codex's part still fails, `init`
+prints what it did in the repository before the error. Each time it adds or
+changes a hook, it reminds you that Codex runs it only once you trust it in `/hooks`.
+[agents.md](agents.md#codex) says what is added, where and why. What it adds to Codex is
+recorded in the user-level install manifest, `install/manifest.json` in Archer's state
+directory.
+
+```text
+Added Archer's hooks to /Users/ana/.codex/hooks.json.
+Codex runs the hooks in /Users/ana/.codex/hooks.json only once you trust them: open /hooks in Codex and trust Archer's. It asks again after a hook changes.
+Registered Archer's MCP server with Codex.
+Added Archer's instructions for Codex to /Users/ana/.codex/AGENTS.md.
+```
+
+Without `--codex`, `init` adds nothing to Codex. When `codex` is on `PATH`, outside the
+repository, and nothing of Archer's is in Codex yet, it adds one line:
+
+```text
+Codex is on your PATH. Run `archer init --codex` to give it Archer's hooks, MCP server and instructions, which act in every repository where Archer is installed.
+```
 
 ```text
 Add Archer's instructions for Claude Code to CLAUDE.local.md? [y/N] y
@@ -1046,7 +1074,7 @@ repository's worktrees, or the database cannot be used.
 ## `archer uninstall`
 
 ```text
-archer uninstall [--forget-mcp] [--json]
+archer uninstall [--codex] [--forget-mcp] [--json]
 ```
 
 Undoes what `archer init` recorded in the [install manifest](#the-install-manifest), in
@@ -1113,6 +1141,28 @@ It never removes anything Archer did not create:
   `--forget-mcp`: Claude Code also fails `get` for a server it does not have, as after the
   repository moved, since its local scope belongs to a path.
 - Instructions whose markers you edited are kept and reported, and stay in the manifest.
+
+With `--codex`, it also undoes what `archer init --codex` recorded in the user-level
+manifest, newest first: it removes Archer's hooks from `$CODEX_HOME/hooks.json` and its
+instructions from `$CODEX_HOME/AGENTS.md`, as for Claude Code's, and looks for Archer's
+MCP server in `$CODEX_HOME/config.toml`, which it only reads. Codex has no command that
+removes a server and Archer never edits `config.toml`, so while the file holds Archer's
+server, or cannot be read, the record stays and `uninstall` says what to do; once there is
+no server named `archer`, the record goes. `--forget-mcp` drops it without looking.
+Outside a repository, `uninstall --codex` undoes only Codex's pieces. Before it changes the
+repository, it checks `CODEX_HOME` and the user-level manifest, and if Codex's part still
+fails, it prints what it removed from the repository before the error.
+
+```text
+Left Archer's MCP server in Codex, which has no command that removes one. Remove the [mcp_servers.archer] table from /Users/ana/.codex/config.toml yourself, then run `archer uninstall --codex` again to drop its record, or `archer uninstall --codex --forget-mcp`.
+Deleted /Users/ana/.codex/hooks.json, which `archer init --codex` had created.
+```
+
+Without `--codex`, Codex's pieces stay, since they do nothing in a repository without
+Archer, and `uninstall` says how to remove them.
+
+With `--json`, `init` and `uninstall` print one report: the repository's changes, then
+Codex's, whose kinds start with `codex_`, and every notice.
 
 `--forget-mcp` drops the record of Archer's MCP server without running `claude` at all,
 for a server that is already gone or a repository that has moved. It reports that as a
@@ -1319,18 +1369,32 @@ records nothing and writes one line to `archer.log` in the state directory (see
 
 ```text
 archer hook claude <post-tool-use|post-tool-use-failure|stop|user-prompt-submit|session-start>
+archer hook codex <post-tool-use|stop|user-prompt-submit|session-start>
 ```
 
-The Claude Code hooks `archer init` installs run it, with Claude Code's hook input as JSON
-on stdin. It tags Claude's commits, reports the end of Claude's turns, and delivers
-findings. [agents.md](agents.md#claude-code) says what each event does and shows the
-settings.
+The Claude Code hooks `archer init` installs, and the Codex hooks `archer init --codex`
+installs, run it, with the agent's hook input as JSON on stdin. It tags the agent's
+commits, reports the end of its turns, and delivers findings.
+[agents.md](agents.md#claude-code) says what each event does and shows the settings;
+[agents.md](agents.md#codex) does for Codex.
 
 | Event | Prints | Exit status |
 | --- | --- | --- |
 | `post-tool-use`, `post-tool-use-failure` | The commit's findings on stderr, if its review found any | 2 when it printed, so Claude wakes; otherwise 0 |
 | `stop` | `{"decision": "block", "reason": "…"}` when there are findings Claude has not seen | 0 |
 | `user-prompt-submit`, `session-start` | `{"hookSpecificOutput": {"hookEventName": "…", "additionalContext": "…"}}` when there are findings Claude has not seen | 0 |
+
+For Codex:
+
+| Event | Prints | Exit status |
+| --- | --- | --- |
+| `post-tool-use` | Nothing; it never waits | 0 |
+| `stop` | `{"decision": "block", "reason": "…"}` when there are findings Codex has not seen, after waiting at most 20 seconds for the review of the session's last commit | 0 |
+| `user-prompt-submit` | Nothing | 0 |
+| `session-start` | The findings Codex has not seen, as plain text | 0 |
+
+After a session's rounds, `stop` and `session-start` print `{"systemMessage": "…"}` once
+instead, for either agent.
 
 It never disrupts Claude. Whatever its arguments or input, any failure prints nothing,
 exits 0 and writes one line to `archer.log`, as `notify` does. That includes an unknown

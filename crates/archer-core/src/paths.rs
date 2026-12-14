@@ -135,6 +135,14 @@ impl Paths {
         &self.cache
     }
 
+    /// Archer's folder for what `archer init --codex` adds outside any repository, for every
+    /// repository: the user-level install manifest, its lock, and new files before they are
+    /// moved into place.
+    #[must_use]
+    pub(crate) fn user_install_dir(&self) -> PathBuf {
+        self.state.join("install")
+    }
+
     /// Creates the data directory and its parents with mode `0700` if they do not exist.
     ///
     /// # Errors
@@ -172,14 +180,20 @@ pub(crate) fn install_dir(git_dir: &Path) -> PathBuf {
 /// The record of every file `archer init` changed in the repository whose git directory is `git_dir`.
 #[must_use]
 pub(crate) fn install_manifest(git_dir: &Path) -> PathBuf {
-    install_dir(git_dir).join("manifest.json")
+    manifest_in(&install_dir(git_dir))
 }
 
-/// The lock held while `archer init` or `archer uninstall` changes the repository whose git
-/// directory is `git_dir`.
+/// The install manifest kept in `install_dir`, a repository's or the user's.
 #[must_use]
-pub(crate) fn install_lock(git_dir: &Path) -> PathBuf {
-    install_dir(git_dir).join("install.lock")
+pub(crate) fn manifest_in(install_dir: &Path) -> PathBuf {
+    install_dir.join("manifest.json")
+}
+
+/// The lock held while `archer init` or `archer uninstall` changes what the manifest in
+/// `install_dir` records.
+#[must_use]
+pub(crate) fn lock_in(install_dir: &Path) -> PathBuf {
+    install_dir.join("install.lock")
 }
 
 /// This repository's folder in Archer's cache, named by a hash of its git directory, so that
@@ -200,7 +214,9 @@ fn create_private_dir(dir: &Path) -> Result<(), PathsError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Paths, PathsError, install_lock, install_manifest, repo_config};
+    use super::{
+        Paths, PathsError, install_dir, install_manifest, lock_in, manifest_in, repo_config,
+    };
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::fs;
@@ -450,9 +466,19 @@ mod tests {
     }
 
     #[test]
+    fn the_user_level_install_manifest_is_in_the_state_directory() {
+        let paths = Paths::from_vars(env(&[("HOME", "/home/ana")])).unwrap();
+
+        assert_eq!(
+            manifest_in(&paths.user_install_dir()),
+            PathBuf::from("/home/ana/.local/state/archer/install/manifest.json")
+        );
+    }
+
+    #[test]
     fn install_lock_is_beside_the_install_manifest() {
         assert_eq!(
-            install_lock(Path::new("/src/shop/.git")),
+            lock_in(&install_dir(Path::new("/src/shop/.git"))),
             PathBuf::from("/src/shop/.git/archer/install.lock")
         );
     }

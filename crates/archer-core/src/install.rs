@@ -11,8 +11,13 @@
 //! records: a git hook only while it is as Archer left it, and Claude Code hooks told by
 //! their command. It saves the manifest after each change it undoes.
 
+mod agent_cli;
 mod claude;
+mod codex;
+mod file;
 mod hook;
+mod hook_settings;
+mod instructions;
 mod manifest;
 
 use std::ffi::OsStr;
@@ -20,18 +25,21 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::agent::Agent;
 use crate::escape;
 use crate::git::{ARCHER_NOTES_REF, GitError, Repo};
-use crate::paths;
-pub use claude::ClaudeEvent;
+use crate::paths::{self, Paths, PathsError};
+use crate::process;
+use agent_cli::AgentCli;
 use claude::Located;
+pub use codex::{CODEX_STOP_HOOK_MAX_WAIT, CodexHome};
 use hook::Plan;
 pub use hook::{Hook, HookManager};
+pub use hook_settings::HookEvent;
 use manifest::Manifest;
 
 /// Far larger than any file Archer writes, so a larger one has been changed.
@@ -201,14 +209,14 @@ impl fmt::Display for WorktreeId {
     }
 }
 
-/// A key of Claude Code's settings that Archer may add: `hooks`, or an event in it.
+/// A key of an agent's hook settings that Archer may add: `hooks`, or an event in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum SettingsKey {
     /// `hooks`.
     Hooks,
     /// An event in `hooks`, such as `Stop`.
-    Event(ClaudeEvent),
+    Event(HookEvent),
 }
 
 impl TryFrom<String> for SettingsKey {
@@ -218,7 +226,7 @@ impl TryFrom<String> for SettingsKey {
         if name == "hooks" {
             return Ok(Self::Hooks);
         }
-        ClaudeEvent::ALL
+        HookEvent::ALL
             .into_iter()
             .find(|event| event.hook_event_name() == name)
             .map(Self::Event)
@@ -307,6 +315,52 @@ pub enum Undone {
     ClaudeInstructions {
         /// The worktree.
         worktree: WorktreeId,
+        /// What went with them: nothing, or the file.
+        deleted: Deleted,
+    },
+}
+
+/// One change `archer init --codex` made outside any repository, for every repository. The
+/// user-level manifest records these, and `init --codex` reports them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UserChange {
+    /// Archer added its hooks to Codex's `hooks.json`.
+    CodexHooks {
+        /// What Archer created for them: nothing, the file, or the file and Codex's folder.
+        created: Created,
+        /// The keys Archer added, which go again once nothing is left in them.
+        added_keys: Vec<SettingsKey>,
+    },
+    /// Archer registered its MCP server with Codex through `codex mcp add`.
+    CodexMcpServer {
+        /// The `archer` the server runs.
+        command: String,
+    },
+    /// Archer added its instructions to Codex's `AGENTS.md`.
+    CodexInstructions {
+        /// What Archer created for them: nothing, or the file.
+        created: Created,
+    },
+}
+
+/// What [`uninstall_codex`] did to undo one [`UserChange`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UserUndone {
+    /// Archer's hooks were removed from Codex's `hooks.json`.
+    CodexHooks {
+        /// What went with them.
+        deleted: Deleted,
+    },
+    /// The record of Archer's MCP server was dropped without looking for it, so Codex may
+    /// still have the server.
+    CodexMcpServerForgotten {
+        /// Codex's `config.toml`, where the server is.
+        config: PathBuf,
+    },
+    /// Archer's instructions were removed from Codex's `AGENTS.md`.
+    CodexInstructions {
         /// What went with them: nothing, or the file.
         deleted: Deleted,
     },
@@ -439,6 +493,33 @@ pub enum Unverified {
     },
 }
 
+/// Why Archer could not use `codex`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "because", rename_all = "snake_case")]
+pub enum CodexTrouble {
+    /// There is no `codex` on `PATH`.
+    NoCodex,
+    /// `codex` ran past its time limit, and was stopped.
+    TimedOut,
+    /// `codex` failed.
+    CodexFailed {
+        /// What it said.
+        detail: String,
+    },
+}
+
+impl fmt::Display for CodexTrouble {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoCodex => f.write_str("There is no `codex` on your PATH."),
+            Self::TimedOut => f.write_str("`codex` did not finish in time, so Archer stopped it."),
+            Self::CodexFailed { detail } => {
+                write!(f, "`codex` failed: {}.", escape::for_display(detail))
+            }
+        }
+    }
+}
+
 /// Something a command reports besides the changes it made or undid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -512,7 +593,7 @@ pub enum Notice {
         /// The settings file.
         path: PathBuf,
         /// The event.
-        event: ClaudeEvent,
+        event: HookEvent,
         /// The command.
         command: String,
     },
@@ -648,6 +729,130 @@ pub enum Notice {
         /// The command that deletes them.
         command: String,
     },
+    /// `init`, without `--codex`, found `codex` on `PATH`, and Archer has added nothing to
+    /// Codex.
+    CodexNotSetUp,
+    /// `uninstall`, without `--codex`, left what `init --codex` added to Codex, which acts
+    /// only in repositories where Archer is installed.
+    CodexKept,
+    /// Archer's hooks were already in Codex's `hooks.json` at `path`, so `init --codex` left
+    /// it.
+    CodexHooksInstalled {
+        /// Codex's `hooks.json`.
+        path: PathBuf,
+    },
+    /// `init --codex` added or changed Archer's hooks in Codex's `hooks.json` at `path`,
+    /// which Codex runs only once the user trusts them.
+    CodexHooksToTrust {
+        /// Codex's `hooks.json`.
+        path: PathBuf,
+    },
+    /// A hook for `event` in Codex's `hooks.json` at `path` runs `command`, which looks like
+    /// Archer's but is spelled differently, so `init --codex` added none beside it, and
+    /// `uninstall --codex` leaves it.
+    SimilarCodexHook {
+        /// Codex's `hooks.json`.
+        path: PathBuf,
+        /// The event.
+        event: HookEvent,
+        /// The command.
+        command: String,
+    },
+    /// Codex's `hooks.json` at `path` is not one Archer can change safely, so
+    /// `uninstall --codex` left Archer's hooks in it, and its record.
+    CodexHooksKept {
+        /// Codex's `hooks.json`.
+        path: PathBuf,
+        /// What is wrong with it.
+        detail: String,
+    },
+    /// Codex already runs this `archer` as its MCP server `archer`, so `init --codex` left
+    /// it.
+    CodexMcpServerAlreadyRegistered,
+    /// Codex already has an MCP server named `archer` that Archer did not register, so
+    /// `init --codex` left it: it is the user's.
+    CodexMcpServerTaken {
+        /// Codex's `config.toml`, where the server is.
+        config: PathBuf,
+    },
+    /// Codex has the MCP server `archer` that Archer registered for the `archer` at
+    /// `command`, which is not this one. Codex offers no command that changes it, so
+    /// `init --codex` left it.
+    CodexMcpServerOutdated {
+        /// Codex's `config.toml`, where the server is.
+        config: PathBuf,
+        /// The `archer` Archer registered.
+        command: String,
+    },
+    /// Archer could not use `codex`, `because` of what went wrong, so the MCP server may or
+    /// may not be registered. The user runs `command` if it is not.
+    CodexUnavailable {
+        /// The command that registers the server.
+        command: String,
+        /// What went wrong with `codex`.
+        #[serde(flatten)]
+        because: CodexTrouble,
+    },
+    /// Codex still has Archer's MCP server, which no command of Codex removes and Archer
+    /// never edits Codex's configuration to remove, so `uninstall --codex` kept it and its
+    /// record.
+    CodexMcpServerKept {
+        /// Codex's `config.toml`, where the server is.
+        config: PathBuf,
+    },
+    /// Codex's server named `archer` no longer runs the `archer` Archer registered, so
+    /// `uninstall --codex` left it, as the user's, and kept Archer's record.
+    CodexMcpServerNotArchers {
+        /// Codex's `config.toml`, where the server is.
+        config: PathBuf,
+    },
+    /// Archer could not read Codex's `config.toml`, so it changed nothing about Codex's MCP
+    /// servers.
+    CodexConfigUnreadable {
+        /// Codex's `config.toml`.
+        config: PathBuf,
+        /// Why.
+        detail: String,
+    },
+    /// Codex's `config.toml` sets hooks of its own, which Codex loads beside those in
+    /// `hooks.json`, with a warning.
+    CodexInlineHooks {
+        /// Codex's `config.toml`.
+        config: PathBuf,
+    },
+    /// Codex's `config.toml` turns hooks off, so Codex runs none of Archer's.
+    CodexHooksDisabled {
+        /// Codex's `config.toml`.
+        config: PathBuf,
+    },
+    /// Codex reads `override_file` instead of the file at `path` when it exists, so
+    /// `init --codex` did not add Archer's instructions to `path`.
+    CodexInstructionsOverridden {
+        /// Codex's `AGENTS.md`.
+        path: PathBuf,
+        /// Codex's `AGENTS.override.md`.
+        override_file: PathBuf,
+    },
+    /// Archer's instructions for Codex were already current in the file at `path`, so
+    /// `init --codex` left it.
+    CodexInstructionsInstalled {
+        /// Codex's `AGENTS.md`.
+        path: PathBuf,
+    },
+    /// Nobody could be asked whether to add Archer's instructions for Codex to the file at
+    /// `path`, so `init --codex` left them out.
+    CodexInstructionsNotAsked {
+        /// Codex's `AGENTS.md`.
+        path: PathBuf,
+    },
+    /// `uninstall --codex` left Archer's instructions in the file at `path`, and their
+    /// record, because of `problem`.
+    CodexInstructionsKept {
+        /// Codex's `AGENTS.md`.
+        path: PathBuf,
+        /// Why.
+        problem: InstructionsProblem,
+    },
 }
 
 impl fmt::Display for Notice {
@@ -721,6 +926,14 @@ impl fmt::Display for Notice {
                 f,
                 "{} already runs `{}` for {}, which looks like Archer's hook, so Archer added \
                  none there; `archer uninstall` leaves that one in place.",
+                shown(path),
+                escape::for_display(command),
+                event.hook_event_name()
+            ),
+            Self::SimilarCodexHook { path, event, command } => write!(
+                f,
+                "{} already runs `{}` for {}, which looks like Archer's hook, so Archer added \
+                 none there; `archer uninstall --codex` leaves that one in place.",
                 shown(path),
                 escape::for_display(command),
                 event.hook_event_name()
@@ -844,6 +1057,121 @@ impl fmt::Display for Notice {
                 f,
                 "Left the notes of Archer's reviews in {ARCHER_NOTES_REF}, which `git log \
                  --notes=archer` shows. To delete them, run:\n    {command}"
+            ),
+            Self::CodexNotSetUp => f.write_str(
+                "Codex is on your PATH. Run `archer init --codex` to give it Archer's hooks, MCP \
+                 server and instructions, which act in every repository where Archer is \
+                 installed.",
+            ),
+            Self::CodexKept => f.write_str(
+                "Left Archer's hooks, MCP server and instructions in Codex, which act only in \
+                 repositories where Archer is installed. Run `archer uninstall --codex` to \
+                 remove them.",
+            ),
+            Self::CodexHooksInstalled { path } => {
+                write!(f, "Archer's Codex hooks are already in {}.", shown(path))
+            }
+            Self::CodexHooksToTrust { path } => write!(
+                f,
+                "Codex runs the hooks in {} only once you trust them: open /hooks in Codex and \
+                 trust Archer's. It asks again after a hook changes.",
+                shown(path)
+            ),
+            Self::CodexHooksKept { path, detail } => write!(
+                f,
+                "Left Archer's hooks in {}: {}. Fix it, then run `archer uninstall --codex` \
+                 again.",
+                shown(path),
+                escape::for_display(detail)
+            ),
+            Self::CodexMcpServerAlreadyRegistered => {
+                f.write_str("Archer's MCP server is already registered with Codex.")
+            }
+            Self::CodexMcpServerTaken { config } => write!(
+                f,
+                "Codex already has an MCP server named archer, so Archer left it. To use this \
+                 Archer's, remove the [mcp_servers.archer] table from {}, then run `archer \
+                 init --codex` again.",
+                shown(config)
+            ),
+            Self::CodexMcpServerOutdated { config, command } => write!(
+                f,
+                "Codex's MCP server archer runs the `archer` Archer registered at {}, not this \
+                 one, and Codex has no command that changes it. Remove the [mcp_servers.archer] \
+                 table from {}, then run `archer init --codex` again.",
+                escape::for_display(command),
+                shown(config)
+            ),
+            Self::CodexUnavailable { command, because } => {
+                write!(f, "{because} ")?;
+                if *because == CodexTrouble::NoCodex {
+                    f.write_str("Archer did not register its MCP server with Codex. Run this once there is:")?;
+                } else {
+                    f.write_str(
+                        "Codex's MCP servers may or may not have changed. Run `codex mcp list` to \
+                         see, and this if it lists no archer:",
+                    )?;
+                }
+                write!(f, "\n    {}", escape::for_display(command))
+            }
+            Self::CodexMcpServerKept { config } => write!(
+                f,
+                "Left Archer's MCP server in Codex, which has no command that removes one. \
+                 Remove the [mcp_servers.archer] table from {} yourself, then run `archer \
+                 uninstall --codex` again to drop its record, or `archer uninstall --codex \
+                 --forget-mcp`.",
+                shown(config)
+            ),
+            Self::CodexMcpServerNotArchers { config } => write!(
+                f,
+                "Codex's MCP server named archer in {} no longer runs the `archer` Archer \
+                 registered, so Archer left it as yours. Run `archer uninstall --codex \
+                 --forget-mcp` to drop Archer's record of it.",
+                shown(config)
+            ),
+            Self::CodexConfigUnreadable { config, detail } => write!(
+                f,
+                "Archer cannot read {}: {}, so it left Codex's MCP servers as they are. Fix it, \
+                 then run the command again.",
+                shown(config),
+                escape::for_display(detail)
+            ),
+            Self::CodexInlineHooks { config } => write!(
+                f,
+                "{} sets hooks of its own as well, so Codex loads both those and hooks.json, \
+                 and warns about it.",
+                shown(config)
+            ),
+            Self::CodexHooksDisabled { config } => write!(
+                f,
+                "{} turns hooks off ([features] hooks = false), so Codex runs none of Archer's \
+                 until you turn them on.",
+                shown(config)
+            ),
+            Self::CodexInstructionsOverridden { path, override_file } => write!(
+                f,
+                "Codex reads {} instead of {} while it exists, so Archer did not add its \
+                 instructions to {}. Copy them into {} yourself if you want them; \
+                 docs/agents.md shows them.",
+                shown(override_file),
+                shown(path),
+                shown(path),
+                shown(override_file)
+            ),
+            Self::CodexInstructionsInstalled { path } => {
+                write!(f, "Archer's instructions for Codex are already in {}.", shown(path))
+            }
+            Self::CodexInstructionsNotAsked { path } => write!(
+                f,
+                "Archer did not add its instructions for Codex to {}, because it could not ask \
+                 you. Run `archer init --codex --instructions` to add them.",
+                shown(path)
+            ),
+            Self::CodexInstructionsKept { path, problem } => write!(
+                f,
+                "Left Archer's instructions in {}: {problem}. Fix it, then run `archer \
+                 uninstall --codex` again, or remove them yourself.",
+                shown(path)
             ),
         }
     }
@@ -987,6 +1315,40 @@ pub enum InstallError {
         /// What is wrong with it.
         detail: String,
     },
+    /// The user-level install manifest, which records what `archer init --codex` added to
+    /// Codex, is not one Archer can use.
+    #[error(
+        "the user-level install manifest {} cannot be used: {detail}; restore it, or undo \
+         what `archer init --codex` changed by hand",
+        shown(path)
+    )]
+    BadUserManifest {
+        /// The manifest.
+        path: PathBuf,
+        /// What is wrong with it.
+        detail: String,
+    },
+    /// Codex's `hooks.json`, or Codex's folder, is not one Archer can change safely.
+    #[error(
+        "Archer cannot add its hooks to {}: {}; fix it, then run `archer init --codex` again",
+        shown(path),
+        escape::for_display(detail)
+    )]
+    BadCodexHooks {
+        /// Codex's `hooks.json`, or Codex's folder when that is the problem.
+        path: PathBuf,
+        /// What is wrong with it.
+        detail: String,
+    },
+    /// Where Codex keeps its files cannot be told.
+    #[error("Archer cannot tell where Codex keeps its files: {detail}")]
+    NoCodexHome {
+        /// Why.
+        detail: String,
+    },
+    /// Archer's own state directory, which holds the user-level manifest, cannot be used.
+    #[error(transparent)]
+    Paths(#[from] PathsError),
     /// The worktree's git directory is not where git keeps a worktree's, so Archer cannot
     /// name the worktree in its manifest.
     #[error(
@@ -1037,21 +1399,13 @@ pub fn init(
     mcp: Option<&OsStr>,
     instructions: Instructions,
 ) -> Result<Report<Change>, InstallError> {
-    let claude = mcp.map(|search_path| Claude { search_path, time_limit: claude::mcp::TIME_LIMIT });
-    init_within(repo, archer, claude, instructions)
-}
-
-/// Where to find `claude`, and how long each of its commands may run.
-#[derive(Debug, Clone, Copy)]
-struct Claude<'a> {
-    search_path: &'a OsStr,
-    time_limit: Duration,
+    init_within(repo, archer, mcp.map(AgentCli::on), instructions)
 }
 
 fn init_within(
     repo: &Repo,
     archer: &Path,
-    claude: Option<Claude<'_>>,
+    claude: Option<AgentCli<'_>>,
     instructions: Instructions,
 ) -> Result<Report<Change>, InstallError> {
     let hooks_dir = hooks_dir(repo, true)?;
@@ -1059,7 +1413,7 @@ fn init_within(
         return Err(InstallError::SharedHooksDir { path: hooks_dir });
     }
     let tracked = repo.tracks(&hooks_dir)?;
-    let mut manifest = Manifest::open(repo.common_dir())?;
+    let mut manifest = Manifest::open(&paths::install_dir(repo.common_dir()))?;
     let installed =
         install_all(&mut manifest, repo, &hooks_dir, tracked, archer, claude, instructions);
     let closed = manifest.close();
@@ -1107,7 +1461,118 @@ pub fn exclude_file(repo: &Repo) -> PathBuf {
 /// [`InstallError::BadManifest`] when the manifest cannot be used, and
 /// [`InstallError::Io`] when it cannot be read.
 pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
-    manifest::records_any_change(&paths::install_manifest(repo.common_dir()))
+    manifest::records_any_change::<Change>(&paths::install_manifest(repo.common_dir()))
+}
+
+/// The hook events Archer installs a hook for in `agent`, which `archer hook <agent>`
+/// handles: none for an agent whose hooks Archer does not install.
+#[must_use]
+pub fn hook_events(agent: Agent) -> &'static [HookEvent] {
+    match agent {
+        Agent::Claude => claude::SCHEMA.events,
+        Agent::Codex => codex::SCHEMA.events,
+        Agent::Cursor | Agent::Gemini => &[],
+    }
+}
+
+/// Checks, changing nothing, that [`init_codex`] can use the user-level manifest in `paths`'
+/// state directory, and add Archer's hooks to Codex's `hooks.json` in `home` or leave it
+/// alone and say why, so that a caller can refuse before it changes anything else.
+///
+/// # Errors
+///
+/// [`InstallError::BadUserManifest`] or [`InstallError::BadCodexHooks`] when it cannot, and
+/// [`InstallError::Io`] when a file cannot be read.
+pub fn check_codex(paths: &Paths, home: &CodexHome) -> Result<(), InstallError> {
+    codex::check(paths, home)
+}
+
+/// Adds Archer's pieces to Codex, in `home`, for every repository: its hooks to `hooks.json`,
+/// its MCP server through the `codex` on `mcp`, a search path, unless it is `None`, when
+/// Codex's MCP servers are left as they are, and its instructions to `AGENTS.md` as
+/// `instructions` says. `codex` is looked for outside `repo`, as `claude` is. Each change is
+/// recorded in the user-level manifest in `paths`' state directory, which takes its own
+/// lock. What is already there is left as it is, and a hook added or changed is reported
+/// with the reminder that Codex runs it only once trusted.
+///
+/// # Errors
+///
+/// [`InstallError::BadUserManifest`] or [`InstallError::BadCodexHooks`] before anything is
+/// changed. [`InstallError::Io`] or
+/// [`InstallError::Paths`] when a file cannot be changed, after the changes before it were
+/// made and recorded; [`uninstall_codex`] undoes them.
+pub fn init_codex(
+    paths: &Paths,
+    home: &CodexHome,
+    repo: &Repo,
+    archer: &Path,
+    mcp: Option<&OsStr>,
+    instructions: Instructions,
+) -> Result<Report<UserChange>, InstallError> {
+    let outside = repository_folders(Some(repo));
+    codex::init(paths, home, &outside, archer, mcp.map(AgentCli::on), instructions)
+}
+
+/// Whether [`init_codex`] would write Archer's instructions to Codex's `AGENTS.md` in
+/// `home` if allowed. It only reads, so that the caller can ask the user first.
+///
+/// # Errors
+///
+/// [`InstallError::Io`] when the file cannot be read.
+pub fn would_add_codex_instructions(home: &CodexHome) -> Result<bool, InstallError> {
+    codex::instructions::would_write(home)
+}
+
+/// Undoes what the user-level manifest in `paths`' state directory records, newest first:
+/// Archer's hooks, told by their command, from Codex's `hooks.json` in `home`, and its
+/// instructions from between their markers. Codex has no command that removes an MCP
+/// server, and Archer never writes Codex's `config.toml`, so Archer's server is only looked
+/// for there: its record goes once Codex has no server named `archer`, and stays, with a
+/// notice, while it has one or the file cannot be read. With `forget_mcp`, the record is
+/// dropped without looking.
+///
+/// # Errors
+///
+/// [`InstallError::BadUserManifest`] when the manifest cannot be used, and
+/// [`InstallError::Io`] when a file cannot be inspected or changed. What was undone before
+/// that stays undone and out of the manifest.
+pub fn uninstall_codex(
+    paths: &Paths,
+    home: &CodexHome,
+    forget_mcp: bool,
+) -> Result<Report<UserUndone>, InstallError> {
+    codex::uninstall_all(paths, home, forget_mcp)
+}
+
+/// Whether the user-level manifest in `paths`' state directory records anything Archer added
+/// to Codex. It only reads, and takes no lock.
+///
+/// # Errors
+///
+/// [`InstallError::BadUserManifest`] when the manifest cannot be used, and
+/// [`InstallError::Io`] when it cannot be read.
+pub fn codex_installed(paths: &Paths) -> Result<bool, InstallError> {
+    codex::installed(paths)
+}
+
+/// Whether there is a `codex` in the folders of `search_path` outside `repo`, where
+/// [`init_codex`] would look for it.
+#[must_use]
+pub fn codex_on_path(repo: &Repo, search_path: &OsStr) -> bool {
+    let outside = repository_folders(Some(repo));
+    process::find_program("codex", search_path, &outside).is_some()
+}
+
+/// The folders of `repo` where it could plant a program Archer would run: its worktree, its
+/// git directory, and its main worktree.
+fn repository_folders(repo: Option<&Repo>) -> Vec<&Path> {
+    let Some(repo) = repo else {
+        return Vec::new();
+    };
+    let common = repo.common_dir();
+    let mut folders = vec![repo.worktree(), common];
+    folders.extend(common.parent().filter(|_| common.ends_with(".git")));
+    folders
 }
 
 /// Undoes what the manifest records, newest first, saving the manifest after each change,
@@ -1129,8 +1594,7 @@ pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
 /// be inspected, removed or moved. What was undone before that stays undone and out of the
 /// manifest, and running `uninstall` again finishes the rest.
 pub fn uninstall(repo: &Repo, mcp: Option<&OsStr>) -> Result<Report<Undone>, InstallError> {
-    let claude = mcp.map(|search_path| Claude { search_path, time_limit: claude::mcp::TIME_LIMIT });
-    let mut report = uninstall_within(repo, claude)?;
+    let mut report = uninstall_within(repo, mcp.map(AgentCli::on))?;
     // The notes are the user's record of past reviews, so they go only when the user says.
     if repo.resolve_commit(ARCHER_NOTES_REF).is_ok() {
         let command = format!("git update-ref -d {ARCHER_NOTES_REF}");
@@ -1141,14 +1605,14 @@ pub fn uninstall(repo: &Repo, mcp: Option<&OsStr>) -> Result<Report<Undone>, Ins
 
 fn uninstall_within(
     repo: &Repo,
-    claude: Option<Claude<'_>>,
+    claude: Option<AgentCli<'_>>,
 ) -> Result<Report<Undone>, InstallError> {
     let manifest_path = paths::install_manifest(repo.common_dir());
     if metadata_if_exists(&manifest_path)?.is_none() {
         return Ok(Report::default());
     }
     let hooks_dir = hooks_dir(repo, false)?;
-    let mut manifest = Manifest::open(repo.common_dir())?;
+    let mut manifest = Manifest::open(&paths::install_dir(repo.common_dir()))?;
     let undone = undo_all(&mut manifest, &hooks_dir, repo, claude);
     let closed = manifest.close();
     let report = undone?;
@@ -1157,12 +1621,12 @@ fn uninstall_within(
 }
 
 fn install_all(
-    manifest: &mut Manifest,
+    manifest: &mut Manifest<Change>,
     repo: &Repo,
     hooks_dir: &Path,
     tracked: bool,
     archer: &Path,
-    claude: Option<Claude<'_>>,
+    claude: Option<AgentCli<'_>>,
     instructions: Instructions,
 ) -> Result<Report<Change>, InstallError> {
     claude::check(repo)?;
@@ -1187,7 +1651,7 @@ fn install_all(
 }
 
 fn install_hooks(
-    manifest: &mut Manifest,
+    manifest: &mut Manifest<Change>,
     hooks_dir: &Path,
     archer: &Path,
 ) -> Result<Report<Change>, InstallError> {
@@ -1254,7 +1718,7 @@ fn install_hooks(
 }
 
 /// The index and hash of the latest record of Archer writing `hook`.
-fn last_wrote(manifest: &Manifest, hook: Hook) -> Option<(usize, ContentHash)> {
+fn last_wrote(manifest: &Manifest<Change>, hook: Hook) -> Option<(usize, ContentHash)> {
     manifest.changes().iter().enumerate().rev().find_map(|(index, change)| match change {
         Change::Wrote { hook: wrote, blake3 } if *wrote == hook => Some((index, blake3.clone())),
         _ => None,
@@ -1262,7 +1726,7 @@ fn last_wrote(manifest: &Manifest, hook: Hook) -> Option<(usize, ContentHash)> {
 }
 
 /// Whether the manifest says Archer moved the user's `hook` aside.
-fn has_moved(manifest: &Manifest, hook: Hook) -> bool {
+fn has_moved(manifest: &Manifest<Change>, hook: Hook) -> bool {
     manifest.changes().contains(&Change::Moved { hook })
 }
 
@@ -1270,7 +1734,7 @@ fn has_moved(manifest: &Manifest, hook: Hook) -> bool {
 /// as they were. When it fails, the record goes too.
 fn make(
     change: Change,
-    manifest: &mut Manifest,
+    manifest: &mut Manifest<Change>,
     report: &mut Report<Change>,
     perform: impl FnOnce() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
@@ -1286,10 +1750,10 @@ fn make(
 }
 
 fn undo_all(
-    manifest: &mut Manifest,
+    manifest: &mut Manifest<Change>,
     hooks_dir: &Path,
     repo: &Repo,
-    claude: Option<Claude<'_>>,
+    claude: Option<AgentCli<'_>>,
 ) -> Result<Report<Undone>, InstallError> {
     let mut report = Report::default();
     let current = match WorktreeId::of(repo) {
@@ -1363,7 +1827,7 @@ fn undo(
     hooks_dir: &Path,
     repo: &Repo,
     current: Option<&WorktreeId>,
-    claude: Option<Claude<'_>>,
+    claude: Option<AgentCli<'_>>,
 ) -> Result<Undo<Undone>, InstallError> {
     match change {
         Change::McpServer { worktree, command } => {
@@ -1534,8 +1998,9 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use super::claude;
     use super::{
-        Change, ClaudeEvent, Created, Deleted, ExcludeLine, Hook, InstallError, Instructions,
+        Change, Created, Deleted, ExcludeLine, Hook, HookEvent, InstallError, Instructions,
         InstructionsProblem, Notice, Report, SettingsKey, Undone, Unverified, WorktreeId,
         claude_settings, exclude_file, init, init_within, is_installed, uninstall,
         uninstall_within, would_add_instructions,
@@ -2321,16 +2786,21 @@ esac
     }
 
     fn archers_settings() -> serde_json::Value {
-        let events: serde_json::Map<_, _> = super::ClaudeEvent::ALL
+        let events: serde_json::Map<_, _> = HookEvent::ALL
             .into_iter()
-            .map(|event| (event.hook_event_name().to_owned(), serde_json::json!([event.group()])))
+            .map(|event| {
+                (
+                    event.hook_event_name().to_owned(),
+                    serde_json::json!([claude::SCHEMA.group(event)]),
+                )
+            })
             .collect();
         serde_json::json!({ "hooks": events })
     }
 
     fn all_keys() -> Vec<SettingsKey> {
         let mut keys = vec![SettingsKey::Hooks];
-        keys.extend(ClaudeEvent::ALL.map(SettingsKey::Event));
+        keys.extend(HookEvent::ALL.map(SettingsKey::Event));
         keys
     }
 
@@ -2408,7 +2878,7 @@ esac
         let merged = json_at(&fixture.settings());
         assert_eq!(merged["model"], "opus");
         assert_eq!(merged["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
-        assert_eq!(merged["hooks"]["Stop"][1], super::ClaudeEvent::Stop.group());
+        assert_eq!(merged["hooks"]["Stop"][1], claude::SCHEMA.group(HookEvent::Stop));
         assert_eq!(merged["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(merged["hooks"]["SessionStart"], archers_settings()["hooks"]["SessionStart"]);
         assert_eq!(mode(&fixture.settings()), 0o640);
@@ -2418,10 +2888,10 @@ esac
                 worktree: WorktreeId::Main,
                 created: Created::Nothing,
                 added_keys: [
-                    ClaudeEvent::PostToolUse,
-                    ClaudeEvent::PostToolUseFailure,
-                    ClaudeEvent::UserPromptSubmit,
-                    ClaudeEvent::SessionStart,
+                    HookEvent::PostToolUse,
+                    HookEvent::PostToolUseFailure,
+                    HookEvent::UserPromptSubmit,
+                    HookEvent::SessionStart,
                 ]
                 .map(SettingsKey::Event)
                 .to_vec(),
@@ -2651,7 +3121,7 @@ esac
             deleted: Deleted::Nothing
         }));
         let without_record_of_added_keys: serde_json::Map<String, serde_json::Value> =
-            ClaudeEvent::ALL
+            HookEvent::ALL
                 .into_iter()
                 .map(|event| (event.hook_event_name().to_owned(), serde_json::json!([])))
                 .collect();
@@ -2940,7 +3410,7 @@ esac
             report.notices(),
             [Notice::SimilarClaudeHook {
                 path: fixture.settings(),
-                event: ClaudeEvent::Stop,
+                event: HookEvent::Stop,
                 command: "/usr/local/bin/archer hook claude stop".to_owned(),
             }]
         );
@@ -3082,7 +3552,7 @@ esac
         let late = fixture.root().join("written-after-the-limit");
         let script = format!("#!/bin/sh\n(sleep 2; touch '{}') &\nsleep 30\n", late.display());
         write_script(&slow.join("claude"), &script, 0o755);
-        let claude = super::Claude {
+        let claude = super::AgentCli {
             search_path: &with_system_tools(&slow),
             time_limit: Duration::from_millis(300),
         };
@@ -3462,7 +3932,7 @@ esac
         let fixture = Fixture::new();
         fixture.init();
         let slow = claude_in(&fixture, "slow-bin", "#!/bin/sh\nsleep 30\n");
-        let claude = super::Claude {
+        let claude = super::AgentCli {
             search_path: &with_system_tools(&slow),
             time_limit: Duration::from_millis(300),
         };
@@ -3517,7 +3987,7 @@ esac
         let lingering = claude_in(&fixture, "lingering-bin", &script);
         // macOS may hold a new program back the first time it runs, while it checks it.
         Command::new(lingering.join("claude")).arg("ready").status().unwrap();
-        let claude = super::Claude {
+        let claude = super::AgentCli {
             search_path: &with_system_tools(&lingering),
             time_limit: Duration::from_secs(3),
         };

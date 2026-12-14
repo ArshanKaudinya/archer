@@ -1,5 +1,6 @@
-//! End-to-end checks of `archer hook claude`, the command Claude Code's hooks run, with
-//! hook input as Claude Code sends it and findings seeded through `archer-core`.
+//! End-to-end checks of `archer hook claude` and `archer hook codex`, the commands Claude
+//! Code's and Codex's hooks run, with hook input as each agent sends it and findings seeded
+//! through `archer-core`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -203,14 +204,14 @@ fn seed_from_session(
     session: &str,
     findings: &[NewFinding],
 ) -> Vec<FindingId> {
-    seed_job(store, sandbox, commit, Some(session), true, findings)
+    seed_job(store, sandbox, commit, Some((Agent::Claude, session)), true, findings)
 }
 
 fn seed_job(
     store: &mut Store,
     sandbox: &Sandbox,
     commit: &str,
-    session: Option<&str>,
+    session: Option<(Agent, &str)>,
     done: bool,
     findings: &[NewFinding],
 ) -> Vec<FindingId> {
@@ -222,8 +223,8 @@ fn seed_job(
         worktree,
         target: Target::Commit(commit.parse().unwrap()),
         priority: if session.is_some() { Priority::AgentCommit } else { Priority::UserCommit },
-        agent: session.map(|_| Agent::Claude),
-        session: session.map(str::to_owned),
+        agent: session.map(|(agent, _)| agent),
+        session: session.map(|(_, session)| session.to_owned()),
         transcript: None,
         requested: Request::Event,
     };
@@ -658,7 +659,7 @@ fn garbage_input_exits_0_and_logs_one_line() {
 fn unknown_events_and_agents_exit_0_and_log_one_line_each() {
     let sandbox = Sandbox::new();
 
-    for args in [&["claude", "pre-compact"][..], &["codex", "stop"], &[], &["--bogus"]] {
+    for args in [&["claude", "pre-compact"][..], &["cursor", "stop"], &[], &["--bogus"]] {
         assert_silent_success(&sandbox.hook_args(args, "{}"));
     }
 
@@ -668,7 +669,7 @@ fn unknown_events_and_agents_exit_0_and_log_one_line_each() {
         log.contains("archer hook claude pre-compact: `pre-compact` is not a Claude Code hook"),
         "{log}"
     );
-    assert!(log.contains("archer hook codex stop: Archer has no hooks for codex yet"), "{log}");
+    assert!(log.contains("archer hook cursor stop: Archer has no hooks for cursor yet"), "{log}");
 }
 
 #[test]
@@ -1012,5 +1013,327 @@ fn your_prompt_starts_the_rounds_over_even_while_claude_works_outside_the_reposi
 
     assert_silent_success(&prompted);
     assert!(block_reason(&stop).contains("round 3"));
+    assert_eq!(sandbox.log(), "");
+}
+
+/// Runs `archer hook codex <event>` with `input` on stdin, as Codex does.
+fn codex_hook(sandbox: &Sandbox, event: &str, input: &str) -> Output {
+    sandbox.hook_args(&["codex", event], input)
+}
+
+/// The fields of Codex's hook input that every event has.
+fn codex_common(sandbox: &Sandbox, event: &str) -> Value {
+    json!({
+        "session_id": SESSION,
+        "transcript_path": null,
+        "cwd": sandbox.repo(),
+        "hook_event_name": event,
+        "model": "gpt-5-codex",
+    })
+}
+
+fn codex_stop_input(sandbox: &Sandbox, active: bool) -> String {
+    with(
+        codex_common(sandbox, "Stop"),
+        json!({ "turn_id": "turn-7", "stop_hook_active": active, "last_assistant_message": "Done." }),
+    )
+}
+
+/// Codex's input after its Bash tool ran `command`. Codex never says how long it ran.
+fn codex_bash_input(sandbox: &Sandbox, command: &str) -> String {
+    with(
+        codex_common(sandbox, "PostToolUse"),
+        json!({
+            "turn_id": "turn-7",
+            "tool_name": "Bash",
+            "tool_use_id": "call_1",
+            "tool_input": { "command": command },
+            "tool_response": "[main 1a2b3c4] Fix",
+        }),
+    )
+}
+
+/// Adds a review of `commit` that Codex made in `session`, finished when `done`.
+fn seed_from_codex(
+    store: &mut Store,
+    sandbox: &Sandbox,
+    commit: &str,
+    session: &str,
+    done: bool,
+    findings: &[NewFinding],
+) -> Vec<FindingId> {
+    seed_job(store, sandbox, commit, Some((Agent::Codex, session)), done, findings)
+}
+
+#[test]
+fn codex_stop_delivers_unseen_findings_once_as_a_block_decision_for_codex() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    let ids = seed(&mut store, &sandbox, OTHER_COMMIT, true, &[refund()]);
+
+    let first = codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false));
+    let second = codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false));
+
+    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(stderr(&first), "");
+    let decision: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(decision.as_object().unwrap().len(), 2, "{decision}");
+    assert_eq!(decision["decision"], "block");
+    let reason = decision["reason"].as_str().unwrap();
+    assert!(reason.starts_with("Archer has 1 finding you have not seen yet."), "{reason}");
+    assert!(reason.contains(&format!("archer resolve {} fixed --agent codex", ids[0])), "{reason}");
+    assert_eq!(state_of(&store, ids[0]), State::Delivered);
+    assert_silent_success(&second);
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn codex_stop_reports_the_turn_end_for_codexs_session() {
+    let sandbox = Sandbox::new();
+
+    let output = codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false));
+
+    assert_silent_success(&output);
+    let events = sandbox.spooled();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind(), &EventKind::TurnEnd);
+    assert_eq!(events[0].agent(), Some(Agent::Codex));
+    assert_eq!(events[0].session(), Some(SESSION));
+    assert_eq!(events[0].transcript(), None);
+}
+
+#[test]
+fn codex_stop_never_blocks_while_codex_is_already_continuing_for_a_stop_hook() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    let ids = seed(&mut store, &sandbox, OTHER_COMMIT, true, &[refund()]);
+
+    let output = codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, true));
+
+    assert_silent_success(&output);
+    assert_eq!(state_of(&store, ids[0]), State::Open);
+    assert_eq!(sandbox.spooled().len(), 1);
+}
+
+#[test]
+fn codex_stop_waits_for_the_review_of_the_sessions_commit_and_delivers_it() {
+    let sandbox = Sandbox::new();
+    sandbox.configure("[delivery]\nwait_secs = 15\n");
+    let head = sandbox.commit("Fix the refund");
+    let mut store = sandbox.store();
+    seed_from_codex(&mut store, &sandbox, &head, SESSION, false, &[refund()]);
+    let repo = queue::find_repo(&store, &sandbox.repo().join(".git")).unwrap().unwrap();
+    let target = Target::Commit(head.parse().unwrap());
+    let job = queue::find_review(&store, repo, &target).unwrap().unwrap().id;
+    let _engine = sandbox.engine_socket();
+    let finisher = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(700));
+        finish(&mut store, job);
+    });
+
+    let start = Instant::now();
+    let output = codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false));
+    let elapsed = start.elapsed();
+    finisher.join().unwrap();
+
+    assert!(elapsed >= Duration::from_millis(600), "it waited: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(10), "not to the end: {elapsed:?}");
+    let decision: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let reason = decision["reason"].as_str().unwrap();
+    assert!(reason.contains("Refund can exceed"), "{reason}");
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn codex_stop_waits_at_most_twenty_seconds_whatever_the_configured_wait() {
+    let sandbox = Sandbox::new();
+    sandbox.configure("[delivery]\nwait_secs = 60\n");
+    let head = sandbox.commit("Fix the refund");
+    let mut store = sandbox.store();
+    seed_from_codex(&mut store, &sandbox, &head, SESSION, false, &[]);
+    let _engine = sandbox.engine_socket();
+
+    let start = Instant::now();
+    let output = codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false));
+    let elapsed = start.elapsed();
+
+    assert_silent_success(&output);
+    assert!(elapsed >= Duration::from_secs(19), "it waited: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(28), "within the hook's 30 s: {elapsed:?}");
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn codex_stop_does_not_wait_for_another_sessions_commit_or_without_the_engine() {
+    let sandbox = Sandbox::new();
+    sandbox.configure("[delivery]\nwait_secs = 15\n");
+    let head = sandbox.commit("Fix the refund");
+    let mut store = sandbox.store();
+    seed_from_codex(&mut store, &sandbox, &head, "another-session", false, &[]);
+
+    let without_engine = Instant::now();
+    assert_silent_success(&codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false)));
+    let without_engine = without_engine.elapsed();
+    let _engine = sandbox.engine_socket();
+    let other_session = Instant::now();
+    assert_silent_success(&codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false)));
+    let other_session = other_session.elapsed();
+
+    assert!(without_engine < Duration::from_secs(5), "{without_engine:?}");
+    assert!(other_session < Duration::from_secs(5), "{other_session:?}");
+}
+
+#[test]
+fn codex_stop_pushes_two_rounds_then_lets_codex_stop_and_tells_you_once() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    let round = |store: &mut Store, n: u8| {
+        seed_from_codex(
+            store,
+            &sandbox,
+            &fake_commit(n),
+            SESSION,
+            true,
+            &[titled(&format!("round {n}"))],
+        );
+        codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false))
+    };
+
+    let first = round(&mut store, 1);
+    let second = round(&mut store, 2);
+    let third = round(&mut store, 3);
+    let fourth = round(&mut store, 4);
+
+    assert!(block_reason(&first).contains("round 1"));
+    assert!(block_reason(&second).contains("round 2"));
+    assert_eq!(system_message(&third), json!({ "systemMessage": ROUNDS_NOTE }));
+    assert_silent_success(&fourth);
+}
+
+#[test]
+fn codex_prompt_starts_the_rounds_over_and_prints_nothing() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    for n in 1..=3 {
+        seed_from_codex(
+            &mut store,
+            &sandbox,
+            &fake_commit(n),
+            SESSION,
+            true,
+            &[titled(&format!("round {n}"))],
+        );
+        codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false));
+    }
+    let prompt = with(
+        codex_common(&sandbox, "UserPromptSubmit"),
+        json!({ "turn_id": "turn-8", "prompt": "Carry on" }),
+    );
+
+    let prompted = codex_hook(&sandbox, "user-prompt-submit", &prompt);
+    let after = codex_hook(&sandbox, "stop", &codex_stop_input(&sandbox, false));
+
+    assert_silent_success(&prompted);
+    assert!(block_reason(&after).contains("round 3"));
+    assert!(sandbox.spooled().iter().all(|event| event.kind() == &EventKind::TurnEnd));
+}
+
+#[test]
+fn codex_session_start_gets_unseen_findings_as_plain_text() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    let ids = seed(&mut store, &sandbox, OTHER_COMMIT, true, &[hostile()]);
+    let input = with(codex_common(&sandbox, "SessionStart"), json!({ "source": "startup" }));
+
+    let first = codex_hook(&sandbox, "session-start", &input);
+    let second = codex_hook(&sandbox, "session-start", &input);
+
+    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(stderr(&first), "");
+    let text = stdout(&first);
+    assert!(text.starts_with("Archer has 1 finding you have not seen yet."), "{text}");
+    assert!(text.contains(&format!("archer resolve {} fixed --agent codex", ids[0])), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert!(serde_json::from_str::<Value>(&text).is_err(), "plain text: {text}");
+    assert_eq!(state_of(&store, ids[0]), State::Delivered);
+    assert_silent_success(&second);
+}
+
+#[test]
+fn a_codex_commit_is_tagged_as_codexs_and_the_hook_never_waits() {
+    let sandbox = Sandbox::new();
+    sandbox.configure("[delivery]\nwait_secs = 15\n");
+    let head = sandbox.commit("Fix the refund");
+    let _engine = sandbox.engine_socket();
+
+    let start = Instant::now();
+    let output = codex_hook(
+        &sandbox,
+        "post-tool-use",
+        &codex_bash_input(&sandbox, "git commit -am 'Fix the refund'"),
+    );
+    let elapsed = start.elapsed();
+
+    assert_silent_success(&output);
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    let events = sandbox.spooled();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(events[0].kind(), EventKind::Commit(id) if id.as_str() == head));
+    assert_eq!(events[0].agent(), Some(Agent::Codex));
+    assert_eq!(events[0].session(), Some(SESSION));
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_codex_command_that_made_no_new_commit_is_ignored() {
+    let sandbox = Sandbox::new();
+    sandbox.commit_at("Old", Some(&seconds_ago(11 * 60)));
+
+    for command in ["git commit -m x", "git log --grep commit"] {
+        let output = codex_hook(&sandbox, "post-tool-use", &codex_bash_input(&sandbox, command));
+        assert_silent_success(&output);
+    }
+
+    assert_eq!(sandbox.spooled(), []);
+}
+
+#[test]
+fn in_a_repository_without_archer_every_codex_hook_is_silent_and_sends_nothing() {
+    let sandbox = Sandbox::without_archer();
+    sandbox.commit("Fix the refund");
+    let mut store = sandbox.store();
+    seed(&mut store, &sandbox, OTHER_COMMIT, true, &[refund()]);
+
+    for (event, input) in [
+        ("post-tool-use", codex_bash_input(&sandbox, "git commit -m x")),
+        ("stop", codex_stop_input(&sandbox, false)),
+        ("user-prompt-submit", codex_common(&sandbox, "UserPromptSubmit").to_string()),
+        ("session-start", codex_common(&sandbox, "SessionStart").to_string()),
+    ] {
+        assert_silent_success(&codex_hook(&sandbox, event, &input));
+    }
+
+    assert_eq!(sandbox.spooled(), []);
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_codex_prompt_never_creates_or_migrates_the_database() {
+    let sandbox = Sandbox::without_archer();
+    let prompt = codex_common(&sandbox, "UserPromptSubmit").to_string();
+
+    assert_silent_success(&codex_hook(&sandbox, "user-prompt-submit", &prompt));
+    assert!(!sandbox.database().exists());
+
+    let old = rusqlite::Connection::open(sandbox.database()).unwrap();
+    old.execute_batch("CREATE TABLE t (x); PRAGMA user_version = 1;").unwrap();
+    drop(old);
+
+    assert_silent_success(&codex_hook(&sandbox, "user-prompt-submit", &prompt));
+    let version: i64 = rusqlite::Connection::open(sandbox.database())
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
     assert_eq!(sandbox.log(), "");
 }

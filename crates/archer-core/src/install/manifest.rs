@@ -1,13 +1,19 @@
 //! The record of every change `archer init` made, which `archer uninstall` reads, and the
-//! lock that lets one of them at a time use it.
+//! lock that lets one of them at a time use it. A repository keeps one in its git directory,
+//! of [`Change`]s; the user keeps one in Archer's state directory, of [`UserChange`]s, for
+//! what `archer init --codex` adds for every repository.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+#[cfg(doc)]
+use super::UserChange;
+use super::file::Written;
 use super::{Change, ContentHash, InstallError};
 use crate::paths;
 
@@ -26,45 +32,82 @@ const LOCK_ATTEMPTS: usize = 100;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stored {
+struct Stored<T> {
     v: u8,
-    changes: Vec<Change>,
+    changes: T,
 }
 
 /// The manifest, read while holding an exclusive lock that is released when this is
 /// dropped. Every change to it is saved at once.
 #[derive(Debug)]
-pub(super) struct Manifest {
+pub(super) struct Manifest<C> {
     path: PathBuf,
     lock_path: PathBuf,
     _lock: File,
-    changes: Vec<Change>,
+    changes: Vec<C>,
 }
 
-impl Manifest {
-    /// Takes the install lock of the repository whose git directory is `git_dir`, waiting
-    /// for another run to finish, and then reads its manifest. A missing one has no changes.
+impl<C: Clone + Serialize + DeserializeOwned> Manifest<C> {
+    /// Takes the install lock in `dir`, a repository's folder in its git directory or the
+    /// user's in Archer's state directory, waiting for another run to finish, and then reads
+    /// the manifest beside it. A missing one has no changes.
     ///
     /// # Errors
     ///
     /// [`InstallError::BadManifest`] when it is not a regular file, is too large, or does not
     /// parse, and [`InstallError::Io`] when it cannot be read or the lock cannot be taken.
-    pub(super) fn open(git_dir: &Path) -> Result<Self, InstallError> {
-        let lock_path = paths::install_lock(git_dir);
+    pub(super) fn open(dir: &Path) -> Result<Self, InstallError> {
+        let lock_path = paths::lock_in(dir);
         let lock = lock(&lock_path)?;
-        let path = paths::install_manifest(git_dir);
+        let path = paths::manifest_in(dir);
         let changes = load(&path)?;
         Ok(Self { path, lock_path, _lock: lock, changes })
     }
 
-    pub(super) fn changes(&self) -> &[Change] {
+    pub(super) fn changes(&self) -> &[C] {
         &self.changes
     }
 
+    /// The first change that `is` picks, and its index.
+    pub(super) fn find(&self, is: impl Fn(&C) -> bool) -> Option<(usize, C)> {
+        self.changes
+            .iter()
+            .enumerate()
+            .find(|(_, change)| is(change))
+            .map(|(index, change)| (index, change.clone()))
+    }
+
     /// Adds `change` and saves.
-    pub(super) fn record(&mut self, change: Change) -> Result<(), InstallError> {
+    pub(super) fn record(&mut self, change: C) -> Result<(), InstallError> {
         self.changes.push(change);
         self.save()
+    }
+
+    /// Records `change` in place of `previous`, the record it replaces and its index, if
+    /// there is one, then makes it with `write`. If `write` does not make the change, the
+    /// manifest is put back as it was. Gives the change once made, or `None` when another
+    /// program changed the file first.
+    pub(super) fn record_while(
+        &mut self,
+        previous: Option<(usize, C)>,
+        change: C,
+        write: impl FnOnce() -> Result<Written, InstallError>,
+    ) -> Result<Option<C>, InstallError> {
+        self.put(previous.as_ref().map(|(index, _)| *index), change.clone())?;
+        let written = write();
+        if !matches!(written, Ok(Written::Done)) {
+            // The error that stopped the change matters more than one putting the record
+            // back. A record left behind is of a change never made, which `uninstall` finds
+            // nothing of.
+            let _ = match previous {
+                Some((index, previous)) => self.replace(index, previous),
+                None => self.forget_last(),
+            };
+        }
+        match written? {
+            Written::Done => Ok(Some(change)),
+            Written::Raced => Ok(None),
+        }
     }
 
     /// Removes the change recorded last and saves.
@@ -81,7 +124,7 @@ impl Manifest {
 
     /// Records `change` in place of the change at `index`, or after the others without one,
     /// and saves.
-    pub(super) fn put(&mut self, index: Option<usize>, change: Change) -> Result<(), InstallError> {
+    pub(super) fn put(&mut self, index: Option<usize>, change: C) -> Result<(), InstallError> {
         match index {
             Some(index) => self.replace(index, change),
             None => self.record(change),
@@ -89,18 +132,9 @@ impl Manifest {
     }
 
     /// Replaces the change at `index` with `change` and saves.
-    pub(super) fn replace(&mut self, index: usize, change: Change) -> Result<(), InstallError> {
+    pub(super) fn replace(&mut self, index: usize, change: C) -> Result<(), InstallError> {
         if let Some(recorded) = self.changes.get_mut(index) {
             *recorded = change;
-        }
-        self.save()
-    }
-
-    /// Records `blake3` as what Archer wrote at `index`, which must be a `wrote` change, and
-    /// saves.
-    pub(super) fn set_hash(&mut self, index: usize, hash: ContentHash) -> Result<(), InstallError> {
-        if let Some(Change::Wrote { blake3, .. }) = self.changes.get_mut(index) {
-            *blake3 = hash;
         }
         self.save()
     }
@@ -144,7 +178,7 @@ impl Manifest {
         }
         let io_error =
             |source| InstallError::Io { action: "write", path: self.path.clone(), source };
-        let mut json = serde_json::to_vec(&Stored { v: VERSION, changes: self.changes.clone() })
+        let mut json = serde_json::to_vec(&Stored { v: VERSION, changes: self.changes.as_slice() })
             .map_err(|error| io_error(io::Error::other(error)))?;
         json.push(b'\n');
         let mut temporary = self.path.clone().into_os_string();
@@ -163,6 +197,17 @@ impl Manifest {
             let _ = fs::remove_file(&temporary);
         }
         written
+    }
+}
+
+impl Manifest<Change> {
+    /// Records `blake3` as what Archer wrote at `index`, which must be a `wrote` change, and
+    /// saves.
+    pub(super) fn set_hash(&mut self, index: usize, hash: ContentHash) -> Result<(), InstallError> {
+        if let Some(Change::Wrote { blake3, .. }) = self.changes.get_mut(index) {
+            *blake3 = hash;
+        }
+        self.save()
     }
 }
 
@@ -190,8 +235,8 @@ fn remove_staged(dir: &Path) -> Result<(), InstallError> {
 /// # Errors
 ///
 /// As for [`Manifest::open`], when it cannot be read or used.
-pub(super) fn records_any_change(path: &Path) -> Result<bool, InstallError> {
-    Ok(!load(path)?.is_empty())
+pub(super) fn records_any_change<C: DeserializeOwned>(path: &Path) -> Result<bool, InstallError> {
+    Ok(!load::<C>(path)?.is_empty())
 }
 
 /// Takes the exclusive lock on the file at `path`, creating it and its directory. A holder
@@ -232,7 +277,7 @@ fn lock(path: &Path) -> Result<File, InstallError> {
     Err(io_error(io::Error::other("another Archer kept removing it; try again")))
 }
 
-fn load(path: &Path) -> Result<Vec<Change>, InstallError> {
+fn load<C: DeserializeOwned>(path: &Path) -> Result<Vec<C>, InstallError> {
     let bad = |detail: String| InstallError::BadManifest { path: path.to_owned(), detail };
     let io_error = |source| InstallError::Io { action: "read", path: path.to_owned(), source };
     let metadata = match fs::symlink_metadata(path) {
@@ -255,7 +300,8 @@ fn load(path: &Path) -> Result<Vec<Change>, InstallError> {
     if value.get("v") != Some(&serde_json::Value::from(VERSION)) {
         return Err(bad(format!("its version is not {VERSION}; it may come from a newer Archer")));
     }
-    let stored: Stored = serde_json::from_value(value).map_err(|error| bad(error.to_string()))?;
+    let stored: Stored<Vec<C>> =
+        serde_json::from_value(value).map_err(|error| bad(error.to_string()))?;
     Ok(stored.changes)
 }
 

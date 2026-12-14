@@ -1,5 +1,5 @@
-//! End-to-end checks of `archer init` and `archer uninstall`, with real git hooks and
-//! Claude Code settings.
+//! End-to-end checks of `archer init` and `archer uninstall`, with real git hooks, Claude
+//! Code settings and Codex's hooks file.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -32,8 +32,27 @@ case "$1 $2" in
 esac
 "#;
 
+/// A `codex` that registers an MCP server for `mcp add` in `$CODEX_HOME/config.toml`, as
+/// the real one does, and logs every run.
+const FAKE_CODEX: &str = r#"#!/bin/sh
+printf '%s|%s\n' "$(pwd -P)" "$*" >> 'ROOT/codex.log'
+case "$1 $2" in
+"mcp add")
+    name=$3
+    shift 4
+    command=$1
+    shift
+    args=''
+    for arg in "$@"; do args="$args${args:+, }\"$arg\""; done
+    mkdir -p "$CODEX_HOME"
+    printf '[mcp_servers.%s]\ncommand = "%s"\nargs = [%s]\n' "$name" "$command" "$args" \
+        >> "$CODEX_HOME/config.toml" ;;
+esac
+"#;
+
 /// A git repository, and a home and state directory for everything it runs, removed when
-/// dropped. Its `bin` folder, first on `PATH`, holds `archer` and a fake `claude`.
+/// dropped. Its `bin` folder, first on `PATH`, holds `archer` and a fake `claude`, and a fake
+/// `codex` once [`Sandbox::with_codex`] puts one there.
 struct Sandbox {
     root: PathBuf,
 }
@@ -56,6 +75,24 @@ impl Sandbox {
         fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
         sandbox.git(&["init", "-q", "-b", "main"]);
         sandbox
+    }
+
+    /// Puts a fake `codex` in the sandbox's `bin` folder.
+    fn with_codex(self) -> Self {
+        let codex = self.root.join("bin/codex");
+        fs::write(&codex, FAKE_CODEX.replace("ROOT", &self.root.display().to_string())).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        self
+    }
+
+    /// Codex's folder, as `CODEX_HOME` names it to everything the sandbox runs.
+    fn codex_home(&self) -> PathBuf {
+        self.root.join("codex-home")
+    }
+
+    /// What the fake `codex` was run with, one `<directory>|<arguments>` line a run.
+    fn codex_log(&self) -> String {
+        fs::read_to_string(self.root.join("codex.log")).unwrap_or_default()
     }
 
     /// What the fake `claude` was run with, one `<directory>|<arguments>` line a run.
@@ -92,10 +129,12 @@ impl Sandbox {
         self.repo().join(".git/info/exclude")
     }
 
-    /// `PATH` with this sandbox's `archer` first, as after installing Archer.
+    /// `PATH` with this sandbox's `archer` first, as after installing Archer, and without
+    /// any folder that holds a real `codex`, so that only the fake one is ever found.
     fn search_path(&self) -> OsString {
         let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = std::iter::once(self.root.join("bin")).chain(std::env::split_paths(&inherited));
+        let inherited = std::env::split_paths(&inherited).filter(|dir| !dir.join("codex").exists());
+        let dirs = std::iter::once(self.root.join("bin")).chain(inherited);
         std::env::join_paths(dirs).unwrap()
     }
 
@@ -109,6 +148,7 @@ impl Sandbox {
             .env("XDG_DATA_HOME", self.root.join("d"))
             .env("XDG_STATE_HOME", self.root.join("s"))
             .env("XDG_CACHE_HOME", self.root.join("k"))
+            .env("CODEX_HOME", self.codex_home())
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -947,4 +987,243 @@ fn uninstall_mentions_no_notes_when_archer_wrote_none() {
     let stdout = sandbox.archer_ok(&["uninstall"]);
 
     assert_eq!(stdout, "Nothing to remove.\n");
+}
+
+#[test]
+fn plain_init_names_init_codex_once_when_codex_is_on_path() {
+    let sandbox = Sandbox::new().with_codex();
+
+    let first = sandbox.archer_ok(&["init", "--no-instructions"]);
+
+    assert!(
+        first.ends_with(
+            "Codex is on your PATH. Run `archer init --codex` to give it Archer's hooks, MCP \
+             server and instructions, which act in every repository where Archer is \
+             installed.\nNext: run `archer` in a terminal and commit as usual.\n"
+        ),
+        "{first}"
+    );
+    assert!(!sandbox.codex_home().exists());
+    assert_eq!(sandbox.codex_log(), "");
+
+    sandbox.archer_ok(&["init", "--codex", "--no-instructions"]);
+    let after = sandbox.archer_ok(&["init", "--no-instructions"]);
+
+    assert!(!after.contains("archer init --codex"), "{after}");
+}
+
+#[test]
+fn init_codex_adds_hooks_and_the_server_to_codex_and_says_to_trust_the_hooks() {
+    let sandbox = Sandbox::new().with_codex();
+
+    let stdout = sandbox.archer_ok(&["init", "--codex", "--instructions"]);
+
+    let hooks = sandbox.codex_home().join("hooks.json");
+    let agents = sandbox.codex_home().join("AGENTS.md");
+    assert!(
+        stdout.contains(&format!(
+            "Added Archer's hooks to {hooks}.\n\
+             Codex runs the hooks in {hooks} only once you trust them: open /hooks in Codex and \
+             trust Archer's. It asks again after a hook changes.\n\
+             Registered Archer's MCP server with Codex.\n\
+             Added Archer's instructions for Codex to {agents}.\n",
+            hooks = hooks.display(),
+            agents = agents.display(),
+        )),
+        "{stdout}"
+    );
+    let settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+    assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], "archer hook codex stop");
+    assert_eq!(
+        sandbox.codex_log(),
+        format!("/|mcp add archer -- {} mcp --agent codex\n", archer_exe().display())
+    );
+    assert!(fs::read_to_string(&agents).unwrap().contains("--agent codex"));
+    assert!(!sandbox.repo().join("AGENTS.md").exists());
+
+    let again = sandbox.archer_ok(&["init", "--codex", "--instructions"]);
+
+    assert!(again.contains("Archer's Codex hooks are already in"), "{again}");
+    assert!(again.contains("Archer's MCP server is already registered with Codex."), "{again}");
+    assert!(!again.contains("open /hooks"), "{again}");
+}
+
+#[test]
+fn plain_uninstall_leaves_codexs_pieces_and_says_how_to_remove_them() {
+    let sandbox = Sandbox::new().with_codex();
+    sandbox.archer_ok(&["init", "--codex", "--no-instructions"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert!(
+        stdout.ends_with(
+            "Left Archer's hooks, MCP server and instructions in Codex, which act only in \
+             repositories where Archer is installed. Run `archer uninstall --codex` to remove \
+             them.\n"
+        ),
+        "{stdout}"
+    );
+    assert!(sandbox.codex_home().join("hooks.json").exists());
+}
+
+#[test]
+fn uninstall_codex_outside_a_repository_removes_the_hooks_and_keeps_archers_server() {
+    let sandbox = Sandbox::new().with_codex();
+    sandbox.archer_ok(&["init", "--codex", "--no-instructions"]);
+    let home = sandbox.root.join("home");
+
+    let output = sandbox
+        .isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer")))
+        .current_dir(&home)
+        .args(["uninstall", "--codex"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let config = sandbox.codex_home().join("config.toml");
+    assert_eq!(
+        stdout,
+        format!(
+            "Left Archer's MCP server in Codex, which has no command that removes one. Remove \
+             the [mcp_servers.archer] table from {config} yourself, then run `archer uninstall \
+             --codex` again to drop its record, or `archer uninstall --codex --forget-mcp`.\n\
+             Deleted {hooks}, which `archer init --codex` had created.\n",
+            hooks = sandbox.codex_home().join("hooks.json").display(),
+            config = config.display(),
+        )
+    );
+    assert!(config.exists(), "Archer never edits config.toml");
+    assert!(sandbox.manifest().is_some(), "the repository's install is left");
+
+    let forgotten = sandbox.archer_ok(&["uninstall", "--codex", "--forget-mcp", "--json"]);
+
+    let report: serde_json::Value = serde_json::from_str(&forgotten).unwrap();
+    let kinds: Vec<&str> =
+        report["changes"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"codex_mcp_server_forgotten"), "{report}");
+    assert_eq!(sandbox.archer_ok(&["uninstall", "--codex"]), "Nothing to remove.\n");
+}
+
+#[test]
+fn uninstall_codex_with_a_relative_codex_home_changes_nothing() {
+    let sandbox = Sandbox::new().with_codex();
+    sandbox.archer_ok(&["init", "--no-instructions"]);
+    let manifest = sandbox.manifest();
+
+    let output = sandbox
+        .isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer")))
+        .env("CODEX_HOME", "codex")
+        .args(["uninstall", "--codex"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("CODEX_HOME is `codex`, which is not an absolute path"), "{stderr}");
+    assert_eq!(sandbox.manifest(), manifest, "the repository is untouched");
+    assert!(sandbox.hooks().join("post-commit").exists());
+}
+
+#[test]
+fn a_user_manifest_of_an_unknown_version_stops_both_commands_before_the_repository_changes() {
+    let sandbox = Sandbox::new().with_codex();
+    sandbox.archer_ok(&["init", "--no-instructions"]);
+    let manifest = sandbox.manifest();
+    let user_manifest = sandbox.root.join("s/archer/install/manifest.json");
+    fs::create_dir_all(user_manifest.parent().unwrap()).unwrap();
+    fs::write(&user_manifest, r#"{"v": 2, "changes": []}"#).unwrap();
+
+    for command in [&["uninstall", "--codex"][..], &["init", "--codex", "--no-instructions"]] {
+        let output = sandbox.archer(command);
+
+        assert!(!output.status.success(), "{command:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("the user-level install manifest"), "{stderr}");
+        assert!(stderr.contains("`archer init --codex` changed by hand"), "{stderr}");
+        assert_eq!(sandbox.manifest(), manifest, "{command:?}");
+    }
+}
+
+#[test]
+fn a_codex_step_that_fails_after_the_repository_changed_reports_the_repository_first() {
+    let sandbox = Sandbox::new().with_codex();
+    let locked = sandbox.root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = sandbox
+        .isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer")))
+        .env("CODEX_HOME", locked.join("codex"))
+        .args(["init", "--codex", "--no-instructions"])
+        .output()
+        .unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.starts_with("Installed the post-commit hook.\n"), "{stdout}");
+    assert!(
+        stderr.contains("Archer is set up in this repository, as reported, but not in Codex"),
+        "{stderr}"
+    );
+    assert!(sandbox.manifest().is_some());
+}
+
+#[test]
+fn plain_init_and_uninstall_need_no_home() {
+    let sandbox = Sandbox::new();
+
+    for command in [&["init", "--no-instructions", "--no-mcp"][..], &["uninstall", "--forget-mcp"]]
+    {
+        let output = sandbox
+            .isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer")))
+            .env_remove("HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .args(command)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn init_codex_json_reports_the_repositorys_changes_then_codexs() {
+    let sandbox = Sandbox::new().with_codex();
+
+    let stdout = sandbox.archer_ok(&["init", "--codex", "--no-instructions", "--json"]);
+
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let kinds: Vec<&str> =
+        report["changes"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds.last(), Some(&"codex_mcp_server"), "{report}");
+    assert!(kinds.contains(&"codex_hooks"), "{report}");
+    assert!(kinds.contains(&"claude_hooks"), "{report}");
+    let notices = report["notices"].as_array().unwrap();
+    assert!(notices.iter().any(|n| n["kind"] == "codex_hooks_to_trust"), "{report}");
+}
+
+#[test]
+fn init_codex_refuses_a_hooks_file_it_cannot_read_before_changing_anything() {
+    let sandbox = Sandbox::new().with_codex();
+    fs::create_dir(sandbox.codex_home()).unwrap();
+    fs::write(sandbox.codex_home().join("hooks.json"), "{\"hooks\": [").unwrap();
+
+    let output = sandbox.archer(&["init", "--codex"]);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("Archer cannot add its hooks to"), "{stderr}");
+    assert!(sandbox.manifest().is_none(), "nothing was installed");
+    assert_eq!(sandbox.codex_log(), "");
 }

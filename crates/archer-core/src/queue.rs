@@ -266,6 +266,14 @@ pub struct Job {
     pub error: Option<String>,
 }
 
+impl Job {
+    /// Whether the job reviews work that `agent` did in its session `session`.
+    #[must_use]
+    pub fn is_from_session(&self, agent: Agent, session: &str) -> bool {
+        self.agent == Some(agent) && self.session.as_deref() == Some(session)
+    }
+}
+
 /// What [`enqueue`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enqueued {

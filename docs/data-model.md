@@ -36,6 +36,8 @@ that read and write it, see [commands.md](commands.md).
 | Install manifest  | `<git common dir>/archer/manifest.json`                         | See [Install manifest](#install-manifest)                |
 | Install lock      | `<git common dir>/archer/install.lock`                          | Held while `archer init` or `archer uninstall` runs      |
 | Git notes         | `refs/notes/archer` in the repository                           | Only with `delivery.git_notes` on: one note per reviewed commit; see [Git notes](commands.md#git-notes) |
+| User install manifest | `$XDG_STATE_HOME/archer/install/manifest.json`              | What `archer init --codex` added to Codex; see [Install manifest](#install-manifest) |
+| User install lock | `$XDG_STATE_HOME/archer/install/install.lock`                   | Held while `init --codex` or `uninstall --codex` runs    |
 
 The same paths are used on macOS and Linux. Only the `paths` module resolves them. An XDG
 variable that is unset, empty or relative falls back to the path in parentheses, under `HOME`.
@@ -1126,5 +1128,24 @@ shortened here:
   a file of the worktree, such as `CLAUDE.local.md`, written here because git never shows
   it. One a killed run left goes with the `archer/` directory.
 - A repository counts as one where Archer is installed while its manifest records anything.
-  The Claude Code hooks act only in such a repository (see
+  The Claude Code and Codex hooks act only in such a repository (see
   [agents.md](agents.md#where-the-hooks-go)).
+
+What `archer init --codex` adds to Codex is not in any repository, so it is recorded in
+the user-level manifest, `install/manifest.json` in the state directory, with its own
+`install.lock` and `new.` files beside it, read and written exactly as a repository's.
+Its kinds are `codex_hooks`, with `created` and `added_keys` as for `claude_hooks`,
+`codex_mcp_server`, with the `command` the server runs, and `codex_instructions`, with
+`created`:
+
+```json
+{
+  "v": 1,
+  "changes": [
+    {"kind": "codex_hooks", "created": "file", "added_keys": ["hooks", "PostToolUse", "Stop",
+                                                             "UserPromptSubmit", "SessionStart"]},
+    {"kind": "codex_mcp_server", "command": "/Users/ana/.cargo/bin/archer"},
+    {"kind": "codex_instructions", "created": "nothing"}
+  ]
+}
+```

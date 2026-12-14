@@ -10,8 +10,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The first working version, built from source: the core loop, the context engine that
 gives the reviewer the code, rules and notes around each change, and the review engine that
 turns them into findings worth an agent's time. It supports macOS, with Linux best-effort.
-Findings reach Claude Code through its hooks, any agent that speaks MCP, editors through
-LSP, and you through `archer ui`.
+Findings reach Claude Code and Codex through their hooks, any agent that speaks MCP,
+editors through LSP, and you through `archer ui`.
 
 ### Added
 
@@ -155,6 +155,7 @@ LSP, and you through `archer ui`.
 - Each review has a time budget, 4 minutes by default, spent on the riskiest files first: the riskiest call's correctness pass always runs, no other model call outlives the budget, and what was not done in time is skipped and the review is done with the findings it has; a finding it had no time to refute is delivered unrefuted at its gate. A review that runs out of time without one answer from the model server is retried, as a stuck server is a fault. The engine's line for a review says what it could not do in time, as `out of time: 3 calls cut`, and so does its `job_finished` JSON, as `out_of_time`; a forced review of the same commit asks the model only for what was not done. The `review.time_budget_secs` setting changes it, and a repository may lower it but not raise it. `archer-evals` reports how many jobs ran out of time.
 - A repository's file that sets `analyzers.timeout_secs` or `review.time_budget_secs` above yours is warned about, rather than ignored silently.
 - Archer pushes at most 2 rounds of findings on a Claude Code session's own changes into it between two of your prompts, so it never keeps an agent fixing and committing without end. After that, a commit's review no longer wakes Claude and the Stop hook lets it stop; the findings stay open in `archer findings`, Claude Code shows you one line saying so, and your next prompt starts the count over and brings them. The `delivery.max_rounds` setting, from 1 to 10, changes the limit, and a repository may lower it but not raise it.
+- `archer init --codex` sets Archer up for Codex, once for every repository where Archer is installed: it adds Archer's hooks to `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json` by default), keeping everything else in the file, registers Archer's MCP server with `codex mcp add` when Codex's `config.toml`, which Archer only reads, has no server named `archer`, and offers Archer's instructions in Codex's own `AGENTS.md` unless Codex reads `AGENTS.override.md` instead. It notices hooks set in `config.toml` and hooks turned off there. Codex's commits are tagged as Codex's, its `Stop` hook waits up to 20 seconds for the review of the session's last commit and keeps Codex working on findings it has not seen, within the same rounds limit, and a new session gets them as context. Each time a hook is added or changed, `init` reminds you to trust it in Codex's `/hooks`. Plain `archer init` names `--codex` once when `codex` is on your `PATH`. `archer uninstall --codex` removes the hooks and instructions, and, while `config.toml` holds Archer's server, says how to remove it, which Codex has no command for; plain `archer uninstall` leaves them, with a notice. What `init --codex` adds is recorded in a user-level install manifest in Archer's state directory. `archer hook codex <event>` is the command the hooks run.
 
 ### Changed
 

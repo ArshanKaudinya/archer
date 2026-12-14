@@ -1,4 +1,7 @@
-//! Adding Archer's hooks to the text of a Claude Code settings file and removing them.
+//! Adding Archer's hooks to the text of an agent's JSON hook settings and removing them:
+//! Claude Code's settings files and Codex's `hooks.json`, which hold hooks in the same shape,
+//! `{"hooks": {"<Event>": [{"matcher": …, "hooks": [{"type": "command", "command": …}]}]}}`.
+//! Each agent's [`Schema`] says which events Archer hooks and what its hook for each is.
 //!
 //! The text is edited in place, never re-serialized, so the user's formatting, key order
 //! and spelling of every value survive. Archer's groups are always appended as the last
@@ -8,17 +11,113 @@
 
 use std::ops::Range;
 
-use serde::Serialize;
-use serde_json::ser::{PrettyFormatter, Serializer};
+use serde::{Serialize, Serializer};
+use serde_json::ser::{PrettyFormatter, Serializer as JsonSerializer};
 use serde_json::{Map, Value};
 
-use super::ClaudeEvent;
-use crate::install::SettingsKey;
-
-/// Far larger than any settings file, so that reading or writing one never costs much.
-pub(super) const MAX_BYTES: usize = 1 << 20;
+use super::SettingsKey;
+use super::file::MAX_BYTES;
+use crate::agent::Agent;
 
 const DEFAULT_INDENT: &str = "  ";
+
+/// A hook event of a coding agent that Archer installs a hook for, and `archer hook`
+/// handles. Claude Code and Codex name the events they share alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookEvent {
+    /// A tool call finished.
+    PostToolUse,
+    /// A tool call failed.
+    PostToolUseFailure,
+    /// The agent finished its turn.
+    Stop,
+    /// You sent a prompt.
+    UserPromptSubmit,
+    /// A session started or resumed.
+    SessionStart,
+}
+
+impl HookEvent {
+    /// Every event, in the order Archer installs them.
+    pub const ALL: [Self; 5] = [
+        Self::PostToolUse,
+        Self::PostToolUseFailure,
+        Self::Stop,
+        Self::UserPromptSubmit,
+        Self::SessionStart,
+    ];
+
+    /// The event's name on Archer's command line, such as `post-tool-use`.
+    #[must_use]
+    pub fn argument(self) -> &'static str {
+        match self {
+            Self::PostToolUse => "post-tool-use",
+            Self::PostToolUseFailure => "post-tool-use-failure",
+            Self::Stop => "stop",
+            Self::UserPromptSubmit => "user-prompt-submit",
+            Self::SessionStart => "session-start",
+        }
+    }
+
+    /// The event's name in the agent's settings and hook input and output, such as
+    /// `PostToolUse`.
+    #[must_use]
+    pub fn hook_event_name(self) -> &'static str {
+        match self {
+            Self::PostToolUse => "PostToolUse",
+            Self::PostToolUseFailure => "PostToolUseFailure",
+            Self::Stop => "Stop",
+            Self::UserPromptSubmit => "UserPromptSubmit",
+            Self::SessionStart => "SessionStart",
+        }
+    }
+}
+
+impl Serialize for HookEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.hook_event_name())
+    }
+}
+
+/// How one agent's settings hold Archer's hooks.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Schema {
+    /// The agent, named in each hook's command.
+    pub(super) agent: Agent,
+    /// The events Archer hooks, in the order it adds them.
+    pub(super) events: &'static [HookEvent],
+    /// Archer's matcher group for an event, given the command its hook runs.
+    pub(super) group: fn(HookEvent, &str) -> Value,
+}
+
+impl Schema {
+    /// The command Archer installs for `event`. It finds `archer` on `PATH`, so the
+    /// settings stay readable and survive `archer` moving, and stay the same from one
+    /// Archer to the next.
+    pub(super) fn command(&self, event: HookEvent) -> String {
+        format!("archer hook {} {}", self.agent, event.argument())
+    }
+
+    /// Archer's matcher group for `event`.
+    pub(super) fn group(&self, event: HookEvent) -> Value {
+        (self.group)(event, &self.command(event))
+    }
+
+    /// Every key Archer adds to a document that has none of them.
+    pub(super) fn all_keys(&self) -> Vec<SettingsKey> {
+        let mut keys = vec![SettingsKey::Hooks];
+        keys.extend(self.events.iter().copied().map(SettingsKey::Event));
+        keys
+    }
+
+    fn event_entry(&self, event: HookEvent) -> (String, Value) {
+        (event.hook_event_name().to_owned(), Value::Array(vec![self.group(event)]))
+    }
+
+    fn event_named(&self, name: &str) -> Option<HookEvent> {
+        self.events.iter().copied().find(|event| event.hook_event_name() == name)
+    }
+}
 
 /// Why Archer cannot change a settings file safely.
 #[derive(Debug, thiserror::Error)]
@@ -46,9 +145,9 @@ pub(super) enum SettingsError {
 }
 
 /// The settings file Archer creates where there is none: only its hooks.
-pub(super) fn new_document() -> Result<String, SettingsError> {
+pub(super) fn new_document(schema: &Schema) -> Result<String, SettingsError> {
     let style = Style { newline: "\n", unit: DEFAULT_INDENT.to_owned() };
-    let hooks = ClaudeEvent::ALL.into_iter().map(event_entry).collect();
+    let hooks = schema.events.iter().map(|event| schema.event_entry(*event)).collect();
     let mut document = style
         .render(&Value::Object(Map::from_iter([("hooks".to_owned(), Value::Object(hooks))])))?;
     document.push('\n');
@@ -66,7 +165,7 @@ pub(super) struct Addition {
     /// The keys that already hold one of Archer's hooks.
     pub(super) holding_archers: Vec<SettingsKey>,
     /// The events left alone because a hook there looks like Archer's, and its command.
-    pub(super) lookalikes: Vec<(ClaudeEvent, String)>,
+    pub(super) lookalikes: Vec<(HookEvent, String)>,
 }
 
 /// What adding Archer's hooks to `text` takes.
@@ -76,7 +175,7 @@ pub(super) struct Addition {
 /// What is wrong with `text`, when it is not a JSON object, `hooks` or one of the events
 /// Archer adds to is not of the type Claude Code expects or appears twice, or the result
 /// would be too large.
-pub(super) fn add(text: &str) -> Result<Addition, SettingsError> {
+pub(super) fn add(schema: &Schema, text: &str) -> Result<Addition, SettingsError> {
     let root = parse(text)?;
     let root_members = root.members().ok_or(SettingsError::NotAnObject)?;
     let style = Style::of(text, root_members);
@@ -90,21 +189,20 @@ pub(super) fn add(text: &str) -> Result<Addition, SettingsError> {
     match only_member(root_members, "hooks") {
         Lookup::Many => return Err(SettingsError::Duplicate("hooks".to_owned())),
         Lookup::Absent => {
-            let hooks = ClaudeEvent::ALL.into_iter().map(event_entry).collect();
+            let hooks = schema.events.iter().map(|event| schema.event_entry(*event)).collect();
             let entry = Map::from_iter([("hooks".to_owned(), Value::Object(hooks))]);
             insertions.push(style.append_members(text, &root, root_members, &entry)?);
-            addition.added_keys.push(SettingsKey::Hooks);
-            addition.added_keys.extend(ClaudeEvent::ALL.map(SettingsKey::Event));
+            addition.added_keys = schema.all_keys();
         }
         Lookup::One(_, hooks) => {
             let events = hooks.value.members().ok_or(SettingsError::HooksNotAnObject)?;
             let mut new_events = Map::new();
-            for event in ClaudeEvent::ALL {
+            for &event in schema.events {
                 let name = event.hook_event_name();
                 let entry = match only_member(events, name) {
                     Lookup::Many => return Err(SettingsError::Duplicate(format!("hooks.{name}"))),
                     Lookup::Absent => {
-                        let (key, value) = event_entry(event);
+                        let (key, value) = schema.event_entry(event);
                         new_events.insert(key, value);
                         addition.added_keys.push(SettingsKey::Event(event));
                         continue;
@@ -116,7 +214,7 @@ pub(super) fn add(text: &str) -> Result<Addition, SettingsError> {
                     groups.iter().filter_map(hook_commands).flat_map(|(_, commands)| commands);
                 let (mut archers, mut lookalike) = (false, None);
                 for command in commands.flatten() {
-                    match Owner::of(event, command) {
+                    match Owner::of(schema, event, command) {
                         Owner::Archer => archers = true,
                         Owner::Lookalike => lookalike = lookalike.or(Some(command)),
                         Owner::User => {}
@@ -131,7 +229,7 @@ pub(super) fn add(text: &str) -> Result<Addition, SettingsError> {
                         text,
                         &entry.value,
                         groups,
-                        &event.group(),
+                        &schema.group(event),
                     )?);
                 }
             }
@@ -177,6 +275,7 @@ pub(super) struct Removed {
 ///
 /// What is wrong with `text`, when it is not a JSON object or has `hooks` twice.
 pub(super) fn remove(
+    schema: &Schema,
     text: &str,
     droppable: &[SettingsKey],
 ) -> Result<Option<Removed>, SettingsError> {
@@ -184,7 +283,7 @@ pub(super) fn remove(
     let mut removed = false;
     loop {
         let root = parse(&edited)?;
-        let Some(range) = next_removal(&root, droppable)? else {
+        let Some(range) = next_removal(schema, &root, droppable)? else {
             let empty = root.members().is_some_and(<[Member]>::is_empty);
             return Ok(removed.then_some(Removed { text: edited, empty }));
         };
@@ -199,6 +298,7 @@ pub(super) fn remove(
 /// The bytes to delete to remove the first of Archer's hooks, together with each container
 /// that it would leave empty and that may go.
 fn next_removal(
+    schema: &Schema,
     root: &Node,
     droppable: &[SettingsKey],
 ) -> Result<Option<Range<usize>>, SettingsError> {
@@ -212,9 +312,7 @@ fn next_removal(
         return Ok(None);
     };
     for (event_index, member) in events.iter().enumerate() {
-        let Some(event) =
-            ClaudeEvent::ALL.into_iter().find(|event| event.hook_event_name() == member.key)
-        else {
+        let Some(event) = schema.event_named(&member.key) else {
             continue;
         };
         let Some(groups) = member.value.items() else {
@@ -225,7 +323,7 @@ fn next_removal(
                 continue;
             };
             let Some(hook_index) = commands.iter().position(|command| {
-                command.is_some_and(|command| Owner::of(event, command) == Owner::Archer)
+                command.is_some_and(|command| Owner::of(schema, event, command) == Owner::Archer)
             }) else {
                 continue;
             };
@@ -257,17 +355,18 @@ enum Owner {
 }
 
 impl Owner {
-    fn of(event: ClaudeEvent, command: &str) -> Self {
-        if command == event.command() {
+    fn of(schema: &Schema, event: HookEvent, command: &str) -> Self {
+        if command == schema.command(event) {
             return Self::Archer;
         }
         let words: Vec<&str> = command.split_whitespace().collect();
-        let is_archers = |program: &str, argument: &str| {
+        let is_archers = |program: &str, agent: &str, argument: &str| {
             (program == "archer" || program.ends_with("/archer"))
-                && ClaudeEvent::ALL.into_iter().any(|event| event.argument() == argument)
+                && agent == schema.agent.as_str()
+                && schema.events.iter().any(|event| event.argument() == argument)
         };
         match words.as_slice() {
-            [program, "hook", "claude", argument] if is_archers(program, argument) => {
+            [program, "hook", agent, argument] if is_archers(program, agent, argument) => {
                 Self::Lookalike
             }
             _ => Self::User,
@@ -312,10 +411,6 @@ fn item_spans(items: &[Node]) -> Vec<(usize, usize)> {
 
 fn member_spans(members: &[Member]) -> Vec<(usize, usize)> {
     members.iter().map(|member| (member.start, member.value.end)).collect()
-}
-
-fn event_entry(event: ClaudeEvent) -> (String, Value) {
-    (event.hook_event_name().to_owned(), Value::Array(vec![event.group()]))
 }
 
 /// How the document is laid out, so that what Archer adds looks like the rest.
@@ -392,7 +487,7 @@ impl Style {
         let mut rendered = Vec::new();
         let formatter = PrettyFormatter::with_indent(self.unit.as_bytes());
         value
-            .serialize(&mut Serializer::with_formatter(&mut rendered, formatter))
+            .serialize(&mut JsonSerializer::with_formatter(&mut rendered, formatter))
             .map_err(|_| SettingsError::Unreadable)?;
         String::from_utf8(rendered).map_err(|_| SettingsError::Unreadable)
     }
@@ -583,14 +678,31 @@ impl Scanner<'_> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{Addition, MAX_BYTES, Removed, add, new_document, remove};
+    use super::{Addition, HookEvent, Removed};
     use crate::install::SettingsKey;
-    use crate::install::claude::ClaudeEvent;
+    use crate::install::claude::SCHEMA as CLAUDE;
+    use crate::install::codex::SCHEMA as CODEX;
+    use crate::install::file::MAX_BYTES;
+
+    fn add(text: &str) -> Result<Addition, super::SettingsError> {
+        super::add(&CLAUDE, text)
+    }
+
+    fn remove(
+        text: &str,
+        droppable: &[SettingsKey],
+    ) -> Result<Option<Removed>, super::SettingsError> {
+        super::remove(&CLAUDE, text, droppable)
+    }
+
+    fn new_document() -> Result<String, super::SettingsError> {
+        super::new_document(&CLAUDE)
+    }
 
     fn archers_hooks() -> Value {
-        let hooks: serde_json::Map<String, Value> = ClaudeEvent::ALL
+        let hooks: serde_json::Map<String, Value> = HookEvent::ALL
             .into_iter()
-            .map(|event| (event.hook_event_name().to_owned(), json!([event.group()])))
+            .map(|event| (event.hook_event_name().to_owned(), json!([CLAUDE.group(event)])))
             .collect();
         Value::Object(hooks)
     }
@@ -611,7 +723,7 @@ mod tests {
 
     fn all_keys() -> Vec<SettingsKey> {
         let mut keys = vec![SettingsKey::Hooks];
-        keys.extend(ClaudeEvent::ALL.map(SettingsKey::Event));
+        keys.extend(HookEvent::ALL.map(SettingsKey::Event));
         keys
     }
 
@@ -663,8 +775,8 @@ mod tests {
         let stop = value["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2);
         assert_eq!(stop[0]["hooks"][0]["command"], "say done");
-        assert_eq!(stop[1], ClaudeEvent::Stop.group());
-        assert_eq!(value["hooks"]["PostToolUse"], json!([ClaudeEvent::PostToolUse.group()]));
+        assert_eq!(stop[1], CLAUDE.group(HookEvent::Stop));
+        assert_eq!(value["hooks"]["PostToolUse"], json!([CLAUDE.group(HookEvent::PostToolUse)]));
         assert!(added.contains("\n        \"PostToolUse\": [\n            {\n"), "{added}");
         let before_hooks = &original[..original.find("\"hooks\"").unwrap()];
         let after_hooks = &original[original.find("\n    },\n    \"env\"").unwrap()..];
@@ -693,9 +805,9 @@ mod tests {
         assert_eq!(
             addition.added_keys,
             [
-                SettingsKey::Event(ClaudeEvent::PostToolUse),
-                SettingsKey::Event(ClaudeEvent::PostToolUseFailure),
-                SettingsKey::Event(ClaudeEvent::UserPromptSubmit),
+                SettingsKey::Event(HookEvent::PostToolUse),
+                SettingsKey::Event(HookEvent::PostToolUseFailure),
+                SettingsKey::Event(HookEvent::UserPromptSubmit),
             ]
         );
         assert_eq!(addition.holding_archers, []);
@@ -735,10 +847,10 @@ mod tests {
 
         let value = parsed(&addition.text.unwrap());
         assert_eq!(value["hooks"]["Stop"].as_array().unwrap().len(), 1);
-        assert_eq!(value["hooks"]["SessionStart"], json!([ClaudeEvent::SessionStart.group()]));
+        assert_eq!(value["hooks"]["SessionStart"], json!([CLAUDE.group(HookEvent::SessionStart)]));
         assert_eq!(
             addition.holding_archers,
-            [SettingsKey::Event(ClaudeEvent::Stop), SettingsKey::Hooks]
+            [SettingsKey::Event(HookEvent::Stop), SettingsKey::Hooks]
         );
     }
 
@@ -757,7 +869,7 @@ mod tests {
             let addition = add(&original).unwrap();
             let value = parsed(addition.text.as_ref().unwrap());
 
-            assert_eq!(addition.lookalikes, [(ClaudeEvent::Stop, command.to_owned())]);
+            assert_eq!(addition.lookalikes, [(HookEvent::Stop, command.to_owned())]);
             assert_eq!(value["hooks"]["Stop"].as_array().unwrap().len(), 1, "{command}");
             let removed = remove(&addition.text.unwrap(), &addition.added_keys).unwrap().unwrap();
             assert_eq!(removed.text, original, "{command}");
@@ -846,13 +958,78 @@ mod tests {
             Addition {
                 text: None,
                 added_keys: Vec::new(),
-                holding_archers: ClaudeEvent::ALL
+                holding_archers: HookEvent::ALL
                     .map(SettingsKey::Event)
                     .into_iter()
                     .chain([SettingsKey::Hooks])
                     .collect(),
                 lookalikes: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn codexs_hooks_go_under_its_own_events_and_come_out_leaving_the_file_as_it_was() {
+        let original = "{\n  \"hooks\": {\n    \"PreToolUse\": []\n  }\n}\n";
+
+        let addition = super::add(&CODEX, original).unwrap();
+        let added = addition.text.unwrap();
+
+        let value = parsed(&added);
+        let events: Vec<&str> =
+            value["hooks"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            events,
+            ["PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit", "SessionStart"]
+        );
+        assert_eq!(
+            value["hooks"]["Stop"],
+            json!([{"hooks": [{
+                "type": "command",
+                "command": "archer hook codex stop",
+                "timeout": 30,
+                "statusMessage": "Checking Archer's findings",
+            }]}])
+        );
+        assert_eq!(
+            value["hooks"]["PostToolUse"],
+            json!([{
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": "archer hook codex post-tool-use", "timeout": 10}],
+            }])
+        );
+        assert_eq!(super::add(&CODEX, &added).unwrap().text, None);
+        let removed = super::remove(&CODEX, &added, &addition.added_keys).unwrap().unwrap();
+        assert_eq!(removed.text, original);
+    }
+
+    #[test]
+    fn another_agents_hook_is_neither_archers_nor_a_lookalike() {
+        let original = json!({
+            "hooks": { "Stop": [{"hooks": [{"type": "command", "command": "archer hook claude stop"}]}] }
+        })
+        .to_string();
+
+        let addition = super::add(&CODEX, &original).unwrap();
+
+        assert_eq!(addition.lookalikes, []);
+        let value = parsed(addition.text.as_ref().unwrap());
+        assert_eq!(value["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(super::remove(&CODEX, &original, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_hook_that_looks_like_archers_for_codex_is_left_alone() {
+        let original = json!({
+            "hooks": { "Stop": [{"hooks": [{"type": "command", "command": "/opt/bin/archer hook codex stop"}]}] }
+        })
+        .to_string();
+
+        let addition = super::add(&CODEX, &original).unwrap();
+
+        assert_eq!(
+            addition.lookalikes,
+            [(HookEvent::Stop, "/opt/bin/archer hook codex stop".to_owned())]
         );
     }
 }

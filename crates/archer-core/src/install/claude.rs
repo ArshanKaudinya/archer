@@ -7,24 +7,27 @@
 
 pub(super) mod instructions;
 pub(super) mod mcp;
-mod settings;
 
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
-use super::manifest::{Manifest, STAGED_PREFIX};
+use super::file::{
+    ATTEMPTS, MODE_BITS, TextFile, Written, create, kept_changing, read_capped,
+    remove_dir_if_created, remove_empty_dir, remove_unchanged, replace,
+};
+use super::hook_settings::{self, HookEvent, Schema, SettingsError};
+use super::manifest::Manifest;
 use super::{
     Change, Created, Deleted, ExcludeLine, InstallError, Notice, PerWorktree, Report, SettingsKey,
-    Undo, WorktreeId, hook, metadata_if_exists, recorded,
+    Undo, WorktreeId, metadata_if_exists, recorded,
 };
+use crate::agent::Agent;
 use crate::git::{GitError, Repo};
 use crate::paths;
-use settings::{MAX_BYTES, SettingsError};
 
 const SETTINGS_DIR: &str = ".claude";
 
@@ -40,95 +43,34 @@ const HOOK_TIMEOUT_SECS: u64 = 10;
 /// Far longer than the path a worktree's `gitdir` file holds.
 const MAX_GITDIR_BYTES: u64 = 64 * 1024;
 
-/// The owner's write bit of a file's mode.
-const OWNER_WRITE: u32 = 0o200;
+/// How Claude Code's settings hold Archer's hooks: one for each event Archer handles.
+pub(super) const SCHEMA: Schema = Schema { agent: Agent::Claude, events: &EVENTS, group };
 
-/// The permission bits of a file's mode, without its type.
-const MODE_BITS: u32 = 0o7777;
+/// The events Archer hooks in Claude Code.
+const EVENTS: [HookEvent; 5] = [
+    HookEvent::PostToolUse,
+    HookEvent::PostToolUseFailure,
+    HookEvent::Stop,
+    HookEvent::UserPromptSubmit,
+    HookEvent::SessionStart,
+];
 
-/// How often a file may change under Archer while it changes it before Archer gives up.
-/// Each time means another program wrote it meanwhile, so this is never reached in practice.
-const ATTEMPTS: usize = 10;
-
-/// A Claude Code hook event Archer installs a hook for, and `archer hook claude` handles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClaudeEvent {
-    /// A tool call finished.
-    PostToolUse,
-    /// A tool call failed.
-    PostToolUseFailure,
-    /// Claude finished its turn.
-    Stop,
-    /// You sent a prompt.
-    UserPromptSubmit,
-    /// A session started or resumed.
-    SessionStart,
-}
-
-impl ClaudeEvent {
-    /// Every event, in the order Archer installs them.
-    pub const ALL: [Self; 5] = [
-        Self::PostToolUse,
-        Self::PostToolUseFailure,
-        Self::Stop,
-        Self::UserPromptSubmit,
-        Self::SessionStart,
-    ];
-
-    /// The event's name on Archer's command line, such as `post-tool-use`.
-    #[must_use]
-    pub fn argument(self) -> &'static str {
-        match self {
-            Self::PostToolUse => "post-tool-use",
-            Self::PostToolUseFailure => "post-tool-use-failure",
-            Self::Stop => "stop",
-            Self::UserPromptSubmit => "user-prompt-submit",
-            Self::SessionStart => "session-start",
-        }
-    }
-
-    /// The event's name in Claude Code's settings and hook output, such as `PostToolUse`.
-    #[must_use]
-    pub fn hook_event_name(self) -> &'static str {
-        match self {
-            Self::PostToolUse => "PostToolUse",
-            Self::PostToolUseFailure => "PostToolUseFailure",
-            Self::Stop => "Stop",
-            Self::UserPromptSubmit => "UserPromptSubmit",
-            Self::SessionStart => "SessionStart",
-        }
-    }
-
-    /// The command Archer installs for this event. It finds `archer` on `PATH`, so the
-    /// settings stay readable and survive `archer` moving.
-    fn command(self) -> String {
-        format!("archer hook claude {}", self.argument())
-    }
-
-    /// Archer's matcher group for this event in Claude Code's settings.
-    pub(super) fn group(self) -> Value {
-        let command = self.command();
-        match self {
-            Self::PostToolUse | Self::PostToolUseFailure => json!({
-                "matcher": "Bash",
-                "hooks": [{
-                    "type": "command",
-                    "command": command,
-                    "async": true,
-                    "asyncRewake": true,
-                    "timeout": COMMIT_HOOK_TIMEOUT_SECS,
-                }],
-            }),
-            Self::Stop | Self::UserPromptSubmit | Self::SessionStart => json!({
-                "hooks": [{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECS }],
-            }),
-        }
-    }
-}
-
-impl Serialize for ClaudeEvent {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.hook_event_name())
+/// Archer's matcher group for `event` in Claude Code's settings, running `command`.
+fn group(event: HookEvent, command: &str) -> Value {
+    match event {
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure => json!({
+            "matcher": "Bash",
+            "hooks": [{
+                "type": "command",
+                "command": command,
+                "async": true,
+                "asyncRewake": true,
+                "timeout": COMMIT_HOOK_TIMEOUT_SECS,
+            }],
+        }),
+        HookEvent::Stop | HookEvent::UserPromptSubmit | HookEvent::SessionStart => json!({
+            "hooks": [{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECS }],
+        }),
     }
 }
 
@@ -158,7 +100,8 @@ pub(super) fn check(repo: &Repo) -> Result<(), InstallError> {
     if let Found::File(settings) = read(repo.worktree())?
         && settings.replaceable().is_ok()
     {
-        settings::add(&settings.text).map_err(|problem| bad_settings(&path, &problem))?;
+        hook_settings::add(&SCHEMA, &settings.text)
+            .map_err(|problem| bad_settings(&path, &problem))?;
     }
     Ok(())
 }
@@ -173,14 +116,15 @@ pub(super) fn check(repo: &Repo) -> Result<(), InstallError> {
 /// [`InstallError::Io`] or [`InstallError::Git`] when a file cannot be changed or git
 /// cannot say what it tracks or ignores.
 pub(super) fn install(
-    manifest: &mut Manifest,
+    manifest: &mut Manifest<Change>,
     repo: &Repo,
     report: &mut Report<Change>,
 ) -> Result<(), InstallError> {
     let worktree = repo.worktree();
     let path = settings_path(worktree);
     if repo.tracks(&path)? {
-        let hooks = settings::new_document().map_err(|problem| bad_settings(&path, &problem))?;
+        let hooks = hook_settings::new_document(&SCHEMA)
+            .map_err(|problem| bad_settings(&path, &problem))?;
         report.notice(Notice::SettingsTracked { path, hooks });
         return Ok(());
     }
@@ -193,7 +137,7 @@ pub(super) fn install(
                     report.notice(Notice::SettingsNotReplaceable { path, detail });
                     return Ok(());
                 }
-                let addition = settings::add(&settings.text)
+                let addition = hook_settings::add(&SCHEMA, &settings.text)
                     .map_err(|problem| bad_settings(&path, &problem))?;
                 for (event, command) in &addition.lookalikes {
                     let (event, command) = (*event, command.clone());
@@ -225,21 +169,20 @@ pub(super) fn install(
                     created: Created::Nothing,
                     added_keys,
                 };
-                record(manifest, previous, change, || {
+                manifest.record_while(previous, change, || {
                     let (old, new) = (settings.text.as_bytes(), edited.as_bytes());
                     replace(&staging(repo), &path, old, new, settings.mode)
                 })?
             }
             Found::Missing { has_dir } => {
                 exclude(manifest, repo, ExcludeLine::ClaudeSettings, &path, report)?;
-                let document =
-                    settings::new_document().map_err(|problem| bad_settings(&path, &problem))?;
+                let document = hook_settings::new_document(&SCHEMA)
+                    .map_err(|problem| bad_settings(&path, &problem))?;
                 let created = if has_dir { Created::File } else { Created::FileAndDirectory };
-                let mut added_keys = vec![SettingsKey::Hooks];
-                added_keys.extend(ClaudeEvent::ALL.map(SettingsKey::Event));
+                let added_keys = SCHEMA.all_keys();
                 let change = Change::ClaudeHooks { worktree: id.clone(), created, added_keys };
                 let previous = recorded(manifest.changes(), PerWorktree::ClaudeHooks, &id);
-                record(manifest, previous, change, || {
+                manifest.record_while(previous, change, || {
                     create_settings(&staging(repo), worktree, has_dir, document.as_bytes())
                 })?
             }
@@ -406,7 +349,7 @@ pub(super) fn uninstall(
         if let Err(problem) = settings.replaceable() {
             return kept(path, problem.to_string());
         }
-        let removed = match settings::remove(&settings.text, droppable) {
+        let removed = match hook_settings::remove(&SCHEMA, &settings.text, droppable) {
             Ok(Some(removed)) => removed,
             Ok(None) => return Ok(Undo::Gone),
             Err(problem) => return kept(path, problem.to_string()),
@@ -467,35 +410,10 @@ pub(super) fn unexclude(
     Err(kept_changing(&path))
 }
 
-/// Records `change` in place of `previous`, the record of the same kind for the same
-/// worktree and its index, if there is one, then makes it with `write`. If `write` does not
-/// make the change, the manifest is put back as it was.
-fn record(
-    manifest: &mut Manifest,
-    previous: Option<(usize, Change)>,
-    change: Change,
-    write: impl FnOnce() -> Result<Written, InstallError>,
-) -> Result<Option<Change>, InstallError> {
-    manifest.put(previous.as_ref().map(|(index, _)| *index), change.clone())?;
-    let written = write();
-    if !matches!(written, Ok(Written::Done)) {
-        // The error that stopped the change matters more than one putting the record back.
-        // A record left behind is of a change never made, which `uninstall` finds nothing of.
-        let _ = match previous {
-            Some((index, previous)) => manifest.replace(index, previous),
-            None => manifest.forget_last(),
-        };
-    }
-    match written? {
-        Written::Done => Ok(Some(change)),
-        Written::Raced => Ok(None),
-    }
-}
-
 /// Adds `line`, which keeps the file at `file` out of git, to `info/exclude`, creating the
 /// file, and `info`, if they are missing, unless git already ignores it.
 fn exclude(
-    manifest: &mut Manifest,
+    manifest: &mut Manifest<Change>,
     repo: &Repo,
     line: ExcludeLine,
     file: &Path,
@@ -632,41 +550,6 @@ enum Found {
     File(TextFile),
 }
 
-/// A file of the user's that Archer edits, as read: the settings, or the instructions.
-struct TextFile {
-    text: String,
-    /// Its permission bits, which a replacement keeps.
-    mode: u32,
-    hard_links: u64,
-}
-
-/// Why a new file renamed over a [`TextFile`] would not be faithful to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-enum Unfaithful {
-    #[error("it is read-only")]
-    ReadOnly,
-    #[error("it has other hard links, which a replacement would not keep")]
-    HardLinked,
-}
-
-impl TextFile {
-    fn new(text: String, metadata: &fs::Metadata) -> Self {
-        Self { text, mode: metadata.permissions().mode() & MODE_BITS, hard_links: metadata.nlink() }
-    }
-
-    /// Whether a new file renamed over this one would be faithful to it: one the user may
-    /// write, and that no other name shares.
-    fn replaceable(&self) -> Result<(), Unfaithful> {
-        if self.mode & OWNER_WRITE == 0 {
-            Err(Unfaithful::ReadOnly)
-        } else if self.hard_links > 1 {
-            Err(Unfaithful::HardLinked)
-        } else {
-            Ok(())
-        }
-    }
-}
-
 /// The settings of `worktree`. Only a real directory and a regular file in the worktree
 /// are used, so that a link a repository brings cannot point Archer at a file elsewhere.
 fn read(worktree: &Path) -> Result<Found, InstallError> {
@@ -709,63 +592,6 @@ fn read_exclude(path: &Path) -> Result<Option<(Vec<u8>, u32)>, InstallError> {
     Ok(Some((content, metadata.permissions().mode() & MODE_BITS)))
 }
 
-/// The content of the file at `path`, or `None` when it is over [`MAX_BYTES`].
-fn read_capped(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
-    let mut content = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut content))
-        .map_err(|source| InstallError::Io { action: "read", path: path.to_owned(), source })?;
-    Ok((content.len() <= MAX_BYTES).then_some(content))
-}
-
-/// Whether a write happened, or another program changed the file first and nothing was
-/// written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Written {
-    Done,
-    Raced,
-}
-
-/// Replaces the file at `path` with `content`, keeping its permission bits `mode`, through
-/// a new file renamed over it, so that a reader sees the old file or the new one. Nothing
-/// is written if the file no longer holds `expected`.
-fn replace(
-    staging: &Path,
-    path: &Path,
-    expected: &[u8],
-    content: &[u8],
-    mode: u32,
-) -> Result<Written, InstallError> {
-    let io_error = |source| InstallError::Io { action: "write", path: path.to_owned(), source };
-    let temporary = write_temporary(staging, path, content, Some(mode)).map_err(io_error)?;
-    let unchanged = holds(path, expected);
-    if !matches!(unchanged, Ok(true)) {
-        let _ = fs::remove_file(&temporary);
-        return unchanged.map(|_| Written::Raced);
-    }
-    fs::rename(&temporary, path).map_err(|source| {
-        // The new file is Archer's own and useless now; one left behind is inert.
-        let _ = fs::remove_file(&temporary);
-        io_error(source)
-    })?;
-    Ok(Written::Done)
-}
-
-/// Creates the file at `path` holding `content`, never replacing one that appeared.
-fn create(staging: &Path, path: &Path, content: &[u8]) -> Result<Written, InstallError> {
-    let io_error = |source| InstallError::Io { action: "create", path: path.to_owned(), source };
-    let temporary = write_temporary(staging, path, content, None).map_err(io_error)?;
-    let moved = hook::move_without_replacing(&temporary, path);
-    if moved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    match moved {
-        Ok(()) => Ok(Written::Done),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Written::Raced),
-        Err(source) => Err(io_error(source)),
-    }
-}
-
 /// Creates the settings file of `worktree`, and its directory unless `has_dir`.
 fn create_settings(
     staging: &Path,
@@ -797,118 +623,10 @@ fn create_settings(
     created
 }
 
-/// Removes the file at `path` if it still holds `expected`.
-fn remove_unchanged(path: &Path, expected: &[u8]) -> Result<Written, InstallError> {
-    if !holds(path, expected)? {
-        return Ok(Written::Raced);
-    }
-    fs::remove_file(path).map_err(|source| InstallError::Io {
-        action: "remove",
-        path: path.to_owned(),
-        source,
-    })?;
-    Ok(Written::Done)
-}
-
-/// Whether the file at `path` exists and holds exactly `expected`.
-fn holds(path: &Path, expected: &[u8]) -> Result<bool, InstallError> {
-    let mut current = Vec::new();
-    let read = File::open(path)
-        .and_then(|file| file.take(expected.len() as u64 + 1).read_to_end(&mut current));
-    match read {
-        Ok(_) => Ok(current == expected),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(InstallError::Io { action: "read", path: path.to_owned(), source }),
-    }
-}
-
-/// Once the file Archer created in `dir` is deleted, removes `dir` too if Archer created it
-/// and it is empty, and says what was deleted.
-fn remove_dir_if_created(created: Created, dir: &Path) -> Result<Deleted, InstallError> {
-    if created == Created::FileAndDirectory && remove_empty_dir(dir)? {
-        return Ok(Deleted::FileAndDirectory);
-    }
-    Ok(Deleted::File)
-}
-
-/// Removes `dir` if it is empty, and says whether it removed it.
-fn remove_empty_dir(dir: &Path) -> Result<bool, InstallError> {
-    match fs::remove_dir(dir) {
-        Ok(()) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(source) => {
-            Err(InstallError::Io { action: "remove the directory", path: dir.to_owned(), source })
-        }
-    }
-}
-
 /// Archer's folder in the git directory of `repo`, where it writes a new file before moving
 /// it into place.
 pub(super) fn staging(repo: &Repo) -> PathBuf {
     paths::install_dir(repo.common_dir())
-}
-
-/// How many names a new file may try before Archer gives up on finding a free one.
-const MAX_NAMES: u32 = 100;
-
-/// Writes `content`, with the permission bits `mode` if given and otherwise those any new
-/// file gets, to a new file that Archer then moves to `target`, and gives its path. The file
-/// is in `staging`, where git never shows it, unless `staging` is on another file system
-/// than `target`, which a move cannot cross: then it is beside `target`, where a run stopped
-/// before the move leaves it in sight. Its name is one no file had: a name that is taken is
-/// passed over, never reused.
-fn write_temporary(
-    staging: &Path,
-    target: &Path,
-    content: &[u8],
-    mode: Option<u32>,
-) -> io::Result<PathBuf> {
-    let beside = target.parent().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let same_device = match (fs::metadata(staging), fs::metadata(beside)) {
-        (Ok(staging), Ok(beside)) => staging.dev() == beside.dev(),
-        _ => false,
-    };
-    let process = std::process::id();
-    for attempt in 0..MAX_NAMES {
-        let path = if same_device {
-            staging.join(format!("{STAGED_PREFIX}{process}.{attempt}"))
-        } else {
-            let mut name = target.as_os_str().to_owned();
-            name.push(format!(".archer-new.{process}.{attempt}"));
-            PathBuf::from(name)
-        };
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        if mode.is_some() {
-            options.mode(0o600);
-        }
-        let mut file = match options.open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        let written = file
-            .write_all(content)
-            .and_then(|()| {
-                mode.map_or(Ok(()), |mode| file.set_permissions(Permissions::from_mode(mode)))
-            })
-            .and_then(|()| file.sync_all());
-        return match written {
-            Ok(()) => Ok(path),
-            Err(error) => {
-                let _ = fs::remove_file(&path);
-                Err(error)
-            }
-        };
-    }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "every name Archer tried is taken"))
 }
 
 /// Whether `worktree` is still a worktree of `repo`: it may have been removed, or replaced
@@ -928,21 +646,9 @@ fn bad_settings(path: &Path, problem: &SettingsError) -> InstallError {
     InstallError::BadSettings { path: path.to_owned(), detail: problem.to_string() }
 }
 
-fn kept_changing(path: &Path) -> InstallError {
-    InstallError::Io {
-        action: "change",
-        path: path.to_owned(),
-        source: io::Error::other("it kept changing while Archer changed it; try again"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
-    use tempfile::TempDir;
-
-    use super::{STAGED_PREFIX, Written, replace, with_line, without_line};
+    use super::{with_line, without_line};
 
     const LINE: &[u8] = b"/.claude/settings.local.json";
 
@@ -970,36 +676,5 @@ mod tests {
         );
         assert_eq!(without_line(b"x/.claude/settings.local.json\n", LINE), None);
         assert_eq!(without_line(b"", LINE), None);
-    }
-
-    #[test]
-    fn a_file_another_program_changed_meanwhile_is_not_replaced() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("settings.local.json");
-        fs::write(&path, "{\"theirs\": 1}").unwrap();
-
-        let written = replace(dir.path(), &path, b"{}", b"{\"hooks\": {}}", 0o644).unwrap();
-
-        assert_eq!(written, Written::Raced);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"theirs\": 1}");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "a temporary file was left");
-    }
-
-    #[test]
-    fn a_new_file_is_written_in_the_staging_folder_under_a_name_no_file_has() {
-        let dir = TempDir::new().unwrap();
-        let staging = dir.path().join("staging");
-        fs::create_dir(&staging).unwrap();
-        let taken = staging.join(format!("{STAGED_PREFIX}{}.0", std::process::id()));
-        fs::write(&taken, "someone's").unwrap();
-        let path = dir.path().join("settings.local.json");
-        fs::write(&path, "{}").unwrap();
-
-        assert_eq!(replace(&staging, &path, b"{}", b"{\"a\": 1}", 0o644).unwrap(), Written::Done);
-
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\": 1}");
-        assert_eq!(fs::read_to_string(&taken).unwrap(), "someone's");
-        assert_eq!(fs::read_dir(&staging).unwrap().count(), 1);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
