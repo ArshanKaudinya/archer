@@ -26,7 +26,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::escape;
-use crate::git::{GitError, Repo};
+use crate::git::{ARCHER_NOTES_REF, GitError, Repo};
 use crate::paths;
 pub use claude::ClaudeEvent;
 use claude::Located;
@@ -642,6 +642,12 @@ pub enum Notice {
         /// Why.
         problem: InstructionsProblem,
     },
+    /// `uninstall` left the git notes Archer wrote of its reviews. The user runs `command`
+    /// to delete them.
+    NotesKept {
+        /// The command that deletes them.
+        command: String,
+    },
 }
 
 impl fmt::Display for Notice {
@@ -833,6 +839,11 @@ impl fmt::Display for Notice {
                 "Left Archer's instructions in {}: {problem}. Fix it, then run `archer \
                  uninstall` again, or remove them yourself.",
                 shown(path)
+            ),
+            Self::NotesKept { command } => write!(
+                f,
+                "Left the notes of Archer's reviews in {ARCHER_NOTES_REF}, which `git log \
+                 --notes=archer` shows. To delete them, run:\n    {command}"
             ),
         }
     }
@@ -1108,7 +1119,8 @@ pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
 /// every recorded worktree that still exists, and from this worktree's even when it is not
 /// recorded. Nothing else in a settings file changes. Archer's MCP server is removed through
 /// the `claude` on `search_path`, only while it still runs the `archer` Archer registered,
-/// and Archer's instructions only from between their markers.
+/// and Archer's instructions only from between their markers. The notes Archer wrote in
+/// `refs/notes/archer` stay, with a [`Notice::NotesKept`] that says how to delete them.
 ///
 /// # Errors
 ///
@@ -1118,7 +1130,13 @@ pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
 /// manifest, and running `uninstall` again finishes the rest.
 pub fn uninstall(repo: &Repo, mcp: Option<&OsStr>) -> Result<Report<Undone>, InstallError> {
     let claude = mcp.map(|search_path| Claude { search_path, time_limit: claude::mcp::TIME_LIMIT });
-    uninstall_within(repo, claude)
+    let mut report = uninstall_within(repo, claude)?;
+    // The notes are the user's record of past reviews, so they go only when the user says.
+    if repo.resolve_commit(ARCHER_NOTES_REF).is_ok() {
+        let command = format!("git update-ref -d {ARCHER_NOTES_REF}");
+        report.notice(Notice::NotesKept { command });
+    }
+    Ok(report)
 }
 
 fn uninstall_within(

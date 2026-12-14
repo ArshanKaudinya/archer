@@ -7,6 +7,7 @@
 
 mod accept;
 mod activity;
+mod git_note;
 mod job;
 mod join;
 mod notification;
@@ -422,6 +423,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::VERSION;
     use crate::config::Config;
     use crate::context::item::Source;
     use crate::context::{self, notes::NoteEmbedder};
@@ -488,13 +490,22 @@ mod tests {
     /// every other pass with no finding, as the engine started with [`started`] in `paths`
     /// assembles its context.
     fn answers(paths: &Paths, dir: &Path, commit: &CommitId, answer: &serde_json::Value) -> Replay {
+        answers_to(paths, dir, &Target::Commit(commit.clone()), answer)
+    }
+
+    /// Like [`answers`], for the review of any `target`.
+    fn answers_to(
+        paths: &Paths,
+        dir: &Path,
+        target: &Target,
+        answer: &serde_json::Value,
+    ) -> Replay {
         let repo = Repo::discover(dir).unwrap();
         let loaded = Config::load(paths, Some(repo.worktree())).unwrap();
         let config = loaded.config;
-        let target = Target::Commit(commit.clone());
         let request = context::Request {
             repo: &repo,
-            target: &target,
+            target,
             transcript: None,
             config: &config,
             config_warnings: &loaded.warnings,
@@ -727,6 +738,21 @@ mod tests {
             let took = asked.elapsed();
             self.handle.join().unwrap().unwrap();
             took
+        }
+
+        /// Stops the engine, and returns every activity it reported, those it reported
+        /// while stopping last.
+        fn stop_and_drain(self) -> Vec<Activity> {
+            let Running { stop, activities, mut seen, handle } = self;
+            stop.stop();
+            let deadline = Instant::now() + PATIENCE;
+            while !handle.is_finished() {
+                assert!(Instant::now() < deadline, "the engine did not stop");
+                thread::sleep(Duration::from_millis(5));
+            }
+            handle.join().unwrap().unwrap();
+            seen.extend(activities.try_iter());
+            seen
         }
     }
 
@@ -1543,6 +1569,273 @@ mod tests {
         assert!(waited < PATIENCE, "{waited:?}");
         assert!(is_done(engine.seen.iter().find(|activity| is_job_finished(activity)).unwrap()));
         engine.stop();
+    }
+
+    /// Archer's files in `home`, as [`paths_in`] makes them, with git notes turned on.
+    fn paths_writing_notes(home: &Path) -> Paths {
+        let paths = paths_in(home);
+        let config = "[notes]\nembed_model = \"\"\n[review]\nrefute = false\n\
+                      [delivery]\ngit_notes = true\n";
+        fs::write(paths.config_file(), config).unwrap();
+        paths
+    }
+
+    /// Gives the repository in `dir` the identity git signs the commits of its notes with.
+    fn identify(dir: &Path) {
+        run_git(dir, &["config", "user.name", "Ada Author"]);
+        run_git(dir, &["config", "user.email", "ada@example.com"]);
+    }
+
+    /// The note of `commit` in `refs/notes/archer`, if it has one.
+    fn note_of(dir: &Path, commit: &CommitId) -> Option<String> {
+        let output = Command::new("git")
+            .args(["notes", "--ref=refs/notes/archer", "show", commit.as_str()])
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        output.status.success().then(|| String::from_utf8(output.stdout).unwrap())
+    }
+
+    fn has_notes(dir: &Path) -> bool {
+        Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "refs/notes/archer"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    /// Reviews `commit` in `dir` with `model` until its job finishes, then stops the engine,
+    /// and returns every activity it reported.
+    fn review_until_finished(
+        paths: &Paths,
+        dir: &Path,
+        commit: &CommitId,
+        model: Replay,
+    ) -> Vec<Activity> {
+        let mut engine = reviewing(paths, dir, commit, model, Box::new(|_| Ok(())));
+        engine.until(is_job_finished);
+        engine.stop_and_drain()
+    }
+
+    #[test]
+    fn git_notes_are_off_by_default() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        identify(dir.path());
+        let model = finds_the_bug(&paths, dir.path(), &commit);
+
+        let seen = review_until_finished(&paths, dir.path(), &commit, model);
+
+        assert!(seen.iter().any(is_done), "{seen:?}");
+        assert!(!has_notes(dir.path()));
+    }
+
+    #[test]
+    fn with_git_notes_on_a_review_writes_its_commits_note_with_each_finding() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_writing_notes(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        identify(dir.path());
+        let model = finds_the_bug(&paths, dir.path(), &commit);
+
+        let seen = review_until_finished(&paths, dir.path(), &commit, model);
+
+        let [stored] = open_findings(&paths).try_into().unwrap();
+        assert!(!seen.iter().any(|activity| matches!(activity, Activity::GitNoteFailed { .. })));
+        assert_eq!(
+            note_of(dir.path(), &commit).unwrap(),
+            format!(
+                "Reviewed by Archer {VERSION} with {MODEL}.\n\
+                 #{} high calc.py:2  The total leaves out the last item\n    \
+                 Subtracting one changes the sum, not the number of items.\n",
+                stored.id
+            )
+        );
+    }
+
+    #[test]
+    fn a_review_with_no_findings_writes_a_note_that_says_so() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_writing_notes(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        identify(dir.path());
+        let model = answers(&paths, dir.path(), &commit, &json!({"reasoning": "", "findings": []}));
+
+        review_until_finished(&paths, dir.path(), &commit, model);
+
+        assert_eq!(
+            note_of(dir.path(), &commit).unwrap(),
+            format!("Reviewed by Archer {VERSION} with {MODEL}.\nNo findings.\n")
+        );
+    }
+
+    #[test]
+    fn a_title_with_an_escape_character_is_written_escaped() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_writing_notes(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        identify(dir.path());
+        let answer = json!({"reasoning": "", "findings": [{
+            "path": "calc.py",
+            "evidence": EVIDENCE,
+            "line_start": 2,
+            "line_end": 2,
+            "title": "The total \u{1b}[2J leaves out the last item",
+            "body": "Line one\nline two",
+            "category": "logic",
+            "severity": "high",
+            "confidence": 0.9,
+        }]});
+        let model = answers(&paths, dir.path(), &commit, &answer);
+
+        review_until_finished(&paths, dir.path(), &commit, model);
+
+        let note = note_of(dir.path(), &commit).unwrap();
+        assert!(note.contains("  The total \\u{001B}[2J leaves out the last item\n"), "{note}");
+        assert!(note.contains("\n    Line one\\nline two\n"), "{note}");
+        assert!(!note.contains('\u{1b}'), "{note}");
+    }
+
+    #[test]
+    fn a_repository_cannot_turn_git_notes_on_and_is_warned() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        identify(dir.path());
+        fs::create_dir_all(dir.path().join(".archer")).unwrap();
+        fs::write(dir.path().join(".archer/config.toml"), "[delivery]\ngit_notes = true\n")
+            .unwrap();
+        let model = finds_the_bug(&paths, dir.path(), &commit);
+
+        let seen = review_until_finished(&paths, dir.path(), &commit, model);
+
+        let warnings: Vec<&Activity> = seen
+            .iter()
+            .filter(|activity| matches!(activity, Activity::ConfigWarning { .. }))
+            .collect();
+        let [Activity::ConfigWarning { detail }] = &warnings[..] else { panic!("{seen:?}") };
+        assert!(detail.starts_with("ignored `delivery.git_notes`"), "{detail}");
+        assert!(seen.iter().any(is_done), "{seen:?}");
+        assert!(!has_notes(dir.path()));
+    }
+
+    #[test]
+    fn a_repository_can_turn_git_notes_off() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_writing_notes(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        identify(dir.path());
+        fs::create_dir_all(dir.path().join(".archer")).unwrap();
+        fs::write(dir.path().join(".archer/config.toml"), "[delivery]\ngit_notes = false\n")
+            .unwrap();
+        let model = finds_the_bug(&paths, dir.path(), &commit);
+
+        let seen = review_until_finished(&paths, dir.path(), &commit, model);
+
+        assert!(seen.iter().any(is_done), "{seen:?}");
+        assert!(!seen.iter().any(|activity| matches!(activity, Activity::ConfigWarning { .. })));
+        assert!(!has_notes(dir.path()));
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_written_is_reported_and_the_review_is_done() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_writing_notes(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        identify(dir.path());
+        fs::create_dir_all(dir.path().join(".git/refs/notes")).unwrap();
+        fs::write(dir.path().join(".git/refs/notes/archer.lock"), "").unwrap();
+        let model = finds_the_bug(&paths, dir.path(), &commit);
+        let mut engine = reviewing(&paths, dir.path(), &commit, model, Box::new(|_| Ok(())));
+
+        let seen = engine.until(|activity| matches!(activity, Activity::GitNoteFailed { .. }));
+        engine.stop();
+
+        let [.., finished, Activity::GitNoteFailed { job, detail }] = seen.as_slice() else {
+            panic!("{seen:?}")
+        };
+        assert!(is_done(finished), "{seen:?}");
+        assert_eq!(*job, job_of(finished));
+        assert!(detail.contains("archer.lock"), "{detail}");
+        assert_eq!(open_findings(&paths).len(), 1);
+        assert_eq!(note_of(dir.path(), &commit), None);
+    }
+
+    #[test]
+    fn commits_reviewed_together_each_get_a_note_naming_the_range_and_their_findings() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_writing_notes(home.path());
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        identify(dir.path());
+        fs::write(dir.path().join("calc.py"), "def total(items):\n    return sum(items)\n")
+            .unwrap();
+        fs::write(dir.path().join("names.py"), "def name(user):\n    return user.name\n").unwrap();
+        run_git(dir.path(), &["add", "-A"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "Add total and name"]);
+        let base: CommitId = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+        fs::write(dir.path().join("names.py"), "def name(user):\n    return user.full_name\n")
+            .unwrap();
+        run_git(dir.path(), &["commit", "-q", "-am", "Use the full name"]);
+        let first: CommitId = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+        fs::write(dir.path().join("calc.py"), format!("def total(items):\n    {EVIDENCE}\n"))
+            .unwrap();
+        run_git(dir.path(), &["commit", "-q", "-am", MESSAGE]);
+        let second: CommitId = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+        paths.create_data_dir().unwrap();
+        {
+            let mut store = Store::open(&paths.database()).unwrap();
+            for commit in [&first, &second] {
+                accept(&mut store, &commit_event(dir.path(), commit), Timestamp::now()).unwrap();
+            }
+        }
+        let range = Target::Range { base, head: second.clone() };
+        let answer = json!({"reasoning": "", "findings": [{
+            "path": "calc.py",
+            "evidence": EVIDENCE,
+            "line_start": 2,
+            "line_end": 2,
+            "title": "The total leaves out the last item",
+            "body": "Subtracting one changes the sum, not the number of items.",
+            "category": "logic",
+            "severity": "high",
+            "confidence": 0.9,
+        }]});
+        let model = answers_to(&paths, dir.path(), &range, &answer);
+        let mut engine = Running::new(started(&paths, connect_to(model)));
+
+        let seen = engine.until(is_job_finished);
+        engine.stop();
+
+        let Some(Activity::JobFinished { target, outcome: Outcome::Done, .. }) = seen.last() else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(*target, range);
+        let [stored] = open_findings(&paths).try_into().unwrap();
+        let header = format!(
+            "Reviewed by Archer {VERSION} with {MODEL}.\n\
+             Reviewed as part of the range {}; these are its findings in this commit's files.\n",
+            range.short()
+        );
+        assert_eq!(
+            note_of(dir.path(), &first).unwrap(),
+            format!("{header}No findings in this commit's files.\n")
+        );
+        assert_eq!(
+            note_of(dir.path(), &second).unwrap(),
+            format!(
+                "{header}#{} high calc.py:2  The total leaves out the last item\n    \
+                 Subtracting one changes the sum, not the number of items.\n",
+                stored.id
+            )
+        );
     }
 
     #[test]

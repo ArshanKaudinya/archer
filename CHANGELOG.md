@@ -115,6 +115,14 @@ LSP, and you through `archer ui`.
   `osascript` on macOS or `notify-send` on Linux, naming the most confident finding and
   how many more there are. It never holds up a review. `delivery.desktop_notifications =
   false` turns it off, and a repository's config may turn it off but never on.
+- With `delivery.git_notes = true` in your global config, a finished review writes a git
+  note on each commit it reviewed, under `refs/notes/archer`: Archer's version, the model,
+  and each finding with its explanation, escaped, or `No findings.`, so that
+  `git log --notes=archer` shows each commit's review. Each commit of a range reviewed
+  together gets the range's findings in its own files. It is off by default, a repository's
+  config may turn it off but never on, a note that cannot be written never fails or holds
+  up the review, Archer never pushes the ref, and `archer uninstall` leaves it and says how
+  to delete it.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and

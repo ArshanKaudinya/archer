@@ -40,6 +40,9 @@ Today:
 - **Tells you about critical findings.** A review that finds a new critical bug shows one
   desktop notification on macOS and Linux, which you can turn off with
   `delivery.desktop_notifications`.
+- **Can note each review in `git log`.** With `delivery.git_notes = true`, each reviewed
+  commit gets a git note listing its findings, which `git log --notes=archer` shows; see
+  [Git notes](docs/commands.md#git-notes).
 - **Never raises a rejected finding again.** A finding has a fingerprint that survives line
   changes, so the same claim is not repeated after someone rejects it.
 - **Works without the engine running.** Hooks save events to a spool, and the engine

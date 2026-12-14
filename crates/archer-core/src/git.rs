@@ -19,6 +19,7 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::Duration;
 
 pub(crate) use files::{Blob, BlobError, BlobId, BlobReader, TreeFile, TreeFiles};
 #[cfg(test)]
@@ -26,12 +27,15 @@ pub(crate) use grep::TreeLine;
 pub(crate) use grep::{WordMatches, WordSearch};
 pub(crate) use history::{LineHistoryError, PastCommit};
 
-use crate::process;
+use crate::process::{self, Failure, Limits};
 use crate::truncate::{self, CUT_MARK};
 
 const STDERR_LIMIT: usize = 2048;
 const TEMPORARY_INDEX_PREFIX: &str = "archer-temporary-index";
 const GENERATED_ATTRIBUTE: &str = "linguist-generated";
+
+/// The ref that holds Archer's notes, one per reviewed commit. Archer writes only this ref.
+pub(crate) const ARCHER_NOTES_REF: &str = "refs/notes/archer";
 
 /// Variables that point git at a repository other than its working directory. An engine
 /// started from inside a git hook would otherwise inherit them and act on the wrong repository.
@@ -85,6 +89,14 @@ pub enum GitError {
         status: ExitStatus,
         /// Git's error output, trimmed and shortened.
         stderr: String,
+    },
+    /// Git ran past its time limit and was stopped.
+    #[error("`{command}` did not finish within {limit:?} and was stopped")]
+    TimedOut {
+        /// The command line that was run.
+        command: String,
+        /// Its time limit.
+        limit: Duration,
     },
     /// Git succeeded but printed something Archer cannot parse.
     #[error(
@@ -567,6 +579,73 @@ impl Repo {
             return Err(unexpected(&command, &format!("expected {} commits", ids.len())));
         }
         Ok(parents)
+    }
+
+    /// The paths `commit` adds, changes or deletes, against its first parent, or every path
+    /// of a root commit.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when the commit does not exist, or another [`GitError`].
+    pub(crate) fn changed_paths(&self, commit: &CommitId) -> Result<HashSet<String>, GitError> {
+        let mut command = self.git(&[
+            "diff-tree",
+            "-r",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            commit.as_str(),
+        ])?;
+        let bytes = stdout_naming(&mut command, &[commit.as_str()])?;
+        Ok(bytes
+            .split(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    /// Makes `text` the note of `commit` in [`ARCHER_NOTES_REF`], replacing the note it
+    /// held there, and stops git after `time_limit`. Git writes the note's objects and moves
+    /// the ref under its lock, so a failure leaves the ref as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::TimedOut`] when git runs past `time_limit`, [`GitError::CommandFailed`]
+    /// when it cannot write, as when the ref is locked, or another [`GitError`].
+    pub(crate) fn set_archer_note(
+        &self,
+        commit: &CommitId,
+        text: &str,
+        time_limit: Duration,
+    ) -> Result<(), GitError> {
+        let notes_ref = format!("--ref={ARCHER_NOTES_REF}");
+        let mut command =
+            self.git(&["notes", &notes_ref, "add", "--force", "--file=-", commit.as_str()])?;
+        let limits = Limits { time: time_limit, stdout_bytes: 0, stderr_bytes: STDERR_LIMIT };
+        let finished = match process::run(&mut command, Some(text.as_bytes()), limits) {
+            Ok(finished) => finished,
+            Err(Failure::Spawn(source)) => return Err(spawn_failed(&command, source)),
+            Err(Failure::TimedOut) => {
+                return Err(GitError::TimedOut { command: describe(&command), limit: time_limit });
+            }
+            Err(Failure::Io(source)) => {
+                return Err(GitError::Io {
+                    action: "write a note with git in",
+                    path: self.worktree.clone(),
+                    source,
+                });
+            }
+        };
+        if finished.status.success() {
+            return Ok(());
+        }
+        Err(GitError::CommandFailed {
+            command: describe(&command),
+            status: finished.status,
+            stderr: shorten(String::from_utf8_lossy(&finished.stderr.bytes).trim()),
+        })
     }
 
     /// Records every file in the worktree as a tree, untracked files included and ignored

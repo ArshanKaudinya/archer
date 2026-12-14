@@ -914,3 +914,37 @@ fn uninstall_removes_a_server_archer_registered_before_an_init_with_no_mcp() {
     assert!(stdout.starts_with("Removed Archer's MCP server from Claude Code.\n"), "{stdout}");
     assert!(!sandbox.claude_entry().exists());
 }
+
+#[test]
+fn uninstall_leaves_archers_git_notes_and_says_how_to_delete_them() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["commit", "-q", "--allow-empty", "-m", "First"]);
+    sandbox.git(&["notes", "--ref=refs/notes/archer", "add", "-m", "No findings.", "HEAD"]);
+    let notes = sandbox.git(&["rev-parse", "refs/notes/archer"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+    let json = sandbox.archer_ok(&["uninstall", "--json"]);
+
+    assert_eq!(
+        stdout,
+        "Nothing to remove.\n\
+         Left the notes of Archer's reviews in refs/notes/archer, which `git log \
+         --notes=archer` shows. To delete them, run:\n    \
+         git update-ref -d refs/notes/archer\n"
+    );
+    assert!(
+        json.contains(r#"{"kind":"notes_kept","command":"git update-ref -d refs/notes/archer"}"#),
+        "{json}"
+    );
+    assert_eq!(sandbox.git(&["rev-parse", "refs/notes/archer"]), notes);
+}
+
+#[test]
+fn uninstall_mentions_no_notes_when_archer_wrote_none() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["commit", "-q", "--allow-empty", "-m", "First"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert_eq!(stdout, "Nothing to remove.\n");
+}

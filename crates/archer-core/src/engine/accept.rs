@@ -166,8 +166,9 @@ enum Class {
 fn class(failure: &Failure) -> Class {
     match failure {
         Failure::Git(
-            // Installing git, or a file operation tried again, may succeed with the same event.
-            GitError::GitNotFound | GitError::Io { .. },
+            // Installing git, or a file operation tried again, may succeed with the same event,
+            // and git stopped at its time limit may finish another time.
+            GitError::GitNotFound | GitError::Io { .. } | GitError::TimedOut { .. },
         )
         | Failure::Queue(QueueError::Store(StoreError::Busy { .. } | StoreError::Unreadable { .. })) => {
             Class::Transient

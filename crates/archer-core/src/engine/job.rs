@@ -1064,7 +1064,9 @@ fn kind(failure: &Failure) -> Kind {
         Failure::Git(
             GitError::Io { .. }
             // Installing git fixes it, without any change to the repository.
-            | GitError::GitNotFound,
+            | GitError::GitNotFound
+            // Git stopped at its time limit may finish another time.
+            | GitError::TimedOut { .. },
         )
         // Rules or notes would be missing from a review now, and never added after.
         | Failure::ModelOutage(_)

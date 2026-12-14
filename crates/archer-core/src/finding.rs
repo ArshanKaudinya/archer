@@ -1249,6 +1249,27 @@ pub fn list(store: &Store, filter: &Filter) -> Result<Vec<Finding>, FindingError
         .collect()
 }
 
+/// The findings whose latest review was `job`, most severe first, then most confident, then
+/// oldest.
+///
+/// # Errors
+///
+/// Fails if the database fails or a matching finding's row is malformed.
+pub(crate) fn of_job(store: &Store, job: JobId) -> Result<Vec<Finding>, FindingError> {
+    let sql = format!(
+        "{FINDING_QUERY} WHERE f.job_id = ?1 ORDER BY {} DESC, f.confidence DESC, f.id",
+        severity_rank("f.severity")
+    );
+    let rows = store.read(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([job.0], read_finding)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    rows.into_iter()
+        .map(|(id, finding)| finding.map_err(|detail| FindingError::InvalidRow { id, detail }))
+        .collect()
+}
+
 /// A finding returned by [`live_or_rejected_on`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PastFinding {

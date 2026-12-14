@@ -374,12 +374,12 @@ time `at` in Unix milliseconds:
 The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
 `config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `commits_joined`,
 `job_started`, `job_finished`, `notified`, `notification_failed`,
-`notifications_unavailable`, `snoozes_reopened`, `index_pruned`, `index_prune_failed`,
-`call_cache_prune_failed` and `calls_not_kept`. `config_invalid`, `config_warning`,
-`notification_failed`, `notifications_unavailable`, `index_prune_failed`,
-`call_cache_prune_failed` and `calls_not_kept` carry the message as `detail`;
-`calls_not_kept`, for a review that failed and whose model calls could not be recorded
-either, and `notification_failed` also name the `job`,
+`notifications_unavailable`, `git_note_failed`, `snoozes_reopened`, `index_pruned`,
+`index_prune_failed`, `call_cache_prune_failed` and `calls_not_kept`. `config_invalid`,
+`config_warning`, `notification_failed`, `notifications_unavailable`, `git_note_failed`,
+`index_prune_failed`, `call_cache_prune_failed` and `calls_not_kept` carry the message as
+`detail`; `calls_not_kept`, for a review that failed and whose model calls could not be
+recorded either, `notification_failed` and `git_note_failed` also name the `job`,
 and `index_pruned` counts the file versions it deleted as `files`. An `event_accepted`
 line counts what the event did to the queue: `queued` new jobs, finished jobs for the same
 target `requeued` (as a forced review does), jobs `merged` into the existing job for the
@@ -467,6 +467,72 @@ The notification never holds up or fails a review: its program, `osascript` on m
 `warning  could not show the desktop notification of job 12: …`. Where the program is
 missing, or on another system, nothing is shown, and the engine says so once a run:
 `notify   desktop notifications cannot be shown: notify-send is not installed, or not on PATH; …`.
+
+### Git notes
+
+With [`delivery.git_notes`](configuration.md#keys) on in your global config, a finished
+review writes a git note on each commit it reviewed, under `refs/notes/archer`, so that
+`git log` can show each commit's review beside it:
+
+```text
+$ git log --notes=archer -1
+commit 3c697c4b19ecc7206f4cb0844a344912f78fba25
+Author: Ana <ana@example.com>
+Date:   Fri Dec 12 10:34:58 2025 +0000
+
+    Refund the captured amount
+
+Notes (archer):
+    Reviewed by Archer 0.0.0 with qwen2.5-coder:14b@sha256:0a8c2669….
+    #43 high payments/refund.py:88  Refund can exceed the captured amount
+        `amount` is compared with the order total, not with `captured`.
+    #44 low payments/refund.py:97  The log line names the wrong order (report only)
+        It logs `order.id` before the lookup that sets it.
+```
+
+- The note says which Archer and which model reviewed the commit, then one line per
+  finding the review stored, `#<id> <severity> <path>:<line>  <title>`, with its
+  explanation indented below. A finding that is no longer open, as one an agent was
+  already sent, names its [state](data-model.md#lifecycle), as `(delivered)`, and one that
+  is only listed says `(report only)`. A review
+  with no findings writes `No findings.`, so a commit Archer reviewed can be told from one
+  it did not.
+- Commits [reviewed together](data-model.md#joining-queued-commits) each get a note that
+  names the range, `Reviewed as part of the range 4abc2bb..3c697c4; these are its findings
+  in this commit's files.`, and lists the range's findings in the files that commit
+  changed, or says `No findings in this commit's files.`
+- A commit that was amended or rebased is reviewed again as its new commit, which gets a
+  note of its own. A review of uncommitted changes writes none. Reviewing a commit again
+  replaces its note.
+- Everything from the model or the repository is escaped, as on the terminal, because
+  `git log` prints notes as they are, and a note lists findings only up to 16 KiB, then
+  counts the rest.
+- Archer writes with `git notes --ref=refs/notes/archer add --force`, from the reviewed
+  worktree, and only after checking that it still belongs to the repository reviewed. It
+  never touches another notes ref. Worktrees of one repository share their refs, so each
+  commit has one note. Git writes the note's commit with your `user.name` and
+  `user.email`.
+- Writing never holds up or fails a review: git is stopped after 5 seconds, and a
+  failure, such as a locked ref or a read-only repository, is one line,
+  `warning  could not write the git note of job 12: …`, after the review's. The rest of
+  that review's notes are not written, and nothing is retried.
+
+`git log` shows the notes of `refs/notes/archer` only when asked with `--notes=archer`. To
+see them in every `git log`, and to carry them to the new commits of a rebase or an amend
+as well, set:
+
+```sh
+git config notes.displayRef refs/notes/archer
+git config notes.rewriteRef refs/notes/archer
+```
+
+Archer writes the note of a rewritten commit when it reviews it anyway; `notes.rewriteRef`
+only keeps the old note there until then, and for a commit Archer does not review again.
+
+Notes stay on your machine: Archer never pushes them. To share them, push the ref
+yourself, as `git push origin refs/notes/archer`, and fetch it with
+`git fetch origin refs/notes/archer:refs/notes/archer`. `archer uninstall` leaves them, and
+`git update-ref -d refs/notes/archer` deletes them all.
 
 A running engine is `{"v": 1, "kind": "already_running"}`.
 
@@ -1060,6 +1126,14 @@ Forgot Archer's MCP server without running `claude`. Claude Code may still list 
 
 With nothing left to undo, it prints `Nothing to remove.`
 
+It never deletes the [git notes](#git-notes) Archer wrote. When `refs/notes/archer`
+exists, it says so last, with the command that deletes them:
+
+```text
+Left the notes of Archer's reviews in refs/notes/archer, which `git log --notes=archer` shows. To delete them, run:
+    git update-ref -d refs/notes/archer
+```
+
 **JSON:** the same shape as for `init`. `changes` are what this run undid, each with the
 `kind` and the `hook`, `worktree` or `line` of the change it undid. `claude_hooks` and
 `excluded` also say what was `deleted` with Archer's hooks or line: `nothing`, the `file`,
@@ -1079,8 +1153,9 @@ wrong with it, `mcp_server_changed` with the worktree's `dir` and the `command` 
 runs now, `mcp_server_unverified` with the `dir`, the remove `command` and `because`: `no_claude`,
 `timed_out`, or `claude_failed` with the `detail` of what `claude` said,
 `instructions_kept` with the instructions file's `path` and the `problem`, as for `init`,
-`exclude_kept` with the `line` and the `path` of the file it keeps out of git, and
-`worktree_unreachable` with the `worktree` Archer could not find.
+`exclude_kept` with the `line` and the `path` of the file it keeps out of git,
+`worktree_unreachable` with the `worktree` Archer could not find, and `notes_kept` with
+the `command` that deletes Archer's git notes.
 
 **Exit status:** 1 when the directory is not in a git worktree, the manifest cannot be
 used, or a file cannot be removed or moved. Running it again finishes what is left.

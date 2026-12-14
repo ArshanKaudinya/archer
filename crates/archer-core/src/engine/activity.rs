@@ -169,6 +169,14 @@ pub enum Activity {
         /// Why.
         detail: String,
     },
+    /// The git notes of a finished review could not all be written. The review is stored
+    /// all the same.
+    GitNoteFailed {
+        /// The job.
+        job: JobId,
+        /// Why.
+        detail: String,
+    },
 }
 
 impl Activity {
@@ -195,6 +203,7 @@ impl EventType {
 }
 
 impl fmt::Display for Activity {
+    #[expect(clippy::too_many_lines, reason = "one arm per activity keeps each line beside it")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Activity::Listening { socket } => {
@@ -290,6 +299,11 @@ impl fmt::Display for Activity {
             Activity::NotificationsUnavailable { detail } => write!(
                 f,
                 "notify   desktop notifications cannot be shown: {}",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+            Activity::GitNoteFailed { job, detail } => write!(
+                f,
+                "warning  could not write the git note of job {job}: {}",
                 for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
         }
@@ -873,6 +887,24 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&unavailable).unwrap(),
             r#"{"kind":"notifications_unavailable","detail":"osascript is not installed, or not on PATH"}"#
+        );
+    }
+
+    #[test]
+    fn a_git_note_that_could_not_be_written_says_why() {
+        let failed = Activity::GitNoteFailed {
+            job: JobId(12),
+            detail: "Unable to create '/src/shop\u{1b}[2J/.git/refs/notes/archer.lock'".to_owned(),
+        };
+
+        assert_eq!(
+            failed.to_string(),
+            "warning  could not write the git note of job 12: Unable to create \
+             '/src/shop\\u{001B}[2J/.git/refs/notes/archer.lock'"
+        );
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            r#"{"kind":"git_note_failed","job":12,"detail":"Unable to create '/src/shop\u001b[2J/.git/refs/notes/archer.lock'"}"#
         );
     }
 

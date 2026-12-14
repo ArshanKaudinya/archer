@@ -120,7 +120,8 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
   (`list_findings`, `resolve_finding`, `request_review`, notes tools).
 - **Editors:** a small language server shows open findings as diagnostics where their code
   is now, with quick actions that record your verdict on them. SARIF export.
-- **You:** the live terminal, plain CLI commands, and notifications for critical findings.
+- **You:** the live terminal, plain CLI commands, notifications for critical findings, and,
+  when you turn them on, git notes that show each commit's review in `git log`.
 
 ### Learning
 
@@ -247,7 +248,13 @@ it into findings worth an agent's time. Against the design above:
   agent named by its `--agent`, `resolve_finding` and `propose_note`, and a desktop notification
   for a review that stores a new critical finding that is delivered: one per review, shown
   with `osascript` or `notify-send` once its findings are stored, and stopped after 2
-  seconds so that it never holds up the next review. The language server, `archer lsp`,
+  seconds so that it never holds up the next review. With `delivery.git_notes` on, which
+  only your global config can do, a finished review also writes a note on each commit it
+  covered under `refs/notes/archer`, through `git notes add --force` in the reviewed
+  worktree once it is checked to belong to the reviewed repository, stopped after 5
+  seconds; each commit of a range gets the range's findings in its own files. A note that
+  cannot be written is reported, never retried, and never fails the review, and
+  `archer uninstall` leaves the ref. The language server, `archer lsp`,
   shows a worktree's actionable findings in the documents an editor opens, each placed by
   finding the code it quotes in the editor's text; it keeps one read connection to the
   database and checks SQLite's `data_version` every 2 seconds to republish when findings
@@ -285,7 +292,7 @@ expose; every other module and item is private to the crate, marked (private) be
 | `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |
 | `deliver` | Which findings an agent session sees next, how many rounds of them it may be pushed between two of your prompts, the message it reads, and recognising a shell command that commits |
 | `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers (private) |
-| `engine` | Taking events, running one job at a time on a worker thread, notifying you of new critical findings, and reporting what it does |
+| `engine` | Taking events, running one job at a time on a worker thread, notifying you of new critical findings, writing the git notes of reviewed commits, and reporting what it does |
 | `escape` | Making text from outside Archer safe to print on one line |
 | `event` | Events and their one-line JSON encoding |
 | `finding` | Fingerprints, storage, lifecycle transitions, verdicts and deliveries |

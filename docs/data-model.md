@@ -35,6 +35,7 @@ that read and write it, see [commands.md](commands.md).
 | Proposed notes    | `<repo>/.archer/proposed-notes/*.md`                            | Written by agents, never read by reviews; see [agents.md](agents.md#mcp-server) |
 | Install manifest  | `<git common dir>/archer/manifest.json`                         | See [Install manifest](#install-manifest)                |
 | Install lock      | `<git common dir>/archer/install.lock`                          | Held while `archer init` or `archer uninstall` runs      |
+| Git notes         | `refs/notes/archer` in the repository                           | Only with `delivery.git_notes` on: one note per reviewed commit; see [Git notes](commands.md#git-notes) |
 
 The same paths are used on macOS and Linux. Only the `paths` module resolves them. An XDG
 variable that is unset, empty or relative falls back to the path in parentheses, under `HOME`.

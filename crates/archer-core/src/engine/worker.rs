@@ -1,16 +1,15 @@
-//! The worker thread: connects to the model, runs one claimed job at a time, notifies you
-//! of the new critical findings a job stored, and prunes the code index and the call cache
-//! between jobs.
+//! The worker thread: connects to the model, runs one claimed job at a time, writes the git
+//! notes of the commits a job reviewed when they are on, notifies you of the new critical
+//! findings a job stored, and prunes the code index and the call cache between jobs.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use super::activity::Activity;
-use super::job::{self, JobError, Ran, Reviewer};
-use super::join;
+use super::job::{self, JobError, Outcome, Ran, Reviewer};
 use super::notification;
-use super::{EngineError, Setup, Stop, is_busy};
+use super::{EngineError, Setup, Stop, git_note, is_busy, join};
 use crate::config::{Config, ConfigError};
 use crate::index;
 use crate::model::{Backend, Cached};
@@ -212,10 +211,16 @@ impl Worker {
         let next = if ran.model_unreachable { Next::LostModel } else { Next::Ran };
         self.report(Activity::JobFinished {
             job: ran.job,
-            target: job.target,
+            target: job.target.clone(),
             outcome: ran.outcome,
             summary: ran.review.map(Box::new),
         });
+        if loaded.config.delivery.git_notes
+            && ran.outcome == Outcome::Done
+            && let Err(error) = git_note::write(&self.store, &job, backend.model_id())
+        {
+            self.report(Activity::GitNoteFailed { job: ran.job, detail: error.to_string() });
+        }
         if loaded.config.delivery.desktop_notifications {
             let notified = notification::notify(
                 &self.setup.notifier,

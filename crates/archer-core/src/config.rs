@@ -25,6 +25,7 @@ const DEFAULT_WAIT_SECS: u64 = 540;
 const DEFAULT_MIN_SEVERITY: Severity = Severity::Medium;
 const DEFAULT_DESKTOP_NOTIFICATIONS: bool = true;
 const DEFAULT_MAX_ROUNDS: u32 = 2;
+const DEFAULT_GIT_NOTES: bool = false;
 const DEFAULT_GITHUB_ISSUES: bool = false;
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
@@ -97,6 +98,9 @@ pub struct DeliveryConfig {
     /// The most rounds of findings pushed into one agent session between two of your
     /// prompts.
     pub max_rounds: u32,
+    /// Whether a finished review writes a note on each commit it reviewed under
+    /// `refs/notes/archer`.
+    pub(crate) git_notes: bool,
 }
 
 /// The `[context]` table.
@@ -254,6 +258,8 @@ pub enum UserOnlyReason {
     SlowsReviews,
     /// It decides whether findings are checked before they reach your agent.
     ChecksFindings,
+    /// It makes Archer write in your repository.
+    WritesToTheRepository,
 }
 
 impl fmt::Display for UserOnlyReason {
@@ -264,6 +270,9 @@ impl fmt::Display for UserOnlyReason {
             Self::SlowsReviews => "can make your reviews take longer",
             Self::ChecksFindings => {
                 "decides whether findings are checked before they reach your agent"
+            }
+            Self::WritesToTheRepository => {
+                "makes Archer write refs/notes/archer in your repository"
             }
         })
     }
@@ -520,31 +529,8 @@ fn resolve(
                     .map(|(key, _)| ignored(&format!("{table}.{key}"), reason)),
             );
         }
-        if let Some(DeliveryTable {
-            max_findings_per_commit,
-            wait_secs,
-            min_severity,
-            min_confidence,
-            desktop_notifications,
-            max_rounds,
-        }) = repo.delivery
-        {
-            let key = "delivery.max_findings_per_commit";
-            let setting = &mut settings.max_findings_per_commit;
-            warnings.extend(lower_only(key, setting, max_findings_per_commit, file, &origin));
-            let key = "delivery.wait_secs";
-            warnings.extend(lower_only(key, &mut settings.wait_secs, wait_secs, file, &origin));
-            let min_confidence = parse_min_confidence(min_confidence, &origin)?;
-            let at_least = |value, limit| LoweredMinimum::Severity { value, limit };
-            let setting = &mut settings.min_severity;
-            warnings.extend(raise_only(setting, min_severity, file, &origin, at_least));
-            let at_least = |value, limit| LoweredMinimum::Confidence { value, limit };
-            let setting = &mut settings.min_confidence;
-            warnings.extend(raise_only(setting, min_confidence, file, &origin, at_least));
-            // A clone may make Archer quieter, never louder.
-            settings.desktop_notifications.apply(desktop_notifications.filter(|on| !on), &origin);
-            let key = "delivery.max_rounds";
-            warnings.extend(lower_only(key, &mut settings.max_rounds, max_rounds, file, &origin));
+        if let Some(delivery) = repo.delivery {
+            warnings.extend(settings.apply_repo_delivery(delivery, file, &origin)?);
         }
         if let Some(RepoNotesTable { dir, embed_model }) = repo.notes {
             if embed_model.is_some() {
@@ -676,6 +662,7 @@ struct DeliveryTable {
     min_confidence: Option<f64>,
     desktop_notifications: Option<bool>,
     max_rounds: Option<u32>,
+    git_notes: Option<bool>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -755,6 +742,7 @@ struct Settings {
     min_confidence: Setting<MinConfidence>,
     desktop_notifications: Setting<bool>,
     max_rounds: Setting<u32>,
+    git_notes: Setting<bool>,
     github_issues: Setting<bool>,
     notes_dir: Setting<String>,
     embed_model: Setting<String>,
@@ -781,6 +769,7 @@ impl Default for Settings {
             min_confidence: Setting::built_in(MinConfidence::DEFAULT),
             desktop_notifications: Setting::built_in(DEFAULT_DESKTOP_NOTIFICATIONS),
             max_rounds: Setting::built_in(DEFAULT_MAX_ROUNDS),
+            git_notes: Setting::built_in(DEFAULT_GIT_NOTES),
             github_issues: Setting::built_in(DEFAULT_GITHUB_ISSUES),
             notes_dir: Setting::built_in(DEFAULT_NOTES_DIR.to_owned()),
             embed_model: Setting::built_in(DEFAULT_EMBED_MODEL.to_owned()),
@@ -812,6 +801,7 @@ impl Settings {
             min_confidence,
             desktop_notifications,
             max_rounds,
+            git_notes,
         } = table;
         self.max_findings_per_commit.apply(max_findings_per_commit, origin);
         self.wait_secs.apply(wait_secs, origin);
@@ -819,7 +809,53 @@ impl Settings {
         self.min_confidence.apply(parse_min_confidence(min_confidence, origin)?, origin);
         self.desktop_notifications.apply(desktop_notifications, origin);
         self.max_rounds.apply(max_rounds, origin);
+        self.git_notes.apply(git_notes, origin);
         Ok(())
+    }
+
+    /// Applies what the repository `file` sets in `[delivery]` as far as a clone may, and
+    /// returns the warnings for what it may not.
+    fn apply_repo_delivery(
+        &mut self,
+        table: DeliveryTable,
+        file: &Path,
+        origin: &Origin,
+    ) -> Result<Vec<ConfigWarning>, ConfigError> {
+        let DeliveryTable {
+            max_findings_per_commit,
+            wait_secs,
+            min_severity,
+            min_confidence,
+            desktop_notifications,
+            max_rounds,
+            git_notes,
+        } = table;
+        let mut warnings = Vec::new();
+        let key = "delivery.max_findings_per_commit";
+        let setting = &mut self.max_findings_per_commit;
+        warnings.extend(lower_only(key, setting, max_findings_per_commit, file, origin));
+        let key = "delivery.wait_secs";
+        warnings.extend(lower_only(key, &mut self.wait_secs, wait_secs, file, origin));
+        let min_confidence = parse_min_confidence(min_confidence, origin)?;
+        let at_least = |value, limit| LoweredMinimum::Severity { value, limit };
+        warnings.extend(raise_only(&mut self.min_severity, min_severity, file, origin, at_least));
+        let at_least = |value, limit| LoweredMinimum::Confidence { value, limit };
+        let setting = &mut self.min_confidence;
+        warnings.extend(raise_only(setting, min_confidence, file, origin, at_least));
+        // A clone may make Archer quieter, never louder.
+        self.desktop_notifications.apply(desktop_notifications.filter(|on| !on), origin);
+        let key = "delivery.max_rounds";
+        warnings.extend(lower_only(key, &mut self.max_rounds, max_rounds, file, origin));
+        // Writing a ref is a side effect, so a clone may turn it off, never on.
+        if git_notes == Some(true) {
+            warnings.push(ConfigWarning::UserOnlyKeyInRepo {
+                file: file.to_path_buf(),
+                key: "delivery.git_notes".to_owned(),
+                reason: UserOnlyReason::WritesToTheRepository,
+            });
+        }
+        self.git_notes.apply(git_notes.filter(|on| !on), origin);
+        Ok(warnings)
     }
 
     fn apply_context(&mut self, table: ContextTable, origin: &Origin) {
@@ -863,6 +899,7 @@ impl Settings {
             min_confidence,
             desktop_notifications,
             max_rounds,
+            git_notes,
             github_issues,
             notes_dir,
             embed_model,
@@ -938,6 +975,7 @@ impl Settings {
                 },
                 desktop_notifications.value,
                 max_rounds,
+                git_notes.value,
             )?,
             context: ContextConfig { github_issues: github_issues.value },
             notes: NotesConfig {
@@ -957,6 +995,7 @@ fn validate_delivery(
     threshold: Threshold,
     desktop_notifications: bool,
     max_rounds: Setting<u32>,
+    git_notes: bool,
 ) -> Result<DeliveryConfig, ConfigError> {
     let max_findings_per_commit = check(
         "delivery.max_findings_per_commit",
@@ -982,6 +1021,7 @@ fn validate_delivery(
         threshold,
         desktop_notifications,
         max_rounds,
+        git_notes,
     })
 }
 
@@ -1153,6 +1193,7 @@ mod tests {
                 },
                 desktop_notifications: true,
                 max_rounds: 2,
+                git_notes: false,
             },
             context: ContextConfig { github_issues: false },
             notes: NotesConfig {
@@ -1898,6 +1939,48 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.to_string().contains("desktop_notifications"))
+        );
+    }
+
+    #[test]
+    fn git_notes_are_off_unless_your_global_file_turns_them_on() {
+        let config = global_only("[delivery]\ngit_notes = true\n").unwrap().config;
+
+        assert!(config.delivery.git_notes);
+        assert!(!defaults().delivery.git_notes);
+    }
+
+    #[test]
+    fn a_repository_file_may_turn_git_notes_off_but_never_on() {
+        let git_notes = |global: bool, repo: bool| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[delivery]\ngit_notes = {global}"))),
+                Some((Path::new(REPO), &format!("[delivery]\ngit_notes = {repo}"))),
+                env(&[]),
+            )
+            .unwrap()
+        };
+
+        assert!(!git_notes(true, false).config.delivery.git_notes);
+        assert_eq!(git_notes(true, false).warnings, []);
+        assert!(!git_notes(false, true).config.delivery.git_notes);
+        assert!(git_notes(true, true).config.delivery.git_notes);
+    }
+
+    #[test]
+    fn a_repository_file_that_turns_git_notes_on_is_ignored_with_a_warning() {
+        let loaded = repo_only("[delivery]\ngit_notes = true\n");
+
+        assert_eq!(loaded.config, defaults());
+        assert_eq!(
+            loaded.warnings,
+            [ignored("delivery.git_notes", UserOnlyReason::WritesToTheRepository)]
+        );
+        assert_eq!(
+            loaded.warnings[0].to_string(),
+            "ignored `delivery.git_notes` in /src/shop/.archer/config.toml: it makes Archer \
+             write refs/notes/archer in your repository, so it is read only from your global \
+             config"
         );
     }
 

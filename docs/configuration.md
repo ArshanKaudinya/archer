@@ -28,6 +28,7 @@ min_severity = "medium"
 min_confidence = 0.9
 desktop_notifications = true
 max_rounds = 2
+git_notes = false
 
 [context]
 github_issues = false
@@ -78,6 +79,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `delivery.min_confidence` | `0.9` | 0.5 to 1 | The least confident finding pushed into an agent's session, by the confidence the model gave it. Less confident findings are kept as report-only, as less severe ones are (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
 | `delivery.desktop_notifications` | `true` | `true` or `false` | Show a desktop notification when a review stores a new critical finding that is delivered, one per review: it names the most confident and counts the others. It uses `osascript` on macOS and `notify-send` on Linux, found in the absolute folders of `PATH`, and shows nothing when the program is missing (see [`archer`](commands.md#archer)) | Only to turn it off: a repository's `false` applies and its `true` changes nothing, so a repository can make Archer quieter, never louder |
 | `delivery.max_rounds` | `2` | 1 to 10 | The most rounds of findings pushed into one agent session between two of your prompts. A round is a push of findings on a change the session made; after the last, the session's hooks push nothing more into it until your next prompt (see [agents.md](agents.md#rounds)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep your agent busy longer than you allow |
+| `delivery.git_notes` | `false` | `true` or `false` | Write a git note on each commit a finished review covered, under `refs/notes/archer`, listing its findings, so that `git log --notes=archer` shows them. It writes a ref in your repository, which is why it is off until you turn it on; Archer never pushes it (see [Git notes](commands.md#git-notes)) | Only to turn it off: a repository's `false` applies, and its `true` is ignored with a warning, so a repository can never make Archer write in it |
 | `context.github_issues` | `false` | `true` or `false` | Fetch the issue a commit links to with `gh` | No: it turns on the network |
 | `notes.dir` | `".archer/notes"` | A non-empty path relative to the repository, with no leading `/`, no `..` component and no `.git` component | Where notes live in the repository | Yes: the notes belong to the repository |
 | `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace or control characters | Ollama model that finds notes by meaning, when it is installed | No: it chooses a model |
@@ -128,15 +130,17 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
   - `notes.embed_model`, because it chooses a model;
   - `review.cache`, because `review.cache = false` can make your reviews take longer;
   - `review.refute`, because it decides whether findings are checked before they reach
-    your agent.
+    your agent;
+  - `delivery.git_notes = true`, because it makes Archer write a ref in your repository.
+    Its `false` applies.
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
   It can only set `notes.dir` and `instructions.extra`, lower the analyzers' time limit,
   the review's time budget, `delivery.wait_secs`, `delivery.max_findings_per_commit` and
   `delivery.max_rounds`, raise `delivery.min_severity` and `delivery.min_confidence`, turn
-  desktop notifications off, and turn analyzers off. It cannot raise a limit above yours or
-  the default, or lower a minimum below it, which is ignored with a warning, turn desktop
-  notifications back on, turn back on an analyzer your global file turns off, or trust its
-  own repository.
+  desktop notifications and git notes off, and turn analyzers off. It cannot raise a limit
+  above yours or the default, or lower a minimum below it, which is ignored with a warning,
+  turn desktop notifications or git notes back on, turn back on an analyzer your global
+  file turns off, or trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   ignores the file instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your
