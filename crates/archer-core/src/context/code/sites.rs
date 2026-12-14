@@ -24,6 +24,8 @@ const MAX_BLOB_BYTES: u64 = 1 << 20;
 /// widely used symbols spends reading.
 pub(super) const MAX_BYTES_READ: u64 = 32 << 20;
 const CUT_MARK: char = '…';
+/// What separates the number of a line of an excerpt from its content.
+const NUMBER_SEPARATOR: &str = "  \t";
 
 /// A place that may use a changed symbol.
 pub(super) struct Site {
@@ -201,10 +203,23 @@ impl Window<'_> {
                 break;
             };
             let shown = capped(&escape_for_prompt(&String::from_utf8_lossy(raw)));
-            let _ = write!(text, "\n{number:>width$}  \t{shown}");
+            let _ = write!(text, "\n{number:>width$}{NUMBER_SEPARATOR}{shown}");
         }
         text
     }
+}
+
+/// A line of an excerpt without the number [`Window::render`] puts in front of it. A line
+/// with no number, such as the heading that names the path and sites, is kept whole.
+pub(crate) fn unnumbered(line: &str) -> &str {
+    match line.split_once(NUMBER_SEPARATOR) {
+        Some((number, content)) if is_line_number(number.trim_start_matches(' ')) => content,
+        _ => line,
+    }
+}
+
+fn is_line_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Merges windows of the same file whose lines overlap or touch, until none do. A merged
@@ -297,6 +312,17 @@ mod tests {
 
     fn texts(excerpts: &[Excerpt]) -> Vec<&str> {
         excerpts.iter().map(|excerpt| excerpt.text.as_str()).collect()
+    }
+
+    #[test]
+    fn unnumbered_lines_of_an_excerpt_are_the_lines_of_the_file() {
+        let content = "\tcode  \there\n".repeat(10);
+        let window = Window { path: "a.rs", first: 8, last: 10, sites: vec![9] };
+
+        let excerpt = window.render(content.as_bytes());
+
+        let lines: Vec<&str> = excerpt.lines().map(unnumbered).collect();
+        assert_eq!(lines, ["a.rs:9", "\tcode  \there", "\tcode  \there", "\tcode  \there"]);
     }
 
     #[test]

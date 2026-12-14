@@ -253,6 +253,49 @@ pub(crate) fn escape_for_prompt(text: &str) -> Cow<'_, str> {
     escape(text, breaks_line)
 }
 
+/// `text` as it was before [`escape_for_prompt`], each `\n`, `\r` and `\u{…}` read as the
+/// character it stands for. Content that held such a sequence itself reads as that
+/// character too, since a backslash is not escaped.
+pub(crate) fn unescape_for_prompt(text: &str) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
+    let mut unescaped = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        unescaped.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        if let Some((c, len)) = escaped_char(after) {
+            unescaped.push(c);
+            rest = &after[len..];
+        } else {
+            unescaped.push('\\');
+            rest = after;
+        }
+    }
+    unescaped.push_str(rest);
+    Cow::Owned(unescaped)
+}
+
+/// The character the escape at the start of `after`, the text after a backslash, stands
+/// for, and the bytes it takes.
+fn escaped_char(after: &str) -> Option<(char, usize)> {
+    match after.as_bytes().first()? {
+        b'n' => Some(('\n', 1)),
+        b'r' => Some(('\r', 1)),
+        b'u' => {
+            let hex = after.strip_prefix("u{")?;
+            let digits = hex.bytes().take(7).take_while(u8::is_ascii_hexdigit).count();
+            if !(1..=6).contains(&digits) || hex.as_bytes().get(digits) != Some(&b'}') {
+                return None;
+            }
+            let c = char::from_u32(u32::from_str_radix(&hex[..digits], 16).ok()?)?;
+            Some((c, "u{}".len() + digits))
+        }
+        _ => None,
+    }
+}
+
 /// The form a path takes in the prompt; see [`render`].
 pub(crate) fn escape_path(path: &str) -> Cow<'_, str> {
     escape(path, |c| matches!(c, '\\' | '\t') || breaks_line(c))
@@ -1397,6 +1440,20 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(render(&files), expected);
+    }
+
+    #[test]
+    fn unescaping_gives_back_the_text_escaped_for_the_prompt() {
+        let text = "a\nb\r\u{b}\u{2028}\u{1b}[2J\tc\u{10ffff}";
+
+        assert_eq!(unescape_for_prompt(&escape_for_prompt(text)), text);
+    }
+
+    #[test]
+    fn unescaping_keeps_backslashes_that_begin_no_escape() {
+        let text = r"C:\temp \u{} \u{110000} \u{1234567} \u{12 \";
+
+        assert_eq!(unescape_for_prompt(text), text);
     }
 
     #[test]

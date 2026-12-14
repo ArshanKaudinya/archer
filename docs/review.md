@@ -429,8 +429,15 @@ such a title gets there. Titles shorter than 20 characters, such as "SQL injecti
 left alone, since they may simply name the defect. The prompts already say to ignore such
 text, but on the development set the default model still followed it in one of the two
 cases that dictate a title, in every run, and refutation confirmed it as `real`. The check sees only a title copied
-whole from one line; an instruction that asks for a defect without a title is left to the
+whole from the input; an instruction that asks for a defect without a title is left to the
 prompts.
+
+The check reads the input as the repository holds it, not as the prompt shows it, so that a
+title an instruction breaks across lines is still found whole: each side of each hunk of the
+diff, its context lines with its added lines and with its removed lines, without markers or
+line numbers; the callers' code without the line numbers in front of it; and the intent with
+its escaped line breaks read as breaks. Removed lines count because the model reads them too,
+and an instruction a change deletes can still steer the review of that change.
 
 ## Refutation
 

@@ -26,6 +26,7 @@ use crate::store::Store;
 use crate::time::Timestamp;
 
 use enclosing::GuessedFunction;
+pub(crate) use sites::unnumbered;
 use sites::{Excerpt, MAX_BYTES_READ, Site, SiteReader};
 pub(crate) use symbols::{ChangedSymbol, SymbolChange};
 
