@@ -8,9 +8,9 @@ them. Back to the [README](../README.md). How findings reach agents is in
 Every command:
 
 - runs without asking questions and is safe to run twice, except
-  [`archer ui`](#archer-ui), which is a screen you work in when it runs in a terminal, and
-  [`archer init`](#archer-init) on a terminal, which asks before it adds Archer's
-  instructions for an agent;
+  [`archer`](#archer) and [`archer ui`](#archer-ui), which are screens you work in when
+  they run in a terminal, and [`archer init`](#archer-init) on a terminal, which asks before
+  it adds Archer's instructions for an agent;
 - prints results on stdout and errors on stderr, as `archer: <message>`;
 - prints each warning about the config it reads, such as a repository's
   `.archer/config.toml` setting a key only yours may set, on stderr, so that stdout holds
@@ -34,7 +34,7 @@ Every command:
 | Command | What it does |
 | --- | --- |
 | [`archer init`](#archer-init) | Installs the git hooks and the Claude Code hooks in this repository, registers Archer's MCP server with Claude Code, and offers Archer's instructions for Claude Code; with `--codex`, does the same for Codex, once for every repository |
-| [`archer`](#archer) | Runs the engine that reviews commits |
+| [`archer`](#archer) | Runs the engine that reviews commits, and shows what it reviews, what it found and what the agents did with it |
 | [`archer status`](#archer-status) | Says whether the engine, the model and the queue are working |
 | [`archer findings`](#archer-findings) | Lists the findings to act on in this repository, or those you choose |
 | [`archer show`](#archer-show) | Prints one finding in full |
@@ -57,7 +57,7 @@ Every command:
 | 0 | The command did what was asked, or it was already done |
 | 1 | The command failed; the reason is on stderr, or on stdout as JSON with `--json` |
 | 2 | The command line could not be read, such as an unknown flag or a malformed argument |
-| 128 + n | Signal n stopped [`archer ui`](#archer-ui), which restored the terminal first |
+| 128 + n | Signal n stopped [`archer`](#the-live-screen) on its live screen or [`archer ui`](#archer-ui), which restored the terminal first; Ctrl-C on the live screen exits 130, as SIGINT does |
 
 ## Finding ids
 
@@ -318,11 +318,14 @@ but the last are found before anything changes.
 ## `archer`
 
 ```text
-archer [--json]
+archer [--plain] [--json]
 ```
 
 Runs the engine: it takes events from the git hooks, the agents' hooks, `archer review`
-and the MCP server's `request_review`, reviews one job at a time, and prints what it does.
+and the MCP server's `request_review`, reviews one job at a time, and shows what it does:
+on a [live screen](#the-live-screen) when stdin and stdout are terminals and it runs in the
+terminal's foreground, and otherwise, as with `archer &`, `--plain` or `--json`, as one line
+per thing it does.
 It runs from any directory, because there is one engine per user; each review reads the
 config of its own repository. It never fails a job for the model server being down, or for
 your global config file being unreadable or invalid: jobs wait, without spending an
@@ -349,6 +352,10 @@ retried later rather than reviewed without them.
 Each review reads exactly the context that [`archer context`](#archer-context) shows for
 its target: the same items, in the same model calls, with the same messages. It asks the
 calls that hold the riskiest files first, where `archer context` lists them in diff order.
+
+With `--plain`, with `--json`, or when stdin or stdout is not a terminal, as when its output
+goes to a file or a pipe, there is no screen, and it prints a header and then one line per
+thing the engine does:
 
 ```text
 archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
@@ -393,6 +400,69 @@ and exits 0.
 
 Ctrl-C stops it, and that is safe at any moment: the operating system releases the engine
 lock, the next start replaces the socket, and a review that was cut off runs again.
+`--plain` belongs to `archer` alone: given with a command, it is a usage error.
+
+### The live screen
+
+In the foreground of a terminal, `archer` shows one screen that keeps itself current,
+instead of a log that scrolls away:
+
+```text
+archer 0.0.0 · model qwen2.5-coder:14b ready · 0 queued · reviewing
+Now
+shop  3c697c4  Skip the header row
+correctness pass · 1m 12s · 1 model call · 2m 48s left
+Findings to act on (2)
+> shop  #43  high  payments/refund.py:88  Refund can exceed the captured amount
+  blog  #39  med   api/routes.py:142-150  New endpoint has no rate limit (delivered)
+
+
+Activity
+10:35:04Z commit   shop: 1 queued
+10:35:04Z review   3c697c4  shop
+10:36:02Z sent     #39 to claude, session 5f1c2b3a
+10:36:40Z verdict  claude rejected #12: intentional, the caller enforces limits
+
+↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze  tab activity  ? help  q quit
+```
+
+- **The header** names Archer's version, the model your config names and whether its
+  server answers (`connecting`, `ready` or `unavailable`), how many jobs wait in the queue,
+  and what the engine does: `watching for commits`, `reviewing`,
+  `reviews wait for the model`, `reviews wait for config.toml to be fixed`, or `stopping`.
+- **Now** is the review in progress: its repository, the commit or range with the commit's
+  subject line, the stage it is in (`triage`, `gathering context`, each pass by name, the
+  whole-change pass, `refuting findings`), how long it has run, the model calls its passes,
+  lookup planning and refutation have made, cached answers and retries included (the calls that
+  read rules out of instruction files while it gathers context are not counted), and what
+  is left of its
+  [time budget](review.md#time). Between reviews it says `Watching for commits.` and when
+  the last review finished.
+- **Findings to act on** lists the findings of every repository as
+  [`archer ui`](#archer-ui) lists one repository's, most severe first, each after its
+  repository's name, and its keys work as they do there: ↑ ↓ or `k` `j` move, Enter shows a
+  finding in full, `a` accepts, `f` marks fixed, `r` rejects with a reason you type, and `s`
+  and `S` snooze for a day or a week, each recorded as your verdict.
+- **Activity** is what plain mode prints, newest at the bottom, with what the agents did
+  with findings since the screen started, read from the database: a finding sent into an
+  agent's session, with the first 8 characters of the session's id, and an agent's verdict
+  with its reason. It keeps the latest 500 of the engine's lines and 200 of the agents'.
+- Tab moves the keys between the findings and the activity, which ↑ ↓ then scroll. `?`
+  lists the keys.
+- `q` asks `Stop Archer? It stops reviewing until you run archer again. y/N`. `y` stops the
+  engine as soon as the review running, if any, has finished, which the screen says, and
+  then restores the terminal and exits 0. Ctrl-C stops at once, as it does in plain mode,
+  and exits 130: a review it cuts off runs again at the next start. SIGTERM, SIGHUP and
+  SIGQUIT stop it at once too, and it exits with 128 plus the signal's number, as it does
+  when you close its terminal (129, for SIGHUP). If the engine itself crashes, the screen
+  restores the terminal, says why, and exits 1.
+- Like `archer ui`, it reads the database again whenever it changed or a snooze ended,
+  checked every 2 seconds and after each line the engine reports, shows text from outside
+  Archer escaped, uses no color, only bold, dim and reverse video, redraws when the
+  terminal is resized, leaves out what does not fit a small one, and restores the terminal
+  however it ends.
+- The stage a review is in is shown only here: plain mode prints no line for it, and
+  `--json` none either.
 
 **JSON:** no header; one object per line, each with its version `v`, a `kind` and the
 time `at` in Unix milliseconds:
@@ -846,8 +916,9 @@ Archer: 2 findings to act on in ~/src/shop
   and when SIGTERM, SIGHUP (its terminal closed), SIGINT sent by another process or SIGQUIT
   stops it, which it notices
   within a tenth of a second and handles as a key that quits.
-- When stdin or stdout is not a terminal, as in `archer ui | cat`, it prints what
-  `archer findings` prints and exits.
+- When stdin or stdout is not a terminal, as in `archer ui | cat`, or it runs in the
+  terminal's background, as with `archer ui &`, it prints what `archer findings` prints and
+  exits.
 - It never creates the database. Without one, or with no review of this repository yet, it
   prints `No reviews yet.` and exits.
 

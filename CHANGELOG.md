@@ -90,8 +90,18 @@ your shell prompt, desktop notifications and git notes.
   Each is your verdict by the rules of `archer resolve` and `archer snooze`, and a refusal
   shows their message. The list follows new reviews and verdicts within a couple of seconds.
   It restores the terminal however it ends, even on a crash or on SIGTERM, SIGHUP, SIGINT or
-  SIGQUIT, which exit with 128 plus the signal's number, uses no color, and without a
-  terminal, or with `--json`, prints what `archer findings` prints.
+  SIGQUIT, which exit with 128 plus the signal's number, exits as soon as its terminal
+  closes, uses no color, and without a terminal, in the background (`archer ui &`), or with
+  `--json`, prints what `archer findings` prints.
+- `archer` in a terminal shows a live screen instead of a scrolling log: a header with the
+  model, the queue and what the engine does; the review in progress, with its commit's
+  subject, its stage (triage, context, each pass, refutation), how long it has run, its
+  model calls and the time it has left; the findings to act on in every repository, with
+  `archer ui`'s keys; and the activity log, with each finding sent to an agent's session
+  and each agent's verdict and reason. Tab moves between the findings and the activity, `?`
+  lists the keys, `q` asks before it stops the engine, and Ctrl-C stops at once as before.
+  `--plain`, `--json`, output that is not a terminal, or running in the background, as
+  with `archer &`, prints the lines as before.
 - `archer status` shows whether the engine, the model and the queue are working, and what to
   do when one is not.
 - `archer status --count` prints only how many findings you can act on in the repository, or

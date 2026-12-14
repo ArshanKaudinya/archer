@@ -43,3 +43,13 @@ fn unknown_flag_is_rejected() {
 
     assert!(!output.status.success());
 }
+
+#[test]
+fn plain_with_a_command_is_a_usage_error() {
+    let home = TempDir::new().unwrap();
+    let output = archer(&home).args(["--plain", "status"]).output().expect("archer should run");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("errors should be UTF-8");
+    assert!(stderr.contains("--plain is for `archer` with no command"), "{stderr}");
+}

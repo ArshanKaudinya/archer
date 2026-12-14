@@ -4,28 +4,30 @@
 //! `archer show` prints, and records your verdicts and snoozes through the helpers of
 //! `archer resolve` and `archer snooze`, so every rule and refusal is theirs.
 
-mod screen;
-mod terminal;
-mod view;
+pub(crate) mod screen;
+pub(crate) mod terminal;
+pub(crate) mod view;
 
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 
 use std::ffi::c_int;
-use std::io::{self, IsTerminal};
+use std::io;
 use std::process::ExitCode;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use archer_core::actionable::{self, Scope};
 use archer_core::finding::{Actor, Finding};
-use archer_core::queue::{self, RepoId};
+use archer_core::queue;
 use archer_core::store::{DataVersion, Store};
 use archer_core::time::Timestamp;
-use crossterm::event::{self, Event};
+use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use self::screen::{Change, Effect, Key, Screen};
+use self::screen::{Change, Effect, Screen};
+use self::terminal::Waited;
 use self::view::View;
 use super::resolve::{self, Refusal};
 use super::{current_repo, display_worktree, findings, open_existing_store, snooze};
@@ -33,10 +35,7 @@ use crate::output::{self, Failure, Message, Output};
 
 /// How often the findings are checked for a change made elsewhere, such as a review that
 /// finished or an agent's verdict.
-const REREAD_EVERY: Duration = Duration::from_secs(2);
-
-/// How long a stop signal may wait to be noticed.
-const SIGNAL_CHECK_EVERY: Duration = Duration::from_millis(100);
+pub(crate) const REREAD_EVERY: Duration = Duration::from_secs(2);
 
 /// How a rejection without a reason is told to give one.
 const HOW_TO_GIVE_A_REASON: &str = "press r and type one";
@@ -50,7 +49,7 @@ pub(crate) fn run(out: &mut Output) -> Result<ExitCode, Failure> {
             "this directory is not in a git repository; cd into one to see its findings".to_owned(),
         )
     })?;
-    if out.is_json() || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if terminal::shown(&terminal::Attached::now(), out.is_json(), false) == terminal::Shown::Lines {
         findings::run(findings::Args::actionable_here(), out)?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -62,14 +61,15 @@ pub(crate) fn run(out: &mut Output) -> Result<ExitCode, Failure> {
         out.line("No reviews yet.")?;
         return Ok(ExitCode::SUCCESS);
     };
-    let mut live = Live::new(store, repo_id);
+    let mut database = Database::new(store, Scope::Repository(repo_id));
     let now = Timestamp::now();
-    let screen = Screen::new(live.read(now)?, now);
+    let screen = Screen::new(database.read(now)?, now);
     let view = View::new(display_worktree(repo.worktree()));
 
     let signals = terminal::StopSignals::register()?;
     let guard = terminal::Guard::enter()?;
-    let ending = interact(screen, view, &mut live, &signals);
+    let ending = interact(screen, view, &mut database, &signals)
+        .or_else(|failure| signals.received_soon().map(Ending::Stopped).ok_or(failure));
     drop(guard);
     Ok(match ending? {
         Ending::Quit => ExitCode::SUCCESS,
@@ -86,77 +86,55 @@ enum Ending {
 }
 
 /// What a shell reports for a process that `signal` killed: 128 plus its number.
-fn exit_status_after(signal: c_int) -> u8 {
+pub(crate) fn exit_status_after(signal: c_int) -> u8 {
     u8::try_from(128 + signal).unwrap_or(u8::MAX)
-}
-
-/// What woke the screen.
-enum Wake {
-    Key(Key),
-    /// The terminal was resized, or sent something that is not a key the screen answers.
-    Redraw,
-    /// It is time to check whether the findings changed.
-    Reread,
-    Stop(c_int),
 }
 
 /// Draws `screen` and answers keys until one quits or a signal stops it.
 fn interact(
     mut screen: Screen,
     mut view: View,
-    live: &mut Live,
+    database: &mut Database,
     signals: &terminal::StopSignals,
 ) -> Result<Ending, Failure> {
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut terminal = terminal::never_dropped(Terminal::new(CrosstermBackend::new(io::stdout()))?);
+    let (sender, inputs) = mpsc::channel();
+    terminal::read_on_a_thread(sender, |read| read)?;
     let mut next_reread = Instant::now() + REREAD_EVERY;
     loop {
         let mut scroll_limit = 0;
         terminal.draw(|frame| scroll_limit = view.draw(frame, &screen))?;
         screen = screen.with_scroll_limit(scroll_limit);
 
-        screen = match wait(signals, next_reread)? {
-            Wake::Stop(signal) => return Ok(Ending::Stopped(signal)),
-            Wake::Redraw => screen,
-            Wake::Reread => {
+        screen = match terminal::wait(&inputs, signals, next_reread) {
+            Waited::Stopped(signal) => return Ok(Ending::Stopped(signal)),
+            Waited::TimedOut => {
                 next_reread = Instant::now() + REREAD_EVERY;
-                if live.changed(Timestamp::now()) { reread(screen, live) } else { screen }
+                if database.changed(Timestamp::now()) { reread(screen, database) } else { screen }
             }
-            Wake::Key(key) => match screen.on_key(key) {
-                (_, Some(Effect::Quit)) => return Ok(Ending::Quit),
-                (next, None) => next,
-                (next, Some(Effect::Change(change))) => {
-                    let outcome = apply(&mut live.store, change, Timestamp::now());
-                    reread(next.changed(outcome), live)
-                }
+            Waited::Closed => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+            Waited::Input(read) => match read? {
+                Event::Key(pressed) => match terminal::key(pressed) {
+                    None => screen,
+                    Some(key) => match screen.on_key(key) {
+                        (_, Some(Effect::Quit)) => return Ok(Ending::Quit),
+                        (next, None) => next,
+                        (next, Some(Effect::Change(change))) => {
+                            let outcome = apply(&mut database.store, change, Timestamp::now());
+                            reread(next.changed(outcome), database)
+                        }
+                    },
+                },
+                _ => screen,
             },
         };
     }
 }
 
-/// Waits for a key or a resize until `deadline`, checking for a stop signal at least every
-/// [`SIGNAL_CHECK_EVERY`], since a signal does not end crossterm's wait.
-fn wait(signals: &terminal::StopSignals, deadline: Instant) -> io::Result<Wake> {
-    loop {
-        if let Some(signal) = signals.received() {
-            return Ok(Wake::Stop(signal));
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Ok(Wake::Reread);
-        }
-        if event::poll(left.min(SIGNAL_CHECK_EVERY))? {
-            return Ok(match event::read()? {
-                Event::Key(pressed) => terminal::key(pressed).map_or(Wake::Redraw, Wake::Key),
-                _ => Wake::Redraw,
-            });
-        }
-    }
-}
-
 /// `screen` with the findings read again, or saying why they could not be.
-fn reread(screen: Screen, live: &mut Live) -> Screen {
+fn reread(screen: Screen, database: &mut Database) -> Screen {
     let now = Timestamp::now();
-    match live.read(now) {
+    match database.read(now) {
         Ok(found) => screen.reread(found, now),
         Err(failure) => screen.reread_failed(output::one_line(failure.as_ref())),
     }
@@ -164,7 +142,7 @@ fn reread(screen: Screen, live: &mut Live) -> Screen {
 
 /// Records `change` as your verdict or snooze, by the rules of `archer resolve` and
 /// `archer snooze`, and says in their words what happened or why it was refused.
-fn apply(store: &mut Store, change: Change, now: Timestamp) -> String {
+pub(crate) fn apply(store: &mut Store, change: Change, now: Timestamp) -> String {
     match change {
         Change::Verdict { id, verdict, reason } => {
             match resolve::record(store, id, verdict, reason.as_deref(), Actor::User) {
@@ -180,25 +158,25 @@ fn apply(store: &mut Store, change: Change, now: Timestamp) -> String {
     }
 }
 
-/// The connection the screen reads and writes the repository's findings through, and what
-/// it last saw, to notice a change made elsewhere without reading the findings again.
-struct Live {
-    store: Store,
-    repo: RepoId,
+/// The connection a screen reads and writes the findings in its scope through, and what it
+/// last saw, to notice a change made elsewhere without reading the findings again.
+pub(crate) struct Database {
+    pub(crate) store: Store,
+    scope: Scope<'static>,
     seen: Option<DataVersion>,
     /// When the first snooze still running at the last read ends, which changes the findings
     /// to act on without a write.
     next_snooze_end: Option<Timestamp>,
 }
 
-impl Live {
-    fn new(store: Store, repo: RepoId) -> Live {
-        Live { store, repo, seen: None, next_snooze_end: None }
+impl Database {
+    pub(crate) fn new(store: Store, scope: Scope<'static>) -> Database {
+        Database { store, scope, seen: None, next_snooze_end: None }
     }
 
     /// The findings to act on at `now`, as `archer findings` lists them by default.
-    fn read(&mut self, now: Timestamp) -> Result<Vec<Finding>, Failure> {
-        let scope = Scope::Repository(self.repo);
+    pub(crate) fn read(&mut self, now: Timestamp) -> Result<Vec<Finding>, Failure> {
+        let scope = self.scope;
         self.seen = Some(self.store.data_version()?);
         self.next_snooze_end = actionable::next_snooze_end(&self.store, scope, now)?;
         Ok(actionable::findings(&self.store, scope, now)?)
@@ -207,7 +185,7 @@ impl Live {
     /// Whether the findings may have changed since they were last read: another connection
     /// wrote to the database, a snooze ended, or the database could not be checked, which
     /// reading again reports.
-    fn changed(&self, now: Timestamp) -> bool {
+    pub(crate) fn changed(&self, now: Timestamp) -> bool {
         self.next_snooze_end.is_some_and(|end| end <= now)
             || self.store.data_version().ok() != self.seen
     }
@@ -300,18 +278,18 @@ mod tests {
     #[test]
     fn a_write_elsewhere_or_an_ended_snooze_is_noticed_and_reading_again_settles_it() {
         let fixture = one();
-        let mut live = Live::new(fixture.store(), fixture.repo);
+        let mut database = Database::new(fixture.store(), Scope::Repository(fixture.repo));
         let now = Timestamp::now();
-        assert_eq!(live.read(now).unwrap().len(), 1);
-        assert!(!live.changed(now));
+        assert_eq!(database.read(now).unwrap().len(), 1);
+        assert!(!database.changed(now));
 
         snooze::record(&mut fixture.store(), fixture.ids[0], SnoozeLength::DAY, now).unwrap();
-        assert!(live.changed(now));
-        assert!(live.read(now).unwrap().is_empty());
-        assert!(!live.changed(now));
+        assert!(database.changed(now));
+        assert!(database.read(now).unwrap().is_empty());
+        assert!(!database.changed(now));
 
         let after_a_day = now.saturating_add(Duration::from_secs(24 * 60 * 60));
-        assert!(live.changed(after_a_day));
-        assert_eq!(live.read(after_a_day).unwrap().len(), 1);
+        assert!(database.changed(after_a_day));
+        assert_eq!(database.read(after_a_day).unwrap().len(), 1);
     }
 }

@@ -297,6 +297,16 @@ pub(crate) enum SkipCause {
     OutOfTime,
 }
 
+/// The model a review asks, and who is told what each model call is for just before it is
+/// asked, so that the engine can show a review's progress.
+#[derive(Clone, Copy)]
+pub(crate) struct Model<'a> {
+    /// The backend that answers.
+    pub(crate) backend: &'a dyn Backend,
+    /// Told the stage of each model call about to be asked, retries included.
+    pub(crate) on_ask: &'a dyn Fn(Stage),
+}
+
 /// When a review's time runs out, on a monotonic clock, so that a sleeping machine or a step
 /// of the wall clock neither skips work nor stretches a call.
 #[derive(Clone, Copy)]
@@ -342,7 +352,8 @@ impl<'a> Deadline<'a> {
         self.now().saturating_duration_since(began)
     }
 
-    fn remaining(&self) -> Option<Duration> {
+    /// What is left of the budget, or `None` for no budget.
+    pub(crate) fn remaining(&self) -> Option<Duration> {
         Some(self.budget?.saturating_sub(self.since(self.started)))
     }
 
@@ -498,7 +509,7 @@ pub(crate) struct Unfinished {
 /// ([`ReviewError::InvalidOutput`]). A model error that asking again would repeat in the
 /// whole-change pass is recorded instead, as [`Dropped::Refused`].
 pub(crate) fn review(
-    backend: &dyn Backend,
+    model: Model<'_>,
     context: &Context,
     lookups: &dyn Fn(&lookup::Lookup) -> Item,
     deadline: &Deadline<'_>,
@@ -510,7 +521,7 @@ pub(crate) fn review(
     let mut by_call: Vec<Review> = vec![Review::default(); context.calls.len()];
     for (asked, index) in by_value(&context.calls).into_iter().enumerate() {
         let asking = Asking {
-            backend,
+            model,
             deadline: *deadline,
             context_tokens: budget.context_tokens,
             essential_always: asked == 0,
@@ -541,7 +552,7 @@ pub(crate) fn review(
     }
     if whole_change::runs(&context.triage) {
         let change = whole_change::Change::of(context, window(&budget, ratio));
-        let asked = whole_change::review_change(backend, deadline, &change, lookups, &mut review);
+        let asked = whole_change::review_change(model, deadline, &change, lookups, &mut review);
         if let Err(error) = asked {
             return Err(Unfinished { error, calls: review.calls });
         }
@@ -1174,7 +1185,7 @@ struct Cut {
 /// Where and how the model is asked.
 #[derive(Clone, Copy)]
 struct Asking<'a> {
-    backend: &'a dyn Backend,
+    model: Model<'a>,
     deadline: Deadline<'a>,
     /// The window of every call.
     context_tokens: u32,
@@ -1202,13 +1213,21 @@ fn ask<T>(
     for seed in SEEDS {
         let request = capped_request(prompt, seed, context_tokens, answer_tokens);
         let began = asking.deadline.now();
+        let Model { backend, on_ask } = asking.model;
         let answer = match asking.deadline.call_time() {
-            CallTime::Unlimited => asking.backend.chat(&request),
-            CallTime::Within(left) => {
-                asking.backend.chat(&ChatRequest { time_limit: Some(left), ..request })
+            CallTime::Unlimited => {
+                on_ask(stage);
+                backend.chat(&request)
             }
-            CallTime::TooLittle => match asking.backend.kept_answer(&request) {
-                Some(kept) => Ok(kept),
+            CallTime::Within(left) => {
+                on_ask(stage);
+                backend.chat(&ChatRequest { time_limit: Some(left), ..request })
+            }
+            CallTime::TooLittle => match backend.kept_answer(&request) {
+                Some(kept) => {
+                    on_ask(stage);
+                    Ok(kept)
+                }
                 None => return Ok(Asked::OutOfTime),
             },
         };
@@ -1561,7 +1580,8 @@ index 1111111..2222222 100644
     /// Asks `backend` with no deadline, in calls of `budget`.
     fn asking<'a>(backend: &'a dyn Backend, budget: &Budget) -> Asking<'a> {
         let context_tokens = budget.context_tokens;
-        Asking { backend, deadline: Deadline::never(), context_tokens, essential_always: false }
+        let model = Model { backend, on_ask: &|_| {} };
+        Asking { model, deadline: Deadline::never(), context_tokens, essential_always: false }
     }
 
     fn review_one_call(diff: &str, answers: &[String]) -> Result<Review, ReviewError> {

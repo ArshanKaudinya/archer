@@ -9,12 +9,13 @@ use crate::command::snooze::SnoozeLength;
 
 /// A key the screen responds to, read from the terminal by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Key {
+pub(crate) enum Key {
     Up,
     Down,
     Enter,
     Esc,
     Backspace,
+    Tab,
     Char(char),
     /// Ctrl-C, which quits whatever the screen is doing.
     Interrupt,
@@ -22,7 +23,7 @@ pub(super) enum Key {
 
 /// What the screen is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     /// Listing the findings, one of them selected.
     List,
     /// Showing finding `id` in full, from row `scroll`.
@@ -33,21 +34,21 @@ pub(super) enum Mode {
 
 /// A request a key makes of the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Effect {
+pub(crate) enum Effect {
     Quit,
     Change(Change),
 }
 
 /// A change to a finding, recorded as your verdict or snooze.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Change {
+pub(crate) enum Change {
     Verdict { id: FindingId, verdict: Verdict, reason: Option<String> },
     Snooze { id: FindingId, length: SnoozeLength },
 }
 
 /// Everything the screen shows.
 #[derive(Debug, Clone)]
-pub(super) struct Screen {
+pub(crate) struct Screen {
     findings: Vec<Finding>,
     /// When `findings` were read, which decides whether a snooze shows as ended.
     read_at: Timestamp,
@@ -61,39 +62,42 @@ pub(super) struct Screen {
 
 impl Screen {
     /// A list of `findings`, read at `read_at`, with the first selected.
-    pub(super) fn new(findings: Vec<Finding>, read_at: Timestamp) -> Screen {
+    pub(crate) fn new(findings: Vec<Finding>, read_at: Timestamp) -> Screen {
         Screen { findings, read_at, selected: 0, mode: Mode::List, status: None, scroll_limit: 0 }
     }
 
-    pub(super) fn findings(&self) -> &[Finding] {
+    pub(crate) fn findings(&self) -> &[Finding] {
         &self.findings
     }
 
-    pub(super) fn read_at(&self) -> Timestamp {
+    pub(crate) fn read_at(&self) -> Timestamp {
         self.read_at
     }
 
     /// The selected row, when there is one.
-    pub(super) fn selected(&self) -> Option<usize> {
+    pub(crate) fn selected(&self) -> Option<usize> {
         (!self.findings.is_empty()).then_some(self.selected)
     }
 
-    pub(super) fn mode(&self) -> &Mode {
+    pub(crate) fn mode(&self) -> &Mode {
         &self.mode
     }
 
-    pub(super) fn status(&self) -> Option<&str> {
+    pub(crate) fn status(&self) -> Option<&str> {
         self.status.as_deref()
     }
 
     /// The finding `id`, if it is still listed.
-    pub(super) fn finding(&self, id: FindingId) -> Option<&Finding> {
+    pub(crate) fn finding(&self, id: FindingId) -> Option<&Finding> {
         self.findings.iter().find(|finding| finding.id == id)
     }
 
-    /// The screen after `key`, and what the caller must do for it. Any key clears the
-    /// status line, which says what the key before it did.
-    pub(super) fn on_key(mut self, key: Key) -> (Screen, Option<Effect>) {
+    /// The screen after `key`, and what the caller must do for it. Any key but Tab, which
+    /// means nothing here, clears the status line, which says what the key before it did.
+    pub(crate) fn on_key(mut self, key: Key) -> (Screen, Option<Effect>) {
+        if key == Key::Tab {
+            return (self, None);
+        }
         self.status = None;
         if key == Key::Interrupt {
             return (self, Some(Effect::Quit));
@@ -178,7 +182,7 @@ impl Screen {
 
     /// The screen after a change was carried out: `outcome` on the status line, and back to
     /// the list, since the finding has usually left it.
-    pub(super) fn changed(mut self, outcome: String) -> Screen {
+    pub(crate) fn changed(mut self, outcome: String) -> Screen {
         self.mode = Mode::List;
         self.status = Some(outcome);
         self
@@ -187,7 +191,7 @@ impl Screen {
     /// The screen with `findings`, read again at `read_at`. The selection stays on the same
     /// finding while it is listed, and on the same row otherwise. A finding shown in full
     /// that is no longer listed goes back to the list, saying so.
-    pub(super) fn reread(mut self, findings: Vec<Finding>, read_at: Timestamp) -> Screen {
+    pub(crate) fn reread(mut self, findings: Vec<Finding>, read_at: Timestamp) -> Screen {
         let selected_id = self.findings.get(self.selected).map(|finding| finding.id);
         self.findings = findings;
         self.read_at = read_at;
@@ -206,14 +210,14 @@ impl Screen {
 
     /// The screen after the findings could not be read again: those last read stay, and
     /// `failure` shows on the status line.
-    pub(super) fn reread_failed(mut self, failure: String) -> Screen {
+    pub(crate) fn reread_failed(mut self, failure: String) -> Screen {
         self.status = Some(failure);
         self
     }
 
     /// The screen at a terminal size where a finding shown in full scrolls at most `limit`
     /// rows.
-    pub(super) fn with_scroll_limit(mut self, limit: u16) -> Screen {
+    pub(crate) fn with_scroll_limit(mut self, limit: u16) -> Screen {
         self.scroll_limit = limit;
         if let Mode::Detail { scroll, .. } = &mut self.mode {
             *scroll = (*scroll).min(limit);
@@ -429,6 +433,18 @@ mod tests {
         let (_, effect) = press(screen(&fixture), &[Key::Char('r'), Key::Interrupt]);
 
         assert_eq!(effect, Some(Effect::Quit));
+    }
+
+    #[test]
+    fn tab_means_nothing_here_and_keeps_the_outcome_shown() {
+        let fixture = three();
+        let screen = screen(&fixture).changed("#2 is fixed, which is final.".to_owned());
+
+        let (screen, effect) = screen.on_key(Key::Tab);
+
+        assert_eq!(effect, None);
+        assert_eq!(screen.status(), Some("#2 is fixed, which is final."));
+        assert_eq!(screen.selected(), Some(0));
     }
 
     #[test]

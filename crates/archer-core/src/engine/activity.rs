@@ -2,23 +2,64 @@
 
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 
 use super::job::{OutOfTime, Outcome, ReviewSummary};
+use crate::closed_set;
 use crate::context::Unavailable;
 use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventType;
 use crate::finding::FindingId;
+use crate::finding::Pass;
 use crate::number::grouped;
 use crate::queue::{JobId, Target};
-use crate::review::NothingToReview;
+use crate::review::{NothingToReview, Stage};
 
 /// Error details can quote a whole git or model message; a line shows this much of one.
 const MAX_DETAIL_CHARS: usize = 300;
 
 /// A finished review names the first source it could not build, in this much of a line.
 const MAX_UNAVAILABLE_CHARS: usize = 120;
+
+closed_set! {
+    /// A stage of a running review. The model's stages are named as the review records its
+    /// model calls.
+    ReviewStage as "review stage" {
+        /// Deciding whether the change has anything to review, and what it touches.
+        Triage = "triage",
+        /// Gathering what the review reads besides the diff.
+        Context = "context",
+        /// A call of the correctness pass.
+        Correctness = "correctness",
+        /// A call of the security pass.
+        Security = "security",
+        /// A call of the intent pass.
+        Intent = "intent",
+        /// The whole-change pass asking which lookups to run.
+        WholeChangePlan = "whole_change_plan",
+        /// The whole-change pass answering with its findings.
+        WholeChange = "whole_change",
+        /// A call refuting one finding.
+        Refutation = "refutation",
+    }
+}
+
+impl From<Stage> for ReviewStage {
+    fn from(stage: Stage) -> ReviewStage {
+        match stage {
+            Stage::Pass { pass: Pass::Correctness, .. } => ReviewStage::Correctness,
+            Stage::Pass { pass: Pass::Security, .. } => ReviewStage::Security,
+            Stage::Pass { pass: Pass::Intent, .. } => ReviewStage::Intent,
+            Stage::WholeChangePlan => ReviewStage::WholeChangePlan,
+            Stage::Pass { pass: Pass::WholeChange, .. } | Stage::WholeChange => {
+                ReviewStage::WholeChange
+            }
+            Stage::Refutation { .. } => ReviewStage::Refutation,
+        }
+    }
+}
 
 /// One thing the engine did. `Display` renders it as one short line, with all text from
 /// outside Archer escaped. The JSON form is not escaped, because JSON escapes for itself.
@@ -102,6 +143,19 @@ pub enum Activity {
         /// The worktree it came from.
         worktree: PathBuf,
     },
+    /// A running review began a stage, or another model call of one. It marks progress
+    /// within the review, which [`Activity::is_progress`] tells apart from what the engine
+    /// did.
+    StageStarted {
+        /// The job.
+        job: JobId,
+        /// The stage.
+        stage: ReviewStage,
+        /// The model calls the review has started, this one included.
+        model_calls: u32,
+        /// What is left of the job's time budget, when it has one.
+        time_left: Option<Duration>,
+    },
     /// A review ended, and its outcome is recorded in the queue.
     JobFinished {
         /// The job.
@@ -180,6 +234,13 @@ pub enum Activity {
 }
 
 impl Activity {
+    /// Whether it only marks progress within a running review, which a live view shows and
+    /// a log of what the engine did leaves out.
+    #[must_use]
+    pub fn is_progress(&self) -> bool {
+        matches!(self, Activity::StageStarted { .. })
+    }
+
     /// The version of this activity's JSON shape, for its `"v"`: 2 for
     /// [`Activity::EventAccepted`], whose worktree version 1 called `repo`, and 1 for the rest.
     #[must_use]
@@ -251,6 +312,9 @@ impl fmt::Display for Activity {
             }
             Activity::JobStarted { target, worktree, .. } => {
                 write!(f, "review   {}  {}", target.short(), name(worktree))
+            }
+            Activity::StageStarted { job, stage, .. } => {
+                write!(f, "stage    {stage} of job {job}")
             }
             Activity::JobFinished { target, outcome, summary, .. } => {
                 finished(f, &target.short(), *outcome, summary.as_deref())
@@ -461,6 +525,38 @@ mod tests {
 
     fn commit(sha: &str) -> Target {
         Target::Commit(sha.parse().unwrap())
+    }
+
+    #[test]
+    fn a_model_call_s_stage_is_named_as_the_review_records_it() {
+        let stages = [
+            Stage::Pass { pass: Pass::Correctness, chunk: 1 },
+            Stage::Pass { pass: Pass::Security, chunk: 2 },
+            Stage::Pass { pass: Pass::Intent, chunk: 1 },
+            Stage::WholeChangePlan,
+            Stage::WholeChange,
+            Stage::Refutation { chunk: 1 },
+        ];
+
+        for stage in stages {
+            assert_eq!(ReviewStage::from(stage).as_str(), stage.name());
+        }
+    }
+
+    #[test]
+    fn only_a_stage_started_marks_progress() {
+        let stage = Activity::StageStarted {
+            job: JobId(3),
+            stage: ReviewStage::Correctness,
+            model_calls: 1,
+            time_left: Some(std::time::Duration::from_secs(240)),
+        };
+        let started =
+            Activity::JobStarted { job: JobId(3), target: commit(SHA_A), worktree: "/s".into() };
+
+        assert!(stage.is_progress());
+        assert!(!started.is_progress());
+        assert_eq!(stage.to_string(), "stage    correctness of job 3");
     }
 
     #[test]

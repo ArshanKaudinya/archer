@@ -22,6 +22,10 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// With no command: print what the engine does as lines, instead of the live screen.
+    #[arg(long)]
+    plain: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -81,9 +85,20 @@ fn main() -> ExitCode {
             )
             .exit();
     }
+    if cli.plain && cli.command.is_some() {
+        Cli::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                "--plain is for `archer` with no command, whose live screen it replaces with lines",
+            )
+            .exit();
+    }
     let mut out = Output::new(cli.json);
     let result = match cli.command {
-        None => command::engine::run(&mut out),
+        None => match command::engine::run(&mut out, cli.plain) {
+            Ok(status) => return status,
+            Err(error) => Err(error),
+        },
         Some(Command::Review(args)) => command::review::run(args, &mut out),
         Some(Command::Context(args)) => command::context::run(args, &mut out),
         Some(Command::Status(args)) => command::status::run(&args, &mut out),

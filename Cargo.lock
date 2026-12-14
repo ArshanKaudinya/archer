@@ -85,6 +85,7 @@ dependencies = [
  "crossterm",
  "ratatui",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook",

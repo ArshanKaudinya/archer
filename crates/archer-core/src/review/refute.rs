@@ -11,15 +11,14 @@ use serde_json::Value;
 
 use super::grounding::{self, Location, MIN_EVIDENCE_CHARS};
 use super::{
-    Asked, Asking, Deadline, Found, Prompt, Review, ReviewError, SYSTEM_PROMPT, SentCall, Stage,
-    ask, context_message, delimited_task, fills_window,
+    Asked, Asking, Deadline, Found, Model, Prompt, Review, ReviewError, SYSTEM_PROMPT, SentCall,
+    Stage, ask, context_message, delimited_task, fills_window,
 };
 use crate::context::item::{Item, Source};
 use crate::context::token_ratio::TokenRatio;
 use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
 use crate::finding::{Gate, NewFinding, Severity, Threshold, normalize_evidence};
 use crate::git::{Blob, Repo};
-use crate::model::Backend;
 use crate::truncate;
 
 /// The most findings of one review that are refuted.
@@ -124,7 +123,7 @@ const MIN_ACCUSED_CHARS: usize = 4;
 /// [`ReviewError::Model`] when asking again later may succeed, so that the job is retried
 /// rather than deliver findings unchecked. The failed call is in [`Review::calls`].
 pub(crate) fn refute(
-    backend: &dyn Backend,
+    model: Model<'_>,
     deadline: &Deadline<'_>,
     context_tokens: u32,
     diff: &[FileDiff],
@@ -133,7 +132,7 @@ pub(crate) fn refute(
     review: &mut Review,
 ) -> Result<(), ReviewError> {
     let sent = std::mem::take(&mut review.sent);
-    let asking = Asking { backend, deadline: *deadline, context_tokens, essential_always: false };
+    let asking = Asking { model, deadline: *deadline, context_tokens, essential_always: false };
     let refuter = Refuter { asking, diff, read };
     let outcome = refute_sent(&refuter, &sent, refutable, review);
     review.sent = sent;
@@ -654,7 +653,7 @@ mod tests {
     use crate::context::budget::Window;
     use crate::diff::{FileDiff, parse};
     use crate::finding::{Category, MinConfidence, Pass, Report};
-    use crate::model::{AnsweredBy, ChatRequest, ChatResponse, ModelError, StopReason};
+    use crate::model::{AnsweredBy, Backend, ChatRequest, ChatResponse, ModelError, StopReason};
     use crate::review::CallOutcome;
     use crate::truncate::CUT_MARK;
 
@@ -1025,7 +1024,7 @@ mod tests {
             suppressed: &|found| found.finding.title.ends_with(" at 0"),
         };
         let refuted = refute(
-            backend,
+            Model { backend, on_ask: &|_| {} },
             &Deadline::never(),
             CONTEXT_TOKENS,
             &diff,
@@ -1186,7 +1185,16 @@ mod tests {
         };
         let deadline = Deadline::new(Duration::from_secs(60), &clock);
 
-        refute(&backend, &deadline, CONTEXT_TOKENS, &diff, &read, &refutable, &mut review).unwrap();
+        refute(
+            Model { backend: &backend, on_ask: &|_| {} },
+            &deadline,
+            CONTEXT_TOKENS,
+            &diff,
+            &read,
+            &refutable,
+            &mut review,
+        )
+        .unwrap();
 
         assert_eq!(backend.users().len(), 1);
         assert_eq!(review.not_refuted_in_time, 2);
@@ -1214,8 +1222,16 @@ mod tests {
             Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT };
         let refutable = Refutable { threshold, suppressed: &|_| false };
 
-        refute(&backend, &Deadline::never(), CONTEXT_TOKENS, &diff, &read, &refutable, &mut review)
-            .unwrap();
+        refute(
+            Model { backend: &backend, on_ask: &|_| {} },
+            &Deadline::never(),
+            CONTEXT_TOKENS,
+            &diff,
+            &read,
+            &refutable,
+            &mut review,
+        )
+        .unwrap();
 
         assert_eq!(backend.users().len(), 1);
         let refuted: Vec<bool> =
@@ -1387,8 +1403,16 @@ mod tests {
         let refutable =
             Refutable { threshold: severity_gate(Severity::Medium), suppressed: &|_| false };
         let read = |_: &str| file.map(|file| file.as_bytes().to_vec());
-        refute(&backend, &Deadline::never(), CONTEXT_TOKENS, &diff, &read, &refutable, &mut review)
-            .unwrap();
+        refute(
+            Model { backend: &backend, on_ask: &|_| {} },
+            &Deadline::never(),
+            CONTEXT_TOKENS,
+            &diff,
+            &read,
+            &refutable,
+            &mut review,
+        )
+        .unwrap();
         review.findings[0].refutation.as_ref().map(|refutation| refutation.verdict)
     }
 
@@ -1642,8 +1666,16 @@ mod tests {
         let refutable =
             Refutable { threshold: severity_gate(Severity::Medium), suppressed: &|_| false };
         let read = |_: &str| Some(cart_file().into_bytes());
-        refute(backend, &Deadline::never(), context_tokens, &diff, &read, &refutable, &mut review)
-            .unwrap();
+        refute(
+            Model { backend, on_ask: &|_| {} },
+            &Deadline::never(),
+            context_tokens,
+            &diff,
+            &read,
+            &refutable,
+            &mut review,
+        )
+        .unwrap();
         review
     }
 

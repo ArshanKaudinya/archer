@@ -11,9 +11,9 @@ use super::lookup::{Lookup, parse_plan};
 use super::passes::{Changes, Definition};
 use super::triage::{Risk, Tag, Triage};
 use super::{
-    Asked, Asking, Deadline, Dropped, Found, Prompt, Recovery, Review, ReviewError, SYSTEM_PROMPT,
-    SkipCause, Skipped, Stage, ask, context_message, delimited_task, display_paths, keep_grounded,
-    parse_answer, render_item, rendered_bytes, truncated,
+    Asked, Asking, Deadline, Dropped, Found, Model, Prompt, Recovery, Review, ReviewError,
+    SYSTEM_PROMPT, SkipCause, Skipped, Stage, ask, context_message, delimited_task, display_paths,
+    keep_grounded, parse_answer, render_item, rendered_bytes, truncated,
 };
 use crate::context::Context;
 use crate::context::budget::{self, Chunk, Window};
@@ -21,7 +21,6 @@ use crate::context::item::{Item, Source};
 use crate::diff::{FileDiff, escape_for_prompt, escape_path, render};
 use crate::escape;
 use crate::finding::{Category, Pass};
-use crate::model::Backend;
 
 /// The instructions that end the user message of the pass's first call, which asks for
 /// lookups. It reports lookups, not findings, so it is not a pass's [`Definition`]; its
@@ -114,7 +113,7 @@ impl Change {
 /// [`ReviewError::Model`] if the model server cannot be reached, answers too slowly, is
 /// busy, or lacks the model: a later retry of the job may succeed.
 pub(super) fn review_change(
-    backend: &dyn Backend,
+    model: Model<'_>,
     deadline: &Deadline<'_>,
     change: &Change,
     lookups: &dyn Fn(&Lookup) -> Item,
@@ -130,7 +129,7 @@ pub(super) fn review_change(
         return Ok(());
     };
     let asking = Asking {
-        backend,
+        model,
         deadline: *deadline,
         context_tokens: start.context_tokens,
         essential_always: false,
@@ -363,7 +362,7 @@ mod tests {
     use crate::diff::parse;
     use crate::finding::{MinConfidence, NewFinding, Severity, Threshold};
     use crate::model::{
-        AnsweredBy, Cached, ChatRequest, ChatResponse, ModelError, StopReason, Timings,
+        AnsweredBy, Backend, Cached, ChatRequest, ChatResponse, ModelError, StopReason, Timings,
     };
     use crate::store::Store;
     use crate::time::Timestamp;
@@ -460,7 +459,14 @@ mod tests {
 
     fn run(backend: &dyn Backend, change: &Change, review: &mut Review) {
         let lookups = |_: &Lookup| lookup_item("find_references charge", "not found: none");
-        review_change(backend, &Deadline::never(), change, &lookups, review).unwrap();
+        review_change(
+            Model { backend, on_ask: &|_| {} },
+            &Deadline::never(),
+            change,
+            &lookups,
+            review,
+        )
+        .unwrap();
     }
 
     fn triage(risk: u8, tags: &[Tag]) -> Triage {
@@ -492,7 +498,7 @@ mod tests {
         let mut review = Review::default();
 
         review_change(
-            &model,
+            Model { backend: &model, on_ask: &|_| {} },
             &Deadline::never(),
             &change(&[CHARGE, CHECKOUT], Vec::new()),
             &lookups,
@@ -555,7 +561,7 @@ mod tests {
         let mut review = Review::default();
 
         review_change(
-            &model,
+            Model { backend: &model, on_ask: &|_| {} },
             &Deadline::never(),
             &change(&[CHARGE], Vec::new()),
             &lookups,
@@ -853,7 +859,7 @@ mod tests {
         let lookups = |_: &Lookup| lookup_item("t", "x");
 
         let result = review_change(
-            &model,
+            Model { backend: &model, on_ask: &|_| {} },
             &Deadline::never(),
             &change(&[CHARGE], Vec::new()),
             &lookups,

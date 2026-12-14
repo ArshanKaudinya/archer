@@ -8,43 +8,29 @@ use archer_core::finding::{
     self, Category, Finding, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, Stored,
     Threshold,
 };
-use archer_core::queue::{self, Enqueued, NewJob, Priority, RepoId, Request, Target};
+use archer_core::queue::{self, Enqueued, JobId, NewJob, Priority, RepoId, Request, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use tempfile::TempDir;
 
 const COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
-pub(super) const WORKTREE: &str = "/src/shop";
+pub(crate) const WORKTREE: &str = "/src/shop";
 
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     dir: TempDir,
-    pub(super) repo: RepoId,
-    pub(super) ids: Vec<FindingId>,
+    pub(crate) repo: RepoId,
+    pub(crate) ids: Vec<FindingId>,
 }
 
 impl Fixture {
     /// One finding per `(severity, path, title)`, at line 88, in that order.
-    pub(super) fn with(findings: &[(Severity, &str, &str)]) -> Fixture {
+    pub(crate) fn with(findings: &[(Severity, &str, &str)]) -> Fixture {
         let dir = TempDir::new().unwrap();
         let mut store = Store::open(&dir.path().join("archer.db")).unwrap();
         let now = Timestamp::now();
         let repo =
             queue::register_repo(&mut store, &Path::new(WORKTREE).join(".git"), now).unwrap();
-        let job = NewJob {
-            repo,
-            worktree: WORKTREE.into(),
-            target: Target::Commit(COMMIT.parse().unwrap()),
-            priority: Priority::UserCommit,
-            agent: None,
-            session: None,
-            transcript: None,
-            requested: Request::Event,
-        };
-        let (Enqueued::New(job)
-        | Enqueued::Requeued(job)
-        | Enqueued::Merged(job)
-        | Enqueued::Unchanged(job)
-        | Enqueued::AlreadyDone(job)) = queue::enqueue(&mut store, &job, now).unwrap();
+        let job = enqueue(&mut store, repo, COMMIT);
         let origin = Origin {
             job,
             commit: Some(COMMIT.parse().unwrap()),
@@ -79,12 +65,36 @@ impl Fixture {
         Fixture { dir, repo, ids }
     }
 
-    pub(super) fn store(&self) -> Store {
+    /// A job queued for `commit`, which holds no finding.
+    pub(crate) fn job(&self, commit: &str) -> JobId {
+        enqueue(&mut self.store(), self.repo, commit)
+    }
+
+    pub(crate) fn store(&self) -> Store {
         Store::open(&self.dir.path().join("archer.db")).unwrap()
     }
 
     /// The findings to act on, as `archer ui` reads them.
-    pub(super) fn findings(&self) -> Vec<Finding> {
+    pub(crate) fn findings(&self) -> Vec<Finding> {
         actionable::findings(&self.store(), Scope::Repository(self.repo), Timestamp::now()).unwrap()
     }
+}
+
+fn enqueue(store: &mut Store, repo: RepoId, commit: &str) -> JobId {
+    let job = NewJob {
+        repo,
+        worktree: WORKTREE.into(),
+        target: Target::Commit(commit.parse().unwrap()),
+        priority: Priority::UserCommit,
+        agent: None,
+        session: None,
+        transcript: None,
+        requested: Request::Event,
+    };
+    let (Enqueued::New(job)
+    | Enqueued::Requeued(job)
+    | Enqueued::Merged(job)
+    | Enqueued::Unchanged(job)
+    | Enqueued::AlreadyDone(job)) = queue::enqueue(store, &job, Timestamp::now()).unwrap();
+    job
 }

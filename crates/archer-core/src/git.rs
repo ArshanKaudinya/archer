@@ -290,7 +290,7 @@ pub struct CommitInfo {
     /// a rebase moves it.
     pub committer_time_ms: i64,
     /// The first paragraph of the message, joined onto one line.
-    pub(crate) subject: String,
+    pub subject: String,
     /// The rest of the message, without trailing whitespace.
     pub(crate) body: String,
 }

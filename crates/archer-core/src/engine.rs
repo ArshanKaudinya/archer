@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use self::accept::{AcceptError, Accepted, accept};
-pub use self::activity::Activity;
+pub use self::activity::{Activity, ReviewStage};
 pub use self::job::{JobError, Outcome, ReviewSummary};
 pub(crate) use self::job::{read_archerignore, skip_reason};
 pub(crate) use self::notification::Notifier;
@@ -796,10 +796,30 @@ mod tests {
 
         let sent = send_patiently(&paths, commit_event(dir.path(), &commit));
 
-        let reviewed = engine.until(is_job_finished);
+        let (progress, reviewed): (Vec<Activity>, Vec<Activity>) =
+            engine.until(is_job_finished).into_iter().partition(Activity::is_progress);
         let job = job_of(&reviewed[1]);
         assert_eq!(sent, ipc::Wake::Woken);
         assert_eq!(reviewed.len(), 3, "{reviewed:?}");
+        let stages: Vec<(JobId, ReviewStage, u32)> = progress
+            .iter()
+            .map(|activity| match activity {
+                Activity::StageStarted { job, stage, model_calls, time_left } => {
+                    assert!(time_left.is_some(), "{activity:?}");
+                    (*job, *stage, *model_calls)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                (job, ReviewStage::Triage, 0),
+                (job, ReviewStage::Context, 0),
+                (job, ReviewStage::Correctness, 1),
+                (job, ReviewStage::Security, 2),
+            ]
+        );
         assert_eq!(
             ready,
             [

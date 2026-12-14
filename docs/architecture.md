@@ -197,8 +197,8 @@ How the code is built and tested is in [development.md](development.md).
 Phase 1 built the loop from a commit to a finding in front of Claude Code or you. Phase 2
 built the context engine that every review reads. Phase 3 built the review engine that turns
 it into findings worth an agent's time. Phase 4 built delivery: the MCP server, the Codex
-adapter and the registration of both agents, the language server, the live terminal's
-findings screen, SARIF export, desktop notifications and git notes. Against the design
+adapter and the registration of both agents, the language server, the live terminal,
+SARIF export, desktop notifications and git notes. Against the design
 above:
 
 - **Triggers and the job queue:** built, with the git hooks, Claude Code's and Codex's
@@ -284,7 +284,16 @@ above:
   every 2 seconds, on one connection it keeps open. A guard enters raw mode and the
   alternate screen and leaves them when dropped, a panic hook leaves them too, and SIGTERM,
   SIGHUP, SIGINT and SIGQUIT end the screen as its quit key does, so every exit restores the
-  terminal. Without a terminal, or with `--json`, it prints what `archer findings` prints.
+  terminal. Without a terminal, in the terminal's background, or with `--json`, it prints
+  what `archer findings` prints.
+  `archer` itself, in the foreground of a terminal, shows the live screen: the engine runs
+  on a thread of its own and sends each activity over a channel that never blocks it, and
+  the screen shows the review in progress, from the stage progress the job reports as it
+  begins triage, its context and each model call of its passes and refutation,
+  `archer ui`'s list of findings across every repository, and the activity log with what
+  agents did, read from the deliveries and verdicts when `data_version` changes. The stage progress is not printed as a line. Its
+  keys and terminal handling are `archer ui`'s; `q` stops the engine through its stop
+  handle once the running review has finished, and Ctrl-C leaves at once, as before.
   `archer init` registers the MCP server with Claude Code through `claude mcp add`, in
   local scope for the worktree, and offers a block of instructions for Claude in the
   worktree's `CLAUDE.local.md`. `archer init --codex` adds Codex's hooks to
@@ -292,8 +301,7 @@ above:
   a block in `$CODEX_HOME/AGENTS.md`, once for every repository, recorded in a user-level
   manifest in the state directory. One editor of agents' JSON hook settings serves both
   agents, keyed by each agent's schema, and one runner of an agent's command-line program
-  serves both registrations. Editor extensions, and the live terminal's view of what is
-  being reviewed, what was sent and what the agent said, are not built. Cursor and Gemini
+  serves both registrations. Editor extensions are not built. Cursor and Gemini
   CLI get no adapter (see the [roadmap](#roadmap)); they use the MCP server, and the git
   hooks review their commits.
 - **Learning:** not built, and next. What exists for it: a rejected finding is not raised

@@ -116,8 +116,10 @@ findings.
 ## Command-line conventions
 
 - Every command runs non-interactively and offers `--json`, except `archer mcp` and
-  `archer lsp`, whose stdout is the protocol itself, and `archer ui`, which is interactive
-  in a terminal. Without one, or with `--json`, it prints what `archer findings` prints.
+  `archer lsp`, whose stdout is the protocol itself, and `archer ui` and `archer`, which
+  are interactive in the foreground of a terminal. Without one, in the terminal's
+  background, or with `--json`, `archer ui` prints what `archer findings` prints, and
+  `archer` prints a line per activity, as it does with `--plain` (`terminal::shown`).
 - The other exception to running non-interactively is `archer init`, which asks before it
   writes Archer's instructions for Claude Code, and with `--codex` for Codex, and only when
   stdin and stdout are both terminals and `--json` is not given. `--instructions` and
@@ -132,7 +134,9 @@ findings.
 
 ## Terminal interface conventions
 
-These hold for `archer ui`, in `crates/archer-cli/src/command/ui/`, built on `ratatui`
+These hold for `archer ui`, in `crates/archer-cli/src/command/ui/`, and the live screen of
+`archer`, in `crates/archer-cli/src/command/live/`, which shows `archer ui`'s list and
+detail of findings through the same screen state and drawing. Both are built on `ratatui`
 with its `crossterm` backend.
 
 - The terminal UI renders state and holds no logic of its own. A key turns the screen's
@@ -144,15 +148,29 @@ with its `crossterm` backend.
   each in one short transaction. It keeps one connection open and reads the findings again
   after each change, and when SQLite's `data_version` changed or a snooze ended, checked
   every 2 seconds.
-- When stdin or stdout is not a terminal it falls back to the plain lines of
-  `archer findings`.
+- The live screen runs the engine on a thread of its own, which sends each activity over a
+  channel that never blocks; the screen takes every activity before it draws a frame and
+  keeps a bounded history, so a slow terminal drops frames, never activity. `q` stops the
+  engine through its stop handle and waits for it to finish before the terminal is
+  restored; Ctrl-C and the stop signals leave at once, as the plain lines do on Ctrl-C.
+- When stdin or stdout is not a terminal it falls back to plain lines: those of
+  `archer findings` for `archer ui`, and one per activity for `archer`.
 - It respects `NO_COLOR` by using no color at all, only bold, dim and reverse video.
 - It restores the terminal on every exit path, including a crash and a signal: raw mode
   and the alternate screen are entered through a guard that leaves both when dropped, a
   panic hook leaves them before the panic's message is printed, and SIGTERM, SIGHUP, SIGINT
   and SIGQUIT are caught with `signal-hook` and end the screen as `q` does, with exit status
-  128 plus the signal's number. A signal does not end crossterm's wait for a key, so the
-  loop waits at most a tenth of a second at a time.
+  128 plus the signal's number. Only the main thread touches the terminal: it holds
+  standard output's lock for the whole run, so the panic hook restores the terminal only
+  for a panic on the main thread, and leaves it to the main thread when another thread
+  panics, as the live screen's engine thread does by sending that it ended. The hook is
+  never changed while a thread panics, which would abort, and ratatui's `Terminal` is never
+  dropped, because its drop prints with `eprintln!`, which panics once a hangup has closed
+  the terminal. Both screens read the terminal on a thread of their own
+  (`terminal::read_on_a_thread`), which sends each event over a channel, and wait on that
+  channel a tenth of a second at a time, checking for a stop signal in between
+  (`terminal::wait`). Crossterm's own wait does not end on a signal, and never returns once
+  a hangup has closed the terminal.
 - Text from the model and paths go through `archer_core::escape` before they are drawn.
 
 ## Install conventions

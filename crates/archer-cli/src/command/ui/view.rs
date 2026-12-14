@@ -1,10 +1,13 @@
-//! Drawing a [`Screen`]. It decides nothing: the rows are those `archer findings` prints, a
-//! finding in full is what `archer show` prints, and both escape text from outside Archer, as
-//! this escapes the reason being typed. No color is used, so `NO_COLOR` holds; the selection is shown in
-//! reverse video.
+//! Drawing a [`Screen`]. It decides nothing: the rows are those `archer findings` prints,
+//! after the repository's name when the list holds every repository's, a finding in full is
+//! what `archer show` prints, and both escape text from outside Archer, as this escapes the
+//! reason being typed and the repository's name. No color is used, so `NO_COLOR` holds; the
+//! selection is shown in reverse video.
+
+use std::path::Path;
 
 use archer_core::escape;
-use archer_core::finding::FindingId;
+use archer_core::finding::{Finding, FindingId};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -20,18 +23,24 @@ const DETAIL_KEYS: &str =
     "↑↓ scroll  enter back  a accept  f fixed  r reject  s/S snooze day/week  q quit";
 const REASON_KEYS: &str = "enter reject  esc cancel";
 
-/// What stays the same from one frame to the next.
+/// Whose findings a list holds, which decides whether each row names its repository.
+pub(crate) enum Listing {
+    /// One repository's, so no row names it.
+    OneRepository,
+    /// Every repository's, so each row names its own.
+    AllRepositories,
+}
+
+/// What stays the same from one frame to the next of `archer ui`.
 pub(super) struct View {
     /// The worktree whose repository's findings are shown, as people read it.
     worktree: String,
-    /// Where the list is scrolled to, which ratatui keeps so that it scrolls only when the
-    /// selection leaves the rows shown.
-    list: ListState,
+    findings: FindingsView,
 }
 
 impl View {
     pub(super) fn new(worktree: String) -> View {
-        View { worktree, list: ListState::default() }
+        View { worktree, findings: FindingsView::new(Listing::OneRepository) }
     }
 
     /// Draws `screen`, and says how far a finding shown in full can scroll at this size.
@@ -48,19 +57,8 @@ impl View {
             Line::styled(self.header(screen), Style::new().add_modifier(Modifier::BOLD)),
             header,
         );
-        let mut scroll_limit = 0;
-        match screen.mode() {
-            Mode::List | Mode::Reason { .. } => self.draw_list(frame, screen, body),
-            Mode::Detail { id, scroll } => {
-                scroll_limit = draw_detail(frame, screen, *id, *scroll, body);
-            }
-        }
-        match screen.mode() {
-            Mode::Reason { id, input } => draw_reason(frame, *id, input, status),
-            Mode::List | Mode::Detail { .. } => {
-                frame.render_widget(Line::raw(screen.status().unwrap_or_default()), status);
-            }
-        }
+        let scroll_limit = self.findings.draw(frame, screen, body);
+        draw_status(frame, screen, status);
         let help = match screen.mode() {
             Mode::List => LIST_KEYS,
             Mode::Detail { .. } => DETAIL_KEYS,
@@ -75,6 +73,32 @@ impl View {
         let noun = if count == 1 { "finding" } else { "findings" };
         format!("Archer: {count} {noun} to act on in {}", self.worktree)
     }
+}
+
+/// The list of findings, or one of them in full, as every screen of findings draws it.
+pub(crate) struct FindingsView {
+    listing: Listing,
+    /// Where the list is scrolled to, which ratatui keeps so that it scrolls only when the
+    /// selection leaves the rows shown.
+    list: ListState,
+}
+
+impl FindingsView {
+    pub(crate) fn new(listing: Listing) -> FindingsView {
+        FindingsView { listing, list: ListState::default() }
+    }
+
+    /// Draws the list, or the finding shown in full, in `area`, and says how far a finding
+    /// shown in full can scroll there.
+    pub(crate) fn draw(&mut self, frame: &mut Frame<'_>, screen: &Screen, area: Rect) -> u16 {
+        match screen.mode() {
+            Mode::List | Mode::Reason { .. } => {
+                self.draw_list(frame, screen, area);
+                0
+            }
+            Mode::Detail { id, scroll } => draw_detail(frame, screen, *id, *scroll, area),
+        }
+    }
 
     fn draw_list(&mut self, frame: &mut Frame<'_>, screen: &Screen, area: Rect) {
         if screen.findings().is_empty() {
@@ -82,12 +106,42 @@ impl View {
             return;
         }
         let rows = findings::table(screen.findings(), screen.read_at());
+        let rows = match self.listing {
+            Listing::OneRepository => rows,
+            Listing::AllRepositories => with_repositories(screen.findings(), rows),
+        };
         let list = List::new(rows)
             .highlight_symbol("> ")
             .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         self.list.select(screen.selected());
         frame.render_stateful_widget(list, area, &mut self.list);
+    }
+}
+
+/// Each of `rows` after the name of its finding's repository, in a column as wide as the
+/// longest name.
+fn with_repositories(findings: &[Finding], rows: Vec<String>) -> Vec<String> {
+    let names: Vec<String> =
+        findings.iter().map(|finding| repository_name(&finding.worktree)).collect();
+    let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+    names.into_iter().zip(rows).map(|(name, row)| format!("{name:<width$}  {row}")).collect()
+}
+
+/// The last component of `worktree`, which names a repository well enough in a row.
+pub(crate) fn repository_name(worktree: &Path) -> String {
+    let name = worktree.file_name().unwrap_or(worktree.as_os_str());
+    escape::for_display(&name.to_string_lossy()).into_owned()
+}
+
+/// Draws the question of why a finding is rejected while one is asked, or else the outcome
+/// of the last change.
+pub(crate) fn draw_status(frame: &mut Frame<'_>, screen: &Screen, area: Rect) {
+    match screen.mode() {
+        Mode::Reason { id, input } => draw_reason(frame, *id, input, area),
+        Mode::List | Mode::Detail { .. } => {
+            frame.render_widget(Line::raw(screen.status().unwrap_or_default()), area);
+        }
     }
 }
 

@@ -19,7 +19,7 @@ pub use assemble::{
     Call, Context, ContextError, DroppedItem, LeftOut, NumberedItem, RatioSource, Request, Sizing,
     SkippedFile, Step, Unavailable, assemble,
 };
-pub(crate) use assemble::{MAX_FOLLOWED_LINKS, changed_files, note_item};
+pub(crate) use assemble::{ChangedFiles, MAX_FOLLOWED_LINKS, changed_files, note_item};
 pub use item::{Item, Source};
 
 pub use crate::diff::DiffError;

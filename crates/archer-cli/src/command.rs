@@ -7,6 +7,7 @@ pub(crate) mod export;
 pub(crate) mod findings;
 pub(crate) mod hook;
 pub(crate) mod init;
+pub(crate) mod live;
 pub(crate) mod lsp;
 pub(crate) mod mcp;
 pub(crate) mod notify;

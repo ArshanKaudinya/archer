@@ -1,11 +1,13 @@
-//! `archer` with no command: runs the review engine and shows what it does.
+//! `archer` with no command: runs the review engine and shows what it does, on the live
+//! screen in a terminal, or else as one line per activity.
 //!
-//! Ctrl-C ends the process without a signal handler. That is the designed way to stop: the
-//! operating system releases the engine lock, the next start replaces the socket, and a
-//! review that was cut off runs again.
+//! Ctrl-C ends the process without waiting for the engine. That is the designed way to stop
+//! at once: the operating system releases the engine lock, the next start replaces the
+//! socket, and a review that was cut off runs again.
 
 use std::env;
 use std::io;
+use std::process::ExitCode;
 
 use archer_core::config::Config;
 use archer_core::engine::{self, Activity, Connect, Setup, Start};
@@ -18,7 +20,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::context::home_instructions;
-use super::current_repo;
+use super::ui::terminal::{Attached, Shown, shown};
+use super::{current_repo, live};
 use crate::output::{Envelope, Failure, Output};
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
@@ -34,13 +37,16 @@ struct ActivityLine<'a> {
     at: Timestamp,
 }
 
-pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
+/// Runs the engine until it is stopped, on the live screen or as lines as [`shown`] says,
+/// and says what the process exits with.
+pub(crate) fn run(out: &mut Output, plain: bool) -> Result<ExitCode, Failure> {
     let paths = Paths::from_env()?;
     let repo = current_repo()?;
     let loaded = Config::load(&paths, repo.as_ref().map(Repo::worktree))?;
     out.config_warnings(&loaded.warnings);
     let model = loaded.config.model;
     let name = escape::for_display(&model.name).into_owned();
+    let on_screen = shown(&Attached::now(), out.is_json(), plain) == Shown::Screen;
     let connect: Connect = Box::new(move || {
         Ollama::connect(&model.url, &model.name, model.timeout)
             .map(|ollama| Box::new(ollama) as Box<dyn Backend>)
@@ -64,10 +70,13 @@ pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
             } else {
                 out.line("Archer is already running. See `archer status`.")?;
             }
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     };
 
+    if on_screen {
+        return live::run(engine, &paths, name);
+    }
     if !out.is_json() {
         out.line(format_args!(
             "archer {} · model {name} · watching for commits (Ctrl-C to stop)",
@@ -88,12 +97,14 @@ pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
     ran?;
     match write_failure {
         Some(error) => Err(error.into()),
-        None => Ok(()),
+        None => Ok(ExitCode::SUCCESS),
     }
 }
 
 fn show(out: &mut Output, activity: &Activity, at: Timestamp) -> io::Result<()> {
-    if out.is_json() {
+    if activity.is_progress() {
+        Ok(())
+    } else if out.is_json() {
         out.json(&Envelope::new(activity.json_version(), ActivityLine { activity, at }))
     } else {
         out.line(format_args!("{} {activity}", clock(at)))
@@ -102,7 +113,7 @@ fn show(out: &mut Output, activity: &Activity, at: Timestamp) -> io::Result<()> 
 
 /// The time of day of `at` in UTC, as `HH:MM:SSZ`. The standard library cannot read the
 /// local time zone, and the `Z` says so rather than pass UTC off as local time.
-fn clock(at: Timestamp) -> String {
+pub(crate) fn clock(at: Timestamp) -> String {
     let seconds = at.as_millis().div_euclid(1000).rem_euclid(SECONDS_PER_DAY);
     format!("{:02}:{:02}:{:02}Z", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }

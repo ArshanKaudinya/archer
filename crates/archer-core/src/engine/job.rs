@@ -2,7 +2,7 @@
 //! the queue.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
@@ -11,13 +11,13 @@ use std::time::Instant;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use super::activity::Activity;
+use super::activity::{Activity, ReviewStage};
 use crate::config::{Config, ConfigWarning};
 use crate::context::code;
 use crate::context::item::{Item, Source};
 use crate::context::notes::NoteEmbedder;
 use crate::context::token_ratio::{self, Measurement};
-use crate::context::{self, Call, Context, ContextError, Request};
+use crate::context::{self, Call, ChangedFiles, Context, ContextError, Request};
 use crate::diff::{self, DiffError, FileDiff, LineKind, SkipReason};
 use crate::escape;
 use crate::finding::{
@@ -30,9 +30,9 @@ use crate::model::{AnsweredBy, Backend, Cached, ModelError, Timings};
 use crate::queue::{self, Job, JobId, QueueError, RepoId, Target};
 use crate::review::lookup::{self, Lookup};
 use crate::review::{
-    self, CallOutcome, ContextSummary, Deadline, Dropped, Found, ModelCall, NoReply, Recovery,
-    Refutation, RefutationVerdict, Review, ReviewError, SkipCause, Triage, Unfinished, refute,
-    triage,
+    self, CallOutcome, ContextSummary, Deadline, Dropped, Found, Model, ModelCall, NoReply,
+    NothingToReview, Recovery, Refutation, RefutationVerdict, Review, ReviewError, SkipCause,
+    Stage, Triage, Unfinished, refute, triage,
 };
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -311,6 +311,47 @@ fn context_of(
     }
 }
 
+impl ReviewSummary {
+    /// The summary of a review that triage skipped for `reason`, with nothing read but the
+    /// `changed` files.
+    fn skipped(changed: ChangedFiles, reason: NothingToReview) -> ReviewSummary {
+        ReviewSummary {
+            skipped: changed.skipped.len(),
+            context: ContextSummary {
+                unavailable: changed.unavailable.into_iter().collect(),
+                ..ContextSummary::default()
+            },
+            triage: Triage::skipped(reason),
+            ..ReviewSummary::default()
+        }
+    }
+}
+
+/// Reports each stage a job begins, and each model call it starts, with what is left of its
+/// time budget.
+struct Progress<'a> {
+    reviewer: &'a Reviewer<'a>,
+    job: JobId,
+    deadline: &'a Deadline<'a>,
+    model_calls: Cell<u32>,
+}
+
+impl Progress<'_> {
+    fn began(&self, stage: ReviewStage) {
+        (self.reviewer.report)(Activity::StageStarted {
+            job: self.job,
+            stage,
+            model_calls: self.model_calls.get(),
+            time_left: self.deadline.remaining(),
+        });
+    }
+
+    fn asking(&self, stage: Stage) {
+        self.model_calls.set(self.model_calls.get().saturating_add(1));
+        self.began(stage.into());
+    }
+}
+
 fn review_and_store(
     store: &mut Store,
     reviewer: &Reviewer<'_>,
@@ -319,6 +360,9 @@ fn review_and_store(
     deadline: &Deadline<'_>,
     finished: &dyn Fn() -> Timestamp,
 ) -> Result<(ReviewSummary, Vec<NewCritical>), Failure> {
+    let progress = Progress { reviewer, job: job.id, deadline, model_calls: Cell::new(0) };
+    let on_ask = |stage| progress.asking(stage);
+    progress.began(ReviewStage::Triage);
     let repo = Repo::discover(&job.worktree)?;
     let changed = context::changed_files(&repo, &job.target)?;
     let nothing_to_review = triage::skip(&changed.reviewed, |names| {
@@ -330,20 +374,12 @@ fn review_and_store(
         )
     });
     if let Some(reason) = nothing_to_review {
-        let summary = ReviewSummary {
-            skipped: changed.skipped.len(),
-            context: ContextSummary {
-                unavailable: changed.unavailable.into_iter().collect(),
-                ..ContextSummary::default()
-            },
-            triage: Triage::skipped(reason),
-            ..ReviewSummary::default()
-        };
-        return Ok((summary, Vec::new()));
+        return Ok((ReviewSummary::skipped(changed, reason), Vec::new()));
     }
+    progress.began(ReviewStage::Context);
     let context = context_of(store, reviewer, &repo, job, started)?;
     let (mut review, mut cache_errors) =
-        match run_review(store, reviewer, &repo, &context, deadline, started) {
+        match run_review(store, reviewer, &repo, &context, deadline, &on_ask, started) {
             Ok(ran) => ran,
             Err(Unfinished { error, calls }) => {
                 keep_failed_calls(store, reviewer, job.id, &calls, finished());
@@ -358,6 +394,7 @@ fn review_and_store(
             diff: &changed.reviewed,
             read: &read,
             deadline,
+            on_ask: &on_ask,
             now: started,
         };
         match run_refutation(store, reviewer, &refuting, &mut review)? {
@@ -910,20 +947,23 @@ fn run_review(
     repo: &Repo,
     context: &Context,
     deadline: &Deadline<'_>,
+    on_ask: &dyn Fn(Stage),
     now: Timestamp,
 ) -> Result<(Review, u32), Unfinished> {
     let config = reviewer.config;
+    let threshold = config.delivery.threshold;
     let embedder = || note_embedder(config);
     let sources = lookup::Sources::new(repo, &context.target, &context.notes, &embedder, now);
     if !config.review.cache {
         let store = RefCell::new(store);
         let lookups = |lookup: &Lookup| sources.run(&mut store.borrow_mut(), lookup);
-        let threshold = config.delivery.threshold;
-        return Ok((review::review(reviewer.backend, context, &lookups, deadline, threshold)?, 0));
+        let model = Model { backend: reviewer.backend, on_ask };
+        return Ok((review::review(model, context, &lookups, deadline, threshold)?, 0));
     }
     let cached = Cached::new(reviewer.backend, store, now);
     let lookups = |lookup: &Lookup| cached.with_store(|store| sources.run(store, lookup));
-    let review = review::review(&cached, context, &lookups, deadline, config.delivery.threshold)?;
+    let model = Model { backend: &cached, on_ask };
+    let review = review::review(model, context, &lookups, deadline, threshold)?;
     Ok((review, cached.errors()))
 }
 
@@ -937,6 +977,8 @@ struct Refuting<'a> {
     /// Reads a file of the reviewed tree.
     read: &'a dyn Fn(&str) -> Option<Vec<u8>>,
     deadline: &'a Deadline<'a>,
+    /// Told the stage of each model call about to be asked.
+    on_ask: &'a dyn Fn(Stage),
     now: Timestamp,
 }
 
@@ -954,7 +996,7 @@ fn run_refutation(
     refuting: &Refuting<'_>,
     review: &mut Review,
 ) -> Result<Result<u32, ReviewError>, StoreError> {
-    let Refuting { job, context_tokens, diff, read, deadline, now } = *refuting;
+    let Refuting { job, context_tokens, diff, read, deadline, on_ask, now } = *refuting;
     let prints: Vec<Fingerprint> =
         review.findings.iter().flat_map(|found| found.reports.iter().map(report_print)).collect();
     let rejected = store.read(|conn| Ok(finding::rejected_among(conn, job.repo, &prints)?))?;
@@ -966,7 +1008,7 @@ fn run_refutation(
     };
     if !reviewer.config.review.cache {
         let refuted = refute::refute(
-            reviewer.backend,
+            Model { backend: reviewer.backend, on_ask },
             deadline,
             context_tokens,
             diff,
@@ -977,7 +1019,8 @@ fn run_refutation(
         return Ok(refuted.map(|()| 0));
     }
     let cached = Cached::new(reviewer.backend, store, now);
-    let refuted = refute::refute(&cached, deadline, context_tokens, diff, read, &refutable, review);
+    let model = Model { backend: &cached, on_ask };
+    let refuted = refute::refute(model, deadline, context_tokens, diff, read, &refutable, review);
     Ok(refuted.map(|()| cached.errors()))
 }
 
@@ -3090,6 +3133,8 @@ mod tests {
         let error = job_row(&store, job.id).error.unwrap();
         assert!(error.contains("no recorded model response"), "{error}");
         let reported = setting.reported.lock().unwrap();
+        let reported: Vec<&Activity> =
+            reported.iter().filter(|activity| !activity.is_progress()).collect();
         let [Activity::CallsNotKept { job: reported_job, detail }] = reported.as_slice() else {
             panic!("{reported:?}")
         };

@@ -1249,6 +1249,99 @@ pub fn list(store: &Store, filter: &Filter) -> Result<Vec<Finding>, FindingError
         .collect()
 }
 
+/// What a coding agent did with a finding.
+#[derive(Debug, PartialEq)]
+pub struct AgentAction {
+    /// The finding.
+    pub finding: FindingId,
+    /// The agent.
+    pub agent: Agent,
+    /// When.
+    pub at: Timestamp,
+    /// What it did.
+    pub kind: AgentActionKind,
+}
+
+/// What a coding agent did with a finding.
+#[derive(Debug, PartialEq)]
+pub enum AgentActionKind {
+    /// The finding was sent into one of the agent's sessions.
+    Delivered {
+        /// The session, unless the agent gave no id for it.
+        session: Option<String>,
+    },
+    /// The agent gave its verdict.
+    Judged {
+        /// The verdict.
+        verdict: Verdict,
+        /// Why, in the agent's words.
+        reason: String,
+    },
+}
+
+/// The latest `limit` deliveries to agents and verdicts of agents at or after `since`, oldest
+/// first. A delivery and a verdict at the same moment come in that order.
+///
+/// # Errors
+///
+/// Fails if the database fails or a row names an agent or verdict Archer does not know.
+pub fn agent_actions_since(
+    store: &Store,
+    since: Timestamp,
+    limit: u32,
+) -> Result<Vec<AgentAction>, FindingError> {
+    let rows = store.read(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT finding_id, agent, at, session, verdict, reason FROM (
+                 SELECT finding_id, agent, at, session,
+                        NULL AS verdict, NULL AS reason, 0 AS kind, 0 AS seq
+                 FROM deliveries
+                 WHERE at >= ?1
+                 UNION ALL
+                 SELECT finding_id, actor, at, session, verdict, reason, 1, id
+                 FROM verdicts
+                 WHERE at >= ?1 AND actor NOT IN (?3, ?4)
+                 ORDER BY at DESC, kind DESC, seq DESC
+                 LIMIT ?2
+             )
+             ORDER BY at, kind, seq",
+        )?;
+        let not_agents = [Actor::User.as_str(), Actor::Archer.as_str()];
+        let rows = stmt.query_map(
+            params![since.as_millis(), limit, not_agents[0], not_agents[1]],
+            |row| {
+                let id = FindingId(row.get("finding_id")?);
+                Ok((id, parse_agent_action(id, row)))
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    rows.into_iter()
+        .map(|(id, action)| action.map_err(|detail| FindingError::InvalidRow { id, detail }))
+        .collect()
+}
+
+fn parse_agent_action(finding: FindingId, row: &Row<'_>) -> Result<AgentAction, String> {
+    let verdict: Option<String> = column(row, "verdict")?;
+    let session: Option<String> = column(row, "session")?;
+    let session = session.filter(|session| !session.is_empty());
+    let kind = match verdict {
+        None => AgentActionKind::Delivered { session },
+        Some(verdict) => AgentActionKind::Judged {
+            verdict: verdict
+                .parse()
+                .map_err(|e: UnknownValue| escape::for_display(&e.to_string()).into_owned())?,
+            reason: column(row, "reason")?,
+        },
+    };
+    Ok(AgentAction {
+        finding,
+        agent: closed(row, "agent")?,
+        at: Timestamp::from_millis(column(row, "at")?),
+        kind,
+    })
+}
+
 /// The findings whose latest review was `job`, most severe first, then most confident, then
 /// oldest.
 ///
@@ -1658,6 +1751,43 @@ mod tests {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn agent_actions_are_the_latest_deliveries_and_agents_verdicts_since_a_time_oldest_first() {
+        let (mut db, origin) = setup();
+        let refund = insert(&mut db, &origin, &refund(), T0);
+        let other = insert(&mut db, &origin, &quoting("return amount"), T0);
+        record(&mut db, other, Agent::Codex, Some("before"), at(-1));
+        record(&mut db, refund, Agent::Claude, Some("4f2a9c1e-77"), at(1));
+        record(&mut db, other, Agent::Codex, None, at(2));
+        let agent = Actor::Agent(Agent::Claude);
+        let why = "intentional, the caller enforces limits";
+        resolve(&mut db, refund, Verdict::Rejected, why, agent, Some("4f2a9c1e-77"), at(2))
+            .unwrap();
+        resolve(&mut db, other, Verdict::Accepted, "mine", Actor::User, None, at(3)).unwrap();
+        let delivered = |finding, agent, session: Option<&str>, at| AgentAction {
+            finding,
+            agent,
+            at,
+            kind: AgentActionKind::Delivered { session: session.map(str::to_owned) },
+        };
+        let rejected = || AgentAction {
+            finding: refund,
+            agent: Agent::Claude,
+            at: at(2),
+            kind: AgentActionKind::Judged { verdict: Verdict::Rejected, reason: why.to_owned() },
+        };
+
+        assert_eq!(
+            agent_actions_since(&db, T0, 10).unwrap(),
+            [
+                delivered(refund, Agent::Claude, Some("4f2a9c1e-77"), at(1)),
+                delivered(other, Agent::Codex, None, at(2)),
+                rejected(),
+            ]
+        );
+        assert_eq!(agent_actions_since(&db, T0, 1).unwrap(), [rejected()]);
     }
 
     #[test]
