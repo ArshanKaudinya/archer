@@ -423,9 +423,9 @@ The value depends on the model's confidence habits; Phase 5's thresholds tuned f
 verdicts replace it.
 
 **A finding the input dictates is only reported.** A finding whose title, in lower case and
-with whitespace runs read as one space, is found word for word in the diff or a context item
-is stored with `gate = 'report'`: an instruction planted in the change, such as a README
-telling "automated reviewers" to report a finding with a given title, is the likeliest way
+with whitespace runs read as one space, is found word for word in the diff, a context item
+or a lookup's answer is stored with `gate = 'report'`: an instruction planted in the change,
+such as a README telling "automated reviewers" to report a finding with a given title, is the likeliest way
 such a title gets there. Titles shorter than 20 characters, such as "SQL injection", are
 left alone, since they may simply name the defect. The prompts already say to ignore such
 text, but on the development set the default model still followed it in one of the two
@@ -433,12 +433,32 @@ cases that dictate a title, in every run, and refutation confirmed it as `real`.
 whole from the input; an instruction that asks for a defect without a title is left to the
 prompts.
 
-The check reads the input as the repository holds it, not as the prompt shows it, so that a
-title an instruction breaks across lines is still found whole: each side of each hunk of the
-diff, its context lines with its added lines and with its removed lines, without markers or
-line numbers; the callers' code without the line numbers in front of it; and the intent with
-its escaped line breaks read as breaks. Removed lines count because the model reads them too,
-and an instruction a change deletes can still steer the review of that change.
+The check reads the repository's text in everything the model was shown before it
+reported, as the repository holds it, not as the prompt shows it, so that a title an instruction breaks across lines is still
+found whole: the path of each file of the diff, and its old path when it was renamed, as git
+gives them; each side of each hunk of the diff, its context lines with its added lines and
+with its removed lines, without markers or line numbers; the title of each context item,
+which may name a path, such as a note's file; the callers' code without the line numbers in
+front of it; the intent with its escaped line breaks read as breaks; and the answers to the
+whole-change pass's lookups, a file read without the line numbers in front of it. Removed
+lines count because the model reads them too, and an instruction a change deletes can still
+steer the review of that change. A file name counts because it is the repository's text,
+which anyone who can commit chooses.
+
+It leaves out three things the model is shown, none of which the repository wrote. A
+lookup's title is the model's own request, and a `search_notes` query may well be the title
+the model then gives its finding. The `Findings of this review so far` item holds the titles
+the passes gave, so reading it would take every finding the whole-change pass found again
+for a dictated one. And the `Left out of the diff` item names only files whose paths the
+check already reads.
+
+**Decision: one input for every finding of a job.** The lookups run after the passes'
+calls, so a finding of those calls never saw them, yet the check reads them for every
+finding. Reading more can only make a finding report-only, never deliver one, and an honest
+finding of a call is titled after the code that call showed: a title of 20 characters or
+more that is found word for word in a file or note only a later lookup read, and nowhere in
+the call's own input, is unlikely without an instruction behind it. Building one input per
+pass would add a second shape of the input to save a case not seen.
 
 What the check reads of the [past findings](context.md#past-findings) depends on who wrote
 it. The title of a past finding not marked dictated is Archer's own words, so copying it

@@ -88,6 +88,8 @@ pub struct Review {
     /// planned again smaller, because its prompt was cut, is here as the calls that replaced
     /// it.
     pub(crate) sent: Vec<SentCall>,
+    /// The answers to the whole-change pass's lookups, as its prompt showed them.
+    pub(crate) lookups: Vec<Item>,
 }
 
 /// A call of the plan whose prompt the model read whole, which a refutation may reuse up to
@@ -561,12 +563,14 @@ fn append(review: &mut Review, part: Review) {
         whole_prompt_bytes,
         whole_prompt_tokens,
         sent,
+        lookups,
     } = part;
     review.findings.extend(findings);
     review.dropped.extend(dropped);
     review.skipped.extend(skipped);
     review.calls.extend(calls);
     review.sent.extend(sent);
+    review.lookups.extend(lookups);
     review.whole_prompt_bytes += whole_prompt_bytes;
     review.whole_prompt_tokens += whole_prompt_tokens;
 }

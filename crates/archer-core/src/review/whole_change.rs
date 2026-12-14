@@ -156,6 +156,7 @@ pub(super) fn review_change(
     for lookup in &planned {
         if let Some(item) = fitted(lookups(lookup), room) {
             render_item(&mut user, &item);
+            review.lookups.push(item);
         }
     }
     user.push_str(&delimited_task(Stage::WholeChange.name(), ANSWER.instructions));

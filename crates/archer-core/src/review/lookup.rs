@@ -43,6 +43,8 @@ const MAX_LINE_BYTES: usize = 240;
 const MAX_BLOB_BYTES: u64 = 1 << 20;
 const HISTORY_TIME_LIMIT: Duration = Duration::from_secs(5);
 const CUT_MARK: char = '…';
+/// What stands between a line's number and its text in what `read_file` answers.
+const NUMBER_SEPARATOR: char = '\t';
 
 /// One thing the model asked to look up, as the plan's schema states it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -168,7 +170,7 @@ impl<'a> Sources<'a> {
         let mut out = String::new();
         for (number, line) in (start..=last).zip(lines.iter().skip(first)) {
             let line = cut_line(&escape_for_prompt(line), MAX_LINE_BYTES);
-            let _ = writeln!(out, "{number}\t{line}");
+            let _ = writeln!(out, "{number}{NUMBER_SEPARATOR}{line}");
         }
         if last < end {
             let _ = writeln!(
@@ -489,6 +491,19 @@ fn checked_lines(start: u32, end: u32) -> Result<(u32, u32), String> {
     Ok((start, end))
 }
 
+/// A line of a lookup's answer without the number `read_file` puts in front of it. A line
+/// with no number is kept whole.
+pub(crate) fn unnumbered(line: &str) -> &str {
+    match line.split_once(NUMBER_SEPARATOR) {
+        Some((number, text))
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            text
+        }
+        _ => line,
+    }
+}
+
 /// `line` cut to at most `max_bytes`, on a character boundary, marked where it was cut.
 fn cut_line(line: &str, max_bytes: usize) -> String {
     if line.len() <= max_bytes {
@@ -653,6 +668,17 @@ mod tests {
         assert_eq!(lines[0], "51\tline 51");
         assert_eq!(lines[199], "250\tline 250");
         assert_eq!(lines[200], "(lines 251 to 300 left out: at most 200 are read)");
+    }
+
+    #[test]
+    fn unnumbered_lines_of_read_file_are_the_lines_of_the_file() {
+        let mut fixture = Fixture::new();
+
+        let item = fixture.run(&read_file("long.txt", 9, 11));
+
+        let lines: Vec<&str> = item.text().lines().map(unnumbered).collect();
+        assert_eq!(lines, ["line 9", "line 10", "line 11"]);
+        assert_eq!(unnumbered("src/a.rs:3 (call): x\ty"), "src/a.rs:3 (call): x\ty");
     }
 
     #[test]
