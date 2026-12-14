@@ -150,8 +150,10 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   enough for the 50 ms hook budget.
 - **Git through the `git` command.** This respects the user's own git configuration and
   needs no C library.
-- **One trait for model backends,** with two implementations from the start: Ollama, and a
-  replay backend that serves recorded responses to tests.
+- **One trait for model backends,** implemented by Ollama, and in tests by a replay backend
+  that serves the responses a test records for it. Only `archer-core`'s test builds compile
+  it. Its embedding counterpart, `ReplayEmbedder`, is still public, because `archer-cli`'s
+  tests use it too.
 - **Model output is checked by deserializing it** into strict types: unknown fields are
   rejected and values are range-checked. Each pass also sends its JSON schema to the model.
 - **Dependencies for the core loop:** `clap`, `rusqlite` (bundled SQLite), `serde` and
@@ -266,7 +268,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `index` | The code index: definitions, references and imports of every supported file, keyed by git blob |
 | `install` | What `archer init` adds and `archer uninstall` removes, and the install manifest |
 | `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
-| `model` | The Ollama client, the replay backend that tests use, and the call cache that answers a review call made before |
+| `model` | The Ollama client, the call cache that answers a review call made before, and the replay backends that tests use |
 | `number` | Printing numbers, such as `16,384` |
 | `paths` | Where Archer keeps its files |
 | `process` | Running another program with a time limit and capped output, and stopping everything it started (private) |

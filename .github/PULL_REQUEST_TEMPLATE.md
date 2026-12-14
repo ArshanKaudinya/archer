@@ -13,6 +13,9 @@
 ## Checklist
 
 - [ ] `cargo fmt --all --check` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [ ] `cargo test --workspace` passes
+- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes
+- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` passes
+- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --document-private-items` passes
+- [ ] `cargo test --workspace --locked` passes
+- [ ] `cargo +1.89 check --workspace --all-targets --locked` passes
 - [ ] `CHANGELOG.md` updated, if a user would notice the change

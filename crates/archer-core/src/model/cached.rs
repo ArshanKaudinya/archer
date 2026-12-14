@@ -249,7 +249,12 @@ mod tests {
             system: "system",
             user: "user",
             schema,
-            sampling: Sampling::default(),
+            sampling: Sampling {
+                temperature: 0.0,
+                seed: 0,
+                context_tokens: 8192,
+                answer_tokens: 2048,
+            },
             time_limit: None,
         }
     }

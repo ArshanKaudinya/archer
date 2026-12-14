@@ -1,6 +1,8 @@
 //! End-to-end checks of `archer findings`, `show`, `resolve` and `snooze`, run against a
 //! database seeded through `archer-core`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};

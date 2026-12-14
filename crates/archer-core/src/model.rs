@@ -1,17 +1,20 @@
-//! Model backends: the Ollama client, the replay backend used by tests and the call cache,
-//! for chat and for embeddings.
+//! Model backends: the Ollama client and the call cache, for chat and for embeddings, and
+//! the replay backends that tests use.
 
 mod cached;
 mod ollama;
+#[cfg(test)]
 mod replay;
+mod replay_embedder;
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 pub(crate) use cached::Cached;
 pub(crate) use ollama::with_default_tag;
 pub use ollama::{Ollama, OllamaEmbedder};
-pub use replay::{Replay, ReplayEmbedder};
+#[cfg(test)]
+pub(crate) use replay::Replay;
+pub use replay_embedder::ReplayEmbedder;
 
 /// One prompt sent to a model, with the JSON schema its answer must follow.
 #[derive(Debug, Clone, Copy)]
@@ -41,12 +44,6 @@ pub struct Sampling {
     /// The most tokens the answer may take. The model is stopped there, so an answer stuck
     /// in a loop ends quickly.
     pub answer_tokens: u32,
-}
-
-impl Default for Sampling {
-    fn default() -> Self {
-        Self { temperature: 0.0, seed: 0, context_tokens: 8192, answer_tokens: 2048 }
-    }
 }
 
 /// A model's answer and what it cost.
@@ -225,29 +222,13 @@ pub enum ModelError {
         /// What was wrong with it.
         detail: String,
     },
-    /// The replay backend has no recording for a request.
+    /// A replay backend has no recording for a request.
     #[error(
         "no recorded model response for request key {key}: a test fixture is missing; record one for this request"
     )]
     NoRecording {
         /// The request's [`request_key`], or for an embedding, the blake3 of the text.
         key: String,
-    },
-    /// A replay fixture could not be read from disk.
-    #[error("cannot read replay fixture {path}: {source}")]
-    FixtureIo {
-        /// The file or directory that failed.
-        path: PathBuf,
-        /// The underlying error.
-        source: std::io::Error,
-    },
-    /// A replay fixture file is not a valid recording.
-    #[error("replay fixture {path} is invalid: {detail}")]
-    InvalidFixture {
-        /// The fixture file, or the directory when the problem spans files.
-        path: PathBuf,
-        /// What is wrong with it.
-        detail: String,
     },
 }
 
@@ -264,20 +245,18 @@ impl ModelError {
             // request.
             ModelError::Http { status, .. } => *status == 429 || *status >= 500,
             ModelError::InvalidResponse { .. }
-            // The replay backend answers the same request the same way.
+            // A replay backend answers the same request the same way.
             | ModelError::NoRecording { .. }
-            // A backend's URL and fixtures do not change while it runs.
-            | ModelError::InvalidUrl { .. }
-            | ModelError::FixtureIo { .. }
-            | ModelError::InvalidFixture { .. } => false,
+            // A backend's URL does not change while it runs.
+            | ModelError::InvalidUrl { .. } => false,
         }
     }
 }
 
 /// The identity of a request, used to key recorded responses.
 ///
-/// This is a fixture format: replay recordings are stored under this key, so any change to
-/// the encoding below invalidates every recording. Bump the domain tag when changing it.
+/// The call cache stores answers under this key, so any change to the encoding below
+/// invalidates every cached answer. Bump the domain tag when changing it.
 #[must_use]
 pub fn request_key(request: &ChatRequest<'_>) -> String {
     let schema = canonical_json(request.schema).to_string();
@@ -320,6 +299,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const SAMPLING: Sampling =
+        Sampling { temperature: 0.0, seed: 0, context_tokens: 8192, answer_tokens: 2048 };
+
     fn key_of(system: &str, user: &str, schema: &serde_json::Value, sampling: Sampling) -> String {
         request_key(&ChatRequest { system, user, schema, sampling, time_limit: None })
     }
@@ -327,28 +309,23 @@ mod tests {
     #[test]
     fn request_key_is_equal_for_equal_inputs() {
         let schema = json!({"type": "object"});
-        let first = key_of("sys", "user", &schema, Sampling::default());
-        let second = key_of("sys", "user", &schema.clone(), Sampling::default());
+        let first = key_of("sys", "user", &schema, SAMPLING);
+        let second = key_of("sys", "user", &schema.clone(), SAMPLING);
         assert_eq!(first, second);
     }
 
     #[test]
     fn request_key_changes_when_any_input_changes() {
         let schema = json!({"type": "object"});
-        let base = key_of("sys", "user", &schema, Sampling::default());
+        let base = key_of("sys", "user", &schema, SAMPLING);
         let variants = [
-            key_of("sys2", "user", &schema, Sampling::default()),
-            key_of("sys", "user2", &schema, Sampling::default()),
-            key_of("sys", "user", &json!({"type": "array"}), Sampling::default()),
-            key_of("sys", "user", &schema, Sampling { temperature: 0.5, ..Sampling::default() }),
-            key_of("sys", "user", &schema, Sampling { seed: 1, ..Sampling::default() }),
-            key_of(
-                "sys",
-                "user",
-                &schema,
-                Sampling { context_tokens: 4096, ..Sampling::default() },
-            ),
-            key_of("sys", "user", &schema, Sampling { answer_tokens: 1024, ..Sampling::default() }),
+            key_of("sys2", "user", &schema, SAMPLING),
+            key_of("sys", "user2", &schema, SAMPLING),
+            key_of("sys", "user", &json!({"type": "array"}), SAMPLING),
+            key_of("sys", "user", &schema, Sampling { temperature: 0.5, ..SAMPLING }),
+            key_of("sys", "user", &schema, Sampling { seed: 1, ..SAMPLING }),
+            key_of("sys", "user", &schema, Sampling { context_tokens: 4096, ..SAMPLING }),
+            key_of("sys", "user", &schema, Sampling { answer_tokens: 1024, ..SAMPLING }),
         ];
         for variant in variants {
             assert_ne!(base, variant);
@@ -358,8 +335,8 @@ mod tests {
     #[test]
     fn request_key_encoding_is_pinned() {
         let schema = json!({"type": "object", "required": ["findings"]});
-        let key = key_of("You review code.", "Review this diff.", &schema, Sampling::default());
-        // If this fails, every recorded fixture is invalidated: re-record them and bump the tag.
+        let key = key_of("You review code.", "Review this diff.", &schema, SAMPLING);
+        // If this fails, every cached answer is invalidated: bump the tag.
         assert_eq!(key, "68f89317d7bc6f2020eb78fb0a67fe6bebd6e028ba05fdbb6f865dd683a0c261");
     }
 
@@ -370,7 +347,7 @@ mod tests {
             system: "s",
             user: "u",
             schema: &schema,
-            sampling: Sampling::default(),
+            sampling: SAMPLING,
             time_limit,
         };
         assert_eq!(
@@ -382,10 +359,7 @@ mod tests {
     #[test]
     fn request_key_keeps_field_boundaries() {
         let schema = json!({});
-        assert_ne!(
-            key_of("ab", "c", &schema, Sampling::default()),
-            key_of("a", "bc", &schema, Sampling::default()),
-        );
+        assert_ne!(key_of("ab", "c", &schema, SAMPLING), key_of("a", "bc", &schema, SAMPLING),);
     }
 
     #[test]
@@ -397,8 +371,8 @@ mod tests {
         backward.insert("b".into(), json!({"x": 3, "y": 2}));
         backward.insert("a".into(), json!(1));
         assert_eq!(
-            key_of("s", "u", &forward.into(), Sampling::default()),
-            key_of("s", "u", &backward.into(), Sampling::default()),
+            key_of("s", "u", &forward.into(), SAMPLING),
+            key_of("s", "u", &backward.into(), SAMPLING),
         );
     }
 
@@ -425,13 +399,5 @@ mod tests {
             let error = Embeddings::new(vectors, inputs).unwrap_err();
             assert!(matches!(error, ModelError::InvalidResponse { .. }), "{case}: {error}");
         }
-    }
-
-    #[test]
-    fn sampling_defaults_are_deterministic() {
-        assert_eq!(
-            Sampling::default(),
-            Sampling { temperature: 0.0, seed: 0, context_tokens: 8192, answer_tokens: 2048 }
-        );
     }
 }

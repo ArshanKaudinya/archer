@@ -121,11 +121,8 @@ impl Store {
     }
 
     /// The schema version the database is at.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the version cannot be read from the database.
-    pub fn schema_version(&self) -> Result<u32, StoreError> {
+    #[cfg(test)]
+    pub(crate) fn schema_version(&self) -> Result<u32, StoreError> {
         user_version(&self.conn).map_err(|e| query_error(&self.path, e))
     }
 

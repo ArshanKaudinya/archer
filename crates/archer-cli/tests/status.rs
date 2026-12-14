@@ -1,5 +1,7 @@
 //! End-to-end checks of `archer status`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};

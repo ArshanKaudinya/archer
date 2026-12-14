@@ -78,7 +78,11 @@ A new crate is split out of `archer-core` only when a boundary has become clear.
 
 ## Errors
 
-- Functions return `Result`. No `unwrap`, `expect` or `panic` outside tests.
+- Functions return `Result`. No `unwrap`, `expect` or `panic` outside tests. Clippy enforces
+  it: `unwrap_used`, `expect_used`, `panic`, `unreachable` and `todo` are on for the whole
+  workspace, and `clippy.toml` lets `#[test]` functions and `#[cfg(test)]` modules unwrap,
+  expect and panic. Clippy does not count the helper functions of an integration test in
+  `tests/` as test code, so each such file allows the first three at its top.
 - An error message says what failed, on what, and what the user can do next.
 - A failure in one review pass or one repository never takes down the engine.
 

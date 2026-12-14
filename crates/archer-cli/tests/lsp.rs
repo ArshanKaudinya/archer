@@ -1,5 +1,7 @@
 //! End-to-end checks of `archer lsp`, the language server, run as an editor runs it.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};

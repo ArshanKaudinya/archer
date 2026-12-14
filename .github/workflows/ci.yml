@@ -41,14 +41,14 @@ jobs:
   docs:
     name: Docs
     runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.92.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps --locked
       - run: cargo doc --workspace --no-deps --locked --document-private-items
-        env:
-          RUSTDOCFLAGS: -D warnings
 
   test:
     name: Test (${{ matrix.os }})

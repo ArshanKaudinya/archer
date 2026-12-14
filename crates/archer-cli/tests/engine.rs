@@ -1,5 +1,7 @@
 //! End-to-end checks of `archer` with no command, which runs the engine.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;

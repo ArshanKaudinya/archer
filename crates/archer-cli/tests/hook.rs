@@ -1,6 +1,8 @@
 //! End-to-end checks of `archer hook claude`, the command Claude Code's hooks run, with
 //! hook input as Claude Code sends it and findings seeded through `archer-core`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs::{self, DirBuilder};
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;

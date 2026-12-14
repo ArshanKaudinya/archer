@@ -694,7 +694,7 @@ mod tests {
     fn a_split_commit_queues_each_of_its_new_commits() {
         let dir = new_repo();
         let commits = empty_commits(dir.path(), 3);
-        let [old, x, y] = &commits[..] else { unreachable!() };
+        let [old, x, y] = &commits[..] else { panic!("expected 3 commits, got {commits:?}") };
         let mut store = Store::open_in_memory().unwrap();
         let old_job = queue_commit(&mut store, dir.path(), old);
         let split = vec![(old.clone(), x.clone()), (old.clone(), y.clone())];

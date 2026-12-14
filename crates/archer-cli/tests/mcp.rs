@@ -1,5 +1,7 @@
 //! End-to-end checks of `archer mcp`, the MCP server, run as an agent client runs it.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;

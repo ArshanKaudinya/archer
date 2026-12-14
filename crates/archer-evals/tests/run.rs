@@ -2,6 +2,8 @@
 //! server, and `archer-evals` scores what it found. `cargo test --workspace` builds the
 //! `archer` binary that the runner looks for beside its own.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

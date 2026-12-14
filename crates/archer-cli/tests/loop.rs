@@ -9,6 +9,8 @@
 //! cargo test --release -p archer-cli --test loop -- --ignored --nocapture
 //! ```
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;

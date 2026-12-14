@@ -9,10 +9,9 @@ use std::path::Path;
 use archer_core::context::analyzers::Analyzer;
 use archer_core::escape;
 use archer_core::git::Repo;
-use archer_core::install::{self, Change, Entry, Notice, WorktreeId};
-use serde::Deserialize;
+use archer_core::install::{self, Change, Entry, Notice, Report, WorktreeId};
 use serde::de::IgnoredAny;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 
 use super::{open_existing_store, repository_code_analyzers, trust_of};
 use crate::output::{Failure, Message, Output};
@@ -20,10 +19,6 @@ use crate::output::{Failure, Message, Output};
 /// Arguments of `archer init`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {}
-
-const NOT_ON_PATH: &str = "There is no `archer` on your PATH, so Claude Code cannot run \
-                           Archer's hooks until there is. Install Archer on your PATH, or add \
-                           its directory to PATH.";
 
 /// The files that configure eslint, besides `eslintConfig` in `package.json`.
 const ESLINT_CONFIGS: [&str; 12] = [
@@ -52,18 +47,14 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
     })?;
     let repo = Repo::discover(&cwd)?;
     let untrusted_tools = untrusted_tools(&repo)?;
-    let report = install::init(&repo, &archer)?;
-    let on_path = archer_on_path(std::env::var_os("PATH").as_deref());
+    let mut report = install::init(&repo, &archer)?;
+    if !archer_on_path(std::env::var_os("PATH").as_deref()) {
+        report.notice(Notice::ArcherNotOnPath);
+    }
 
     if out.is_json() {
-        let mut json = serde_json::to_value(&report)
-            .map_err(|error| Message(format!("could not write the report as JSON: {error}")))?;
-        if let (false, Some(notices)) = (on_path, json["notices"].as_array_mut()) {
-            notices.push(json!({ "kind": "archer_not_on_path" }));
-        }
-        json["untrusted_tools"] =
-            json!(untrusted_tools.iter().map(|tool| tool.name()).collect::<Vec<_>>());
-        return Ok(out.json(&json)?);
+        let names = untrusted_tools.iter().map(|tool| tool.name()).collect();
+        return Ok(out.json(&InitReport { install: &report, untrusted_tools: names })?);
     }
     let entries = report.entries();
     let mut ready = false;
@@ -99,9 +90,6 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
             }
         }
     }
-    if !on_path {
-        out.line(NOT_ON_PATH)?;
-    }
     if ready {
         out.line("Next: run `archer` in a terminal and commit as usual.")?;
     }
@@ -109,6 +97,15 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         out.line(hint)?;
     }
     Ok(())
+}
+
+/// What `archer init --json` prints: the install report, and the tools Archer would run once
+/// the repository is trusted.
+#[derive(Serialize)]
+struct InitReport<'a> {
+    #[serde(flatten)]
+    install: &'a Report<Change>,
+    untrusted_tools: Vec<&'static str>,
 }
 
 /// The tools set up in `repo`'s worktree that Archer would run if the repository were

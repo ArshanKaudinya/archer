@@ -1,6 +1,8 @@
 //! End-to-end checks of `archer init` and `archer uninstall`, with real git hooks and
 //! Claude Code settings.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -544,6 +546,27 @@ fn init_without_archer_on_path_installs_and_says_claude_code_will_not_find_it() 
         "{stdout}"
     );
     assert!(sandbox.settings().is_file());
+}
+
+#[test]
+fn json_without_archer_on_path_adds_the_notice_to_the_report() {
+    let sandbox = Sandbox::new();
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .find(|dir| dir.join("git").is_file())
+        .unwrap();
+    if git.join("archer").exists() {
+        // An `archer` installed beside git is on every PATH git is on.
+        return;
+    }
+
+    let output = sandbox.archer_with_path(&["init", "--json"], &git);
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let keys: Vec<&String> = report.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["v", "changes", "notices", "untrusted_tools"]);
+    assert_eq!(report["notices"], serde_json::json!([{"kind": "archer_not_on_path"}]));
+    assert_eq!(report["untrusted_tools"], serde_json::json!([]));
 }
 
 /// The last line `init` printed in `sandbox`.

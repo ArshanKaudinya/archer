@@ -1,2 +1,6 @@
 # Proper nouns that clippy::doc_markdown would otherwise ask to wrap in backticks.
 doc-valid-idents = ["SQLite", ".."]
+# The no-panic lints in Cargo.toml hold for shipped code; tests may unwrap and panic.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

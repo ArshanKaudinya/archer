@@ -26,12 +26,16 @@ cargo test --workspace
 
 ## Checks
 
-CI runs these on every pull request. Run them locally before you push:
+CI runs these on every pull request, with `RUSTFLAGS="-D warnings"`, so any compiler
+warning fails it. Run them locally before you push:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --document-private-items
+cargo test --workspace --locked                   # on Linux and macOS
+cargo +1.89 check --workspace --all-targets --locked   # the minimum supported Rust
 ```
 
 ## Making a change

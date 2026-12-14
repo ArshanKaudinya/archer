@@ -1191,7 +1191,9 @@ mod tests {
 
         assert_eq!(sent, ipc::Wake::Woken);
         let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
-        let Some(Activity::EventRejected { detail }) = seen.last() else { unreachable!() };
+        let Some(Activity::EventRejected { detail }) = seen.last() else {
+            panic!("the last activity is not a rejection: {seen:?}")
+        };
         assert!(detail.contains("not a directory inside a git worktree"), "{detail}");
         assert_eq!(send_patiently(&paths, commit_event(dir.path(), &commit)), ipc::Wake::Woken);
         engine.until(|activity| matches!(activity, Activity::EventAccepted { .. }));
@@ -1208,7 +1210,9 @@ mod tests {
         let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
 
         let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
-        let Some(Activity::EventRejected { detail }) = seen.last() else { unreachable!() };
+        let Some(Activity::EventRejected { detail }) = seen.last() else {
+            panic!("the last activity is not a rejection: {seen:?}")
+        };
         assert!(detail.contains("not a valid event"), "{detail}");
         engine.stop();
     }

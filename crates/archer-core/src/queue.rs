@@ -410,21 +410,6 @@ pub fn enqueue(store: &mut Store, job: &NewJob, now: Timestamp) -> Result<Enqueu
     Ok(store.write(|tx| Ok(enqueue_in(tx, job, paths, now)?))?)
 }
 
-/// Cancels the queued jobs of `repo` that review one of `commits` on its own, and returns
-/// each with its commit. Running and finished jobs are left alone.
-///
-/// # Errors
-///
-/// Fails if the database fails.
-pub fn cancel_queued_commits(
-    store: &mut Store,
-    repo: RepoId,
-    commits: &[CommitId],
-    now: Timestamp,
-) -> Result<Vec<(JobId, CommitId)>, QueueError> {
-    Ok(store.write(|tx| Ok(cancel_queued_commits_in(tx, repo, commits, now)?))?)
-}
-
 /// Cancels the queued snapshot jobs of `repo` that came from `worktree`, and returns them.
 /// Run when the worktree has no uncommitted changes, so that their work is now committed.
 ///
@@ -1299,6 +1284,15 @@ mod tests {
             base: base.map(commit),
             tree: tree.to_string().repeat(40).parse().unwrap(),
         })
+    }
+
+    fn cancel_queued_commits(
+        store: &mut Store,
+        repo: RepoId,
+        commits: &[CommitId],
+        now: Timestamp,
+    ) -> Result<Vec<(JobId, CommitId)>, StoreError> {
+        store.write(|tx| Ok(cancel_queued_commits_in(tx, repo, commits, now)?))
     }
 
     fn setup() -> (Store, RepoId) {

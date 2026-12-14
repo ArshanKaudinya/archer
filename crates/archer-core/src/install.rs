@@ -382,6 +382,9 @@ pub enum Notice {
         /// Where it is now.
         to: PathBuf,
     },
+    /// No `archer` is on the `PATH` that `init` ran with, so Claude Code cannot run
+    /// Archer's hooks.
+    ArcherNotOnPath,
 }
 
 impl fmt::Display for Notice {
@@ -470,6 +473,10 @@ impl fmt::Display for Notice {
                 shown(to),
                 shown(from)
             ),
+            Self::ArcherNotOnPath => f.write_str(
+                "There is no `archer` on your PATH, so Claude Code cannot run Archer's hooks \
+                 until there is. Install Archer on your PATH, or add its directory to PATH.",
+            ),
         }
     }
 }
@@ -528,7 +535,8 @@ impl<C: Clone> Report<C> {
         self.entries.push(Entry::Change(change));
     }
 
-    fn notice(&mut self, notice: Notice) {
+    /// Adds `notice` after everything reported so far.
+    pub fn notice(&mut self, notice: Notice) {
         self.entries.push(Entry::Notice(notice));
     }
 }
