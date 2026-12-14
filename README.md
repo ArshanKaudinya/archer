@@ -53,8 +53,9 @@ fix the real ones. Your code never leaves your computer.
 - **Your terminal.** `archer findings` lists the findings to act on and `archer show`
   prints one. `archer ui` works through them from the keyboard, a key per verdict, and
   `archer status --count` puts their number in your shell prompt.
-- **Your desktop.** A review that finds a new critical bug shows one desktop notification
-  on macOS and Linux, which you can turn off with `delivery.desktop_notifications`.
+- **Your desktop.** With `[delivery] desktop_notifications = true` in
+  `~/.config/archer/config.toml`, a review that finds a new critical bug shows one desktop
+  notification on macOS and Linux. It is off by default.
 - **`git log`.** With `delivery.git_notes = true`, each reviewed commit gets a git note
   listing its findings, which `git log --notes=archer` shows; see
   [Git notes](docs/commands.md#git-notes).

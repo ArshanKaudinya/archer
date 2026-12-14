@@ -254,7 +254,8 @@ impl Work {
     /// Writes the global config: the model when one is named, the call cache off, so that
     /// every run asks the model rather than replaying the run before it, the stages `with`
     /// names turned on, the agent's commit hook waiting as little as it may, and desktop
-    /// notifications off, so that a critical finding never shows a real one.
+    /// notifications pinned off, though it is the default, so that a critical finding never
+    /// shows a real one if the default changes.
     fn write_config(&self, model: Option<&str>, with: &[Stage]) -> Result<(), RunError> {
         let mut config = toml::Table::new();
         if let Some(model) = model {

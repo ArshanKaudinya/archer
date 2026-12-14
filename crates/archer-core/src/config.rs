@@ -23,7 +23,7 @@ const DEFAULT_CONTEXT_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
 const DEFAULT_WAIT_SECS: u64 = 540;
 const DEFAULT_MIN_SEVERITY: Severity = Severity::Medium;
-const DEFAULT_DESKTOP_NOTIFICATIONS: bool = true;
+const DEFAULT_DESKTOP_NOTIFICATIONS: bool = false;
 const DEFAULT_MAX_ROUNDS: u32 = 2;
 const DEFAULT_GIT_NOTES: bool = false;
 const DEFAULT_GITHUB_ISSUES: bool = false;
@@ -1191,7 +1191,7 @@ mod tests {
                     min_severity: Severity::Medium,
                     min_confidence: MinConfidence::DEFAULT,
                 },
-                desktop_notifications: true,
+                desktop_notifications: false,
                 max_rounds: 2,
                 git_notes: false,
             },
@@ -1910,11 +1910,11 @@ mod tests {
     }
 
     #[test]
-    fn the_global_file_turns_desktop_notifications_off() {
-        let config = global_only("[delivery]\ndesktop_notifications = false\n").unwrap().config;
+    fn desktop_notifications_are_off_until_the_global_file_turns_them_on() {
+        let config = global_only("[delivery]\ndesktop_notifications = true\n").unwrap().config;
 
-        assert!(!config.delivery.desktop_notifications);
-        assert!(defaults().delivery.desktop_notifications);
+        assert!(config.delivery.desktop_notifications);
+        assert!(!defaults().delivery.desktop_notifications);
     }
 
     #[test]
@@ -1934,6 +1934,12 @@ mod tests {
         assert!(!notifications(true, false));
         assert!(!notifications(false, true));
         assert!(notifications(true, true));
+        assert!(
+            !repo_only("[delivery]\ndesktop_notifications = true\n")
+                .config
+                .delivery
+                .desktop_notifications
+        );
         assert!(
             !repo_only("[delivery]\ndesktop_notifications = false\n")
                 .warnings

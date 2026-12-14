@@ -122,8 +122,9 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
   (`list_findings`, `resolve_finding`, `request_review`, notes tools).
 - **Editors:** a small language server shows the findings to act on as diagnostics where
   their code is now, with quick actions that record your verdict on them. SARIF export.
-- **You:** the live terminal, plain CLI commands, notifications for critical findings, and,
-  when you turn them on, git notes that show each commit's review in `git log`.
+- **You:** the live terminal, plain CLI commands, and, when you turn them on, desktop
+  notifications for critical findings and git notes that show each commit's review in
+  `git log`.
 
 ### Learning
 
@@ -256,10 +257,11 @@ above:
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's and Codex's hooks, the CLI, SARIF export with `archer export`, the MCP
   server with `list_findings`, `get_finding`, `request_review`, `search_notes` and, for the
-  agent named by its `--agent`, `resolve_finding` and `propose_note`, and a desktop notification
-  for a review that stores a new critical finding that is delivered: one per review, shown
-  with `osascript` or `notify-send` once its findings are stored, and stopped after 2
-  seconds so that it never holds up the next review. With `delivery.git_notes` on, which
+  agent named by its `--agent`, `resolve_finding` and `propose_note`. With
+  `delivery.desktop_notifications` on, which only your global config can do, a review that
+  stores a new critical finding that is delivered shows one desktop notification, with
+  `osascript` or `notify-send` once its findings are stored, stopped after 2 seconds so
+  that it never holds up the next review. With `delivery.git_notes` on, which
   only your global config can do, a finished review also writes a note on each commit it
   covered under `refs/notes/archer`, through `git notes add --force` in the reviewed
   worktree once it is checked to belong to the reviewed repository, stopped after 5

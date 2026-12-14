@@ -151,8 +151,8 @@ impl Sandbox {
         UnixListener::bind(socket).unwrap()
     }
 
-    /// Writes `text` as the global config, with desktop notifications always off, so that no
-    /// test can show a real one.
+    /// Writes `text` as the global config, with desktop notifications pinned off, though it
+    /// is the default, so that no test shows a real one if the default changes.
     fn configure(&self, text: &str) {
         let off = "[delivery]\ndesktop_notifications = false\n";
         let text = if text.contains("[delivery]\n") {

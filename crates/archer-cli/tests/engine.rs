@@ -31,7 +31,8 @@ impl Sandbox {
         for dir in ["home", "c/archer", "d", "s"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
-        // A review that finds a critical bug would otherwise show a real notification.
+        // Pinned off, though it is the default, so that a review that finds a critical bug
+        // never shows a real notification if the default changes.
         let config = "[delivery]\ndesktop_notifications = false\n";
         fs::write(root.join("c/archer/config.toml"), config).unwrap();
         let root = fs::canonicalize(root).unwrap();

@@ -76,8 +76,8 @@ impl Sandbox {
         sandbox
     }
 
-    /// Writes `text` as the global config, with desktop notifications always off, as a
-    /// review that finds a critical bug would otherwise show a real one.
+    /// Writes `text` as the global config, with desktop notifications pinned off, though it
+    /// is the default, so that no review shows a real one if the default changes.
     fn configure(&self, text: &str) {
         let off = "[delivery]\ndesktop_notifications = false\n";
         let text = if text.contains("[delivery]\n") {

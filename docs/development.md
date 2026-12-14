@@ -218,8 +218,8 @@ directory, config, database, repositories or agents. Every `archer` run gets:
 - `CODEX_HOME` pointed at a temporary directory, whenever the run may reach Codex's files;
 - `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and `GIT_CEILING_DIRECTORIES` at
   the sandbox, so that neither your git config nor a repository around the sandbox applies;
-- `desktop_notifications = false` in the sandbox's global config, so a critical finding
-  never shows a real notification;
+- `desktop_notifications = false` in the sandbox's global config, though it is the default,
+  so a critical finding never shows a real notification if the default changes;
 - `ARCHER_MODEL_URL` pointed at a stub model server, when the run may call the model, never
   at a live one.
 

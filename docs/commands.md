@@ -478,8 +478,10 @@ the `context` the review read; and its `triage`:
   `"outcome": {"state": "retry", "retry_at": 1765532114000}`.
 
 A review that stored a new critical finding that is delivered, one it did not already have
-at critical, shows one desktop notification once its findings are stored, unless
-[`delivery.desktop_notifications`](configuration.md#keys) is off. Its title is
+at critical, shows one desktop notification once its findings are stored, when
+[`delivery.desktop_notifications`](configuration.md#keys) is on. It is off by default: turn
+it on with `[delivery] desktop_notifications = true` in `~/.config/archer/config.toml`. Its
+title is
 `Archer: critical finding in shop` and its text the most confident finding's title, escaped
 and cut short, then `archer show 43` and, with several, `and 2 more`. The engine says so
 after the review's line:

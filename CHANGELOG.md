@@ -105,10 +105,11 @@ your shell prompt, desktop notifications and git notes.
   atomically to a file with `--output`, for VS Code's SARIF viewer and GitHub code scanning.
   It picks findings as `archer findings` does, and a finding keeps its identity in code
   scanning when its lines move.
-- A review that finds a new critical bug shows one desktop notification, with `osascript` on
-  macOS or `notify-send` on Linux, naming the most confident finding and how many more there
-  are. It never holds up a review. `delivery.desktop_notifications = false` turns it off,
-  and a repository's config may turn it off but never on.
+- With `delivery.desktop_notifications = true` in your global config, a review that finds a
+  new critical bug shows one desktop notification, with `osascript` on macOS or
+  `notify-send` on Linux, naming the most confident finding and how many more there are. It
+  is off by default, never holds up a review, and a repository's config may turn it off but
+  never on.
 - With `delivery.git_notes = true` in your global config, a finished review writes a git
   note on each commit it reviewed, under `refs/notes/archer`: Archer's version, the model,
   and each finding with its explanation, escaped, or `No findings.`, so that `git log

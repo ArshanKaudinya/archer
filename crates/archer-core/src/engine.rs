@@ -1470,10 +1470,65 @@ mod tests {
         matches!(activity, Activity::JobFinished { outcome: Outcome::Done, .. })
     }
 
+    /// Archer's files in `home`, as [`paths_in`] makes them, with desktop notifications on.
+    fn paths_notifying(home: &Path) -> Paths {
+        let paths = paths_in(home);
+        let config = "[notes]\nembed_model = \"\"\n[review]\nrefute = false\n\
+                      [delivery]\ndesktop_notifications = true\n";
+        fs::write(paths.config_file(), config).unwrap();
+        paths
+    }
+
+    /// Reviews a commit with a critical bug in `dir` until its job finishes, and returns
+    /// every activity and every notification asked for.
+    fn review_critical_bug(
+        paths: &Paths,
+        dir: &Path,
+        commit: &CommitId,
+    ) -> (Vec<Activity>, Vec<DesktopNotification>) {
+        let (notifier, shown) = recording();
+        let model = finds_a_critical_bug(paths, dir, commit);
+        let mut engine = reviewing(paths, dir, commit, model, notifier);
+        engine.until(is_job_finished);
+        let seen = engine.stop_and_drain();
+        let shown = shown.lock().unwrap().clone();
+        (seen, shown)
+    }
+
+    #[test]
+    fn desktop_notifications_are_off_by_default() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+
+        let (seen, shown) = review_critical_bug(&paths, dir.path(), &commit);
+
+        assert!(seen.iter().any(is_done), "{seen:?}");
+        assert_eq!(open_findings(&paths)[0].severity, finding::Severity::Critical);
+        assert!(!seen.iter().any(|activity| matches!(activity, Activity::Notified { .. })));
+        assert_eq!(shown, []);
+    }
+
+    #[test]
+    fn a_repository_cannot_turn_desktop_notifications_on() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        fs::create_dir_all(dir.path().join(".archer")).unwrap();
+        let on = "[delivery]\ndesktop_notifications = true\n";
+        fs::write(dir.path().join(".archer/config.toml"), on).unwrap();
+
+        let (seen, shown) = review_critical_bug(&paths, dir.path(), &commit);
+
+        assert!(seen.iter().any(is_done), "{seen:?}");
+        assert!(!seen.iter().any(|activity| matches!(activity, Activity::Notified { .. })));
+        assert_eq!(shown, []);
+    }
+
     #[test]
     fn a_new_critical_finding_shows_one_desktop_notification_once_its_review_is_stored() {
         let home = TempDir::new().unwrap();
-        let paths = paths_in(home.path());
+        let paths = paths_notifying(home.path());
         let (dir, worktree, commit) = repo_with_bug();
         let (notifier, shown) = recording();
         let model = finds_a_critical_bug(&paths, dir.path(), &commit);
@@ -1504,7 +1559,7 @@ mod tests {
     #[test]
     fn a_repository_that_turns_notifications_off_gets_none() {
         let home = TempDir::new().unwrap();
-        let paths = paths_in(home.path());
+        let paths = paths_notifying(home.path());
         let (dir, _, commit) = repo_with_bug();
         fs::create_dir_all(dir.path().join(".archer")).unwrap();
         let off = "[delivery]\ndesktop_notifications = false\n";
@@ -1524,7 +1579,7 @@ mod tests {
     #[test]
     fn a_missing_notification_program_fails_no_review_and_is_reported() {
         let home = TempDir::new().unwrap();
-        let paths = paths_in(home.path());
+        let paths = paths_notifying(home.path());
         let (dir, _, commit) = repo_with_bug();
         let nowhere = TempDir::new().unwrap();
         let notifier = desktop_notifier(nowhere.path().as_os_str().to_owned());
@@ -1545,7 +1600,7 @@ mod tests {
     #[test]
     fn a_hung_notification_program_is_stopped_after_two_seconds_and_fails_no_review() {
         let home = TempDir::new().unwrap();
-        let paths = paths_in(home.path());
+        let paths = paths_notifying(home.path());
         let (dir, _, commit) = repo_with_bug();
         let bin = TempDir::new().unwrap();
         for program in ["osascript", "notify-send"] {

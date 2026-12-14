@@ -26,7 +26,7 @@ max_findings_per_commit = 5
 wait_secs = 540
 min_severity = "medium"
 min_confidence = 0.9
-desktop_notifications = true
+desktop_notifications = false
 max_rounds = 2
 git_notes = false
 
@@ -77,7 +77,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `delivery.wait_secs` | `540` | 10 to 570 | How long Claude Code's commit hook waits for the commit's review. At most 570, so it ends before Claude Code stops the hook at its installed `timeout` of 600 (see [agents.md](agents.md#claude-code)). Codex's `Stop` hook waits at most this long too, and never more than 20 seconds (see [agents.md](agents.md#what-codex-is-sent)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep your agent waiting longer than you allow |
 | `delivery.min_severity` | `"medium"` | `"low"`, `"medium"`, `"high"` or `"critical"` | The least severe finding pushed into an agent's session. Less severe findings are kept as report-only: `archer findings` lists them, but no agent is sent them (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
 | `delivery.min_confidence` | `0.9` | 0.5 to 1 | The least confident finding pushed into an agent's session, by the confidence the model gave it. Less confident findings are kept as report-only, as less severe ones are (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
-| `delivery.desktop_notifications` | `true` | `true` or `false` | Show a desktop notification when a review stores a new critical finding that is delivered, one per review: it names the most confident and counts the others. It uses `osascript` on macOS and `notify-send` on Linux, found in the absolute folders of `PATH`, and shows nothing when the program is missing (see [`archer`](commands.md#archer)) | Only to turn it off: a repository's `false` applies and its `true` changes nothing, so a repository can make Archer quieter, never louder |
+| `delivery.desktop_notifications` | `false` | `true` or `false` | Show a desktop notification when a review stores a new critical finding that is delivered, one per review: it names the most confident and counts the others. It uses `osascript` on macOS and `notify-send` on Linux, found in the absolute folders of `PATH`, and shows nothing when the program is missing (see [`archer`](commands.md#archer)). It is off because a critical finding from an agent's commit already reaches the agent; turn it on with `[delivery] desktop_notifications = true` in `~/.config/archer/config.toml` | Only to turn it off: a repository's `false` applies and its `true` changes nothing, so a repository can make Archer quieter, never louder |
 | `delivery.max_rounds` | `2` | 1 to 10 | The most rounds of findings pushed into one agent session between two of your prompts. A round is a push of findings on a change the session made; after the last, the session's hooks push nothing more into it until your next prompt (see [agents.md](agents.md#rounds)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep your agent busy longer than you allow |
 | `delivery.git_notes` | `false` | `true` or `false` | Write a git note on each commit a finished review covered, under `refs/notes/archer`, listing its findings, so that `git log --notes=archer` shows them. It writes a ref in your repository, which is why it is off until you turn it on; Archer never pushes it (see [Git notes](commands.md#git-notes)) | Only to turn it off: a repository's `false` applies, and its `true` is ignored with a warning, so a repository can never make Archer write in it |
 | `context.github_issues` | `false` | `true` or `false` | Fetch the issue a commit links to with `gh` | No: it turns on the network |
@@ -139,7 +139,7 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
   `delivery.max_rounds`, raise `delivery.min_severity` and `delivery.min_confidence`, turn
   desktop notifications and git notes off, and turn analyzers off. It cannot raise a limit
   above yours or the default, or lower a minimum below it, which is ignored with a warning,
-  turn desktop notifications or git notes back on, turn back on an analyzer your global
+  turn desktop notifications or git notes on, turn back on an analyzer your global
   file turns off, or trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   ignores the file instead of following it, so a clone cannot point Archer at a device
