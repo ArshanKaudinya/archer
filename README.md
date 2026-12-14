@@ -31,6 +31,9 @@ Today:
 - **Closes the loop with Claude Code.** Claude's own commits are reviewed first, and their
   findings wake Claude as soon as the review is done. Claude checks each one, fixes the real
   ones, and records its verdict with `archer resolve`.
+- **Shows findings in your editor.** `archer lsp` marks the lines of each finding in the
+  files you open, where its code is now, and keeps the marks current as findings change; see
+  [Editors](#editors).
 - **Tells you about critical findings.** A review that finds a new critical bug shows one
   desktop notification on macOS and Linux, which you can turn off with
   `delivery.desktop_notifications`.
@@ -252,6 +255,44 @@ Removed the post-commit hook.
 
 `uninstall` removes only what `init` recorded, and keeps any file you changed since. It
 leaves your findings in Archer's database.
+
+## Editors
+
+`archer lsp` is a language server that marks each open finding in the files you open: a
+warning, or information for a report-only finding, on the lines whose code it quotes. Your
+editor starts it in the worktree; [docs/commands.md](docs/commands.md#archer-lsp) says what
+it shows and how. It runs beside your other language servers.
+
+**Neovim** (0.10 or later), in your `init.lua`:
+
+```lua
+vim.api.nvim_create_autocmd('BufReadPost', {
+  callback = function(args)
+    local root = vim.fs.root(args.buf, '.git')
+    if root then
+      vim.lsp.start({ name = 'archer', cmd = { 'archer', 'lsp' }, cmd_cwd = root, root_dir = root })
+    end
+  end,
+})
+```
+
+**Helix**, in `~/.config/helix/languages.toml`. A language's `language-servers` replaces its
+default list, so name its usual servers too, as `hx --health python` lists them:
+
+```toml
+[language-server.archer]
+command = "archer"
+args = ["lsp"]
+
+[[language]]
+name = "python"
+language-servers = ["pylsp", "archer"]
+```
+
+**VS Code** and **Zed** start only the language servers an extension provides. Until Archer
+ships extensions for them, VS Code needs a generic language server client extension pointed
+at `archer lsp`, and in VS Code `archer export --sarif` with the SARIF Viewer also shows
+findings (see [docs/commands.md](docs/commands.md#editors-and-code-scanning)).
 
 ## What the reviewer reads
 

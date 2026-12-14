@@ -443,7 +443,8 @@ pub fn fingerprint(path: &str, evidence: &str) -> Fingerprint {
 
 /// `evidence` with every run of whitespace, line breaks included, as one space, and none at
 /// either end: the form in which two quotes of the same code are equal.
-pub(crate) fn normalize_evidence(evidence: &str) -> String {
+#[must_use]
+pub fn normalize_evidence(evidence: &str) -> String {
     evidence.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

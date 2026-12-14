@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::tools::{Outcome, Tool, Workspace};
+use crate::jsonrpc::{self, ErrorCode, Framing, Message, RpcError, error_response, read_message};
 
 /// A longer line is answered with an error instead of being read into memory.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -79,55 +80,11 @@ impl Version {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrorCode {
-    Parse,
-    InvalidRequest,
-    MethodNotFound,
-    InvalidParams,
-}
-
-impl ErrorCode {
-    const fn number(self) -> i32 {
-        match self {
-            ErrorCode::Parse => -32700,
-            ErrorCode::InvalidRequest => -32600,
-            ErrorCode::MethodNotFound => -32601,
-            ErrorCode::InvalidParams => -32602,
-        }
-    }
-}
-
-/// A protocol error, sent as a JSON-RPC error response.
-#[derive(Debug)]
-struct RpcError {
-    code: ErrorCode,
-    message: String,
-}
-
-impl RpcError {
-    fn new(code: ErrorCode, message: impl Into<String>) -> RpcError {
-        RpcError { code, message: message.into() }
-    }
-}
-
 /// Where the conversation with the client is.
 #[derive(Debug, Clone, Copy)]
 enum Session {
     AwaitingInitialize,
     Initialized(Version),
-}
-
-/// A message read from the client, once its envelope is known to be valid.
-enum Message {
-    Request {
-        id: Value,
-        method: String,
-        params: Option<Value>,
-    },
-    Notification,
-    /// A response to a request of ours. This server sends none, so it is ignored.
-    Response,
 }
 
 enum Line {
@@ -154,7 +111,7 @@ pub(super) fn serve(
         let response = match read_line(&mut input, &mut line)? {
             Line::End => return Ok(()),
             Line::TooLong => Some(error_response(
-                &Value::Null,
+                None,
                 &RpcError::new(
                     ErrorCode::InvalidRequest,
                     format!("the message is longer than {MAX_LINE_BYTES} bytes"),
@@ -163,9 +120,7 @@ pub(super) fn serve(
             Line::Complete => answer(&line, &mut session, workspace),
         };
         if let Some(response) = response {
-            serde_json::to_writer(&mut output, &response).map_err(io::Error::from)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
+            jsonrpc::write(&mut output, Framing::Line, &response)?;
         }
     }
 }
@@ -215,7 +170,7 @@ fn skip_past_line_break(input: &mut impl BufRead) -> io::Result<()> {
 fn answer(line: &[u8], session: &mut Session, workspace: &Workspace) -> Option<Value> {
     let Ok(text) = std::str::from_utf8(line) else {
         let error = RpcError::new(ErrorCode::Parse, "the message is not valid UTF-8");
-        return Some(error_response(&Value::Null, &error));
+        return Some(error_response(None, &error));
     };
     if text.trim().is_empty() {
         return None;
@@ -225,7 +180,7 @@ fn answer(line: &[u8], session: &mut Session, workspace: &Workspace) -> Option<V
         Err(error) => {
             let error =
                 RpcError::new(ErrorCode::Parse, format!("the message is not JSON: {error}"));
-            return Some(error_response(&Value::Null, &error));
+            return Some(error_response(None, &error));
         }
     };
     let Value::Array(batch) = value else {
@@ -247,10 +202,7 @@ fn answer(line: &[u8], session: &mut Session, workspace: &Workspace) -> Option<V
         }
     };
     if let Some(refusal) = refusal {
-        return Some(error_response(
-            &Value::Null,
-            &RpcError::new(ErrorCode::InvalidRequest, refusal),
-        ));
+        return Some(error_response(None, &RpcError::new(ErrorCode::InvalidRequest, refusal)));
     }
     let responses: Vec<Value> = batch
         .into_iter()
@@ -264,52 +216,13 @@ fn answer_message(value: Value, session: &mut Session, workspace: &Workspace) ->
     match read_message(value) {
         Ok(Message::Request { id, method, params }) => {
             Some(match dispatch(&method, params, session, workspace) {
-                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err(error) => error_response(&id, &error),
+                Ok(result) => jsonrpc::success(&id, result),
+                Err(error) => error_response(Some(&id), &error),
             })
         }
-        Ok(Message::Notification | Message::Response) => None,
-        Err((id, error)) => Some(error_response(&id, &error)),
+        Ok(Message::Notification { .. } | Message::Response) => None,
+        Err((id, error)) => Some(error_response(id.as_ref(), &error)),
     }
-}
-
-/// Checks the JSON-RPC envelope of `value`. An invalid one is answered with the request's
-/// id when it has a valid one, else with `null`.
-fn read_message(value: Value) -> Result<Message, (Value, RpcError)> {
-    let invalid = |id: &Option<Value>, message: &str| {
-        (id.clone().unwrap_or(Value::Null), RpcError::new(ErrorCode::InvalidRequest, message))
-    };
-    let Value::Object(mut object) = value else {
-        return Err(invalid(&None, "a message must be a JSON object"));
-    };
-    let id = match object.remove("id") {
-        None => None,
-        Some(id @ Value::String(_)) => Some(id),
-        Some(Value::Number(number)) if number.is_i64() || number.is_u64() => {
-            Some(Value::Number(number))
-        }
-        Some(_) => {
-            return Err(invalid(
-                &None,
-                "a request's id must be a string or a whole number that fits in 64 bits",
-            ));
-        }
-    };
-    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(invalid(&id, "a message must have \"jsonrpc\": \"2.0\""));
-    }
-    let method = match object.remove("method") {
-        Some(Value::String(method)) => method,
-        None if object.contains_key("result") || object.contains_key("error") => {
-            return Ok(Message::Response);
-        }
-        _ => return Err(invalid(&id, "a request's method must be a string")),
-    };
-    let params = object.remove("params");
-    Ok(match id {
-        Some(id) => Message::Request { id, method, params },
-        None => Message::Notification,
-    })
 }
 
 fn dispatch(
@@ -413,15 +326,6 @@ fn call(params: Option<Value>, workspace: &Workspace) -> Result<Value, RpcError>
 /// `params` as `T`, reading absent params as an empty object.
 fn parse_params<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> serde_json::Result<T> {
     serde_json::from_value(params.unwrap_or_else(|| Value::Object(Map::new())))
-}
-
-fn error_response(id: &Value, error: &RpcError) -> Value {
-    let RpcError { code, message } = error;
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code.number(), "message": message },
-    })
 }
 
 #[cfg(test)]

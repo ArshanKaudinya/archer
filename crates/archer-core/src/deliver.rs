@@ -15,7 +15,8 @@ use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
 pub use message::{
-    Batch, CLAIMS_NOTICE, Encoding, Extent, finding_text, headline, message, rounds_note, select,
+    Batch, CLAIMS_NOTICE, Encoding, Extent, annotation, finding_text, headline, message,
+    rounds_note, select,
 };
 pub use shell::runs_git_commit;
 

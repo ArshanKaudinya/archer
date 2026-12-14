@@ -128,7 +128,25 @@ impl Store {
     pub fn schema_version(&self) -> Result<u32, StoreError> {
         user_version(&self.conn).map_err(|e| query_error(&self.path, e))
     }
+
+    /// The [`DataVersion`] of the database as this connection sees it now.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the version cannot be read from the database.
+    pub fn data_version(&self) -> Result<DataVersion, StoreError> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map(DataVersion)
+            .map_err(|e| query_error(&self.path, e))
+    }
 }
+
+/// What the database holds, as one connection sees it: SQLite's `data_version`, which changes
+/// when another connection commits a change. A reader that keeps a [`Store`] open compares two
+/// to learn whether anything changed, without reading it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataVersion(i64);
 
 /// Why the database could not be opened, migrated or queried.
 #[derive(Debug, thiserror::Error)]
@@ -365,6 +383,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("archer.db");
         (dir, path)
+    }
+
+    #[test]
+    fn the_data_version_changes_when_another_connection_commits_and_only_then() {
+        let (_dir, path) = temp_db();
+        let reader = Store::open(&path).unwrap();
+        let mut writer = Store::open(&path).unwrap();
+        let before = reader.data_version().unwrap();
+
+        assert_eq!(reader.data_version().unwrap(), before);
+        writer.write(|tx| Ok(insert_repo(tx, "/home/ana/src/shop/.git"))).unwrap();
+        assert_ne!(reader.data_version().unwrap(), before);
     }
 
     fn insert_repo(conn: &Connection, git_dir: &str) -> i64 {

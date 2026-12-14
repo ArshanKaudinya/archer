@@ -105,7 +105,8 @@ findings.
 
 ## Command-line conventions
 
-- Every command runs non-interactively and offers `--json`, except `archer mcp`, whose stdout is the MCP protocol itself.
+- Every command runs non-interactively and offers `--json`, except `archer mcp` and
+  `archer lsp`, whose stdout is the protocol itself.
 - Results go to stdout and diagnostics to stderr.
 - Exit status is 0 on success and non-zero on failure.
 - Every command is safe to run twice.

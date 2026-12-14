@@ -1,6 +1,7 @@
 //! The `archer` command.
 
 mod command;
+mod jsonrpc;
 mod output;
 
 use std::io;
@@ -54,6 +55,8 @@ enum Command {
     Trust(command::trust::Args),
     /// Serve this worktree's findings to coding agents over MCP, on stdin and stdout.
     Mcp(command::mcp::Args),
+    /// Show this worktree's findings in your editor, as a language server on stdin and stdout.
+    Lsp(command::lsp::Args),
     /// Record a git event. Run by the git hooks `archer init` installs.
     #[command(hide = true)]
     Notify(command::notify::Args),
@@ -64,11 +67,18 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if cli.json && matches!(cli.command, Some(Command::Mcp(_))) {
+    let protocol_server = match cli.command {
+        Some(Command::Mcp(_)) => Some("mcp"),
+        Some(Command::Lsp(_)) => Some("lsp"),
+        _ => None,
+    };
+    if let Some(server) = protocol_server.filter(|_| cli.json) {
         Cli::command()
             .error(
                 ErrorKind::ArgumentConflict,
-                "`archer mcp` speaks JSON-RPC on stdout already, so it takes no --json",
+                format!(
+                    "`archer {server}` speaks JSON-RPC on stdout already, so it takes no --json"
+                ),
             )
             .exit();
     }
@@ -87,6 +97,7 @@ fn main() -> ExitCode {
         Some(Command::Uninstall(args)) => command::uninstall::run(args, &mut out),
         Some(Command::Trust(args)) => command::trust::run(args, &mut out),
         Some(Command::Mcp(args)) => command::mcp::run(args, &mut out),
+        Some(Command::Lsp(args)) => command::lsp::run(args, &mut out),
         Some(Command::Notify(args)) => command::notify::run(args, &mut out),
         // A hook reports through its exit status and never fails.
         Some(Command::Hook(args)) => return command::hook::run(args, &mut out),

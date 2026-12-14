@@ -52,6 +52,11 @@ and Claude Code as the only agent.
   until you move it into the notes folder, so an agent cannot steer the review of its own
   changes. Model text and note text read as claims or data to check, as in the hooks'
   messages. Archer does not register the server with agents yet.
+- `archer lsp` is a language server that shows this worktree's findings in your editor, on
+  the lines whose code each one quotes, wherever that code has moved since the review. A
+  finding to be delivered is a warning and a report-only one information, and the marks
+  follow new reviews and verdicts within a couple of seconds. The README shows the setup
+  for Neovim and Helix.
 - The engine says whether each report queued a review, joined an existing one or was
   already reviewed, and `archer review` tells you when a commit or range was already
   reviewed instead of sending it again.

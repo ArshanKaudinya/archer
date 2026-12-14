@@ -118,7 +118,8 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
 
 - **Agents:** pushed through each agent's hooks; pulled through an MCP server
   (`list_findings`, `resolve_finding`, `request_review`, notes tools).
-- **Editors:** a small language server shows open findings as warnings. SARIF export.
+- **Editors:** a small language server shows open findings as diagnostics where their code
+  is now. SARIF export.
 - **You:** the live terminal, plain CLI commands, and notifications for critical findings.
 
 ### Learning
@@ -137,7 +138,7 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
 | Crate | Role |
 | --- | --- |
 | `archer-core` | The engine: queue, context, review passes, findings, learning |
-| `archer-cli` | The `archer` binary: its commands and the MCP server now; the live terminal and LSP server later |
+| `archer-cli` | The `archer` binary: its commands, the MCP server and the language server now; the live terminal later |
 | `archer-evals` | The eval runner, which drives the `archer` binary on `evals/cases/`; never shipped |
 
 More crates will be split out of `archer-core` when a boundary becomes clear, not before.
@@ -234,8 +235,13 @@ it into findings worth an agent's time. Against the design above:
   agent named by its `--agent`, `resolve_finding` and `propose_note`, and a desktop notification
   for a review that stores a new critical finding that is delivered: one per review, shown
   with `osascript` or `notify-send` once its findings are stored, and stopped after 2
-  seconds so that it never holds up the next review. The MCP server's registration with each
-  agent, the other agents' hooks, the language server and the live terminal are not built.
+  seconds so that it never holds up the next review. The language server, `archer lsp`,
+  shows a worktree's actionable findings in the documents an editor opens, each placed by
+  finding the code it quotes in the editor's text; it keeps one read connection to the
+  database and checks SQLite's `data_version` every 2 seconds to republish when findings
+  change, reading stdin on a thread of its own so its loop stays synchronous. The MCP
+  server's registration with each agent, the other agents' hooks, editor extensions and the
+  live terminal are not built.
 - **Learning:** not built.
 
 The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
@@ -266,8 +272,11 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `time` | Points in time, as Unix milliseconds in UTC |
 | `trust` | Whether you let Archer run a repository's own tools, set with `archer trust` |
 
-`archer-cli` has one module per command in `crates/archer-cli/src/command/`, and
-`output.rs`, which prints text or JSON.
+`archer-cli` has one module per command in `crates/archer-cli/src/command/`, `output.rs`,
+which prints text or JSON, and `jsonrpc.rs`, the part of JSON-RPC 2.0 that the MCP server
+and the language server share: the message envelope, request ids, error codes and writing a
+message in either framing. Each server reads its own framing, one message per line for MCP
+and `Content-Length` headers for LSP.
 
 ## Roadmap
 

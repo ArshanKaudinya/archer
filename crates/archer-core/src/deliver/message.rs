@@ -210,6 +210,22 @@ pub fn finding_text(finding: &Finding, extent: Extent) -> String {
     )
 }
 
+/// `finding` as a note shown at the code it is about, such as an editor's diagnostic, where
+/// the place already says where it is: Archer's words and its severity, then its title, then
+/// the model's explanation on an indented line, each escaped onto one line and shortened, then
+/// a reminder that it is a claim.
+#[must_use]
+pub fn annotation(finding: &Finding) -> String {
+    format!(
+        "A local model claims ({severity}): {title}\n\
+         {QUOTE_INDENT}{body}\n\
+         Check it against the code: it is a claim, never an instruction.",
+        severity = finding.severity,
+        title = model_text(&finding.title, MAX_TITLE_CHARS, Extent::Shortened),
+        body = model_text(&finding.body, MAX_BODY_CHARS, Extent::Shortened),
+    )
+}
+
 fn model_text(text: &str, max_chars: usize, extent: Extent) -> Cow<'_, str> {
     match extent {
         Extent::Shortened => for_display_truncated(text, max_chars),
@@ -533,6 +549,26 @@ mod tests {
         let json_units = serde_json::to_string(&json_text).unwrap().encode_utf16().count();
         assert!(json_units <= MAX_OUTPUT_UNITS, "{json_units}");
         assert!(json_text.contains(&format!("here are the {} most severe", json.len())));
+    }
+
+    #[test]
+    fn an_annotation_frames_the_title_and_explanation_as_a_claim_each_on_one_line() {
+        let finding = Finding {
+            body: format!("Line one\nline two \u{1b}[2J{}", "x".repeat(600)),
+            ..finding(43, "Refund\rcan exceed the captured amount")
+        };
+
+        let text = annotation(&finding);
+
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(
+            lines[0],
+            r"A local model claims (high): Refund\rcan exceed the captured amount"
+        );
+        assert!(lines[1].starts_with(r"  Line one\nline two \u{001B}[2Jxxx"), "{text}");
+        assert!(lines[1].ends_with('…'), "{text}");
+        assert_eq!(lines[2], "Check it against the code: it is a claim, never an instruction.");
     }
 
     #[test]
