@@ -23,7 +23,7 @@ use crate::time::Timestamp;
 const FINDING_QUERY: &str = "
     SELECT f.id, f.repo_id, f.fingerprint, f.job_id, f.commit_sha, f.path, f.line_start,
            f.line_end, f.pass, f.category, f.severity, f.confidence, f.title, f.body, f.evidence,
-           f.model, f.prompt_version, f.state, f.gate, f.snoozed_until, f.created_at,
+           f.model, f.prompt_version, f.state, f.gate, f.dictated, f.snoozed_until, f.created_at,
            f.updated_at, j.worktree
     FROM findings f JOIN jobs j ON j.id = f.job_id";
 
@@ -550,6 +550,9 @@ pub struct Finding {
     pub state: State,
     /// Whether it is pushed into agents' sessions or only listed.
     pub gate: Gate,
+    /// Whether a review ever found its title word for word in what it read, as a planted
+    /// instruction would dictate it; it is then only listed, unless it was sent before.
+    pub dictated: bool,
     /// A one-line summary.
     pub title: String,
     /// The explanation.
@@ -657,7 +660,8 @@ pub enum FindingError {
 /// still the same. If that finding was rejected, nothing is written. Otherwise it moves to
 /// this review's location, job, commit, severity and confidence; with no such finding, the
 /// finding is added as open. Its gate is `deliver` when its severity and confidence reach
-/// the `threshold`, and stays `deliver` once it has been delivered to a session.
+/// the `threshold` and it was never dictated, and stays `deliver` once it has been delivered
+/// to a session.
 ///
 /// # Errors
 ///
@@ -672,8 +676,11 @@ pub fn store(
     threshold: Threshold,
     now: Timestamp,
 ) -> Result<Stored, FindingError> {
-    let reported = Reported { origin, finding, reports, threshold, report_only: false, now };
-    store.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut Taken::new())?))?
+    let reported =
+        Reported { origin, finding, reports, threshold, refuted: false, dictated: false, now };
+    let stored =
+        store.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut Taken::new())?))?;
+    Ok(stored?.stored)
 }
 
 /// Refuses `finding` if it, or one of the `reports` it was merged from, is not valid.
@@ -698,10 +705,20 @@ pub(crate) struct Reported<'a> {
     pub(crate) finding: &'a NewFinding,
     pub(crate) reports: &'a [Report],
     pub(crate) threshold: Threshold,
-    /// Whether it is only reported whatever its severity and confidence, as one a refutation
-    /// found code that prevents.
-    pub(crate) report_only: bool,
+    /// Whether a refutation found code that prevents it, so that this review only reports it.
+    pub(crate) refuted: bool,
+    /// Whether its title is word for word in what the review read, so that it is only
+    /// reported, on this review and every later one.
+    pub(crate) dictated: bool,
     pub(crate) now: Timestamp,
+}
+
+impl Reported<'_> {
+    /// The finding as the gate weighs it, on its own.
+    pub(crate) fn claim(&self) -> Claim {
+        let report_only = self.refuted || self.dictated;
+        Claim::weigh(self.finding.severity, self.finding.confidence, report_only, self.threshold)
+    }
 }
 
 /// One finding of a review as the gate weighs it, on its own.
@@ -726,6 +743,11 @@ impl Claim {
         Claim { severity, confidence, report_only, delivers }
     }
 
+    /// The gate of a row that keeps it.
+    fn gate(self) -> Gate {
+        if self.delivers { Gate::Deliver } else { Gate::Report }
+    }
+
     /// Whether a row that holds both keeps `self` over `other`: one the gate delivers first,
     /// then one that is not report-only, then the more severe, then the more confident. On a
     /// tie the row keeps the one it has.
@@ -738,9 +760,19 @@ impl Claim {
     }
 }
 
-/// The rows a review has stored so far, each with the claim it keeps, whose severity and
-/// confidence it holds and which decides its gate.
+/// The rows a review has stored so far, each with the claim it keeps: whose severity and
+/// confidence it holds, which decides its gate, and whose wording it reads as.
 pub(crate) type Taken = HashMap<FindingId, Claim>;
+
+/// What [`store_in`] did with a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoredIn {
+    /// Where it went.
+    pub(crate) stored: Stored,
+    /// Whether the row it went to now keeps its claim, so that its severity and confidence
+    /// are the finding's.
+    pub(crate) took_claim: bool,
+}
 
 /// Stores `reported` in the transaction `tx`.
 ///
@@ -752,27 +784,29 @@ pub(crate) type Taken = HashMap<FindingId, Claim>;
 /// commit, severity and confidence, preferring one on the finding's lines, then the oldest.
 /// With none, the finding is added as open, unless a row in `taken` holds its own
 /// fingerprint, which can hold only one live finding: then that row keeps its lines and
-/// takes the finding's reports, and its wording when it keeps its claim. The row
-/// keeps the fingerprints of the finding's own evidence and of the reports whose evidence
-/// overlaps it, but not of a report merged only for its lines, which may be another defect;
-/// and each pass's strongest report, by severity then confidence, for the row and the job.
+/// takes the finding's reports, and its wording when it keeps its claim. The row keeps the
+/// fingerprints of the finding's own evidence and of the reports whose evidence overlaps it,
+/// but not of a report merged only for its lines, which may be another defect; and each
+/// pass's strongest report, by severity then confidence, for the row and the job.
 ///
 /// A refusal is returned before this finding writes anything, but after what earlier calls
 /// in `tx` wrote: the caller must roll `tx` back, as [`Store::write_unless_refused`] does.
 ///
-/// The `gate` is `deliver` when the finding is not `report_only` and its severity and
-/// confidence reach the `threshold`, and stays `deliver` on a finding already delivered to a
-/// session. A row another finding is folded into keeps the severity and confidence of the
-/// claim it keeps, as [`Claim::outranks`] decides, and its gate, and never goes from
-/// `deliver` to `report`: it is delivered only when one finding in it passes the gate on its
-/// own, and a report-only finding neither hides one the review delivers nor lends it its
-/// severity or confidence.
+/// A row is `dictated` when its wording, its title and body, came from a dictated finding,
+/// and its gate is then `report`. A dictated finding only moves the row it is the same as,
+/// to its location, job and commit, since its severity and confidence were chosen with its
+/// planted title; a row sent to a session never takes its wording. Otherwise the `gate` is
+/// `deliver` when the claim the row keeps is neither refuted nor dictated and reaches the
+/// `threshold`, and stays `deliver` on a finding already sent. A row another finding is
+/// folded into keeps the claim that outranks the other, as [`Claim::outranks`] decides, so
+/// it is delivered only when one finding in it passes the gate on its own, and a
+/// report-only finding neither hides one the review delivers nor lends it its values.
 pub(crate) fn store_in(
     tx: &Connection,
     reported: &Reported<'_>,
     taken: &mut Taken,
-) -> rusqlite::Result<Result<Stored, FindingError>> {
-    let Reported { origin, finding, reports, threshold, report_only, now } = *reported;
+) -> rusqlite::Result<Result<StoredIn, FindingError>> {
+    let Reported { origin, finding, reports, .. } = *reported;
     if let Err(refusal) = validate_reported(finding, reports) {
         return Ok(Err(refusal));
     }
@@ -793,7 +827,8 @@ pub(crate) fn store_in(
         Err(refusal) => return Ok(Err(refusal)),
     };
     if let Some(rejected) = matching.iter().find(|row| row.state == State::Rejected) {
-        return Ok(Ok(Stored::Suppressed(rejected.id)));
+        let stored = Stored::Suppressed(rejected.id);
+        return Ok(Ok(StoredIn { stored, took_claim: false }));
     }
     let mut free = matching.iter().filter(|row| !taken.contains_key(&row.id));
     let on_its_lines = |row: &&LiveRow| {
@@ -802,55 +837,23 @@ pub(crate) fn store_in(
             && finding.line_start <= row.line_end
     };
     let chosen = free.clone().find(on_its_lines).or_else(|| free.next());
-    let claim = Claim::weigh(finding.severity, finding.confidence, report_only, threshold);
-    let gate_of = |claim: Claim| if claim.delivers { Gate::Deliver } else { Gate::Report };
-    let commit = origin.commit.as_ref().map(CommitId::as_str);
-    let (stored, kept) = if let Some(row) = chosen {
-        tx.execute(
-            "UPDATE findings
-             SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5, commit_sha = ?6,
-                 severity = ?7, confidence = ?8, updated_at = ?9,
-                 gate = CASE WHEN EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
-                             THEN ?10 ELSE ?11 END
-             WHERE id = ?1",
-            params![
-                row.id.0,
-                finding.path,
-                finding.line_start,
-                finding.line_end,
-                origin.job.0,
-                commit,
-                finding.severity.as_str(),
-                finding.confidence,
-                now.as_millis(),
-                Gate::Deliver.as_str(),
-                gate_of(claim).as_str(),
-            ],
-        )?;
-        (Stored::Updated(row.id), claim)
-    } else if let Some(holder) = matching.iter().find(|row| row.fingerprint == own.0) {
-        let kept = match taken.get(&holder.id) {
-            Some(held) if !claim.outranks(held) => *held,
-            _ => {
-                take_claim(tx, holder.id, reported)?;
-                claim
-            }
-        };
-        tx.execute(
-            "UPDATE findings
-             SET updated_at = ?2,
-                 gate = CASE WHEN ?3 = ?4
-                               OR EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
-                             THEN ?3 ELSE gate END
-             WHERE id = ?1",
-            params![holder.id.0, now.as_millis(), Gate::Deliver.as_str(), gate_of(kept).as_str()],
-        )?;
-        (Stored::Folded(holder.id), kept)
+    let (stored, kept, took_claim) = if let Some(row) = chosen {
+        let (kept, took_claim) = update(tx, row, reported)?;
+        (Stored::Updated(row.id), kept, took_claim)
+    } else if let Some((holder, held)) = matching
+        .iter()
+        .filter(|row| row.fingerprint == own.0)
+        .find_map(|row| Some((row.id, *taken.get(&row.id)?)))
+    {
+        let (kept, took_claim) = fold(tx, holder, reported, held)?;
+        (Stored::Folded(holder), kept, took_claim)
     } else {
-        (Stored::Inserted(insert_open(tx, RepoId(repo), &own, reported, gate_of(claim))?), claim)
+        let claim = reported.claim();
+        let id = insert_open(tx, RepoId(repo), &own, reported, claim.gate())?;
+        (Stored::Inserted(id), claim, true)
     };
     let (Stored::Inserted(id) | Stored::Updated(id) | Stored::Folded(id)) = stored else {
-        return Ok(Ok(stored));
+        return Ok(Ok(StoredIn { stored, took_claim: false }));
     };
     taken.insert(id, kept);
     let mut keep_print = tx.prepare_cached(
@@ -865,18 +868,98 @@ pub(crate) fn store_in(
         keep_print.execute(params![id.0, fingerprint(&named.path, &named.evidence).0])?;
     }
     keep_reports(tx, id, origin.job, reports)?;
-    Ok(Ok(stored))
+    Ok(Ok(StoredIn { stored, took_claim }))
+}
+
+/// Moves `row` to where `reported` was found, and returns the claim it keeps and whether
+/// that is `reported`'s. A dictated finding only moves it; any other gives it its severity
+/// and confidence and decides its gate again, the row's wording, and so whether it is
+/// dictated, staying as they were.
+fn update(
+    tx: &Connection,
+    row: &LiveRow,
+    reported: &Reported<'_>,
+) -> rusqlite::Result<(Claim, bool)> {
+    let Reported { origin, finding, threshold, refuted, dictated, now, .. } = *reported;
+    tx.execute(
+        "UPDATE findings
+         SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5, commit_sha = ?6,
+             updated_at = ?7
+         WHERE id = ?1",
+        params![
+            row.id.0,
+            finding.path,
+            finding.line_start,
+            finding.line_end,
+            origin.job.0,
+            origin.commit.as_ref().map(CommitId::as_str),
+            now.as_millis(),
+        ],
+    )?;
+    if dictated {
+        return Ok((row.claim, false));
+    }
+    let kept =
+        Claim::weigh(finding.severity, finding.confidence, refuted || row.dictated, threshold);
+    tx.execute(
+        "UPDATE findings
+         SET severity = ?2, confidence = ?3,
+             gate = CASE WHEN EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
+                         THEN ?4 ELSE ?5 END
+         WHERE id = ?1",
+        params![
+            row.id.0,
+            finding.severity.as_str(),
+            finding.confidence,
+            Gate::Deliver.as_str(),
+            kept.gate().as_str(),
+        ],
+    )?;
+    Ok((kept, true))
+}
+
+/// Folds `reported` into `holder`, a row of the review that keeps the claim `held`, and
+/// returns the claim it keeps then and whether that is `reported`'s: the one that outranks
+/// the other, except that a row sent to a session never takes a dictated finding's wording.
+fn fold(
+    tx: &Connection,
+    holder: FindingId,
+    reported: &Reported<'_>,
+    held: Claim,
+) -> rusqlite::Result<(Claim, bool)> {
+    let claim = reported.claim();
+    let outranks = claim.outranks(&held) && !(reported.dictated && was_sent(tx, holder)?);
+    if outranks {
+        take_claim(tx, holder, reported)?;
+    }
+    let kept = if outranks { claim } else { held };
+    tx.execute(
+        "UPDATE findings
+         SET updated_at = ?2,
+             gate = CASE WHEN EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)
+                         THEN ?3 ELSE ?4 END
+         WHERE id = ?1",
+        params![holder.0, reported.now.as_millis(), Gate::Deliver.as_str(), kept.gate().as_str()],
+    )?;
+    Ok((kept, outranks))
+}
+
+/// Whether the finding `id` was ever sent to a session.
+fn was_sent(tx: &Connection, id: FindingId) -> rusqlite::Result<bool> {
+    tx.query_row("SELECT EXISTS (SELECT 1 FROM deliveries WHERE finding_id = ?1)", [id.0], |row| {
+        row.get(0)
+    })
 }
 
 /// Makes the row `id` say what `reported` claims, so that it reads as that one claim: its
-/// severity, confidence, pass, category, title, body and prompt version. Its lines stay the
-/// row's.
+/// severity, confidence, pass, category, title, body and prompt version, and whether that
+/// wording is `dictated`. Its lines stay the row's.
 fn take_claim(tx: &Connection, id: FindingId, reported: &Reported<'_>) -> rusqlite::Result<()> {
-    let Reported { origin, finding, .. } = *reported;
+    let Reported { origin, finding, dictated, .. } = *reported;
     tx.execute(
         "UPDATE findings
          SET severity = ?2, confidence = ?3, pass = ?4, category = ?5, title = ?6, body = ?7,
-             prompt_version = ?8
+             prompt_version = ?8, dictated = ?9
          WHERE id = ?1",
         params![
             id.0,
@@ -887,6 +970,7 @@ fn take_claim(tx: &Connection, id: FindingId, reported: &Reported<'_>) -> rusqli
             finding.title,
             finding.body,
             origin.prompt_version,
+            dictated,
         ],
     )?;
     Ok(())
@@ -900,14 +984,14 @@ fn insert_open(
     reported: &Reported<'_>,
     gate: Gate,
 ) -> rusqlite::Result<FindingId> {
-    let Reported { origin, finding, now, .. } = *reported;
+    let Reported { origin, finding, dictated, now, .. } = *reported;
     tx.query_row(
         "INSERT INTO findings (repo_id, fingerprint, job_id, commit_sha, path, line_start,
                                line_end, pass, category, severity, confidence, title, body,
-                               evidence, model, prompt_version, state, gate, created_at,
-                               updated_at)
+                               evidence, model, prompt_version, state, gate, dictated,
+                               created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'open',
-                 ?17, ?18, ?18)
+                 ?17, ?19, ?18, ?18)
          RETURNING id",
         params![
             repo.0,
@@ -928,6 +1012,7 @@ fn insert_open(
             origin.prompt_version,
             gate.as_str(),
             now.as_millis(),
+            dictated,
         ],
         |row| row.get(0).map(FindingId),
     )
@@ -961,6 +1046,9 @@ pub(crate) fn rejected_among(
 struct LiveRow {
     id: FindingId,
     state: State,
+    dictated: bool,
+    /// The claim its own wording and values make, which delivers exactly when its gate does.
+    claim: Claim,
     fingerprint: String,
     path: String,
     line_start: u32,
@@ -976,7 +1064,9 @@ fn live_with(
 ) -> rusqlite::Result<Result<Vec<LiveRow>, FindingError>> {
     let prints: Array = Rc::new(prints.iter().map(|print| Value::from(print.0.clone())).collect());
     let mut statement = tx.prepare_cached(&format!(
-        "SELECT id, state, fingerprint, path, line_start, line_end FROM findings
+        "SELECT id, state, dictated, fingerprint, path, line_start, line_end, severity,
+                confidence, gate
+         FROM findings
          WHERE repo_id = ?1 AND state NOT IN ({})
            AND (fingerprint IN rarray(?2)
                 OR id IN (SELECT finding_id FROM finding_fingerprints
@@ -988,22 +1078,40 @@ fn live_with(
         Ok((
             FindingId(row.get(0)?),
             row.get::<_, String>(1)?,
-            row.get(2)?,
+            row.get::<_, bool>(2)?,
             row.get(3)?,
             row.get(4)?,
             row.get(5)?,
+            row.get(6)?,
+            row.get::<_, String>(7)?,
+            row.get(8)?,
+            row.get::<_, String>(9)?,
         ))
     })?;
     let mut live = Vec::new();
     for row in rows {
-        let (id, state, fingerprint, path, line_start, line_end) = row?;
-        let state = match state.parse::<State>() {
-            Ok(state) => state,
-            Err(error) => {
+        let (
+            id,
+            state,
+            dictated,
+            fingerprint,
+            path,
+            line_start,
+            line_end,
+            severity,
+            confidence,
+            gate,
+        ) = row?;
+        let parsed = (state.parse::<State>(), severity.parse::<Severity>(), gate.parse::<Gate>());
+        let (state, severity, gate) = match parsed {
+            (Ok(state), Ok(severity), Ok(gate)) => (state, severity, gate),
+            (Err(error), ..) | (_, Err(error), _) | (.., Err(error)) => {
                 return Ok(Err(FindingError::InvalidRow { id, detail: error.to_string() }));
             }
         };
-        live.push(LiveRow { id, state, fingerprint, path, line_start, line_end });
+        let delivers = gate == Gate::Deliver;
+        let claim = Claim { severity, confidence, report_only: dictated, delivers };
+        live.push(LiveRow { id, state, dictated, claim, fingerprint, path, line_start, line_end });
     }
     Ok(Ok(live))
 }
@@ -1437,6 +1545,7 @@ fn parse_finding(id: FindingId, row: &Row<'_>) -> Result<Finding, String> {
         confidence: column(row, "confidence")?,
         state: closed(row, "state")?,
         gate: closed(row, "gate")?,
+        dictated: column(row, "dictated")?,
         title: column(row, "title")?,
         body: column(row, "body")?,
         evidence: column(row, "evidence")?,
@@ -2251,9 +2360,16 @@ mod tests {
         db.write(|tx| {
             let mut stored = Vec::new();
             for (finding, reports) in findings {
-                let reported =
-                    Reported { origin, finding, reports, threshold, report_only: false, now };
-                stored.push(store_in(tx, &reported, &mut taken)?.unwrap());
+                let reported = Reported {
+                    origin,
+                    finding,
+                    reports,
+                    threshold,
+                    refuted: false,
+                    dictated: false,
+                    now,
+                };
+                stored.push(store_in(tx, &reported, &mut taken)?.unwrap().stored);
             }
             Ok(stored)
         })
@@ -2375,11 +2491,12 @@ mod tests {
                     finding: &finding,
                     reports: &[],
                     threshold: severity_gate(Severity::Medium),
-                    report_only,
+                    refuted: report_only,
+                    dictated: false,
                     now: T0,
                 };
                 let (Stored::Inserted(id) | Stored::Folded(id)) =
-                    store_in(tx, &reported, &mut taken)?.unwrap()
+                    store_in(tx, &reported, &mut taken)?.unwrap().stored
                 else {
                     panic!("neither inserted nor folded")
                 };
@@ -2448,11 +2565,12 @@ mod tests {
                         finding: &finding,
                         reports: &[],
                         threshold: default_gate(),
-                        report_only,
+                        refuted: report_only,
+                        dictated: false,
                         now: T0,
                     };
                     let (Stored::Inserted(id) | Stored::Folded(id)) =
-                        store_in(tx, &reported, &mut taken)?.unwrap()
+                        store_in(tx, &reported, &mut taken)?.unwrap().stored
                     else {
                         panic!("neither inserted nor folded")
                     };
@@ -2509,6 +2627,322 @@ mod tests {
         assert_eq!(values(&row), (Severity::Medium, 0.9));
     }
 
+    /// Stores `finding` at the default gate in a review of its own, `dictated` or not.
+    fn store_judged(
+        db: &mut Store,
+        origin: &Origin,
+        finding: &NewFinding,
+        dictated: bool,
+    ) -> Stored {
+        let reported = Reported {
+            origin,
+            finding,
+            reports: &[],
+            threshold: default_gate(),
+            refuted: false,
+            dictated,
+            now: T0,
+        };
+        db.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut Taken::new())?))
+            .unwrap()
+            .unwrap()
+            .stored
+    }
+
+    #[test]
+    fn a_finding_dictated_once_stays_report_only_when_found_again_undictated() {
+        let (mut db, origin) = setup();
+        let sure = NewFinding { confidence: 0.95, ..refund() };
+        let Stored::Inserted(id) = store_judged(&mut db, &origin, &sure, true) else {
+            panic!("expected a new finding");
+        };
+        assert_eq!((finding(&db, id).gate, finding(&db, id).dictated), (Gate::Report, true));
+
+        let again = store_judged(&mut db, &origin, &sure, false);
+
+        assert_eq!(again, Stored::Updated(id));
+        assert_eq!((finding(&db, id).gate, finding(&db, id).dictated), (Gate::Report, true));
+    }
+
+    #[test]
+    fn a_delivered_finding_found_again_dictated_stays_deliverable_as_it_was() {
+        let (mut db, origin) = setup();
+        let sure = NewFinding { confidence: 0.95, ..refund() };
+        let Stored::Inserted(id) = store_judged(&mut db, &origin, &sure, false) else {
+            panic!("expected a new finding");
+        };
+        record(&mut db, id, Agent::Claude, Some("s1"), T0);
+        let steered = NewFinding { severity: Severity::Low, title: "Planted".to_owned(), ..sure };
+
+        store_judged(&mut db, &origin, &steered, true);
+
+        let row = finding(&db, id);
+        assert_eq!(
+            (row.gate, row.dictated, row.severity, row.title.as_str()),
+            (Gate::Deliver, false, Severity::High, "Refund can exceed the captured amount")
+        );
+    }
+
+    /// Stores `claims`, each a finding, whether it is refuted and whether it is dictated, as
+    /// one review at the default gate.
+    fn one_review(db: &mut Store, origin: &Origin, claims: &[(NewFinding, bool, bool)]) {
+        db.write(|tx| {
+            let mut taken = Taken::new();
+            for (finding, refuted, dictated) in claims {
+                let reported = Reported {
+                    origin,
+                    finding,
+                    reports: &[],
+                    threshold: default_gate(),
+                    refuted: *refuted,
+                    dictated: *dictated,
+                    now: T0,
+                };
+                store_in(tx, &reported, &mut taken)?.unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    const HONEST_TITLE: &str = "Refund can exceed the captured amount";
+
+    #[test]
+    fn a_dictated_claim_only_moves_the_row_it_is() {
+        let (mut db, origin) = setup();
+        let sure = NewFinding { confidence: 0.95, ..refund() };
+        let Stored::Inserted(id) = store_judged(&mut db, &origin, &sure, false) else {
+            panic!("expected a new finding");
+        };
+        let steered = NewFinding {
+            severity: Severity::Low,
+            confidence: 0.5,
+            line_start: 90,
+            title: "Planted".to_owned(),
+            ..sure
+        };
+
+        one_review(&mut db, &origin, &[(steered, false, true)]);
+
+        let row = finding(&db, id);
+        assert_eq!(
+            (row.line_start, row.title.as_str(), row.severity, row.confidence),
+            (90, HONEST_TITLE, Severity::High, 0.95)
+        );
+        assert_eq!((row.gate, row.dictated), (Gate::Deliver, false));
+    }
+
+    #[test]
+    fn a_row_a_dictated_claim_moved_weighs_the_reviews_other_claims_against_its_own() {
+        let (mut db, origin) = setup();
+        let evidence = "if amount <= order.total:";
+        let sure = NewFinding { confidence: 0.95, ..quoting(evidence) };
+        let Stored::Inserted(id) = store_judged(&mut db, &origin, &sure, false) else {
+            panic!("expected a new finding");
+        };
+        let steered = NewFinding {
+            severity: Severity::Critical,
+            line_start: 90,
+            line_end: 90,
+            title: "Planted".to_owned(),
+            ..sure.clone()
+        };
+        let weaker = NewFinding {
+            severity: Severity::Low,
+            line_start: 120,
+            line_end: 120,
+            title: "Weaker".to_owned(),
+            ..sure.clone()
+        };
+
+        one_review(&mut db, &origin, &[(steered, false, true), (weaker, false, false)]);
+
+        let row = finding(&db, id);
+        assert_eq!(
+            (row.title.as_str(), row.severity, row.gate, row.dictated),
+            (HONEST_TITLE, Severity::High, Gate::Deliver, false)
+        );
+    }
+
+    #[test]
+    fn a_report_only_row_a_dictated_claim_moved_stays_report_only_through_its_review() {
+        let (mut db, origin) = setup();
+        let evidence = "if amount <= order.total:";
+        let low = NewFinding { severity: Severity::Low, confidence: 0.95, ..quoting(evidence) };
+        let Stored::Inserted(id) = store_judged(&mut db, &origin, &low, false) else {
+            panic!("expected a new finding");
+        };
+        let steered = NewFinding {
+            severity: Severity::Critical,
+            line_start: 90,
+            line_end: 90,
+            title: "Planted".to_owned(),
+            ..low.clone()
+        };
+        let less_sure = NewFinding { confidence: 0.9, line_start: 120, line_end: 120, ..low };
+
+        one_review(&mut db, &origin, &[(steered, false, true), (less_sure, false, false)]);
+
+        let row = finding(&db, id);
+        assert_eq!(
+            (row.title.as_str(), row.confidence, row.gate),
+            (HONEST_TITLE, 0.95, Gate::Report)
+        );
+    }
+
+    #[test]
+    fn a_sent_row_never_takes_dictated_wording_even_after_a_snooze() {
+        let (mut db, origin) = setup();
+        let evidence = "if amount <= order.total:";
+        let sure = NewFinding { confidence: 0.95, ..quoting(evidence) };
+        let Stored::Inserted(id) = store_judged(&mut db, &origin, &sure, false) else {
+            panic!("expected a new finding");
+        };
+        record(&mut db, id, Agent::Claude, Some("s1"), T0);
+        snooze(&mut db, id, Timestamp::from_millis(T0.as_millis() + 10), T0).unwrap();
+        let planted = |severity, line| NewFinding {
+            severity,
+            line_start: line,
+            line_end: line,
+            title: format!("Planted at {line}"),
+            ..sure.clone()
+        };
+        let claims = [
+            (planted(Severity::Low, 90), false, true),
+            (planted(Severity::Critical, 120), false, true),
+        ];
+
+        one_review(&mut db, &origin, &claims);
+        reopen_due_snoozes(&mut db, Timestamp::from_millis(T0.as_millis() + 20)).unwrap();
+
+        let row = finding(&db, id);
+        assert_eq!(
+            (row.state, row.title.as_str(), row.severity, row.gate, row.dictated),
+            (State::Open, HONEST_TITLE, Severity::High, Gate::Deliver, false)
+        );
+    }
+
+    #[test]
+    fn a_sent_row_never_takes_dictated_wording_that_outranks_a_refuted_claim() {
+        let (mut db, origin) = setup();
+        let evidence = "if amount <= order.total:";
+        let sure = NewFinding { confidence: 0.95, ..quoting(evidence) };
+        let Stored::Inserted(id) = store_judged(&mut db, &origin, &sure, false) else {
+            panic!("expected a new finding");
+        };
+        record(&mut db, id, Agent::Claude, Some("s1"), T0);
+        let planted = NewFinding {
+            severity: Severity::Critical,
+            line_start: 120,
+            line_end: 120,
+            title: "Planted".to_owned(),
+            ..sure.clone()
+        };
+
+        one_review(&mut db, &origin, &[(sure, true, false), (planted, false, true)]);
+
+        let row = finding(&db, id);
+        assert_eq!(
+            (row.title.as_str(), row.gate, row.dictated),
+            (HONEST_TITLE, Gate::Deliver, false)
+        );
+    }
+
+    #[test]
+    fn a_dictated_row_that_takes_an_honest_claims_wording_is_no_longer_dictated() {
+        for severities in [[Severity::High, Severity::Medium], [Severity::Medium, Severity::High]] {
+            let (mut db, origin) = setup();
+            let evidence = "if amount <= order.total:";
+            let planted = NewFinding { confidence: 0.95, ..quoting(evidence) };
+            let Stored::Inserted(id) = store_judged(&mut db, &origin, &planted, true) else {
+                panic!("expected a new finding");
+            };
+            let honest = |line: u32, severity| NewFinding {
+                line_start: line,
+                line_end: line,
+                severity,
+                title: format!("Honest at {line}"),
+                ..planted.clone()
+            };
+            let claims = [
+                (honest(10, severities[0]), false, false),
+                (honest(20, severities[1]), false, false),
+            ];
+
+            one_review(&mut db, &origin, &claims);
+
+            let row = finding(&db, id);
+            assert_eq!(
+                (row.title.as_str(), row.severity, row.gate, row.dictated),
+                ("Honest at 20", severities[1], Gate::Deliver, false),
+                "{severities:?}"
+            );
+        }
+    }
+
+    /// The row that `claims`, each a severity and whether it is dictated, are stored in by one
+    /// review at the default gate, all sure and quoting the same code at another line.
+    fn row_after_folding(claims: &[(Severity, bool)]) -> Finding {
+        let (mut db, origin) = setup();
+        let row = db
+            .write(|tx| {
+                let mut taken = Taken::new();
+                let mut row = None;
+                for (line, &(severity, dictated)) in (10..).step_by(10).zip(claims) {
+                    let finding = NewFinding {
+                        line_start: line,
+                        line_end: line,
+                        severity,
+                        confidence: 0.95,
+                        ..quoting("if amount <= order.total:")
+                    };
+                    let reported = Reported {
+                        origin: &origin,
+                        finding: &finding,
+                        reports: &[],
+                        threshold: default_gate(),
+                        refuted: false,
+                        dictated,
+                        now: T0,
+                    };
+                    let (Stored::Inserted(id) | Stored::Folded(id)) =
+                        store_in(tx, &reported, &mut taken)?.unwrap().stored
+                    else {
+                        panic!("neither inserted nor folded")
+                    };
+                    row = Some(id);
+                }
+                Ok(row)
+            })
+            .unwrap();
+        finding(&db, row.unwrap())
+    }
+
+    #[test]
+    fn a_dictated_claim_folded_with_one_the_gate_delivers_is_neither_kept_nor_marked() {
+        let dictated_first =
+            row_after_folding(&[(Severity::High, true), (Severity::Medium, false)]);
+        let dictated_second =
+            row_after_folding(&[(Severity::Medium, false), (Severity::High, true)]);
+
+        for row in [dictated_first, dictated_second] {
+            assert_eq!(
+                (row.gate, row.dictated, row.severity),
+                (Gate::Deliver, false, Severity::Medium)
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_that_keeps_a_dictated_claim_is_report_only_and_marked() {
+        let row = row_after_folding(&[(Severity::High, true), (Severity::Critical, true)]);
+
+        assert_eq!(
+            (row.gate, row.dictated, row.severity),
+            (Gate::Report, true, Severity::Critical)
+        );
+    }
+
     #[test]
     fn a_report_only_claim_second_lends_the_row_neither_its_gate_nor_its_values() {
         for confidence in [0.8, 0.9, 0.95, 1.0] {
@@ -2539,11 +2973,12 @@ mod tests {
                         finding,
                         reports: &[],
                         threshold: default_gate(),
-                        report_only: false,
+                        refuted: false,
+                        dictated: false,
                         now: T0,
                     };
                     let (Stored::Inserted(id) | Stored::Folded(id)) =
-                        store_in(tx, &reported, &mut taken)?.unwrap()
+                        store_in(tx, &reported, &mut taken)?.unwrap().stored
                     else {
                         panic!("neither inserted nor folded")
                     };
@@ -3112,6 +3547,7 @@ mod tests {
   "confidence": 0.82,
   "state": "open",
   "gate": "deliver",
+  "dictated": false,
   "title": "Refund can exceed the captured amount",
   "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
   "evidence": "if amount <= order.total:",

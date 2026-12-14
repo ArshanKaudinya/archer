@@ -259,6 +259,7 @@ mod tests {
             confidence: 0.82,
             state: State::Open,
             gate: Gate::Deliver,
+            dictated: false,
             title: title.to_owned(),
             body: "`amount` is compared with the order total, so a partially captured order \
                    can be refunded in full."

@@ -503,11 +503,15 @@ Evidence:
 ```
 
 The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` once the
-time has passed. A report-only finding's severity line ends with `, report only`. Control characters in text from the model are shown escaped, such as
-`\u{001B}`. It only reads, and never creates the database.
+time has passed. A report-only finding's severity line ends with `, report only`. A
+finding marked dictated, whose title and body came from a claim whose title a review read
+word for word as a planted instruction would dictate it, has a line after it: `Not pushed
+to agents, because text a review read dictated its title`. It is still listed, to you and
+to agents over MCP, as report only. Control characters in text from the model are shown
+escaped, such as `\u{001B}`. It only reads, and never creates the database.
 
 **JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with
-`"v": 1` added.
+`"v": 1` added. Its `dictated` is `true` for a finding marked dictated.
 
 **Exit status:** 1 with `there is no finding #43` when there is no such finding.
 

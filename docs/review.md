@@ -401,7 +401,8 @@ findings with `gate = 'deliver'`.
 
 A later review that reports the same finding again stores its new severity and confidence
 and decides its gate again from them, so a finding raised to `medium`, or to 0.9, becomes
-deliverable. Two findings of one review stored in one row keep one claim by the same rule:
+deliverable, unless it is marked dictated (see below). Two findings of one review stored in
+one row keep one claim by the same rule:
 of those that pass the gate on their own, the most severe, then the most confident; else of
 those that are not report-only; else of all of them. The row takes its severity,
 confidence and wording, keeping its own lines, and is delivered only when it passes, so a report-only finding neither hides one
@@ -438,6 +439,29 @@ diff, its context lines with its added lines and with its removed lines, without
 line numbers; the callers' code without the line numbers in front of it; and the intent with
 its escaped line breaks read as breaks. Removed lines count because the model reads them too,
 and an instruction a change deletes can still steer the review of that change.
+
+What the check reads of the [past findings](context.md#past-findings) depends on who wrote
+it. The title of a past finding not marked dictated is Archer's own words, so copying it
+dictates nothing: a model that reads it is likely to give the same title again, to the
+same defect or to one at another place, and either is left alone. The title of a finding
+marked dictated may be words someone planted, so copying it is only reported, whichever
+finding it lands on. Everything else a past finding shows, its evidence and the reason a
+person or an agent rejected it with, counts as any other context does. The check knows
+which titles are Archer's own from the findings the item lists, never by reading its text.
+
+Dictation is remembered. A finding is marked `dictated` while its wording, its title and
+body, came from a dictated claim: as a new finding, or as a row that keeps that claim of
+two findings of one review. A dictated finding is report-only on every later review that
+finds it again, even one that no longer reads the planted text, since its title is still
+the one the instruction chose; it stops being dictated only when a later claim of one
+review, not dictated, takes its wording, and its gate is then that claim's. A dictated
+claim that is an existing finding but does not take its wording only moves it to where the
+review found it: its title, body, severity, confidence and gate stay as they were, since
+an instruction chose the claim's values, and the finding's values go with its wording. A
+finding sent to a session never takes a dictated claim's wording, so a dictated finding is
+never `deliver`, and Archer never takes back what it sent. `archer show` says when a
+finding is marked. Findings stored before schema version 5 are never marked; see
+[Schema version 5](data-model.md#schema-version-5).
 
 ## Refutation
 

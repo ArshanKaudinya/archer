@@ -217,7 +217,9 @@ it into findings worth an agent's time. Against the design above:
   and confidence of one pass's claim, so it is delivered only when one claim passes alone;
   only `deliver` findings reach an agent; a finding whose title the diff or a context
   item already holds word for word, as a planted instruction would dictate, is only
-  reported. With `review.refute` on, which it is not by default, each finding that would be
+  reported, then and on every later review while the finding reads as that claim; the
+  titles of past findings count only when they were dictated. With `review.refute` on,
+  which it is not by default, each finding that would be
   delivered, at most 5 per job, then gets one more call that must show how it fails or
   quote the code after the change that prevents it: a refuted finding is stored but only
   reported, with the quote, and one the model cannot settle is kept one severity lower and

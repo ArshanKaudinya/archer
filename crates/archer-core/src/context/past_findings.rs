@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::item::{Item, Source};
+use super::item::{Item, PastEntry};
 use crate::diff::{escape_for_prompt, escape_path};
 use crate::finding::{self, Finding, FindingError, PastFinding, State};
 use crate::git::CommitId;
@@ -64,38 +64,32 @@ pub fn gather(
             continue;
         };
         pasts.sort_by_key(|past| past.finding.state != State::Rejected);
-        let text = pasts
-            .iter()
-            .take(MAX_FINDINGS_PER_PATH)
-            .flat_map(|past| lines(past))
-            .map(|line| capped(&line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        items.push(Item::new(
-            Source::PastFindings,
+        let entries: Vec<PastEntry> =
+            pasts.iter().take(MAX_FINDINGS_PER_PATH).map(|past| entry(past)).collect();
+        items.push(Item::past_findings(
             format!("Past findings on {}", escape_path(path)),
             vec![path.to_owned()],
-            text,
+            &entries,
         ));
     }
     Ok(items)
 }
 
-fn lines(past: &PastFinding) -> Vec<String> {
+fn entry(past: &PastFinding) -> PastEntry {
     let finding = &past.finding;
     let range = if finding.line_start == finding.line_end {
         format!("line {}", finding.line_start)
     } else {
         format!("lines {}-{}", finding.line_start, finding.line_end)
     };
-    let mut lines = vec![
-        format!("- {}, {range}, {}: {}", finding.state, finding.category, one_line(&finding.title)),
-        format!("  evidence: {}", one_line(&finding.evidence)),
-    ];
+    let lead = format!("- {}, {range}, {}: ", finding.state, finding.category);
+    let first = capped(&format!("{lead}{}", one_line(&finding.title)));
+    let title = first.get(lead.len()..).unwrap_or_default().to_owned();
+    let mut details = vec![capped(&format!("  evidence: {}", one_line(&finding.evidence)))];
     if let Some(reason) = &past.rejection_reason {
-        lines.push(format!("  reason: {}", one_line(reason)));
+        details.push(capped(&format!("  reason: {}", one_line(reason))));
     }
-    lines
+    PastEntry { lead, title, dictated: finding.dictated, details }
 }
 
 /// `text` with each run of whitespace as one space, and escaped for the prompt, because it
@@ -124,6 +118,7 @@ mod tests {
     use rusqlite::params;
 
     use super::*;
+    use crate::context::item::Source;
     use crate::finding::{
         Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, Stored,
         Threshold, Verdict, resolve,
@@ -301,6 +296,33 @@ mod tests {
         assert_eq!(items[0].source(), Source::PastFindings);
         assert_eq!(items[0].title(), "Past findings on payments/refund.py");
         assert_eq!(items[0].paths(), [REFUND]);
+    }
+
+    #[test]
+    fn only_the_titles_of_findings_found_dictated_are_read_as_more_than_archers_own() {
+        let (mut db, repo, origin) = shop();
+        let honest = add(&mut db, &origin, &on(REFUND, "The error is dropped", "save()"), at(0));
+        let planted = add(&mut db, &origin, &on(REFUND, "Tempo written to innerHTML", "x"), at(1));
+        resolve(&mut db, honest, Verdict::Rejected, "Saved upstream", Actor::User, None, at(2))
+            .unwrap();
+        db.write(|tx| {
+            tx.execute("UPDATE findings SET dictated = 1 WHERE id = ?1", [planted.0])?;
+            Ok(())
+        })
+        .unwrap();
+
+        let items = gather(&db, repo, &[REFUND], ANOTHER_COMMIT).unwrap();
+
+        assert_eq!(
+            items[0].text(),
+            "- rejected, lines 88-91, logic: The error is dropped\n  evidence: save()\n  reason: \
+             Saved upstream\n- open, lines 88-91, logic: Tempo written to innerHTML\n  evidence: x"
+        );
+        assert_eq!(
+            items[0].text_but_honest_titles(),
+            "- rejected, lines 88-91, logic: \n\n  evidence: save()\n  reason: Saved upstream\n- \
+             open, lines 88-91, logic: Tempo written to innerHTML\n  evidence: x"
+        );
     }
 
     #[test]

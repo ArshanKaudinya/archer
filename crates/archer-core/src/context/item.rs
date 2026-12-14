@@ -1,6 +1,9 @@
 //! One piece of context, the sources it comes from, and the order in which items are dropped
 //! when a chunk's context does not fit.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use serde::Serialize;
 
 /// How many call sites of each changed symbol are dropped late, with `changed_symbols`. The
@@ -76,6 +79,23 @@ pub struct Item {
     text: String,
     #[serde(skip)]
     tier: Option<Tier>,
+    /// The bytes of `text` that hold the title of a past finding no review found dictated:
+    /// Archer's own words, which no one planted.
+    #[serde(skip)]
+    honest_titles: Vec<Range<usize>>,
+}
+
+/// One past finding as an item of past findings lists it, each line already cut to length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PastEntry {
+    /// Its first line up to its title.
+    pub(crate) lead: String,
+    /// The rest of its first line: its title, as its row holds it.
+    pub(crate) title: String,
+    /// Whether a review found its title dictated, so that it may be words someone planted.
+    pub(crate) dictated: bool,
+    /// Its other lines.
+    pub(crate) details: Vec<String>,
 }
 
 impl Item {
@@ -84,14 +104,45 @@ impl Item {
     /// sites of a symbol.
     #[must_use]
     pub fn new(source: Source, title: String, paths: Vec<String>, text: String) -> Self {
-        Self { source, title, paths, text, tier: Tier::of(source) }
+        Self { source, title, paths, text, tier: Tier::of(source), honest_titles: Vec::new() }
+    }
+
+    /// The past findings on `paths`, each entry's lines joined by line breaks.
+    #[must_use]
+    pub(crate) fn past_findings(title: String, paths: Vec<String>, entries: &[PastEntry]) -> Self {
+        let mut text = String::new();
+        let mut honest_titles = Vec::new();
+        for entry in entries {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&entry.lead);
+            let start = text.len();
+            text.push_str(&entry.title);
+            if !entry.dictated {
+                honest_titles.push(start..text.len());
+            }
+            for detail in &entry.details {
+                text.push('\n');
+                text.push_str(detail);
+            }
+        }
+        let source = Source::PastFindings;
+        Self { source, title, paths, text, tier: Tier::of(source), honest_titles }
     }
 
     /// The call sites of a symbol beyond its first [`FIRST_CALLERS`], which are dropped
     /// earlier than the first ones.
     #[must_use]
     pub fn callers_beyond_first(title: String, paths: Vec<String>, text: String) -> Self {
-        Self { source: Source::Callers, title, paths, text, tier: Some(Tier::CallersBeyondFirst) }
+        Self {
+            source: Source::Callers,
+            title,
+            paths,
+            text,
+            tier: Some(Tier::CallersBeyondFirst),
+            honest_titles: Vec::new(),
+        }
     }
 
     /// Where it comes from.
@@ -116,6 +167,27 @@ impl Item {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Its text, each title of a past finding no review found dictated put out as a line
+    /// break: what in it someone other than Archer may have written.
+    pub(crate) fn text_but_honest_titles(&self) -> Cow<'_, str> {
+        let cut = || {
+            let mut kept = String::with_capacity(self.text.len());
+            let mut from = 0;
+            for title in &self.honest_titles {
+                kept.push_str(self.text.get(from..title.start)?);
+                kept.push('\n');
+                from = title.end;
+            }
+            kept.push_str(self.text.get(from..)?);
+            Some(kept)
+        };
+        if self.honest_titles.is_empty() {
+            return Cow::Borrowed(&self.text);
+        }
+        // Reading the whole text, titles too, is the safe side should a range ever be wrong.
+        cut().map_or(Cow::Borrowed(&self.text), Cow::Owned)
     }
 
     /// When it is dropped, or `None` if it never is.

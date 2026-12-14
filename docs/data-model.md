@@ -555,6 +555,26 @@ INSERT INTO agent_sessions (agent, session, prompted_at)
   each session with an id that had deliveries, with `prompted_at` at its latest, so a
   session that was running when you upgraded is not limited at once.
 
+### Schema version 5
+
+Records which findings read as a claim the [dictated-title guard](review.md#gate) caught.
+
+```sql
+-- 1 while the finding's title and body came from a dictated claim; older rows read 0.
+ALTER TABLE findings ADD COLUMN dictated INTEGER NOT NULL DEFAULT 0 CHECK (dictated IN (0, 1));
+```
+
+- **Dictation follows the wording.** `dictated` is 1 while the finding's title and body
+  came from a claim whose title its review read word for word. Such a finding is
+  report-only on every later review, even one that no longer reads the planted text, until
+  a claim that is not dictated takes its wording. See
+  [Storing a finding](#storing-a-finding).
+- **Known limit: findings stored before this version read as not dictated.** Migration 5
+  cannot tell which findings were report-only because of a dictated title, so every one of
+  them reads 0. Their titles then count as Archer's own in the past findings a review
+  reads, so a finding that copies such a title, or that is found again under it, can be
+  delivered. This affects only databases from before this version.
+
 ## Repositories
 
 A repository is identified by its git common directory, so every worktree of one clone
@@ -778,13 +798,19 @@ normalize(s) = s with every run of whitespace replaced by one space, then trimme
 A fingerprint has at most one *live* row: one whose state is anything but `fixed` or
 `stale`. The partial unique index enforces this.
 
-- **No live row:** insert a new row as `open`. If earlier rows exist, they are all `fixed`
-  or `stale`. This is a regression, and the new row keeps the old ones as history.
+- **No live row:** insert a new row as `open`, marked `dictated` when its title is
+  dictated: found word for word in what the review read (see [review.md](review.md#gate)).
+  If earlier rows exist, they are all `fixed` or `stale`. This is a regression, and the new
+  row keeps the old ones as history.
 - **Live row that is open, delivered, accepted or snoozed:** keep it. Update its location,
   `job_id`, `severity` and `confidence` to the latest review, and decide its `gate` again
   from the new severity and confidence, except that a finding already sent to a session
   stays `deliver`: the [gate](review.md#gate) decides what is pushed, and never takes back
-  what was.
+  what was. The row keeps its wording, so its `dictated` stays as it was, and a `dictated`
+  row is `report` whatever its severity and confidence. A finding whose title is dictated
+  only moves the row: its location, `job_id` and commit. Its severity, confidence and gate
+  stay the row's, since they go with the wording the row keeps, not with a claim an
+  instruction chose.
 - **Live row that is rejected:** drop the new finding. A rejected finding never comes back.
 
 A finding is matched under the fingerprint of its own evidence and of each of its reports'
@@ -805,10 +831,13 @@ a finding worded by another pass than last time is still the same.
   reports, and keeps one of the two claims, so that it reads as that one claim: its
   severity, confidence, pass, category, title, body and prompt version. It keeps one the
   [gate](review.md#gate) delivers on its own before one it does not, then one that is not
-  report-only, such as one refuted `not_real`, then the more severe, then the more
-  confident. The row is delivered only when the claim it keeps is, and never goes from
-  `deliver` to `report`, so a report-only finding never hides one the review delivers, nor
-  lends it its severity or confidence.
+  report-only, such as one refuted `not_real` or one whose title is dictated, then the more
+  severe, then the more confident. The row is delivered only when the claim it keeps is, and
+  never goes from `deliver` to `report`, so a report-only finding never hides one the
+  review delivers, nor lends it its severity or confidence. It is `dictated` when the claim
+  it keeps is, whatever it was before, and a row sent to a session never keeps a dictated
+  claim: it is only moved, as above. A row a dictated finding only moved weighs the other
+  claims of the review against its own values.
 
 ### Lifecycle
 
@@ -876,6 +905,7 @@ text instead, for the reason in [agents.md](agents.md#mcp-server):
   "confidence": 0.82,
   "state": "open",
   "gate": "deliver",
+  "dictated": false,
   "title": "Refund can exceed the captured amount",
   "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
   "evidence": "if amount <= order.total:",
@@ -886,7 +916,10 @@ text instead, for the reason in [agents.md](agents.md#mcp-server):
 
 `gate` is `deliver` when the finding is pushed into agents' sessions, and `report` when
 it is only listed, because its severity is below `delivery.min_severity` or its confidence
-below `delivery.min_confidence` (see [review.md](review.md#gate)).
+below `delivery.min_confidence`, or its title was dictated (see
+[review.md](review.md#gate)). `dictated` is `true` while the finding's title and body came
+from a claim whose title its review read word for word, as a planted instruction would
+dictate it; such a finding is always `report`.
 
 A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
 object lets later versions add fields without breaking readers. `archer show --json` prints

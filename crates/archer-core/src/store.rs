@@ -19,6 +19,7 @@ const MIGRATIONS: &[Migration] = &[
         backfill: Some(finding::recompute_fingerprints),
     },
     Migration { sql: include_str!("store/migrations/0004_rounds.sql"), backfill: None },
+    Migration { sql: include_str!("store/migrations/0005_dictated.sql"), backfill: None },
 ];
 
 struct Migration {
@@ -530,11 +531,20 @@ mod tests {
     }
 
     #[test]
+    fn the_fifth_migration_is_the_schema_in_the_data_model_doc() {
+        assert_eq!(
+            doc_schema("### Schema version 5"),
+            MIGRATIONS[4].sql,
+            "update docs/data-model.md and 0005_dictated.sql together"
+        );
+    }
+
+    #[test]
     fn a_fresh_database_reaches_the_current_schema() {
         let (_dir, path) = temp_db();
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         assert_eq!(
             names(&store, "table"),
             BTreeSet::from(
@@ -594,7 +604,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         assert_eq!(count_repos(&store), 1);
     }
 
@@ -619,7 +629,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         migration.commit().unwrap();
 
-        assert_eq!(opener.join().unwrap().unwrap(), 4);
+        assert_eq!(opener.join().unwrap().unwrap(), 5);
     }
 
     #[test]
@@ -632,7 +642,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::SchemaTooNew { path: p, found: 99, supported: 4 } if *p == path
+                StoreError::SchemaTooNew { path: p, found: 99, supported: 5 } if *p == path
             ),
             "{error:?}"
         );
@@ -902,7 +912,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         for (table, old) in tables.into_iter().zip(expected) {
             assert_eq!(old.len(), 1, "{table}");
             let kept: Vec<_> = rows(&store.conn, table)
@@ -986,6 +996,34 @@ mod tests {
     }
 
     #[test]
+    fn version_5_reads_every_finding_stored_before_it_as_not_dictated() {
+        let (_dir, path) = temp_db();
+        let conn = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..4] {
+            conn.execute_batch(step.sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        let repo = insert_repo(&conn, "/src/shop/.git");
+        let job = insert_job(&conn, repo, "abc", "done").unwrap();
+        insert_finding(&conn, repo, job, "f1", "high", "open").unwrap();
+        insert_finding(&conn, repo, job, "f2", "low", "delivered").unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+
+        let dictated = store
+            .read(|conn| {
+                Ok(conn
+                    .prepare("SELECT dictated FROM findings ORDER BY id")?
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(dictated, [0, 0]);
+    }
+
+    #[test]
     fn migrating_a_migrated_database_again_changes_nothing() {
         let (_dir, path) = temp_db();
         drop(version_1_database(&path));
@@ -995,7 +1033,7 @@ mod tests {
 
         migrate(&mut store.conn, &path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         assert_eq!(schema(&store.conn), schema_before);
         assert_eq!(
             ["repos", "jobs", "findings"].map(|table| rows(&store.conn, table)),

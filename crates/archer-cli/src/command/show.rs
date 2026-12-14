@@ -68,6 +68,10 @@ fn describe(finding: &Finding, now: Timestamp) -> Vec<String> {
             }
         ),
     ];
+    if finding.dictated {
+        lines
+            .push("Not pushed to agents, because text a review read dictated its title".to_owned());
+    }
     if let (State::Snoozed, Some(until)) = (finding.state, finding.snoozed_until) {
         let verb = if until > now { "Snoozed until" } else { "Snooze ended" };
         lines.push(format!("{verb} {}", utc(until)));

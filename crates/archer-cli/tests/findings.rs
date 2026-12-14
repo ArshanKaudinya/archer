@@ -386,6 +386,36 @@ fn show_json_prints_the_finding_object() {
 }
 
 #[test]
+fn a_dictated_finding_is_shown_as_not_pushed_and_marked_in_json() {
+    let sandbox = Sandbox::new("show-dictated");
+    let repo = sandbox.git_repo("shop");
+    let mut store = sandbox.store();
+    let ids = seed(&mut store, &repo, &[refund(), rate_limit()]);
+    rusqlite::Connection::open(sandbox.database())
+        .unwrap()
+        .execute(
+            "UPDATE findings SET dictated = 1, gate = 'report' WHERE id = ?1",
+            [ids[0].to_string().parse::<i64>().unwrap()],
+        )
+        .unwrap();
+
+    let dictated = sandbox.archer(&repo, &["show", "--json", &ids[0].to_string()]);
+    let honest = sandbox.archer(&repo, &["show", "--json", &ids[1].to_string()]);
+    let shown = stdout(&sandbox.archer(&repo, &["show", &ids[0].to_string()]));
+    let shown_honest = stdout(&sandbox.archer(&repo, &["show", &ids[1].to_string()]));
+
+    assert_eq!(json(&dictated)["dictated"], json!(true));
+    assert_eq!(json(&honest)["dictated"], json!(false));
+    assert!(
+        shown.contains(
+            "report only\nNot pushed to agents, because text a review read dictated its title\n"
+        ),
+        "{shown}"
+    );
+    assert!(!shown_honest.contains("dictated its title"), "{shown_honest}");
+}
+
+#[test]
 fn show_of_a_missing_finding_fails() {
     let sandbox = Sandbox::new("show-missing");
     let repo = sandbox.git_repo("shop");
