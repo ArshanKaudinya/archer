@@ -7,6 +7,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use archer_core::finding::{
     self, Category, MinConfidence, NewFinding, Origin, Pass, Severity, Stored, Threshold,
@@ -65,12 +66,26 @@ impl Sandbox {
     }
 
     fn status_in(&self, dir: &Path, json: bool) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_archer"));
-        command.arg("status");
-        if json {
-            command.arg("--json");
-        }
-        command
+        self.archer_in(dir, if json { &["status", "--json"] } else { &["status"] })
+    }
+
+    /// What `archer status --count` printed in `dir`, after checking that it exited 0 and
+    /// printed nothing on stderr, as a shell prompt needs.
+    fn count_in(&self, dir: &Path, json: bool) -> String {
+        let args: &[&str] =
+            if json { &["status", "--count", "--json"] } else { &["status", "--count"] };
+        let output = self.archer_in(dir, args);
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        stdout(&output)
+    }
+
+    fn count(&self) -> String {
+        self.count_in(&self.repo(), false)
+    }
+
+    fn archer_in(&self, dir: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_archer"))
+            .args(args)
             .current_dir(dir)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("c"))
@@ -355,4 +370,94 @@ fn json_puts_a_config_warning_on_stderr_as_a_config_warning_line() {
     let status: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(status["v"], 1);
     assert_eq!(status["engine"], serde_json::json!({ "running": false }));
+}
+
+#[test]
+fn count_prints_the_number_of_findings_to_act_on_alone() {
+    let sandbox = Sandbox::new();
+    sandbox.seed_database("gone");
+
+    assert_eq!(sandbox.count(), "1\n");
+}
+
+#[test]
+fn count_prints_nothing_when_nothing_is_to_act_on() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.database().parent().unwrap()).unwrap();
+    let mut store = Store::open(&sandbox.database()).unwrap();
+    let repo = Repo::discover(&sandbox.repo()).unwrap();
+    queue::register_repo(&mut store, repo.common_dir(), Timestamp::now()).unwrap();
+
+    assert_eq!(sandbox.count(), "");
+}
+
+#[test]
+fn count_prints_nothing_outside_a_repository() {
+    let sandbox = Sandbox::new();
+    sandbox.seed_database("gone");
+
+    assert_eq!(sandbox.count_in(&sandbox.root.join("home"), false), "");
+}
+
+#[test]
+fn count_prints_nothing_without_a_database_and_creates_none() {
+    let sandbox = Sandbox::new();
+
+    assert_eq!(sandbox.count(), "");
+    for dir in ["c", "d", "s", "home"] {
+        let entries = fs::read_dir(sandbox.root.join(dir)).unwrap().count();
+        assert_eq!(entries, 0, "status --count created something in {dir}");
+    }
+}
+
+#[test]
+fn count_prints_nothing_at_once_while_a_writer_locks_the_database() {
+    let sandbox = Sandbox::new();
+    sandbox.seed_database("gone");
+    let writer = rusqlite::Connection::open(sandbox.database()).unwrap();
+    writer.pragma_update(None, "locking_mode", "EXCLUSIVE").unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE; CREATE TABLE held (x); COMMIT;").unwrap();
+
+    let started = Instant::now();
+    let text = sandbox.count();
+    let json = sandbox.count_in(&sandbox.repo(), true);
+
+    assert_eq!(text, "");
+    assert_eq!(json, "");
+    // Far below the 5 seconds every other command waits for a busy database.
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+}
+
+#[test]
+fn count_prints_nothing_for_a_database_that_needs_upgrading_and_leaves_it_alone() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.database().parent().unwrap()).unwrap();
+    let old = rusqlite::Connection::open(sandbox.database()).unwrap();
+    old.pragma_update(None, "user_version", 4).unwrap();
+
+    assert_eq!(sandbox.count(), "");
+    let version: u32 = old.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    assert_eq!(version, 4);
+}
+
+#[test]
+fn count_prints_no_config_warning() {
+    let sandbox = Sandbox::new();
+    sandbox.seed_database("gone");
+    let config = sandbox.repo().join(".archer/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[model]\nurl = \"http://elsewhere\"\n").unwrap();
+
+    assert_eq!(sandbox.count(), "1\n");
+}
+
+#[test]
+fn count_as_json_is_an_enveloped_count_zero_included() {
+    let sandbox = Sandbox::new();
+    let before_any_review = sandbox.count_in(&sandbox.repo(), true);
+    sandbox.seed_database("gone");
+    let after_one = sandbox.count_in(&sandbox.repo(), true);
+
+    assert_eq!(before_any_review, "{\"v\":1,\"count\":0}\n");
+    assert_eq!(after_one, "{\"v\":1,\"count\":1}\n");
 }

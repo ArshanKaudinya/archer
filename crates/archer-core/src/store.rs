@@ -38,7 +38,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
-/// A connection to Archer's database, configured and migrated to the current schema.
+/// A connection to Archer's database at the current schema.
 pub struct Store {
     conn: Connection,
     path: PathBuf,
@@ -66,6 +66,31 @@ impl Store {
             return Err(StoreError::WalUnavailable { path: path.to_path_buf(), journal_mode });
         }
         Store::migrated(conn, path.to_path_buf())
+    }
+
+    /// Opens the existing database at `path` for reading only, for a reader that must never
+    /// wait or change anything: it creates no database, migrates nothing, and fails at once
+    /// instead of waiting while another connection holds a lock it needs.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file is missing or cannot be opened, is not an SQLite database, is locked
+    /// by another connection, or has a schema older or newer than this build of Archer's.
+    pub fn open_read_only(path: &Path) -> Result<Store, StoreError> {
+        check_header(path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).map_err(|e| open_error(path, e))?;
+        conn.busy_timeout(Duration::ZERO).map_err(|e| open_error(path, e))?;
+        rusqlite::vtab::array::load_module(&conn).map_err(|e| open_error(path, e))?;
+        let found = user_version(&conn).map_err(|e| query_error(path, e))?;
+        if refuse_newer(path, found)? < SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooOld {
+                path: path.to_path_buf(),
+                found,
+                current: SCHEMA_VERSION,
+            });
+        }
+        Ok(Store { conn, path: path.to_path_buf() })
     }
 
     #[cfg(test)]
@@ -233,6 +258,21 @@ pub enum StoreError {
         found: u32,
         /// The newest schema version this build knows.
         supported: u32,
+    },
+
+    /// The database has an older schema, and was opened read-only, so it was not upgraded.
+    #[error(
+        "the database at {} has schema version {found}, older than version {current} that \
+         this Archer reads; run `archer status` once to upgrade it",
+        path.display()
+    )]
+    SchemaTooOld {
+        /// The database file.
+        path: PathBuf,
+        /// The schema version found in the database.
+        found: u32,
+        /// The schema version this build reads.
+        current: u32,
     },
 
     /// Bringing the database to the current schema failed. Nothing was changed.
@@ -647,6 +687,74 @@ mod tests {
             "{error:?}"
         );
         assert!(error.to_string().contains("upgrade Archer"), "{error}");
+    }
+
+    #[test]
+    fn a_read_only_store_reads_an_up_to_date_database() {
+        let (_dir, path) = temp_db();
+        let mut store = Store::open(&path).unwrap();
+        store.write(|tx| Ok(insert_repo(tx, "/src/shop/.git"))).unwrap();
+
+        let mut reader = Store::open_read_only(&path).unwrap();
+
+        assert_eq!(count_repos(&reader), 1);
+        let write = reader.write(|tx| Ok(tx.execute("DELETE FROM repos", [])?));
+        assert!(matches!(write, Err(StoreError::Query { .. })), "{write:?}");
+    }
+
+    #[test]
+    fn a_read_only_store_creates_no_missing_database() {
+        let (dir, path) = temp_db();
+
+        let error = Store::open_read_only(&path).err().unwrap();
+
+        assert!(matches!(&error, StoreError::Open { path: p, .. } if *p == path), "{error:?}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_read_only_store_refuses_an_older_schema_and_leaves_it_unmigrated() {
+        let (_dir, path) = temp_db();
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 4).unwrap();
+
+        let error = Store::open_read_only(&path).err().unwrap();
+
+        assert!(
+            matches!(
+                &error,
+                StoreError::SchemaTooOld { path: p, found: 4, current: 5 } if *p == path
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("run `archer status`"), "{error}");
+        let found: u32 = Connection::open(&path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(found, 4);
+    }
+
+    #[test]
+    fn a_read_only_store_refuses_a_newer_schema() {
+        let (_dir, path) = temp_db();
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
+
+        let error = Store::open_read_only(&path).err().unwrap();
+
+        assert!(matches!(&error, StoreError::SchemaTooNew { found: 99, .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_read_only_store_fails_at_once_on_a_database_a_writer_holds() {
+        let (_dir, path) = temp_db();
+        drop(Store::open(&path).unwrap());
+        let writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "locking_mode", "EXCLUSIVE").unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; CREATE TABLE held (x); COMMIT;").unwrap();
+
+        let error = Store::open_read_only(&path).err().unwrap();
+
+        assert!(matches!(&error, StoreError::Busy { path: p, .. } if *p == path), "{error:?}");
     }
 
     #[test]

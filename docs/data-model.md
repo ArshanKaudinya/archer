@@ -146,6 +146,9 @@ A second `archer` that cannot take the lock attaches to the running engine inste
 
 SQLite, one file per user. Each connection sets `journal_mode=WAL`, `synchronous=NORMAL`,
 `foreign_keys=ON` and `busy_timeout=5000`. The engine and the CLI open it at the same time.
+The one exception is the read-only connection of `archer status --count`, which runs in a
+shell prompt: it sets `busy_timeout=0`, changes no setting, migrates nothing, and refuses a
+database at any schema version but the current one.
 
 - Every write transaction starts with `BEGIN IMMEDIATE`, so concurrent writers queue on
   `busy_timeout` instead of failing on a stale snapshot.

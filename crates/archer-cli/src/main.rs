@@ -33,7 +33,7 @@ enum Command {
     /// Show what a review would read, without reviewing.
     Context(command::context::Args),
     /// Show whether Archer is running, what is queued and whether the model answers.
-    Status,
+    Status(command::status::Args),
     /// List findings in this repository.
     Findings(command::findings::Args),
     /// Show one finding in full.
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         None => command::engine::run(&mut out),
         Some(Command::Review(args)) => command::review::run(args, &mut out),
         Some(Command::Context(args)) => command::context::run(args, &mut out),
-        Some(Command::Status) => command::status::run(&mut out),
+        Some(Command::Status(args)) => command::status::run(&args, &mut out),
         Some(Command::Findings(args)) => command::findings::run(args, &mut out),
         Some(Command::Show(args)) => command::show::run(args, &mut out),
         Some(Command::Resolve(args)) => command::resolve::run(args, &mut out),

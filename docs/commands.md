@@ -15,8 +15,9 @@ Every command:
   only results: as `warning: <message>`, or with `--json` as
   `{"v": 1, "kind": "config_warning", "detail": "…"}`, the line the
   [running engine](#archer) reports a config warning with, without its time. `archer`,
-  `archer status` and `archer context` read your config this way; `archer hook` and
-  `archer mcp` read it too, but print no warnings, because their output belongs to the agent;
+  `archer status` (but not `archer status --count`) and `archer context` read your config
+  this way; `archer hook` and `archer mcp` read it too, but print no warnings, because their
+  output belongs to the agent;
 - prints JSON instead of text with `--json`, errors included, as
   `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout.
   Every JSON document carries its version `v` first, and the version changes only when the
@@ -397,7 +398,7 @@ error it cannot wait out, such as an unusable database.
 ## `archer status`
 
 ```text
-archer status [--json]
+archer status [--count] [--json]
 ```
 
 Says whether Archer is working and, if not, what to do:
@@ -437,7 +438,44 @@ It starts nothing, pulls no model, and creates no database or lock file.
   worktree, is `{"trusted": false, "since": null}`; the text says why.
 
 **Exit status:** 0 whatever it finds. 1 only when it cannot look, for example when `HOME`
-is not set or the database cannot be read.
+is not set or the database cannot be read. With `--count`, always 0.
+
+### In your shell prompt
+
+`archer status --count` prints only the number on the `findings` line, such as `3`, followed
+by a newline. It prints nothing when there are none to act on, outside a repository, before
+the first review, and when the database cannot be read at once: while another process holds
+it locked, or when it was written by another version of Archer (`archer status` upgrades an
+older one). It never prints on stderr and always exits 0, so it can run in your prompt:
+
+```bash
+# ~/.bashrc
+PS1='$(n=$(archer status --count); [ -n "$n" ] && printf "[%s] " "$n")'"$PS1"
+```
+
+```zsh
+# ~/.zshrc
+setopt PROMPT_SUBST
+PROMPT='$(n=$(archer status --count); [[ -n $n ]] && print -rn -- "[$n] ")'"$PROMPT"
+```
+
+```fish
+# ~/.config/fish/config.fish
+functions -c fish_prompt archer_original_prompt
+function fish_prompt
+    set -l n (archer status --count)
+    test -n "$n"; and printf '[%s] ' $n
+    archer_original_prompt
+end
+```
+
+It runs before every prompt, so it does as little as it can: it reads the database without
+creating, upgrading or waiting for it, runs one `git` process to find the repository, reads no
+config, and contacts neither the engine nor the model. It takes under 20 ms on a laptop,
+most of it in `git`.
+
+With `--json` it prints `{"v": 1, "count": 3}`, `0` included, and nothing when the database
+cannot be read at once.
 
 ## `archer findings`
 

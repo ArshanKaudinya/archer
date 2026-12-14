@@ -1120,6 +1120,7 @@ fn store_kind(error: &StoreError) -> Kind {
         | StoreError::Corrupt { .. }
         | StoreError::WalUnavailable { .. }
         | StoreError::SchemaTooNew { .. }
+        | StoreError::SchemaTooOld { .. }
         | StoreError::Migrate { .. }
         // Not I/O, so a constraint or type error that a retry would repeat.
         | StoreError::Open { .. }

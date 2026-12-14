@@ -213,7 +213,8 @@ fn class(failure: &Failure) -> Class {
             StoreError::NotADatabase { .. }
             | StoreError::Corrupt { .. }
             | StoreError::WalUnavailable { .. }
-            | StoreError::SchemaTooNew { .. },
+            | StoreError::SchemaTooNew { .. }
+            | StoreError::SchemaTooOld { .. },
         )) => Class::Fatal,
     }
 }

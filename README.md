@@ -243,6 +243,8 @@ archer findings
 `archer show 1` prints a finding in full. `archer resolve 1 fixed` records your own
 verdict, and `archer snooze 1 7d` hides a finding for a week. `archer ui` does all of this
 from one screen, a key per action, and keeps it current as reviews finish.
+`archer status --count` prints just the number to act on, for your
+[shell prompt](docs/commands.md#in-your-shell-prompt).
 
 **7. Remove Archer from the repository** when you are done with it:
 

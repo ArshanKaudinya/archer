@@ -34,6 +34,10 @@ LSP, and you through `archer ui`.
   changed since.
 - `archer status` shows whether the engine, the model and the queue are working, and what
   to do when one is not.
+- `archer status --count` prints only how many findings you can act on in the repository,
+  or nothing when there are none, for a shell prompt; `docs/commands.md` has the lines for
+  bash, zsh and fish. It never waits for the database, never writes to stderr and always
+  exits 0. With `--json` it prints `{"v": 1, "count": 3}`.
 - `archer findings`, `show`, `resolve` and `snooze` list this repository's findings (or
   every repository's with `--all-repos`), print one in full, record your verdict on it, or
   hide it for a while.

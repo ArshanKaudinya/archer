@@ -2,6 +2,7 @@
 //!
 //! Status reports problems rather than failing on them, so it exits 0 unless it cannot
 //! look at all. It starts nothing, pulls no model and creates no database or lock file.
+//! With `--count` it prints only how many findings you can act on, for a shell prompt.
 
 use std::path::Path;
 use std::time::Duration;
@@ -27,6 +28,15 @@ const MODEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// An error shown on a status line is cut to this many characters.
 const MAX_ERROR_CHARS: usize = 120;
+
+/// Arguments of `archer status`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct Args {
+    /// Print only how many findings you can act on in this repository, or nothing when there
+    /// are none; for a shell prompt. Never fails and never waits for the database.
+    #[arg(long)]
+    count: bool,
+}
 
 /// Everything `archer status` reports.
 struct Status {
@@ -58,7 +68,11 @@ enum Findings {
     ToActOn(usize),
 }
 
-pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
+pub(crate) fn run(args: &Args, out: &mut Output) -> Result<(), Failure> {
+    if args.count {
+        print_count(out);
+        return Ok(());
+    }
     let paths = Paths::from_env()?;
     let repo = current_repo()?;
     let loaded = Config::load(&paths, repo.as_ref().map(Repo::worktree))?;
@@ -97,6 +111,40 @@ pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// The version of what `--count --json` prints.
+const COUNT_VERSION: u32 = 1;
+
+/// Prints how many findings can be acted on here, for a shell prompt that runs it before
+/// every prompt. Nothing is printed when the count cannot be read at once, and nothing goes
+/// to stderr, so that a prompt never shows an error or waits on Archer.
+fn print_count(out: &mut Output) {
+    let Some(count) = count_here() else {
+        return;
+    };
+    // A prompt has no one to tell about a failed write.
+    let _ = if out.is_json() {
+        out.json(&Envelope::new(COUNT_VERSION, json!({ "count": count })))
+    } else if count > 0 {
+        out.line(count)
+    } else {
+        Ok(())
+    };
+}
+
+/// How many findings can be acted on in the current repository: 0 before the first review or
+/// outside a repository, and `None` when the database cannot be read at once as it is.
+fn count_here() -> Option<usize> {
+    let database = Paths::from_env().ok()?.database();
+    if !database.try_exists().ok()? {
+        return Some(0);
+    }
+    let Some(repo) = current_repo().ok()? else {
+        return Some(0);
+    };
+    let store = Store::open_read_only(&database).ok()?;
+    count_to_act_on(&store, &repo).ok()
 }
 
 /// Whether another process holds the engine lock. Taking the lock would create the lock
