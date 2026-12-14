@@ -565,6 +565,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use archer_core::agent::Agent;
+    use archer_core::deliver::{self, Claim, Push};
     use archer_core::finding::{
         self, Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State,
         Stored, Threshold, Verdict,
@@ -778,14 +779,18 @@ mod tests {
             ],
         );
         let mut store = fixture.store();
-        finding::mark_delivered(
+        let delivered = finding::get(&store, ids[1]).unwrap().unwrap();
+        let claimed = deliver::claim(
             &mut store,
-            ids[1],
-            archer_core::agent::Agent::Claude,
+            std::slice::from_ref(&delivered),
+            Agent::Claude,
             None,
+            Push::Prompt,
+            1,
             Timestamp::now(),
         )
         .unwrap();
+        assert_eq!(claimed, Claim::Findings(vec![delivered]));
 
         let result = call(&fixture.shop(), "list_findings", &json!({}));
 

@@ -1136,26 +1136,9 @@ pub fn reopen_due_snoozes(store: &mut Store, now: Timestamp) -> Result<usize, Fi
     })?)
 }
 
-/// Records that a finding was sent to `agent`'s session, and moves an open finding to
-/// delivered. Returns `false`, and changes nothing, if that session already had it.
-///
-/// # Errors
-///
-/// [`FindingError::NotFound`], or another error if the database fails.
-pub fn mark_delivered(
-    store: &mut Store,
-    id: FindingId,
-    agent: Agent,
-    session: Option<&str>,
-    now: Timestamp,
-) -> Result<bool, FindingError> {
-    store
-        .write(|tx| record_delivery(tx, id, agent, session, now))?
-        .ok_or(FindingError::NotFound(id))
-}
-
-/// [`mark_delivered`] within `tx`: `None` if there is no finding `id`, else whether the
-/// session did not have it yet.
+/// Records within `tx` that a finding was sent to `agent`'s session, and moves an open
+/// finding to delivered. `None` if there is no finding `id`; `Some(false)`, changing
+/// nothing, if that session already had it.
 pub(crate) fn record_delivery(
     tx: &Transaction<'_>,
     id: FindingId,
@@ -1582,6 +1565,16 @@ mod tests {
         .unwrap();
     }
 
+    fn record(
+        db: &mut Store,
+        id: FindingId,
+        agent: Agent,
+        session: Option<&str>,
+        at: Timestamp,
+    ) -> Option<bool> {
+        db.write(|tx| record_delivery(tx, id, agent, session, at)).unwrap()
+    }
+
     fn count(db: &Store, sql: &str) -> i64 {
         db.read(|conn| Ok(conn.query_row(sql, [], |row| row.get(0))?)).unwrap()
     }
@@ -1903,7 +1896,7 @@ mod tests {
     fn a_re_review_that_lowers_a_delivered_findings_severity_keeps_it_delivered() {
         let (mut db, origin) = setup();
         let id = insert(&mut db, &origin, &refund(), T0);
-        mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(1)).unwrap();
+        record(&mut db, id, Agent::Claude, Some("s1"), at(1));
         let lowered = NewFinding { severity: Severity::Low, ..refund() };
 
         store(&mut db, &origin, &lowered, &[], severity_gate(Severity::Medium), at(5)).unwrap();
@@ -1996,7 +1989,7 @@ mod tests {
         else {
             panic!("expected an insert");
         };
-        mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(1)).unwrap();
+        record(&mut db, id, Agent::Claude, Some("s1"), at(1));
         let unsure = NewFinding { confidence: 0.8, ..refund() };
 
         store(&mut db, &origin, &unsure, &[], default_gate(), at(5)).unwrap();
@@ -3037,7 +3030,7 @@ mod tests {
         let (mut db, origin) = setup();
         let id = insert(&mut db, &origin, &refund(), T0);
 
-        assert!(mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(1)).unwrap());
+        assert_eq!(record(&mut db, id, Agent::Claude, Some("s1"), at(1)), Some(true));
 
         let delivered = finding(&db, id);
         assert_eq!((delivered.state, delivered.updated_at), (State::Delivered, at(1)));
@@ -3048,13 +3041,13 @@ mod tests {
     fn a_session_gets_a_finding_at_most_once() {
         let (mut db, origin) = setup();
         let id = insert(&mut db, &origin, &refund(), T0);
-        assert!(mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(1)).unwrap());
+        assert_eq!(record(&mut db, id, Agent::Claude, Some("s1"), at(1)), Some(true));
 
-        assert!(!mark_delivered(&mut db, id, Agent::Claude, Some("s1"), at(2)).unwrap());
-        assert!(mark_delivered(&mut db, id, Agent::Claude, Some("s2"), at(3)).unwrap());
-        assert!(mark_delivered(&mut db, id, Agent::Codex, Some("s1"), at(4)).unwrap());
-        assert!(mark_delivered(&mut db, id, Agent::Claude, None, at(5)).unwrap());
-        assert!(!mark_delivered(&mut db, id, Agent::Claude, None, at(6)).unwrap());
+        assert_eq!(record(&mut db, id, Agent::Claude, Some("s1"), at(2)), Some(false));
+        assert_eq!(record(&mut db, id, Agent::Claude, Some("s2"), at(3)), Some(true));
+        assert_eq!(record(&mut db, id, Agent::Codex, Some("s1"), at(4)), Some(true));
+        assert_eq!(record(&mut db, id, Agent::Claude, None, at(5)), Some(true));
+        assert_eq!(record(&mut db, id, Agent::Claude, None, at(6)), Some(false));
 
         assert_eq!(
             deliveries(&db, id),
@@ -3075,7 +3068,7 @@ mod tests {
             let id = insert(&mut db, &origin, &refund(), T0);
             force_state(&mut db, id, state);
 
-            assert!(mark_delivered(&mut db, id, Agent::Gemini, Some("s1"), at(1)).unwrap());
+            assert_eq!(record(&mut db, id, Agent::Gemini, Some("s1"), at(1)), Some(true));
 
             assert_eq!(finding(&db, id).state, state);
             assert_eq!(deliveries(&db, id).len(), 1);
@@ -3083,12 +3076,10 @@ mod tests {
     }
 
     #[test]
-    fn delivering_a_missing_finding_is_not_found() {
+    fn delivering_a_missing_finding_records_nothing() {
         let (mut db, _) = setup();
 
-        let result = mark_delivered(&mut db, FindingId(99), Agent::Claude, None, T0);
-
-        assert!(matches!(result, Err(FindingError::NotFound(FindingId(99)))), "{result:?}");
+        assert_eq!(record(&mut db, FindingId(99), Agent::Claude, None, T0), None);
         assert_eq!(count(&db, "SELECT count(*) FROM deliveries"), 0);
     }
 

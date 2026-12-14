@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use archer_core::agent::Agent;
+use archer_core::deliver::{self, Claim, Push};
 use archer_core::finding::{
     self, Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State,
     Stored, Threshold, Verdict,
@@ -223,7 +224,18 @@ fn listing_aligns_columns_and_marks_states_other_than_open_and_report_only_findi
             ),
         ],
     );
-    finding::mark_delivered(&mut store, ids[1], Agent::Claude, None, Timestamp::now()).unwrap();
+    let delivered = finding::get(&store, ids[1]).unwrap().unwrap();
+    let claimed = deliver::claim(
+        &mut store,
+        std::slice::from_ref(&delivered),
+        Agent::Claude,
+        None,
+        Push::Prompt,
+        1,
+        Timestamp::now(),
+    )
+    .unwrap();
+    assert_eq!(claimed, Claim::Findings(vec![delivered]));
 
     let output = sandbox.archer(&repo, &["findings"]);
 
