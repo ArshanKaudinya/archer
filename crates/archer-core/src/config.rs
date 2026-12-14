@@ -903,7 +903,8 @@ impl Settings {
             |dir| is_inside_repository(dir),
             format!(
                 "must be a non-empty path relative to the repository, such as \
-                 {DEFAULT_NOTES_DIR}, with no leading `/` and no `..` component"
+                 {DEFAULT_NOTES_DIR}, with no leading `/`, no `..` component and no `.git` \
+                 component"
             ),
         )?;
         let embed_model = check(
@@ -1068,7 +1069,11 @@ fn parse_analyzers(setting: Setting<Vec<String>>) -> Result<BTreeSet<Analyzer>, 
 }
 
 fn is_inside_repository(dir: &str) -> bool {
-    !dir.is_empty() && !dir.starts_with('/') && dir.split('/').all(|component| component != "..")
+    !dir.is_empty()
+        && !dir.starts_with('/')
+        && dir
+            .split('/')
+            .all(|component| component != ".." && !component.eq_ignore_ascii_case(".git"))
 }
 
 fn is_http_url_with_host(url: &str) -> bool {
@@ -1313,17 +1318,21 @@ mod tests {
 
     #[test]
     fn notes_dir_must_be_inside_the_repository() {
-        for dir in ["", "/srv/notes", "../notes", "notes/../../x", "notes/.."] {
+        for dir in
+            ["", "/srv/notes", "../notes", "notes/../../x", "notes/..", ".git/notes", "x/.GIT"]
+        {
             assert_global_rejects_with(
                 &format!("[notes]\ndir = \"{dir}\"\n"),
                 &format!(
                     "invalid notes.dir = \"{dir}\" from {GLOBAL}: must be a non-empty path \
-                     relative to the repository, such as .archer/notes, with no leading `/` and \
-                     no `..` component"
+                     relative to the repository, such as .archer/notes, with no leading `/`, no \
+                     `..` component and no `.git` component"
                 ),
             );
         }
-        for dir in ["notes", "docs/notes/", "./notes", "a..b/notes", ".archer/notes"] {
+        for dir in
+            ["notes", "docs/notes/", "./notes", "a..b/notes", ".archer/notes", ".github/notes"]
+        {
             assert_global_accepts(&format!("[notes]\ndir = \"{dir}\"\n"));
         }
     }
@@ -1932,6 +1941,18 @@ mod tests {
         assert_eq!(loaded.warnings, []);
         assert_eq!(loaded.config.notes.dir, "docs/notes");
         assert_eq!(loaded.config.instructions.extra, [Glob::new("docs/adr/*.md").unwrap()]);
+    }
+
+    #[test]
+    fn a_repository_file_cannot_point_notes_into_git() {
+        let error =
+            resolve(None, Some((Path::new(REPO), "[notes]\ndir = \".git/hooks\"\n")), env(&[]))
+                .unwrap_err();
+
+        assert!(
+            matches!(&error, ConfigError::Invalid { key: "notes.dir", origin: Origin::File(file), .. } if file == Path::new(REPO)),
+            "{error:?}"
+        );
     }
 
     #[test]

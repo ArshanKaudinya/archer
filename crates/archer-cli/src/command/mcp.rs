@@ -1,5 +1,6 @@
 //! `archer mcp`: a Model Context Protocol server on stdin and stdout, through which any MCP
-//! client can pull this repository's findings, and the agent it serves can resolve them.
+//! client can pull this repository's findings, ask for reviews and search its notes, and the
+//! agent it serves can resolve findings and add notes.
 
 mod protocol;
 mod tools;
@@ -17,7 +18,7 @@ use crate::output::{Failure, Output};
 #[derive(Debug, Clone, Copy, clap::Args)]
 pub(crate) struct Args {
     /// The coding agent this server serves: claude, codex, cursor or gemini. With it, the
-    /// agent can resolve findings, and its verdicts count as that agent's.
+    /// agent can resolve findings and add notes, and its verdicts count as that agent's.
     #[arg(long, value_name = "AGENT")]
     agent: Option<Agent>,
 }

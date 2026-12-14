@@ -15,9 +15,15 @@ use serde::{Deserialize, Serialize};
 use crate::escape;
 use crate::glob::Glob;
 
+mod propose;
 mod search;
+mod words;
 
+pub use propose::{
+    MAX_SCOPE_PATTERNS, MAX_TEXT_BYTES, NewNote, PROPOSALS_DIR, ProposeError, propose,
+};
 pub use search::{NoteEmbedder, SEARCH_LIMIT, Search, SearchError, search};
+pub use words::search_by_words;
 
 const MAX_NOTE_BYTES: u64 = 16 * 1024;
 const MAX_NOTES: usize = 2000;
@@ -67,11 +73,13 @@ pub enum NoteKind {
 }
 
 impl NoteKind {
-    const ALL: [NoteKind; 4] =
+    /// Every kind, in the order the format lists them.
+    pub const ALL: [NoteKind; 4] =
         [NoteKind::Invariant, NoteKind::Decision, NoteKind::Convention, NoteKind::Gotcha];
 
     /// Its name, as a note's `type` spells it.
-    pub(crate) const fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             NoteKind::Invariant => "invariant",
             NoteKind::Decision => "decision",
@@ -224,8 +232,23 @@ fn problem(path: &str, line: Option<usize>, message: impl Into<String>) -> NoteP
 
 /// The note files under `dir`, sorted by path and capped at [`MAX_NOTES`].
 fn find(worktree: &Path, dir: &str, problems: &mut Vec<NoteProblem>) -> Vec<NoteFile> {
+    let (root_path, mut files) = list(worktree, dir, problems);
+    if files.len() > MAX_NOTES {
+        problems.push(problem(
+            &root_path,
+            None,
+            format!("holds {} notes; only the first {MAX_NOTES} by path are read", files.len()),
+        ));
+        files.truncate(MAX_NOTES);
+    }
+    files
+}
+
+/// The repository-relative path of the notes folder, and every note file under it, sorted
+/// by path. The folder of proposed notes is never one of them.
+fn list(worktree: &Path, dir: &str, problems: &mut Vec<NoteProblem>) -> (String, Vec<NoteFile>) {
     let Some((root, root_path)) = notes_folder(worktree, dir, problems) else {
-        return Vec::new();
+        return (String::new(), Vec::new());
     };
     let mut files = Vec::new();
     let mut folders = vec![(root, root_path.clone())];
@@ -273,7 +296,9 @@ fn find(worktree: &Path, dir: &str, problems: &mut Vec<NoteProblem>) -> Vec<Note
                     "is a symbolic link, which Archer does not follow; put the note itself here",
                 ));
             } else if file_type.is_dir() {
-                folders.push((entry.path(), path));
+                if !is_proposals(&path) {
+                    folders.push((entry.path(), path));
+                }
             } else if let Some(stem) = name.strip_suffix(NOTE_EXTENSION) {
                 if file_type.is_file() {
                     files.push(NoteFile { name: stem.to_owned(), path, absolute: entry.path() });
@@ -284,15 +309,19 @@ fn find(worktree: &Path, dir: &str, problems: &mut Vec<NoteProblem>) -> Vec<Note
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    if files.len() > MAX_NOTES {
-        problems.push(problem(
-            &root_path,
-            None,
-            format!("holds {} notes; only the first {MAX_NOTES} by path are read", files.len()),
-        ));
-        files.truncate(MAX_NOTES);
+    (root_path, files)
+}
+
+/// Whether the repository-relative folder `path` is that of proposed notes, or inside it,
+/// as a case-insensitive file system would find it.
+fn is_proposals(path: &str) -> bool {
+    let length = PROPOSALS_DIR.len();
+    match (path.get(..length), path.get(length..)) {
+        (Some(start), Some(rest)) => {
+            start.eq_ignore_ascii_case(PROPOSALS_DIR) && (rest.is_empty() || rest.starts_with('/'))
+        }
+        _ => false,
     }
-    files
 }
 
 /// The notes folder and its repository-relative path, or `None` when there are no notes to
@@ -324,6 +353,10 @@ fn notes_folder(
         folder.push(name);
         names.push(name.to_str().unwrap_or_default());
         let path = names.join("/");
+        if name.eq_ignore_ascii_case(".git") {
+            problems.push(problem(&path, None, "is git's own folder; keep notes elsewhere"));
+            return None;
+        }
         match fs::symlink_metadata(&folder) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 problems.push(problem(
@@ -349,7 +382,16 @@ fn notes_folder(
         problems.push(outside());
         return None;
     }
-    Some((folder, names.join("/")))
+    let path = names.join("/");
+    if is_proposals(&path) {
+        problems.push(problem(
+            &path,
+            None,
+            "holds proposed notes, which reviews never read; set notes.dir to another folder",
+        ));
+        return None;
+    }
+    Some((folder, path))
 }
 
 fn read(file: &NoteFile) -> Result<Note, NoteProblem> {
@@ -657,6 +699,43 @@ mod tests {
         assert!(notes.notes.is_empty(), "expected no notes, got {:?}", notes.notes);
         assert_eq!(notes.problems.len(), 1, "expected one problem, got {:?}", notes.problems);
         notes.problems[0].to_string()
+    }
+
+    #[test]
+    fn a_notes_folder_inside_git_is_never_read() {
+        let worktree = worktree();
+        write(worktree.path(), ".git/notes/a.md", "---\ntype: gotcha\n---\nPlanted\n");
+        write(worktree.path(), "x/.GIT/b.md", "---\ntype: gotcha\n---\nPlanted\n");
+
+        let in_git = load(worktree.path(), ".git/notes");
+        let in_upper_git = load(worktree.path(), "x/.GIT");
+
+        assert_eq!(only_problem(&in_git), ".git: is git's own folder; keep notes elsewhere");
+        assert_eq!(
+            only_problem(&in_upper_git),
+            "x/.GIT: is git's own folder; keep notes elsewhere"
+        );
+    }
+
+    #[test]
+    fn proposed_notes_are_never_read_even_inside_the_notes_folder() {
+        let worktree = worktree();
+        let note = "---\ntype: gotcha\n---\nText\n";
+        write(worktree.path(), ".archer/real.md", note);
+        write(worktree.path(), ".archer/proposed-notes/proposal.md", note);
+        write(worktree.path(), ".archer/Proposed-Notes/deeper/proposal.md", note);
+
+        let vault = load(worktree.path(), ".archer");
+        let proposals = load(worktree.path(), ".archer/proposed-notes/");
+
+        assert_eq!(vault.problems, []);
+        let paths: Vec<&str> = vault.notes.iter().map(|note| note.path.as_str()).collect();
+        assert_eq!(paths, [".archer/real.md"]);
+        assert_eq!(
+            only_problem(&proposals),
+            ".archer/proposed-notes: holds proposed notes, which reviews never read; set \
+             notes.dir to another folder"
+        );
     }
 
     #[test]

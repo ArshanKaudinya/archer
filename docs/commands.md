@@ -29,7 +29,7 @@ Every command:
 | [`archer context`](#archer-context) | Shows what a review would read, without reviewing |
 | [`archer trust`](#archer-trust) | Lets Archer run this repository's own tools, which run its code |
 | [`archer uninstall`](#archer-uninstall) | Removes everything `archer init` added |
-| [`archer mcp`](#archer-mcp) | Serves this worktree's findings to coding agents over MCP, and takes their verdicts |
+| [`archer mcp`](#archer-mcp) | Serves this worktree's findings and notes to coding agents over MCP, and takes their verdicts, notes and review requests |
 | [`archer notify`, `archer hook`](#plumbing) | Run by the hooks, not by you |
 
 ## Exit status
@@ -851,11 +851,14 @@ archer mcp [--agent <claude|codex|cursor|gemini>]
 A [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout,
 which an agent client starts in the worktree whose findings it wants. It offers the tools
 `list_findings`, which lists that worktree's findings, `get_finding`, which shows one in
-full, and, with `--agent`, `resolve_finding`, which records that agent's verdict on one;
-[agents.md](agents.md#mcp-server) describes them and what an agent reads.
+full, `request_review`, which asks for a review as [`archer review`](#archer-review) does,
+`search_notes`, which finds the repository's notes, and, with `--agent`,
+`resolve_finding`, which records that agent's verdict on a finding, and `propose_note`,
+which writes a proposed note that no review reads until you accept it; [agents.md](agents.md#mcp-server) describes them and what an agent reads.
 
-- `--agent` names the agent the server serves, and its verdicts count as that agent's, as
-  with `archer resolve --agent`. Without it, the server offers no `resolve_finding`. Unlike
+- `--agent` names the agent the server serves. Its verdicts count as that agent's, as
+  with `archer resolve --agent`, and its review requests are tagged with it, as its commits
+  are. Without it, the server offers no `resolve_finding` and no `propose_note`. Unlike
   `resolve`'s flag, it shows in `--help`, because you write it when you register the server
   with an agent.
 - Messages are JSON-RPC 2.0, one per line. Stdout carries responses and nothing else;
@@ -873,7 +876,10 @@ full, and, with `--agent`, `resolve_finding`, which records that agent's verdict
   back exactly as sent.
 - Started outside a git repository, it still runs, and each tool call says it has no
   repository.
-- Only `resolve_finding` writes to the database, and the server never creates it.
+- Only `resolve_finding`, and `search_notes` when it caches the vectors of the notes it
+  embeds, write to the database, and the server never creates it. `request_review` saves
+  its request as `archer review` does, and `propose_note` writes one new file into
+  `.archer/proposed-notes/` in the worktree.
 
 `--json` is a usage error: the server's output is JSON-RPC already.
 

@@ -927,6 +927,10 @@ A refund never exceeds the captured amount, even for a partial capture. See [[ca
 - Files and folders whose names start with `.` are skipped, as Obsidian does, so a vault's
   `.obsidian` settings and `.trash` are never read. At most 2000 notes are read, the first
   by path.
+- `.archer/proposed-notes/`, where agents propose notes (see
+  [agents.md](agents.md#mcp-server)), is never read, even inside the notes directory, and
+  the notes directory may not be inside it. A notes directory with a `.git` folder on its
+  path is refused.
 
 ### Instruction rules
 

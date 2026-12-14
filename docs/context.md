@@ -161,6 +161,16 @@ A refund never exceeds the captured amount, even for a partial capture.
 - Notes are read from your worktree, so a note applies as soon as you save it, committed
   or not. A note must be at most 16 KiB, and at most 2000 notes are read.
 - To keep notes elsewhere in the repository, set `notes.dir`.
+- A coding agent can search the notes and propose one through the
+  [MCP server](agents.md#mcp-server). Its search is the one above, by meaning, and falls
+  back to words when the embedding model cannot be used: the notes that share the most of
+  the query's words, in their name, type, tags and text, come first.
+- A proposed note is not a note. It is a file in `.archer/proposed-notes/`, uncommitted,
+  which no review and no search reads, even when `notes.dir` contains that folder, so an
+  agent cannot steer the review of its own changes. It becomes a note when you move it into
+  `notes.dir`; a later `archer notes review` command will do that for you.
+- `notes.dir` may not be `.archer/proposed-notes` or a folder inside it, and no folder on
+  its path may be named `.git`.
 
 The full format is in [data-model.md](data-model.md#notes).
 
