@@ -1,6 +1,10 @@
 //! The whole product loop, end to end, with the real `archer` binary: a commit in a
 //! repository with Archer installed reaches the running engine through the git hook, a stub
-//! Ollama server reviews it, the finding is stored, and Claude Code's hooks deliver it.
+//! Ollama server reviews it, the finding is stored, and Claude Code's or Codex's hooks
+//! deliver it, or an agent pulls and resolves it through the MCP server.
+//!
+//! `archer ui` has no end-to-end test here: without a terminal it only prints what
+//! `archer findings` prints, so there is no path that resolves a finding without a pty.
 //!
 //! The 50 ms budget of `archer notify` is measured by ignored tests, with the engine stopped
 //! and running, because a debug build is slower. Run them on a release build:
@@ -45,9 +49,9 @@ const EVIDENCE: &str = "for price in prices[1:]:";
 const BUG_LINE: u32 = 3;
 const TITLE: &str = "The first price is left out of the total";
 
-/// A git repository, a home and XDG directories of its own, and a `claude` that fails at
-/// everything first on `PATH`, so that `archer init` never runs the real one; removed when
-/// dropped. Short names keep the socket path under macOS's 104-byte limit.
+/// A git repository, a home, XDG directories and a Codex folder of its own, and a `claude`
+/// that fails at everything first on `PATH`, which holds no real `claude` or `codex`;
+/// removed when dropped. Short names keep the socket path under macOS's 104-byte limit.
 struct Sandbox {
     root: PathBuf,
     model_url: String,
@@ -95,14 +99,18 @@ impl Sandbox {
         self.root.join("marker")
     }
 
+    fn codex_home(&self) -> PathBuf {
+        self.root.join("codex-home")
+    }
+
     /// Gives `command` this sandbox's home, XDG directories, model server and git identity,
     /// and runs it in the repository. Git passes all of it on to the hooks it runs.
     fn isolated<'a>(&self, command: &'a mut Command) -> &'a mut Command {
         let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let search_path = std::env::join_paths(
-            std::iter::once(self.root.join("b")).chain(std::env::split_paths(&inherited)),
-        )
-        .unwrap();
+        let inherited = std::env::split_paths(&inherited)
+            .filter(|dir| !dir.join("claude").exists() && !dir.join("codex").exists());
+        let search_path =
+            std::env::join_paths(std::iter::once(self.root.join("b")).chain(inherited)).unwrap();
         command
             .current_dir(self.repo())
             .env("PATH", search_path)
@@ -111,6 +119,7 @@ impl Sandbox {
             .env("XDG_DATA_HOME", self.root.join("d"))
             .env("XDG_STATE_HOME", self.root.join("s"))
             .env("XDG_CACHE_HOME", self.root.join("k"))
+            .env("CODEX_HOME", self.codex_home())
             .env("ARCHER_MODEL_URL", &self.model_url)
             .env_remove("ARCHER_MODEL")
             .env("GIT_CEILING_DIRECTORIES", &self.root)
@@ -142,6 +151,32 @@ impl Sandbox {
     /// A repository with a post-commit hook of the user's own that writes a marker, and one
     /// file in one commit, then `archer init`.
     fn install(&self) {
+        self.install_with(&["init"]);
+    }
+
+    /// [`Sandbox::install`] with `archer init --codex`, and a `codex` first on `PATH` that
+    /// registers an MCP server in `$CODEX_HOME/config.toml` for `mcp add`, as the real one
+    /// does.
+    fn install_for_codex(&self) {
+        let codex = self.root.join("b/codex");
+        let script = r#"#!/bin/sh
+[ "$1 $2" = "mcp add" ] || exit 1
+name=$3
+shift 4
+command=$1
+shift
+args=''
+for arg in "$@"; do args="$args${args:+, }\"$arg\""; done
+mkdir -p "$CODEX_HOME"
+printf '[mcp_servers.%s]\ncommand = "%s"\nargs = [%s]\n' "$name" "$command" "$args" \
+    >> "$CODEX_HOME/config.toml"
+"#;
+        fs::write(&codex, script).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        self.install_with(&["init", "--codex", "--no-instructions"]);
+    }
+
+    fn install_with(&self, init: &[&str]) {
         self.git(&["init", "-q", "-b", "main"]);
         let hook = self.repo().join(".git/hooks/post-commit");
         fs::write(&hook, format!("#!/bin/sh\necho ran >> '{}'\n", self.marker().display()))
@@ -151,7 +186,7 @@ impl Sandbox {
         self.git(&["add", FILE]);
         self.git(&["commit", "-q", "-m", "Add the price total"]);
 
-        let init = self.archer(&["init"], "");
+        let init = self.archer(init, "");
         assert_eq!(init.status.code(), Some(0), "archer init: {}", stderr(&init));
         fs::remove_file(self.marker()).unwrap();
     }
@@ -209,6 +244,25 @@ impl Sandbox {
     /// Runs Claude Code's hook for `event` with `input`, as Claude Code does.
     fn claude_hook(&self, event: &str, input: &Value) -> Output {
         self.archer(&["hook", "claude", event], &input.to_string())
+    }
+
+    /// Runs Codex's hook for `event` with `input`, as Codex does.
+    fn codex_hook(&self, event: &str, input: &Value) -> Output {
+        self.archer(&["hook", "codex", event], &input.to_string())
+    }
+
+    /// Codex's input to its hook for `event` in `session`: the fields every event has, then
+    /// `fields`. Codex never says how long a command ran.
+    fn codex_input(&self, session: &str, event: &str, fields: &Value) -> Value {
+        let mut input = json!({
+            "session_id": session,
+            "transcript_path": null,
+            "cwd": self.repo(),
+            "hook_event_name": event,
+            "model": "gpt-5-codex",
+        });
+        input.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        input
     }
 
     /// The findings `archer findings --json` lists for the repository.
@@ -572,6 +626,165 @@ fn an_agent_commit_is_reviewed_and_its_finding_reaches_claude() {
     assert_eq!(resolve.status.code(), Some(0), "{}", stderr(&resolve));
     assert_eq!(stdout(&resolve), format!("Rejected #{id}.\n"));
     assert_eq!(sandbox.findings(), Vec::<Value>::new());
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn an_agent_commit_is_reviewed_and_its_finding_reaches_codex() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install_for_codex();
+    let hooks = fs::read_to_string(sandbox.codex_home().join("hooks.json")).unwrap();
+    assert!(hooks.contains("\"archer hook codex stop\""), "{hooks}");
+    let config = fs::read_to_string(sandbox.codex_home().join("config.toml")).unwrap();
+    assert!(config.contains("[mcp_servers.archer]"), "{config}");
+    let mut engine = sandbox.start_engine();
+    engine.wait_for("model ready line", |line| line["kind"] == "model_ready");
+
+    let head = sandbox.commit_bug();
+    let tool_use = sandbox.codex_hook(
+        "post-tool-use",
+        &sandbox.codex_input(
+            SESSION,
+            "PostToolUse",
+            &json!({
+                "turn_id": "turn-7",
+                "tool_name": "Bash",
+                "tool_use_id": "call_1",
+                "tool_input": { "command": "git commit -m 'Skip the header row'" },
+                "tool_response": "[main 1a2b3c4] Skip the header row",
+            }),
+        ),
+    );
+    let stop_input = |active: bool| {
+        sandbox.codex_input(
+            SESSION,
+            "Stop",
+            &json!({ "turn_id": "turn-7", "stop_hook_active": active, "last_assistant_message": "Done." }),
+        )
+    };
+    // Settled first, so that Stop never depends on its 20 s cap for a review still running.
+    engine.wait_for("end of the commit's review with 1 new finding", |line| {
+        is_finished_with_one_new_finding(line, &head)
+    });
+    let stop = sandbox.codex_hook("stop", &stop_input(false));
+    let continued_stop = sandbox.codex_hook("stop", &stop_input(true));
+    let new_session = sandbox.codex_hook(
+        "session-start",
+        &sandbox.codex_input(
+            "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+            "SessionStart",
+            &json!({ "source": "startup" }),
+        ),
+    );
+
+    assert!(sandbox.marker().exists(), "the user's own post-commit hook did not run");
+    assert_eq!(tool_use.status.code(), Some(0), "{}", stderr(&tool_use));
+    assert_eq!((stdout(&tool_use), stderr(&tool_use)), (String::new(), String::new()));
+    assert_eq!(
+        stop.status.code(),
+        Some(0),
+        "stderr: {}\nlog: {}\nengine:\n{}",
+        stderr(&stop),
+        sandbox.log(),
+        engine.output()
+    );
+    assert_eq!(stderr(&stop), "");
+    let decision: Value = serde_json::from_str(&stdout(&stop))
+        .unwrap_or_else(|error| panic!("not one JSON object ({error}): {}", stdout(&stop)));
+    assert_eq!(decision.as_object().unwrap().len(), 2, "{decision}");
+    assert_eq!(decision["decision"], "block");
+    let findings = sandbox.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["state"], "delivered");
+    assert_eq!(findings[0]["commit"], head);
+    let id = findings[0]["id"].as_i64().unwrap();
+    let reason = decision["reason"].as_str().unwrap();
+    assert!(reason.contains(TITLE), "{reason}");
+    assert!(reason.contains(&format!("#{id} ")), "{reason}");
+    assert!(reason.contains(&format!("archer resolve {id} fixed --agent codex")), "{reason}");
+    for silent in [&continued_stop, &new_session] {
+        assert_eq!(silent.status.code(), Some(0), "{}", stderr(silent));
+        assert_eq!((stdout(silent), stderr(silent)), (String::new(), String::new()));
+    }
+    let database = rusqlite::Connection::open(sandbox.root.join("d/archer/archer.db")).unwrap();
+    let reviewed_for: (String, String) = database
+        .query_row("SELECT agent, session FROM jobs WHERE target = ?1", [&head], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(reviewed_for, ("codex".to_owned(), SESSION.to_owned()));
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_finding_is_listed_and_resolved_through_mcp() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let mut engine = sandbox.start_engine();
+    let head = sandbox.commit_bug();
+    engine.wait_for("end of the commit's review with 1 new finding", |line| {
+        is_finished_with_one_new_finding(line, &head)
+    });
+    // Stopped, so that no write of the engine's can hold the database while it is read.
+    drop(engine);
+    let findings = sandbox.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let id = findings[0]["id"].as_i64().unwrap();
+    let count_before = sandbox.archer(&["status", "--count"], "");
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "claude-code", "version": "2.1.0" } } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "list_findings", "arguments": {} } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "resolve_finding",
+            "arguments": { "id": id, "verdict": "rejected", "reason": "Row 0 is a header" } } }),
+    ];
+    let session: String = messages.iter().map(|message| message.to_string() + "\n").collect();
+
+    let server = sandbox.archer(&["mcp", "--agent", "claude"], &session);
+
+    assert_eq!(server.status.code(), Some(0), "{}", stderr(&server));
+    let responses: Vec<Value> =
+        stdout(&server).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25", "{}", responses[0]);
+    let listed = &responses[1]["result"];
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(listed["isError"], false, "{listed}");
+    let listing = listed["content"][0]["text"].as_str().unwrap();
+    assert!(listing.contains(&format!("#{id} high {FILE}:{BUG_LINE}  {TITLE}")), "{listing}");
+    let resolved = &responses[2]["result"];
+    assert_eq!(responses[2]["id"], 3);
+    assert_eq!(resolved["isError"], false, "{resolved}");
+    assert_eq!(resolved["content"][0]["text"], format!("Rejected #{id}."));
+
+    assert_eq!(count_before.status.code(), Some(0));
+    assert_eq!(stdout(&count_before), "1\n");
+    let count_after = sandbox.archer(&["status", "--count"], "");
+    assert_eq!(count_after.status.code(), Some(0));
+    assert_eq!((stdout(&count_after), stderr(&count_after)), (String::new(), String::new()));
+    let show = sandbox.archer(&["show", &id.to_string(), "--json"], "");
+    assert_eq!(show.status.code(), Some(0), "{}", stderr(&show));
+    let shown: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(shown["state"], "rejected", "{shown}");
+    let database = rusqlite::Connection::open(sandbox.root.join("d/archer/archer.db")).unwrap();
+    let verdict: (String, String, String) = database
+        .query_row(
+            "SELECT verdict, reason, actor FROM verdicts WHERE finding_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        verdict,
+        ("rejected".to_owned(), "Row 0 is a header".to_owned(), "claude".to_owned())
+    );
     assert_eq!(sandbox.log(), "");
 }
 
