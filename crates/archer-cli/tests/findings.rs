@@ -543,6 +543,18 @@ fn snooze_hides_a_finding_for_the_given_time() {
     assert_eq!(all.matches(" (snoozed)\n").count(), 2, "{all}");
     assert_eq!(snoozed.lines().count(), 2, "{snoozed}");
     assert!(shown.contains("\nSnoozed until 20"), "{shown}");
+
+    let listed_json = json(&sandbox.archer(&repo, &["findings", "--json", "--state", "snoozed"]));
+    let shown_json = json(&sandbox.archer(&repo, &["show", "--json", "2"]));
+
+    let listed_until = listed_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["id"] == 2)
+        .map(|finding| &finding["snoozed_until"]);
+    assert_eq!(listed_until, Some(&json!(until)), "{listed_json}");
+    assert_eq!(shown_json["snoozed_until"], until, "{shown_json}");
 }
 
 #[test]

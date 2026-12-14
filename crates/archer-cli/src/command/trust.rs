@@ -34,7 +34,7 @@ enum Outcome {
 #[derive(Serialize)]
 struct Report<'a> {
     v: u32,
-    repo: &'a Path,
+    git_dir: &'a Path,
     trusted: bool,
     since: Option<Timestamp>,
     changed: bool,
@@ -53,7 +53,13 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
             Outcome::Revoked => (false, None, true),
             Outcome::WasNotTrusted => (false, None, false),
         };
-        return Ok(out.json(&Report { v: 1, repo: repo.worktree(), trusted, since, changed })?);
+        return Ok(out.json(&Report {
+            v: 1,
+            git_dir: repo.common_dir(),
+            trusted,
+            since,
+            changed,
+        })?);
     }
     let message = match outcome {
         Outcome::Granted(_) => format!(

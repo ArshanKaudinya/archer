@@ -474,7 +474,7 @@ same order and with the same filters as the text. Its `gate` is `report` for a
 report-only finding and `deliver` for any other:
 
 ```json
-{"v": 1, "findings": [{"id": 43, "fingerprint": "62f34de6…", "repo": "/Users/ana/src/shop", …, "gate": "deliver", …}]}
+{"v": 1, "findings": [{"id": 43, "fingerprint": "62f34de6…", "worktree": "/Users/ana/src/shop", …, "gate": "deliver", …}]}
 ```
 
 **Exit status:** 1 when the current directory is not in a git worktree and `--all-repos`
@@ -511,7 +511,9 @@ to agents over MCP, as report only. Control characters in text from the model ar
 escaped, such as `\u{001B}`. It only reads, and never creates the database.
 
 **JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with
-`"v": 1` added. Its `dictated` is `true` for a finding marked dictated.
+`"v": 1` added. Its `dictated` is `true` for a finding marked dictated, and its
+`snoozed_until` is when a snoozed finding opens again, in Unix milliseconds, even once that
+time has passed.
 
 **Exit status:** 1 with `there is no finding #43` when there is no such finding.
 
@@ -766,11 +768,12 @@ Run again, it changes nothing and says since when, as a day in UTC:
 `This repository was not trusted.` when there was nothing to take back. It creates no
 database.
 
-**JSON:** `since` is when the repository was trusted, in Unix milliseconds, and `null`
-when it is not:
+**JSON:** `git_dir` is the git directory every worktree of the repository shares, which
+is what Archer knows the repository by, so it is the same in each of them. `since` is when
+the repository was trusted, in Unix milliseconds, and `null` when it is not:
 
 ```json
-{"v": 1, "repo": "/Users/ana/src/shop", "trusted": true, "since": 1765532400000, "changed": true}
+{"v": 1, "git_dir": "/Users/ana/src/shop/.git", "trusted": true, "since": 1765532400000, "changed": true}
 ```
 
 In a folder whose `.git` file names another repository's git directory without being one

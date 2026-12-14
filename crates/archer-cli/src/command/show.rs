@@ -1,5 +1,6 @@
 //! `archer show`: one finding in full.
 
+use archer_core::actionable::is_snooze_running;
 use archer_core::escape;
 use archer_core::finding::{self, Finding, FindingId, Gate, State};
 use archer_core::time::Timestamp;
@@ -73,7 +74,7 @@ fn describe(finding: &Finding, now: Timestamp) -> Vec<String> {
             .push("Not pushed to agents, because text a review read dictated its title".to_owned());
     }
     if let (State::Snoozed, Some(until)) = (finding.state, finding.snoozed_until) {
-        let verb = if until > now { "Snoozed until" } else { "Snooze ended" };
+        let verb = if is_snooze_running(finding, now) { "Snoozed until" } else { "Snooze ended" };
         lines.push(format!("{verb} {}", utc(until)));
     }
     lines.push(format!("{commit}, model {}", escape::for_display(&finding.model)));

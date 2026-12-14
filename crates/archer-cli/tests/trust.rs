@@ -42,6 +42,10 @@ impl Sandbox {
         self.root.join("repo")
     }
 
+    fn git_dir(&self) -> String {
+        self.repo().join(".git").to_str().unwrap().to_owned()
+    }
+
     fn database(&self) -> PathBuf {
         self.root.join("d/archer/archer.db")
     }
@@ -151,14 +155,14 @@ fn trust_as_json_twice_keeps_the_first_time() {
 
     let since = first["since"].as_i64().unwrap();
     assert!(since >= before, "{first}");
-    let repo = sandbox.repo().to_str().unwrap().to_owned();
+    let git_dir = sandbox.git_dir();
     assert_eq!(
         first,
-        json!({ "v": 1, "repo": repo, "trusted": true, "since": since, "changed": true })
+        json!({ "v": 1, "git_dir": git_dir, "trusted": true, "since": since, "changed": true })
     );
     assert_eq!(
         second,
-        json!({ "v": 1, "repo": repo, "trusted": true, "since": since, "changed": false })
+        json!({ "v": 1, "git_dir": git_dir, "trusted": true, "since": since, "changed": false })
     );
 }
 
@@ -183,14 +187,14 @@ fn revoke_as_json_twice_changes_only_once() {
     let first = sandbox.trust_json(&["--revoke"]);
     let second = sandbox.trust_json(&["--revoke"]);
 
-    let repo = sandbox.repo().to_str().unwrap().to_owned();
+    let git_dir = sandbox.git_dir();
     assert_eq!(
         first,
-        json!({ "v": 1, "repo": repo, "trusted": false, "since": null, "changed": true })
+        json!({ "v": 1, "git_dir": git_dir, "trusted": false, "since": null, "changed": true })
     );
     assert_eq!(
         second,
-        json!({ "v": 1, "repo": repo, "trusted": false, "since": null, "changed": false })
+        json!({ "v": 1, "git_dir": git_dir, "trusted": false, "since": null, "changed": false })
     );
 }
 
@@ -214,6 +218,23 @@ fn every_worktree_and_subdirectory_of_a_repository_shares_its_trust() {
     let from_linked = stdout(&sandbox.archer_in(&sandbox.root.join("linked"), &["trust"]));
 
     assert!(from_linked.starts_with("This repository is already trusted, since "), "{from_linked}");
+}
+
+#[test]
+fn trust_as_json_names_the_same_git_directory_from_every_worktree() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["commit", "-q", "--allow-empty", "-m", "First"]);
+    sandbox.git(&["worktree", "add", "-q", "../linked"]);
+
+    let from_main = sandbox.trust_json(&[]);
+    let from_linked: Value = serde_json::from_str(&stdout(
+        &sandbox.archer_in(&sandbox.root.join("linked"), &["trust", "--json"]),
+    ))
+    .unwrap();
+
+    assert_eq!(from_main["git_dir"], sandbox.git_dir());
+    assert_eq!(from_linked["git_dir"], sandbox.git_dir());
+    assert_eq!(from_linked["changed"], false);
 }
 
 #[test]

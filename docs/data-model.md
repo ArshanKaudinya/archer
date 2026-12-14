@@ -894,7 +894,7 @@ text instead, for the reason in [agents.md](agents.md#mcp-server):
 {
   "id": 43,
   "fingerprint": "62f34de6bcf1df026bae1379cdbe3ef173b1adcab818ab0ba102f82c8772cc28",
-  "repo": "/home/ana/src/shop",
+  "worktree": "/home/ana/src/shop",
   "commit": "9fceb02d0ae598e95dc970b74767f19372d61af8",
   "path": "payments/refund.py",
   "line_start": 88,
@@ -904,6 +904,7 @@ text instead, for the reason in [agents.md](agents.md#mcp-server):
   "severity": "high",
   "confidence": 0.82,
   "state": "open",
+  "snoozed_until": null,
   "gate": "deliver",
   "dictated": false,
   "title": "Refund can exceed the captured amount",
@@ -913,6 +914,11 @@ text instead, for the reason in [agents.md](agents.md#mcp-server):
   "created_at": 1765532461000
 }
 ```
+
+`worktree` is the root of the worktree whose review last reported the finding; a
+repository's worktrees share its findings, so this can differ from the worktree you run a
+command in. `commit` is `null` for uncommitted changes. `snoozed_until` is when a snoozed
+finding opens again, and `null` unless `state` is `snoozed`. Times are Unix milliseconds.
 
 `gate` is `deliver` when the finding is pushed into agents' sessions, and `report` when
 it is only listed, because its severity is below `delivery.min_severity` or its confidence

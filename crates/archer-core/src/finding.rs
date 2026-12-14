@@ -265,8 +265,7 @@ pub struct Threshold {
 }
 
 /// The least confidence a finding needs to be delivered: a number from 0.5 to 1.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize)]
-#[serde(try_from = "f64")]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct MinConfidence(f64);
 
 // Never NaN: every value is in `MinConfidence::RANGE`.
@@ -527,7 +526,6 @@ pub struct Finding {
     /// What identifies it across reviews.
     pub fingerprint: Fingerprint,
     /// The worktree of the job that last reported it.
-    #[serde(rename = "repo")]
     pub worktree: PathBuf,
     /// The commit it is in, or `None` for uncommitted changes.
     #[serde(serialize_with = "serialize_commit")]
@@ -548,6 +546,8 @@ pub struct Finding {
     pub confidence: f64,
     /// Where it is in its lifecycle.
     pub state: State,
+    /// When a snoozed finding opens again; `None` unless it is snoozed.
+    pub snoozed_until: Option<Timestamp>,
     /// Whether it is pushed into agents' sessions or only listed.
     pub gate: Gate,
     /// Whether a review ever found its title word for word in what it read, as a planted
@@ -562,7 +562,6 @@ pub struct Finding {
     /// The exact model digest that produced it.
     pub model: String,
     /// When it was first stored.
-    #[serde(serialize_with = "serialize_millis")]
     pub created_at: Timestamp,
     /// The repository it belongs to.
     #[serde(skip)]
@@ -573,9 +572,6 @@ pub struct Finding {
     /// The version of the prompt that produced it.
     #[serde(skip)]
     pub prompt_version: u32,
-    /// When a snoozed finding opens again.
-    #[serde(skip)]
-    pub snoozed_until: Option<Timestamp>,
     /// When it last changed.
     #[serde(skip)]
     pub updated_at: Timestamp,
@@ -1573,14 +1569,6 @@ fn serialize_commit<S: Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     commit.as_ref().map(CommitId::as_str).serialize(serializer)
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's serialize_with passes a reference to the field"
-)]
-fn serialize_millis<S: Serializer>(at: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_i64(at.as_millis())
 }
 
 #[cfg(test)]
@@ -3536,7 +3524,7 @@ mod tests {
         let expected = r#"{
   "id": 1,
   "fingerprint": "62f34de6bcf1df026bae1379cdbe3ef173b1adcab818ab0ba102f82c8772cc28",
-  "repo": "/home/ana/src/shop",
+  "worktree": "/home/ana/src/shop",
   "commit": "9fceb02d0ae598e95dc970b74767f19372d61af8",
   "path": "payments/refund.py",
   "line_start": 88,
@@ -3546,6 +3534,7 @@ mod tests {
   "severity": "high",
   "confidence": 0.82,
   "state": "open",
+  "snoozed_until": null,
   "gate": "deliver",
   "dictated": false,
   "title": "Refund can exceed the captured amount",
@@ -3566,6 +3555,18 @@ mod tests {
         let json = serde_json::to_value(finding(&db, id)).unwrap();
 
         assert_eq!(json["commit"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn finding_json_says_when_a_snooze_ends() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        snooze(&mut db, id, at(100), at(1)).unwrap();
+
+        let json = serde_json::to_value(finding(&db, id)).unwrap();
+
+        assert_eq!(json["state"], "snoozed");
+        assert_eq!(json["snoozed_until"], at(100).as_millis());
     }
 
     #[test]

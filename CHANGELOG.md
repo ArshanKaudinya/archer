@@ -122,6 +122,7 @@ and Claude Code as the only agent.
 
 ### Changed
 
+- Finding JSON names the worktree a finding was last reported in `worktree`, not `repo`, and says when a snooze ends as `snoozed_until`; `archer trust --json` names the repository by its shared git directory, `git_dir`, in place of `repo`.
 - A later review of a finding stores its new confidence as well as its severity.
 - A finding merged from several passes, or stored on another finding of its review that quotes the same code, takes the severity and confidence of one pass's claim, and is pushed to your agent only when one claim passes the gate on its own, rather than taking the highest severity of one and the highest confidence of another. An analyzer warning raises the confidence of the claim of its own kind.
 - A repository's file that sets `delivery.min_severity` below yours is warned about, rather than ignored silently.
