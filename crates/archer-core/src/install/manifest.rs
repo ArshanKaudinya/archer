@@ -13,6 +13,10 @@ use crate::paths;
 
 const VERSION: u8 = 1;
 
+/// How a new file Archer writes in its folder before moving it into place is named, after
+/// which comes what makes the name its own.
+pub(super) const STAGED_PREFIX: &str = "new.";
+
 /// Far more than any real manifest, so that reading one never costs much.
 const MAX_BYTES: u64 = 1 << 20;
 
@@ -75,6 +79,15 @@ impl Manifest {
         self.save()
     }
 
+    /// Records `change` in place of the change at `index`, or after the others without one,
+    /// and saves.
+    pub(super) fn put(&mut self, index: Option<usize>, change: Change) -> Result<(), InstallError> {
+        match index {
+            Some(index) => self.replace(index, change),
+            None => self.record(change),
+        }
+    }
+
     /// Replaces the change at `index` with `change` and saves.
     pub(super) fn replace(&mut self, index: usize, change: Change) -> Result<(), InstallError> {
         if let Some(recorded) = self.changes.get_mut(index) {
@@ -98,11 +111,12 @@ impl Manifest {
         if !self.changes.is_empty() {
             return Ok(());
         }
-        // Removed while held: a run waiting on it notices it is gone and takes a new one.
-        remove_if_exists(&self.lock_path)?;
         let Some(dir) = self.path.parent() else {
             return Ok(());
         };
+        remove_staged(dir)?;
+        // Removed while held: a run waiting on it notices it is gone and takes a new one.
+        remove_if_exists(&self.lock_path)?;
         match fs::remove_dir(dir) {
             Ok(()) => Ok(()),
             Err(error)
@@ -150,6 +164,24 @@ impl Manifest {
         }
         written
     }
+}
+
+/// Removes the new files a run that was stopped left in `dir`, Archer's own folder, before
+/// it could move them into place.
+fn remove_staged(dir: &Path) -> Result<(), InstallError> {
+    let io_error = |source| InstallError::Io { action: "read", path: dir.to_owned(), source };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(io_error(source)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(io_error)?;
+        if entry.file_name().to_string_lossy().starts_with(STAGED_PREFIX) {
+            remove_if_exists(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the manifest at `path` records any change, read without the lock: it is only

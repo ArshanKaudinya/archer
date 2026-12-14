@@ -1,10 +1,12 @@
 //! The Claude Code hooks `archer init` adds to a worktree's personal settings file, and the
-//! line in `info/exclude` that keeps that file out of git when Archer creates it.
+//! lines in `info/exclude` that keep the files Archer creates for Claude Code out of git.
 //!
 //! The settings file is the user's. Archer changes it only through a new file renamed over
 //! it, and only if it still holds what Archer read, so that a write by Claude Code at the
 //! same moment is not lost: Archer reads it again and starts over.
 
+pub(super) mod instructions;
+pub(super) mod mcp;
 mod settings;
 
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -15,12 +17,13 @@ use std::path::{Path, PathBuf};
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
-use super::manifest::Manifest;
+use super::manifest::{Manifest, STAGED_PREFIX};
 use super::{
-    Change, Created, Deleted, ExcludeLine, InstallError, Notice, Report, SettingsKey, Undo,
-    WorktreeId, hook, metadata_if_exists,
+    Change, Created, Deleted, ExcludeLine, InstallError, Notice, PerWorktree, Report, SettingsKey,
+    Undo, WorktreeId, hook, metadata_if_exists, recorded,
 };
 use crate::git::{GitError, Repo};
+use crate::paths;
 use settings::{MAX_BYTES, SettingsError};
 
 const SETTINGS_DIR: &str = ".claude";
@@ -196,7 +199,7 @@ pub(super) fn install(
                     let (event, command) = (*event, command.clone());
                     report.notice(Notice::SimilarClaudeHook { path: path.clone(), event, command });
                 }
-                let previous = recorded(manifest.changes(), &id);
+                let previous = recorded(manifest.changes(), PerWorktree::ClaudeHooks, &id);
                 let Some(edited) = addition.text else {
                     // Recorded even when someone else added them, so that the hooks act here.
                     if previous.is_none() {
@@ -222,20 +225,22 @@ pub(super) fn install(
                     created: Created::Nothing,
                     added_keys,
                 };
-                record(manifest, change, || {
-                    replace(&path, settings.text.as_bytes(), edited.as_bytes(), settings.mode)
+                record(manifest, previous, change, || {
+                    let (old, new) = (settings.text.as_bytes(), edited.as_bytes());
+                    replace(&staging(repo), &path, old, new, settings.mode)
                 })?
             }
             Found::Missing { has_dir } => {
-                exclude(manifest, repo, &path, report)?;
+                exclude(manifest, repo, ExcludeLine::ClaudeSettings, &path, report)?;
                 let document =
                     settings::new_document().map_err(|problem| bad_settings(&path, &problem))?;
                 let created = if has_dir { Created::File } else { Created::FileAndDirectory };
                 let mut added_keys = vec![SettingsKey::Hooks];
                 added_keys.extend(ClaudeEvent::ALL.map(SettingsKey::Event));
                 let change = Change::ClaudeHooks { worktree: id.clone(), created, added_keys };
-                record(manifest, change, || {
-                    create_settings(worktree, has_dir, document.as_bytes())
+                let previous = recorded(manifest.changes(), PerWorktree::ClaudeHooks, &id);
+                record(manifest, previous, change, || {
+                    create_settings(&staging(repo), worktree, has_dir, document.as_bytes())
                 })?
             }
         };
@@ -249,8 +254,16 @@ pub(super) fn install(
     Err(kept_changing(&path))
 }
 
-/// Where the worktree `id` of `repo` is now, if it still exists. `current` is the worktree
-/// `repo` is.
+/// Where a worktree Archer recorded is now.
+pub(super) enum Located {
+    At(PathBuf),
+    /// Git no longer lists it.
+    Gone,
+    /// Git lists it, but it is not where git says, or git cannot say where it is.
+    Unreachable,
+}
+
+/// Where the worktree `id` of `repo` is now. `current` is the worktree `repo` is.
 ///
 /// # Errors
 ///
@@ -260,9 +273,9 @@ pub(super) fn locate(
     repo: &Repo,
     id: &WorktreeId,
     current: Option<&WorktreeId>,
-) -> Result<Option<PathBuf>, InstallError> {
+) -> Result<Located, InstallError> {
     if current == Some(id) {
-        return Ok(Some(repo.worktree().to_owned()));
+        return Ok(Located::At(repo.worktree().to_owned()));
     }
     let common = repo.common_dir();
     let path = match id {
@@ -270,35 +283,83 @@ pub(super) fn locate(
             Some(parent) if common.file_name().is_some_and(|name| name == ".git") => {
                 parent.to_owned()
             }
-            _ => return Ok(None),
+            // Only the main worktree knows where it is when its git directory is elsewhere.
+            _ => return Ok(Located::Unreachable),
         },
         WorktreeId::Linked(name) => {
             let admin = common.join("worktrees").join(name);
+            if !admin.is_dir() {
+                return Ok(Located::Gone);
+            }
             let gitdir = admin.join("gitdir");
             let mut content = Vec::new();
             match File::open(&gitdir)
                 .and_then(|file| file.take(MAX_GITDIR_BYTES).read_to_end(&mut content))
             {
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Located::Unreachable);
+                }
                 Err(source) => {
                     return Err(InstallError::Io { action: "read", path: gitdir, source });
                 }
             }
             let Ok(text) = String::from_utf8(content) else {
-                return Ok(None);
+                return Ok(Located::Unreachable);
             };
             let dot_git = admin.join(text.trim_end_matches(['\n', '\r']));
             let Some(worktree) = dot_git.parent() else {
-                return Ok(None);
+                return Ok(Located::Unreachable);
             };
             worktree.to_owned()
         }
     };
     let Ok(path) = fs::canonicalize(&path) else {
-        return Ok(None);
+        return Ok(Located::Unreachable);
     };
-    Ok(is_worktree_of(repo, &path)?.then_some(path))
+    Ok(if is_worktree_of(repo, &path)? { Located::At(path) } else { Located::Unreachable })
+}
+
+/// Every worktree git lists for `repo`, and where each is now: the main worktree unless the
+/// repository is bare, and each folder of `<git common dir>/worktrees`.
+///
+/// # Errors
+///
+/// [`InstallError::Io`] when the list of linked worktrees cannot be read, and
+/// [`InstallError::Git`] when git cannot say whether the repository is bare.
+pub(super) fn listed_worktrees(
+    repo: &Repo,
+    current: Option<&WorktreeId>,
+) -> Result<Vec<(WorktreeId, Located)>, InstallError> {
+    let admin = repo.common_dir().join("worktrees");
+    let mut ids = Vec::new();
+    if repo.has_main_worktree()? {
+        ids.push(WorktreeId::Main);
+    }
+    match fs::read_dir(&admin) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|source| InstallError::Io {
+                    action: "read",
+                    path: admin.clone(),
+                    source,
+                })?;
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                ids.extend(WorktreeId::try_from(format!("{}{name}", super::LINKED_PREFIX)).ok());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(InstallError::Io { action: "read", path: admin, source }),
+    }
+    let mut listed = Vec::new();
+    for id in ids {
+        let located = locate(repo, &id, current)?;
+        listed.push((id, located));
+    }
+    Ok(listed)
 }
 
 /// Removes Archer's hooks from the settings of `worktree`, and says what went with them.
@@ -312,6 +373,7 @@ pub(super) fn locate(
 ///
 /// [`InstallError::Io`] when a file cannot be read, for a recorded worktree, or changed.
 pub(super) fn uninstall(
+    staging: &Path,
     worktree: &Path,
     record: Option<(Created, &[SettingsKey])>,
 ) -> Result<Undo<Deleted>, InstallError> {
@@ -335,7 +397,7 @@ pub(super) fn uninstall(
         let settings = match found {
             Found::Missing { has_dir } => {
                 if has_dir && created == Created::FileAndDirectory {
-                    remove_empty_dir(&dir, &path)?;
+                    remove_empty_dir(&dir)?;
                 }
                 return Ok(Undo::Gone);
             }
@@ -353,14 +415,12 @@ pub(super) fn uninstall(
         let written = if delete {
             remove_unchanged(&path, settings.text.as_bytes())?
         } else {
-            replace(&path, settings.text.as_bytes(), removed.text.as_bytes(), settings.mode)?
+            let (old, new) = (settings.text.as_bytes(), removed.text.as_bytes());
+            replace(staging, &path, old, new, settings.mode)?
         };
         if written == Written::Done {
-            let deleted = if delete {
-                remove_dir_if_created(created, &dir, &path)?
-            } else {
-                Deleted::Nothing
-            };
+            let deleted =
+                if delete { remove_dir_if_created(created, &dir)? } else { Deleted::Nothing };
             return Ok(Undo::Done(deleted));
         }
     }
@@ -385,7 +445,7 @@ pub(super) fn unexclude(
     for _ in 0..ATTEMPTS {
         let Some((content, mode)) = read_exclude(&path)? else {
             if created == Created::FileAndDirectory {
-                remove_empty_dir(&info, &path)?;
+                remove_empty_dir(&info)?;
             }
             return Ok(Undo::Gone);
         };
@@ -396,45 +456,27 @@ pub(super) fn unexclude(
         let written = if delete {
             remove_unchanged(&path, &content)?
         } else {
-            replace(&path, &content, &without, mode)?
+            replace(&staging(repo), &path, &content, &without, mode)?
         };
         if written == Written::Done {
-            let deleted = if delete {
-                remove_dir_if_created(created, &info, &path)?
-            } else {
-                Deleted::Nothing
-            };
+            let deleted =
+                if delete { remove_dir_if_created(created, &info)? } else { Deleted::Nothing };
             return Ok(Undo::Done(deleted));
         }
     }
     Err(kept_changing(&path))
 }
 
-/// The index of the record of Archer's hooks in the settings of worktree `id` among
-/// `changes`, and the record.
-pub(super) fn recorded(changes: &[Change], id: &WorktreeId) -> Option<(usize, Change)> {
-    changes.iter().enumerate().find_map(|(index, change)| match change {
-        Change::ClaudeHooks { worktree, .. } if worktree == id => Some((index, change.clone())),
-        _ => None,
-    })
-}
-
-/// Records `change`, a record of Archer's hooks in a worktree's settings, in place of the
-/// one already there for that worktree, then makes it with `write`. If `write` does not
+/// Records `change` in place of `previous`, the record of the same kind for the same
+/// worktree and its index, if there is one, then makes it with `write`. If `write` does not
 /// make the change, the manifest is put back as it was.
 fn record(
     manifest: &mut Manifest,
+    previous: Option<(usize, Change)>,
     change: Change,
     write: impl FnOnce() -> Result<Written, InstallError>,
 ) -> Result<Option<Change>, InstallError> {
-    let Change::ClaudeHooks { worktree, .. } = &change else {
-        return Ok(None);
-    };
-    let previous = recorded(manifest.changes(), worktree);
-    match &previous {
-        Some((index, _)) => manifest.replace(*index, change.clone())?,
-        None => manifest.record(change.clone())?,
-    }
+    manifest.put(previous.as_ref().map(|(index, _)| *index), change.clone())?;
     let written = write();
     if !matches!(written, Ok(Written::Done)) {
         // The error that stopped the change matters more than one putting the record back.
@@ -450,21 +492,26 @@ fn record(
     }
 }
 
-/// Adds the line that keeps the settings file at `settings` out of git to `info/exclude`,
-/// creating the file, and `info`, if they are missing, unless git already ignores it.
+/// Adds `line`, which keeps the file at `file` out of git, to `info/exclude`, creating the
+/// file, and `info`, if they are missing, unless git already ignores it.
 fn exclude(
     manifest: &mut Manifest,
     repo: &Repo,
-    settings: &Path,
+    line: ExcludeLine,
+    file: &Path,
     report: &mut Report<Change>,
 ) -> Result<(), InstallError> {
-    if repo.ignores(settings)? {
+    if repo.ignores(file)? {
         return Ok(());
     }
-    let line = ExcludeLine::ClaudeSettings;
     // A second record would make `uninstall` remove a second, identical line: the user's.
-    let already =
-        manifest.changes().iter().find(|change| matches!(change, Change::Excluded { .. })).cloned();
+    let already = manifest
+        .changes()
+        .iter()
+        .find(
+            |change| matches!(change, Change::Excluded { line: excluded, .. } if *excluded == line),
+        )
+        .cloned();
     let path = exclude_path(repo);
     for _ in 0..ATTEMPTS {
         let found = read_exclude(&path)?;
@@ -479,9 +526,15 @@ fn exclude(
         }
         let written = match found {
             Some((content, mode)) => {
-                replace(&path, &content, &with_line(&content, line.as_str().as_bytes()), mode)
+                let with = with_line(&content, line.as_str().as_bytes());
+                replace(&staging(repo), &path, &content, &with, mode)
             }
-            None => create_exclude(&path, created, &with_line(&[], line.as_str().as_bytes())),
+            None => create_exclude(
+                &staging(repo),
+                &path,
+                created,
+                &with_line(&[], line.as_str().as_bytes()),
+            ),
         };
         if already.is_none() && !matches!(written, Ok(Written::Done)) {
             let _ = manifest.forget_last();
@@ -496,7 +549,12 @@ fn exclude(
 
 /// Creates `info/exclude` at `path` holding `content`, and `info` first if Archer is to
 /// create it.
-fn create_exclude(path: &Path, created: Created, content: &[u8]) -> Result<Written, InstallError> {
+fn create_exclude(
+    staging: &Path,
+    path: &Path,
+    created: Created,
+    content: &[u8],
+) -> Result<Written, InstallError> {
     let Some(info) = path.parent() else {
         return Ok(Written::Raced);
     };
@@ -515,7 +573,7 @@ fn create_exclude(path: &Path, created: Created, content: &[u8]) -> Result<Writt
             }
         }
     }
-    let written = create(path, content);
+    let written = create(staging, path, content);
     if created == Created::FileAndDirectory && !matches!(written, Ok(Written::Done)) {
         // Archer made the directory a moment ago and nothing of Archer's is in it.
         let _ = fs::remove_dir(info);
@@ -571,25 +629,38 @@ enum Found {
         /// Whether `.claude` exists.
         has_dir: bool,
     },
-    File(Settings),
+    File(TextFile),
 }
 
-/// A settings file as read.
-struct Settings {
+/// A file of the user's that Archer edits, as read: the settings, or the instructions.
+struct TextFile {
     text: String,
     /// Its permission bits, which a replacement keeps.
     mode: u32,
     hard_links: u64,
 }
 
-impl Settings {
+/// Why a new file renamed over a [`TextFile`] would not be faithful to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum Unfaithful {
+    #[error("it is read-only")]
+    ReadOnly,
+    #[error("it has other hard links, which a replacement would not keep")]
+    HardLinked,
+}
+
+impl TextFile {
+    fn new(text: String, metadata: &fs::Metadata) -> Self {
+        Self { text, mode: metadata.permissions().mode() & MODE_BITS, hard_links: metadata.nlink() }
+    }
+
     /// Whether a new file renamed over this one would be faithful to it: one the user may
     /// write, and that no other name shares.
-    fn replaceable(&self) -> Result<(), SettingsError> {
+    fn replaceable(&self) -> Result<(), Unfaithful> {
         if self.mode & OWNER_WRITE == 0 {
-            Err(SettingsError::ReadOnly)
+            Err(Unfaithful::ReadOnly)
         } else if self.hard_links > 1 {
-            Err(SettingsError::HardLinked)
+            Err(Unfaithful::HardLinked)
         } else {
             Ok(())
         }
@@ -618,11 +689,7 @@ fn read(worktree: &Path) -> Result<Found, InstallError> {
         read_capped(&path)?.ok_or_else(|| bad_settings(&path, &SettingsError::TooLarge))?;
     let text =
         String::from_utf8(content).map_err(|_| bad_settings(&path, &SettingsError::NotUtf8))?;
-    Ok(Found::File(Settings {
-        text,
-        mode: metadata.permissions().mode() & MODE_BITS,
-        hard_links: metadata.nlink(),
-    }))
+    Ok(Found::File(TextFile::new(text, &metadata)))
 }
 
 /// `info/exclude` and its mode, or `None` when there is none.
@@ -663,14 +730,14 @@ enum Written {
 /// a new file renamed over it, so that a reader sees the old file or the new one. Nothing
 /// is written if the file no longer holds `expected`.
 fn replace(
+    staging: &Path,
     path: &Path,
     expected: &[u8],
     content: &[u8],
     mode: u32,
 ) -> Result<Written, InstallError> {
-    let temporary = temporary_beside(path);
     let io_error = |source| InstallError::Io { action: "write", path: path.to_owned(), source };
-    write_new(&temporary, content, Some(mode)).map_err(io_error)?;
+    let temporary = write_temporary(staging, path, content, Some(mode)).map_err(io_error)?;
     let unchanged = holds(path, expected);
     if !matches!(unchanged, Ok(true)) {
         let _ = fs::remove_file(&temporary);
@@ -685,10 +752,9 @@ fn replace(
 }
 
 /// Creates the file at `path` holding `content`, never replacing one that appeared.
-fn create(path: &Path, content: &[u8]) -> Result<Written, InstallError> {
-    let temporary = temporary_beside(path);
+fn create(staging: &Path, path: &Path, content: &[u8]) -> Result<Written, InstallError> {
     let io_error = |source| InstallError::Io { action: "create", path: path.to_owned(), source };
-    write_new(&temporary, content, None).map_err(io_error)?;
+    let temporary = write_temporary(staging, path, content, None).map_err(io_error)?;
     let moved = hook::move_without_replacing(&temporary, path);
     if moved.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -702,6 +768,7 @@ fn create(path: &Path, content: &[u8]) -> Result<Written, InstallError> {
 
 /// Creates the settings file of `worktree`, and its directory unless `has_dir`.
 fn create_settings(
+    staging: &Path,
     worktree: &Path,
     has_dir: bool,
     content: &[u8],
@@ -722,7 +789,7 @@ fn create_settings(
             }
         }
     }
-    let created = create(&settings_path(worktree), content);
+    let created = create(staging, &settings_path(worktree), content);
     if !has_dir && !matches!(created, Ok(Written::Done)) {
         // Archer made the directory a moment ago and nothing of Archer's is in it.
         let _ = fs::remove_dir(dir);
@@ -757,26 +824,15 @@ fn holds(path: &Path, expected: &[u8]) -> Result<bool, InstallError> {
 
 /// Once the file Archer created in `dir` is deleted, removes `dir` too if Archer created it
 /// and it is empty, and says what was deleted.
-fn remove_dir_if_created(
-    created: Created,
-    dir: &Path,
-    file: &Path,
-) -> Result<Deleted, InstallError> {
-    if created == Created::FileAndDirectory && remove_empty_dir(dir, file)? {
+fn remove_dir_if_created(created: Created, dir: &Path) -> Result<Deleted, InstallError> {
+    if created == Created::FileAndDirectory && remove_empty_dir(dir)? {
         return Ok(Deleted::FileAndDirectory);
     }
     Ok(Deleted::File)
 }
 
-/// Removes `dir` if it is empty, after the temporary file Archer may have left beside
-/// `file` in it when it was stopped, and says whether it removed it.
-fn remove_empty_dir(dir: &Path, file: &Path) -> Result<bool, InstallError> {
-    let temporary = temporary_beside(file);
-    match fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(InstallError::Io { action: "remove", path: temporary, source }),
-    }
+/// Removes `dir` if it is empty, and says whether it removed it.
+fn remove_empty_dir(dir: &Path) -> Result<bool, InstallError> {
     match fs::remove_dir(dir) {
         Ok(()) => Ok(true),
         Err(error)
@@ -793,38 +849,66 @@ fn remove_empty_dir(dir: &Path, file: &Path) -> Result<bool, InstallError> {
     }
 }
 
-/// Writes `content` to a new file at `path`, with the permission bits `mode` if given, and
-/// otherwise with those any new file gets. A file already there is one Archer left when it
-/// was stopped: the name is Archer's own, and the install lock lets one Archer at a time
-/// use it.
-fn write_new(path: &Path, content: &[u8], mode: Option<u32>) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    if mode.is_some() {
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    let written = file
-        .write_all(content)
-        .and_then(|()| {
-            mode.map_or(Ok(()), |mode| file.set_permissions(Permissions::from_mode(mode)))
-        })
-        .and_then(|()| file.sync_all());
-    if written.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    written
+/// Archer's folder in the git directory of `repo`, where it writes a new file before moving
+/// it into place.
+pub(super) fn staging(repo: &Repo) -> PathBuf {
+    paths::install_dir(repo.common_dir())
 }
 
-fn temporary_beside(path: &Path) -> PathBuf {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".archer-new");
-    PathBuf::from(temporary)
+/// How many names a new file may try before Archer gives up on finding a free one.
+const MAX_NAMES: u32 = 100;
+
+/// Writes `content`, with the permission bits `mode` if given and otherwise those any new
+/// file gets, to a new file that Archer then moves to `target`, and gives its path. The file
+/// is in `staging`, where git never shows it, unless `staging` is on another file system
+/// than `target`, which a move cannot cross: then it is beside `target`, where a run stopped
+/// before the move leaves it in sight. Its name is one no file had: a name that is taken is
+/// passed over, never reused.
+fn write_temporary(
+    staging: &Path,
+    target: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+) -> io::Result<PathBuf> {
+    let beside = target.parent().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let same_device = match (fs::metadata(staging), fs::metadata(beside)) {
+        (Ok(staging), Ok(beside)) => staging.dev() == beside.dev(),
+        _ => false,
+    };
+    let process = std::process::id();
+    for attempt in 0..MAX_NAMES {
+        let path = if same_device {
+            staging.join(format!("{STAGED_PREFIX}{process}.{attempt}"))
+        } else {
+            let mut name = target.as_os_str().to_owned();
+            name.push(format!(".archer-new.{process}.{attempt}"));
+            PathBuf::from(name)
+        };
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        if mode.is_some() {
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = file
+            .write_all(content)
+            .and_then(|()| {
+                mode.map_or(Ok(()), |mode| file.set_permissions(Permissions::from_mode(mode)))
+            })
+            .and_then(|()| file.sync_all());
+        return match written {
+            Ok(()) => Ok(path),
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                Err(error)
+            }
+        };
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "every name Archer tried is taken"))
 }
 
 /// Whether `worktree` is still a worktree of `repo`: it may have been removed, or replaced
@@ -858,7 +942,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Written, replace, with_line, without_line};
+    use super::{STAGED_PREFIX, Written, replace, with_line, without_line};
 
     const LINE: &[u8] = b"/.claude/settings.local.json";
 
@@ -894,7 +978,7 @@ mod tests {
         let path = dir.path().join("settings.local.json");
         fs::write(&path, "{\"theirs\": 1}").unwrap();
 
-        let written = replace(&path, b"{}", b"{\"hooks\": {}}", 0o644).unwrap();
+        let written = replace(dir.path(), &path, b"{}", b"{\"hooks\": {}}", 0o644).unwrap();
 
         assert_eq!(written, Written::Raced);
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"theirs\": 1}");
@@ -902,14 +986,20 @@ mod tests {
     }
 
     #[test]
-    fn a_temporary_file_a_crash_left_is_replaced() {
+    fn a_new_file_is_written_in_the_staging_folder_under_a_name_no_file_has() {
         let dir = TempDir::new().unwrap();
+        let staging = dir.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let taken = staging.join(format!("{STAGED_PREFIX}{}.0", std::process::id()));
+        fs::write(&taken, "someone's").unwrap();
         let path = dir.path().join("settings.local.json");
         fs::write(&path, "{}").unwrap();
-        fs::write(dir.path().join("settings.local.json.archer-new"), "stale").unwrap();
 
-        assert_eq!(replace(&path, b"{}", b"{\"a\": 1}", 0o644).unwrap(), Written::Done);
+        assert_eq!(replace(&staging, &path, b"{}", b"{\"a\": 1}", 0o644).unwrap(), Written::Done);
+
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\": 1}");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "someone's");
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

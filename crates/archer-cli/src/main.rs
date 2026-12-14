@@ -47,9 +47,9 @@ enum Command {
     /// Write this repository's findings as SARIF, for editors and code scanning.
     Export(command::export::Args),
     /// Set Archer up in this repository.
-    Init,
+    Init(command::init::Args),
     /// Remove everything `archer init` added.
-    Uninstall,
+    Uninstall(command::uninstall::Args),
     /// Let Archer run this repository's own tools, which run its code, or stop it.
     Trust(command::trust::Args),
     /// Serve this worktree's findings to coding agents over MCP, on stdin and stdout.
@@ -96,8 +96,8 @@ fn main() -> ExitCode {
             Err(error) => Err(error),
         },
         Some(Command::Export(args)) => command::export::run(args, &mut out),
-        Some(Command::Init) => command::init::run(&mut out),
-        Some(Command::Uninstall) => command::uninstall::run(&mut out),
+        Some(Command::Init(args)) => command::init::run(args, &mut out),
+        Some(Command::Uninstall(args)) => command::uninstall::run(args, &mut out),
         Some(Command::Trust(args)) => command::trust::run(args, &mut out),
         Some(Command::Mcp(args)) => command::mcp::run(args, &mut out),
         Some(Command::Lsp) => command::lsp::run(&mut out),

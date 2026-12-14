@@ -1,5 +1,6 @@
 //! Installing and removing what `archer init` adds to a repository, recorded in a manifest:
-//! the git hooks, and the Claude Code hooks in the worktree's personal settings.
+//! the git hooks, the Claude Code hooks in the worktree's personal settings, Archer's MCP
+//! server registered with Claude Code, and Archer's instructions for Claude Code.
 //!
 //! Both commands hold an exclusive lock beside the manifest from start to end, so runs at
 //! the same time take turns. [`init`] inspects every hook and the Claude Code settings
@@ -14,10 +15,12 @@ mod claude;
 mod hook;
 mod manifest;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
@@ -26,6 +29,7 @@ use crate::escape;
 use crate::git::{GitError, Repo};
 use crate::paths;
 pub use claude::ClaudeEvent;
+use claude::Located;
 use hook::Plan;
 pub use hook::{Hook, HookManager};
 use manifest::Manifest;
@@ -62,14 +66,60 @@ pub enum Change {
         /// The keys Archer added, which go again once nothing is left in them.
         added_keys: Vec<SettingsKey>,
     },
-    /// Archer added `line` to the repository's `info/exclude`, so that git ignores the
-    /// settings file it created.
+    /// Archer added `line` to the repository's `info/exclude`, so that git ignores a file
+    /// it created.
     Excluded {
         /// The line.
         line: ExcludeLine,
         /// What Archer created for it.
         created: Created,
     },
+    /// Archer registered its MCP server with Claude Code, in local scope for a worktree,
+    /// through `claude mcp add`.
+    McpServer {
+        /// The worktree.
+        worktree: WorktreeId,
+        /// The `archer` the server runs, so that it is removed only while it still runs it.
+        command: String,
+    },
+    /// Archer added its instructions for Claude Code to a worktree's `CLAUDE.local.md`.
+    ClaudeInstructions {
+        /// The worktree.
+        worktree: WorktreeId,
+        /// What Archer created for them: nothing, or the file.
+        created: Created,
+    },
+}
+
+/// A kind of change Archer records at most once for each worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerWorktree {
+    ClaudeHooks,
+    McpServer,
+    ClaudeInstructions,
+}
+
+impl Change {
+    /// The kind of this change and its worktree, for a change made once per worktree.
+    fn per_worktree(&self) -> Option<(PerWorktree, &WorktreeId)> {
+        match self {
+            Self::ClaudeHooks { worktree, .. } => Some((PerWorktree::ClaudeHooks, worktree)),
+            Self::McpServer { worktree, .. } => Some((PerWorktree::McpServer, worktree)),
+            Self::ClaudeInstructions { worktree, .. } => {
+                Some((PerWorktree::ClaudeInstructions, worktree))
+            }
+            Self::Wrote { .. } | Self::Moved { .. } | Self::Excluded { .. } => None,
+        }
+    }
+}
+
+/// The index of the record of `kind` for worktree `id` among `changes`, and the record.
+fn recorded(changes: &[Change], kind: PerWorktree, id: &WorktreeId) -> Option<(usize, Change)> {
+    changes
+        .iter()
+        .enumerate()
+        .find(|(_, change)| change.per_worktree() == Some((kind, id)))
+        .map(|(index, change)| (index, change.clone()))
 }
 
 /// A worktree of a repository, named by what moving it does not change. It is written
@@ -240,6 +290,26 @@ pub enum Undone {
         /// What went with it.
         deleted: Deleted,
     },
+    /// Archer's MCP server was removed from Claude Code for a worktree.
+    McpServer {
+        /// The worktree.
+        worktree: WorktreeId,
+    },
+    /// The record of Archer's MCP server for a worktree was dropped without running
+    /// `claude`, so Claude Code may still list the server.
+    McpServerForgotten {
+        /// The worktree.
+        worktree: WorktreeId,
+        /// The command that removes the server, run in the worktree.
+        command: String,
+    },
+    /// Archer's instructions were removed from a worktree's `CLAUDE.local.md`.
+    ClaudeInstructions {
+        /// The worktree.
+        worktree: WorktreeId,
+        /// What went with them: nothing, or the file.
+        deleted: Deleted,
+    },
 }
 
 /// A line Archer adds to `info/exclude`.
@@ -248,6 +318,9 @@ pub enum ExcludeLine {
     /// The worktree's personal Claude Code settings.
     #[serde(rename = "/.claude/settings.local.json")]
     ClaudeSettings,
+    /// The worktree's personal instructions for Claude Code.
+    #[serde(rename = "/CLAUDE.local.md")]
+    ClaudeInstructions,
 }
 
 impl ExcludeLine {
@@ -256,7 +329,69 @@ impl ExcludeLine {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeSettings => "/.claude/settings.local.json",
+            Self::ClaudeInstructions => "/CLAUDE.local.md",
         }
+    }
+
+    /// The file the line keeps out of git in `worktree`.
+    fn file(self, worktree: &Path) -> PathBuf {
+        match self {
+            Self::ClaudeSettings => claude::settings_path(worktree),
+            Self::ClaudeInstructions => claude::instructions::path(worktree),
+        }
+    }
+}
+
+/// Whether [`init`] adds Archer's instructions for Claude Code to the worktree's
+/// `CLAUDE.local.md`, or brings them up to date. Instructions already current stay whatever
+/// this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instructions {
+    /// Write them.
+    Add,
+    /// Leave them out, because the user said no.
+    Decline,
+    /// Leave them out and say how to add them, because nobody could be asked.
+    Unasked,
+}
+
+/// Why Archer leaves a worktree's `CLAUDE.local.md` alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionsProblem {
+    /// Git tracks it, so what Archer adds would reach everyone who clones the repository.
+    Tracked,
+    /// Archer's markers in it were edited, so Archer cannot tell its block from the rest.
+    MarkersEdited,
+    /// It is not a regular file, such as a link.
+    NotAFile,
+    /// It is larger than Archer reads.
+    TooLarge,
+    /// It is not UTF-8.
+    NotUtf8,
+    /// It is read-only.
+    ReadOnly,
+    /// Other names share it, which a new file renamed over it would not keep.
+    HardLinked,
+}
+
+impl fmt::Display for InstructionsProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tracked => {
+                "git tracks it, so Archer's instructions would reach everyone who clones the \
+                 repository"
+            }
+            Self::MarkersEdited => {
+                "Archer's markers in it, `<!-- archer:begin -->` and `<!-- archer:end -->`, \
+                 were edited, so Archer cannot tell its text from yours"
+            }
+            Self::NotAFile => "it is not a regular file",
+            Self::TooLarge => "it is over 1 MiB",
+            Self::NotUtf8 => "it is not UTF-8 text",
+            Self::ReadOnly => "it is read-only",
+            Self::HardLinked => "it has other hard links, which a new file would not keep",
+        })
     }
 }
 
@@ -287,6 +422,21 @@ impl From<ContentHash> for String {
     fn from(hash: ContentHash) -> Self {
         hash.0
     }
+}
+
+/// Why `uninstall` could not check Archer's MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "because", rename_all = "snake_case")]
+pub enum Unverified {
+    /// There is no `claude` on `PATH`.
+    NoClaude,
+    /// `claude` ran past its time limit, and was stopped.
+    TimedOut,
+    /// `claude` failed.
+    ClaudeFailed {
+        /// What it said.
+        detail: String,
+    },
 }
 
 /// Something a command reports besides the changes it made or undid.
@@ -385,9 +535,118 @@ pub enum Notice {
     /// No `archer` is on the `PATH` that `init` ran with, so Claude Code cannot run
     /// Archer's hooks.
     ArcherNotOnPath,
+    /// Claude Code already runs this `archer` as its MCP server `archer` in `dir`, so `init`
+    /// left it.
+    McpServerAlreadyRegistered {
+        /// The worktree.
+        dir: PathBuf,
+    },
+    /// Claude Code already has an MCP server named `archer` in `dir` that runs `command`,
+    /// not this `archer`, so `init` left it: it is the user's.
+    McpServerTaken {
+        /// The worktree.
+        dir: PathBuf,
+        /// What the server runs, as Claude Code shows it; empty when it shows none.
+        command: String,
+    },
+    /// The MCP server `archer` that `init` registered in `dir` now runs `command`, so
+    /// `uninstall` left it, and its record.
+    McpServerChanged {
+        /// The worktree.
+        dir: PathBuf,
+        /// What the server runs now, as Claude Code shows it; empty when it shows none.
+        command: String,
+    },
+    /// There is no `claude` on `PATH`, so Archer changed nothing in Claude Code. The user
+    /// runs `command` in `dir`.
+    ClaudeNotFound {
+        /// Where to run it.
+        dir: PathBuf,
+        /// The command Archer would have run.
+        command: String,
+    },
+    /// `claude` ran past its time limit, so Archer stopped it, and what it did is not known.
+    /// The user checks in `dir`, and runs `command` there if needed.
+    ClaudeTimedOut {
+        /// Where to run it.
+        dir: PathBuf,
+        /// The command Archer would have run.
+        command: String,
+    },
+    /// `claude` failed, and what it did is not known. The user checks in `dir`, and runs
+    /// `command` there if needed.
+    ClaudeFailed {
+        /// Where to run it.
+        dir: PathBuf,
+        /// The command Archer would have run.
+        command: String,
+        /// What `claude` said.
+        detail: String,
+    },
+    /// `uninstall` could not check Archer's server in `dir`, `because` of `claude`, so it
+    /// kept the server and its record. The user runs `command` there while the server is
+    /// there, or `archer uninstall --forget-mcp` when it is not.
+    McpServerUnverified {
+        /// Where to run it.
+        dir: PathBuf,
+        /// The command that removes the server.
+        command: String,
+        /// What went wrong with `claude`.
+        #[serde(flatten)]
+        because: Unverified,
+    },
+    /// `uninstall` could not find `worktree`, which git still lists, so it kept what it
+    /// recorded there, and the lines that keep its files out of git.
+    WorktreeUnreachable {
+        /// The worktree.
+        worktree: WorktreeId,
+    },
+    /// `init --instructions` found Archer's instructions current in the file at `path`
+    /// without having written them, so it left them, and `uninstall` leaves them too.
+    InstructionsNotArchers {
+        /// The file.
+        path: PathBuf,
+    },
+    /// Archer's instructions for Claude Code were already current in the file at `path`, so
+    /// `init` left it.
+    InstructionsInstalled {
+        /// The instructions file.
+        path: PathBuf,
+    },
+    /// Nobody could be asked whether to add Archer's instructions for Claude Code to the
+    /// file at `path`, so `init` left them out.
+    InstructionsNotAsked {
+        /// The instructions file.
+        path: PathBuf,
+    },
+    /// `init` left the instructions file at `path` alone, because of `problem`.
+    InstructionsLeftAlone {
+        /// The instructions file.
+        path: PathBuf,
+        /// Why.
+        problem: InstructionsProblem,
+    },
+    /// `uninstall` left `line` in the repository's `info/exclude`, and its record, because
+    /// the file at `path` that it keeps out of git is still there, with someone else's text.
+    ExcludeKept {
+        /// The line.
+        line: ExcludeLine,
+        /// The file it keeps out of git.
+        path: PathBuf,
+    },
+    /// `uninstall` left Archer's instructions in the file at `path`, and their record,
+    /// because of `problem`.
+    InstructionsKept {
+        /// The instructions file.
+        path: PathBuf,
+        /// Why.
+        problem: InstructionsProblem,
+    },
 }
 
 impl fmt::Display for Notice {
+    // One arm per notice keeps each text beside its variant's name.
+    #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AlreadyInstalled { path } => {
@@ -476,6 +735,104 @@ impl fmt::Display for Notice {
             Self::ArcherNotOnPath => f.write_str(
                 "There is no `archer` on your PATH, so Claude Code cannot run Archer's hooks \
                  until there is. Install Archer on your PATH, or add its directory to PATH.",
+            ),
+            Self::McpServerAlreadyRegistered { .. } => {
+                f.write_str("Archer's MCP server is already registered with Claude Code.")
+            }
+            Self::McpServerTaken { dir, command } => write!(
+                f,
+                "Claude Code already has an MCP server named archer{}, so Archer left it. To \
+                 use this Archer's, remove that one with `claude mcp remove archer` in {}, then \
+                 run `archer init` again.",
+                runs(command),
+                shown(dir)
+            ),
+            Self::McpServerChanged { dir, command } => write!(
+                f,
+                "Left Claude Code's MCP server archer in {}: it was changed after `archer \
+                 init`{}. Remove it with `claude mcp remove archer` there if you do not need it.",
+                shown(dir),
+                runs(command)
+            ),
+            Self::ClaudeNotFound { dir, command } => write!(
+                f,
+                "There is no `claude` on your PATH, so Archer changed nothing in Claude Code. \
+                 Run this in {} once there is:\n    {}",
+                shown(dir),
+                escape::for_display(command)
+            ),
+            Self::ClaudeTimedOut { dir, command } => write!(
+                f,
+                "`claude` did not finish in time, so Archer stopped it, and Claude Code's MCP \
+                 servers may or may not have changed. {}",
+                CheckByHand { dir, command }
+            ),
+            Self::ClaudeFailed { dir, command, detail } => write!(
+                f,
+                "`claude` failed: {}. Claude Code's MCP servers may or may not have changed. {}",
+                escape::for_display(detail),
+                CheckByHand { dir, command }
+            ),
+            Self::McpServerUnverified { dir, command, because } => {
+                match because {
+                    Unverified::NoClaude => f.write_str("There is no `claude` on your PATH.")?,
+                    Unverified::TimedOut => {
+                        f.write_str("`claude` did not finish in time, so Archer stopped it.")?;
+                    }
+                    Unverified::ClaudeFailed { detail } => {
+                        write!(f, "`claude` failed: {}.", escape::for_display(detail))?;
+                    }
+                }
+                write!(
+                    f,
+                    " Archer could not check its MCP server, so it kept it and its record. If \
+                     the server is still there, run this in {}:\n    {}\nIf it is already \
+                     gone, or the repository has moved, run `archer uninstall --forget-mcp`.",
+                    shown(dir),
+                    escape::for_display(command)
+                )
+            }
+            Self::WorktreeUnreachable { worktree } => write!(
+                f,
+                "Archer could not find {worktree}, which git still lists, so it kept what it \
+                 recorded there and the lines in info/exclude that keep its files out of git. \
+                 Run `archer uninstall` in it. If it no longer exists, run `git worktree prune` \
+                 first; `archer uninstall --forget-mcp` drops the record of its MCP server."
+            ),
+            Self::InstructionsNotArchers { path } => write!(
+                f,
+                "Archer's instructions are already in {}, but Archer did not write them, so it \
+                 left them, and `archer uninstall` will leave them too.",
+                shown(path)
+            ),
+            Self::InstructionsInstalled { path } => {
+                write!(f, "Archer's instructions for Claude Code are already in {}.", shown(path))
+            }
+            Self::InstructionsNotAsked { path } => write!(
+                f,
+                "Archer did not add its instructions for Claude Code to {}, because it could \
+                 not ask you. Run `archer init --instructions` to add them.",
+                shown(path)
+            ),
+            Self::InstructionsLeftAlone { path, problem } => write!(
+                f,
+                "Left {} alone: {problem}. docs/agents.md shows Archer's instructions, to add \
+                 by hand.",
+                shown(path)
+            ),
+            Self::ExcludeKept { line, path } => write!(
+                f,
+                "Left {} in the exclude file: {} is still there, with text that is not \
+                 Archer's, so git keeps ignoring it. Remove the line yourself if you want git \
+                 to see the file.",
+                line.as_str(),
+                shown(path)
+            ),
+            Self::InstructionsKept { path, problem } => write!(
+                f,
+                "Left Archer's instructions in {}: {problem}. Fix it, then run `archer \
+                 uninstall` again, or remove them yourself.",
+                shown(path)
             ),
         }
     }
@@ -644,13 +1001,18 @@ pub enum InstallError {
 }
 
 /// Installs Archer's git hooks in `repo`, so that they run the `archer` at `archer`, then
-/// its Claude Code hooks in the worktree's personal settings, and records each change in
+/// its Claude Code hooks in the worktree's personal settings, registers its MCP server for
+/// the worktree with the `claude` on `mcp`, a search path, unless it is `None`, when Claude
+/// Code's MCP servers are left as they are, and adds its instructions for Claude Code
+/// to the worktree's `CLAUDE.local.md` as `instructions` says. Each change is recorded in
 /// the manifest. A git hook already installed is left as it is, unless it is unchanged but
-/// out of date, when it is rewritten. A settings file Archer creates is excluded from git
-/// unless git already ignores it, and a settings file git tracks is left alone.
+/// out of date, when it is rewritten. A settings or instructions file Archer creates is
+/// excluded from git unless git already ignores it, and one git tracks is left alone.
 ///
 /// Nothing is changed for a git hook that a hook manager owns, that git does not run, or
-/// that is in a directory git tracks; the report says why, and what to add instead.
+/// that is in a directory git tracks, for an MCP server named `archer` that runs something
+/// else, or when `claude` is missing, fails or runs past its time limit; the report says
+/// why, and what to do instead.
 ///
 /// # Errors
 ///
@@ -658,18 +1020,53 @@ pub enum InstallError {
 /// [`InstallError::NoHooksDir`] or [`InstallError::BadSettings`] before anything is
 /// changed. [`InstallError::Io`] when a file cannot be changed, after the changes before it
 /// were made and recorded; [`uninstall`] undoes them.
-pub fn init(repo: &Repo, archer: &Path) -> Result<Report<Change>, InstallError> {
+pub fn init(
+    repo: &Repo,
+    archer: &Path,
+    mcp: Option<&OsStr>,
+    instructions: Instructions,
+) -> Result<Report<Change>, InstallError> {
+    let claude = mcp.map(|search_path| Claude { search_path, time_limit: claude::mcp::TIME_LIMIT });
+    init_within(repo, archer, claude, instructions)
+}
+
+/// Where to find `claude`, and how long each of its commands may run.
+#[derive(Debug, Clone, Copy)]
+struct Claude<'a> {
+    search_path: &'a OsStr,
+    time_limit: Duration,
+}
+
+fn init_within(
+    repo: &Repo,
+    archer: &Path,
+    claude: Option<Claude<'_>>,
+    instructions: Instructions,
+) -> Result<Report<Change>, InstallError> {
     let hooks_dir = hooks_dir(repo, true)?;
     if !hooks_dir.starts_with(repo.common_dir()) && !hooks_dir.starts_with(repo.worktree()) {
         return Err(InstallError::SharedHooksDir { path: hooks_dir });
     }
     let tracked = repo.tracks(&hooks_dir)?;
     let mut manifest = Manifest::open(repo.common_dir())?;
-    let installed = install_all(&mut manifest, repo, &hooks_dir, tracked, archer);
+    let installed =
+        install_all(&mut manifest, repo, &hooks_dir, tracked, archer, claude, instructions);
     let closed = manifest.close();
     let report = installed?;
     closed?;
     Ok(report)
+}
+
+/// Whether [`init`] would write Archer's instructions for Claude Code to the worktree of
+/// `repo` if allowed: they are missing or out of date, and the file is one Archer can
+/// change. It only reads, so that the caller can ask the user first.
+///
+/// # Errors
+///
+/// [`InstallError::Io`] or [`InstallError::Git`] when the file cannot be read or git cannot
+/// say whether it tracks it.
+pub fn would_add_instructions(repo: &Repo) -> Result<bool, InstallError> {
+    claude::instructions::would_write(repo)
 }
 
 /// The personal Claude Code settings file of `worktree`, where `init` adds Archer's hooks.
@@ -678,8 +1075,14 @@ pub fn claude_settings(worktree: &Path) -> PathBuf {
     claude::settings_path(worktree)
 }
 
-/// The file of `repo` where `init` adds the line that keeps a settings file it created out
-/// of git.
+/// The personal instructions file for Claude Code of `worktree`, where `init` adds Archer's
+/// instructions.
+#[must_use]
+pub fn claude_instructions(worktree: &Path) -> PathBuf {
+    claude::instructions::path(worktree)
+}
+
+/// The file of `repo` where `init` adds the lines that keep the files it created out of git.
 #[must_use]
 pub fn exclude_file(repo: &Repo) -> PathBuf {
     claude::exclude_path(repo)
@@ -703,7 +1106,9 @@ pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
 ///
 /// Archer's Claude Code hooks, told by their command, are removed from the settings of
 /// every recorded worktree that still exists, and from this worktree's even when it is not
-/// recorded. Nothing else in a settings file changes.
+/// recorded. Nothing else in a settings file changes. Archer's MCP server is removed through
+/// the `claude` on `search_path`, only while it still runs the `archer` Archer registered,
+/// and Archer's instructions only from between their markers.
 ///
 /// # Errors
 ///
@@ -711,14 +1116,22 @@ pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
 /// than Archer's hooks in the hooks directory, and [`InstallError::Io`] when a file cannot
 /// be inspected, removed or moved. What was undone before that stays undone and out of the
 /// manifest, and running `uninstall` again finishes the rest.
-pub fn uninstall(repo: &Repo) -> Result<Report<Undone>, InstallError> {
+pub fn uninstall(repo: &Repo, mcp: Option<&OsStr>) -> Result<Report<Undone>, InstallError> {
+    let claude = mcp.map(|search_path| Claude { search_path, time_limit: claude::mcp::TIME_LIMIT });
+    uninstall_within(repo, claude)
+}
+
+fn uninstall_within(
+    repo: &Repo,
+    claude: Option<Claude<'_>>,
+) -> Result<Report<Undone>, InstallError> {
     let manifest_path = paths::install_manifest(repo.common_dir());
     if metadata_if_exists(&manifest_path)?.is_none() {
         return Ok(Report::default());
     }
     let hooks_dir = hooks_dir(repo, false)?;
     let mut manifest = Manifest::open(repo.common_dir())?;
-    let undone = undo_all(&mut manifest, &hooks_dir, repo);
+    let undone = undo_all(&mut manifest, &hooks_dir, repo, claude);
     let closed = manifest.close();
     let report = undone?;
     closed?;
@@ -731,6 +1144,8 @@ fn install_all(
     hooks_dir: &Path,
     tracked: bool,
     archer: &Path,
+    claude: Option<Claude<'_>>,
+    instructions: Instructions,
 ) -> Result<Report<Change>, InstallError> {
     claude::check(repo)?;
     let mut report = if tracked {
@@ -746,6 +1161,10 @@ fn install_all(
         install_hooks(manifest, hooks_dir, archer)?
     };
     claude::install(manifest, repo, &mut report)?;
+    if let Some(claude) = claude {
+        claude::mcp::register(manifest, repo, archer, claude, &mut report)?;
+    }
+    claude::instructions::install(manifest, repo, instructions, &mut report)?;
     Ok(report)
 }
 
@@ -852,6 +1271,7 @@ fn undo_all(
     manifest: &mut Manifest,
     hooks_dir: &Path,
     repo: &Repo,
+    claude: Option<Claude<'_>>,
 ) -> Result<Report<Undone>, InstallError> {
     let mut report = Report::default();
     let current = match WorktreeId::of(repo) {
@@ -860,19 +1280,25 @@ fn undo_all(
         Err(error) => return Err(error),
     };
     if let Some(current) = &current
-        && claude::recorded(manifest.changes(), current).is_none()
-        && let Undo::Done(deleted) = claude::uninstall(repo.worktree(), None)?
+        && recorded(manifest.changes(), PerWorktree::ClaudeHooks, current).is_none()
+        && let Undo::Done(deleted) =
+            claude::uninstall(&claude::staging(repo), repo.worktree(), None)?
     {
         report.change(Undone::ClaudeHooks { worktree: current.clone(), deleted });
     }
     for index in (0..manifest.changes().len()).rev() {
-        match undo(&manifest.changes()[index], hooks_dir, repo, current.as_ref())? {
+        match undo(&manifest.changes()[index], hooks_dir, repo, current.as_ref(), claude)? {
             Undo::Done(undone) => {
                 manifest.remove(index)?;
                 report.change(undone);
             }
             Undo::Gone => manifest.remove(index)?,
-            Undo::Kept(notice) => report.notice(notice),
+            Undo::Kept(notice) => {
+                // Every record of a worktree Archer cannot find says the same.
+                if !report.notices().contains(&notice) {
+                    report.notice(notice);
+                }
+            }
         }
     }
     Ok(report)
@@ -896,22 +1322,74 @@ impl<T> Undo<T> {
     }
 }
 
+/// Undoes a change in the worktree `id` of `repo` with `undo`, given where it is. A
+/// worktree git no longer lists has nothing left to undo; one git lists where Archer
+/// cannot find it keeps the change.
+fn in_worktree<T>(
+    repo: &Repo,
+    id: &WorktreeId,
+    current: Option<&WorktreeId>,
+    undo: impl FnOnce(&Path) -> Result<Undo<T>, InstallError>,
+) -> Result<Undo<T>, InstallError> {
+    match claude::locate(repo, id, current)? {
+        Located::At(dir) => undo(&dir),
+        Located::Gone => Ok(Undo::Gone),
+        Located::Unreachable => {
+            Ok(Undo::Kept(Notice::WorktreeUnreachable { worktree: id.clone() }))
+        }
+    }
+}
+
 fn undo(
     change: &Change,
     hooks_dir: &Path,
     repo: &Repo,
     current: Option<&WorktreeId>,
+    claude: Option<Claude<'_>>,
 ) -> Result<Undo<Undone>, InstallError> {
     match change {
-        Change::ClaudeHooks { worktree, created, added_keys } => {
-            let undo = match claude::locate(repo, worktree, current)? {
-                Some(path) => claude::uninstall(&path, Some((*created, added_keys)))?,
-                None => Undo::Gone,
+        Change::McpServer { worktree, command } => {
+            let Some(claude) = claude else {
+                return Ok(Undo::Done(claude::mcp::forgotten(worktree)));
             };
+            let undo = in_worktree(repo, worktree, current, |dir| {
+                Ok(claude::mcp::unregister(repo, dir, command, claude))
+            })?;
+            Ok(undo.map(|()| Undone::McpServer { worktree: worktree.clone() }))
+        }
+        Change::ClaudeInstructions { worktree, created } => {
+            let undo = in_worktree(repo, worktree, current, |dir| {
+                claude::instructions::uninstall(&claude::staging(repo), dir, *created)
+            })?;
+            Ok(undo
+                .map(|deleted| Undone::ClaudeInstructions { worktree: worktree.clone(), deleted }))
+        }
+        Change::ClaudeHooks { worktree, created, added_keys } => {
+            let undo = in_worktree(repo, worktree, current, |dir| {
+                claude::uninstall(&claude::staging(repo), dir, Some((*created, added_keys)))
+            })?;
             Ok(undo.map(|deleted| Undone::ClaudeHooks { worktree: worktree.clone(), deleted }))
         }
-        Change::Excluded { line, created } => Ok(claude::unexclude(repo, *line, *created)?
-            .map(|deleted| Undone::Excluded { line: *line, deleted })),
+        Change::Excluded { line, created } => {
+            // Text the user put in the file, such as Claude Code's memories, stays out of git
+            // for as long as the file may be there.
+            for (worktree, located) in claude::listed_worktrees(repo, current)? {
+                match located {
+                    Located::At(dir) => {
+                        let path = line.file(&dir);
+                        if metadata_if_exists(&path)?.is_some() {
+                            return Ok(Undo::Kept(Notice::ExcludeKept { line: *line, path }));
+                        }
+                    }
+                    Located::Gone => {}
+                    Located::Unreachable => {
+                        return Ok(Undo::Kept(Notice::WorktreeUnreachable { worktree }));
+                    }
+                }
+            }
+            Ok(claude::unexclude(repo, *line, *created)?
+                .map(|deleted| Undone::Excluded { line: *line, deleted }))
+        }
         Change::Wrote { hook, blake3 } => {
             let path = &hook.path(hooks_dir);
             let Some(metadata) = metadata_if_exists(path)? else {
@@ -997,23 +1475,52 @@ fn shown(path: &Path) -> String {
     escape::for_display(&path.to_string_lossy()).into_owned()
 }
 
+/// How to see what `claude` did in `dir`, and the `command` that finishes the job.
+struct CheckByHand<'a> {
+    dir: &'a Path,
+    command: &'a str,
+}
+
+impl fmt::Display for CheckByHand<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Run `claude mcp get archer` in {} to see, and this there if Archer's server is not \
+             as it should be:\n    {}",
+            shown(self.dir),
+            escape::for_display(self.command)
+        )
+    }
+}
+
+/// The words that say a server runs `command`, or nothing when it is empty.
+fn runs(command: &str) -> String {
+    if command.is_empty() {
+        return String::new();
+    }
+    format!(", which runs `{}`", escape::for_display(command))
+}
+
 fn hook_name(path: &Path) -> String {
     path.file_name().map_or_else(|| shown(path), |name| shown(Path::new(name)))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
     use super::{
-        Change, ClaudeEvent, Created, Deleted, ExcludeLine, Hook, InstallError, Notice, Report,
-        SettingsKey, Undone, WorktreeId, claude_settings, exclude_file, init, is_installed,
-        uninstall,
+        Change, ClaudeEvent, Created, Deleted, ExcludeLine, Hook, InstallError, Instructions,
+        InstructionsProblem, Notice, Report, SettingsKey, Undone, Unverified, WorktreeId,
+        claude_settings, exclude_file, init, init_within, is_installed, uninstall,
+        uninstall_within, would_add_instructions,
     };
     use crate::git::Repo;
     use crate::paths;
@@ -1028,9 +1535,16 @@ mod tests {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
             let fixture = Self { dir };
-            for dir in ["repo", "home", "bin"] {
+            for dir in ["repo", "home", "bin", "claude-bin", "claude-state"] {
                 fs::create_dir(fixture.root().join(dir)).unwrap();
             }
+            write_script(
+                &fixture.root().join("claude-bin/claude"),
+                &FAKE_CLAUDE
+                    .replace("LOG", &fixture.root().join("claude.log").display().to_string())
+                    .replace("STATE", &fixture.root().join("claude-state").display().to_string()),
+                0o755,
+            );
             let log = fixture.root().join("archer.log");
             write_script(
                 &fixture.archer(),
@@ -1096,11 +1610,55 @@ mod tests {
         }
 
         fn init(&self) -> Report<Change> {
-            init(&self.repo(), &self.archer()).unwrap()
+            self.init_in(&self.repo(), &self.archer()).unwrap()
+        }
+
+        /// `init` in `repo` for the `archer` at `archer`, with the fake `claude`, declining
+        /// the instructions.
+        fn init_in(&self, repo: &Repo, archer: &Path) -> Result<Report<Change>, InstallError> {
+            init(repo, archer, Some(&self.search_path()), Instructions::Decline)
+        }
+
+        fn init_with(&self, instructions: Instructions) -> Report<Change> {
+            init(&self.repo(), &self.archer(), Some(&self.search_path()), instructions).unwrap()
         }
 
         fn uninstall(&self) -> Report<Undone> {
-            uninstall(&self.repo()).unwrap()
+            self.uninstall_in(&self.repo()).unwrap()
+        }
+
+        fn uninstall_in(&self, repo: &Repo) -> Result<Report<Undone>, InstallError> {
+            uninstall(repo, Some(&self.search_path()))
+        }
+
+        /// The `PATH` Archer looks for `claude` on: only the fake's folder.
+        /// The `PATH` that finds the fake `claude`, and the system's tools its script runs.
+        fn search_path(&self) -> OsString {
+            with_system_tools(&self.root().join("claude-bin"))
+        }
+
+        /// What the fake `claude` was run with, one `<directory>|<arguments>` line a run.
+        fn claude_log(&self) -> String {
+            fs::read_to_string(self.root().join("claude.log")).unwrap_or_default()
+        }
+
+        /// Makes Claude Code hold a server named `archer` that runs `command` with
+        /// `arguments` for the worktree at `dir`, as the fake `claude` keeps it.
+        fn claude_has_server(&self, dir: &Path, command: &str, arguments: &str) {
+            fs::write(
+                self.claude_entry(dir),
+                format!("archer:\n  Type: stdio\n  Command: {command}\n  Args: {arguments}\n"),
+            )
+            .unwrap();
+        }
+
+        /// Where the fake `claude` keeps the server `archer` of the worktree at `dir`.
+        fn claude_entry(&self, dir: &Path) -> PathBuf {
+            self.root().join("claude-state").join(dir.to_str().unwrap().replace('/', "_"))
+        }
+
+        fn instructions(&self) -> PathBuf {
+            self.worktree().join("CLAUDE.local.md")
         }
 
         fn git(&self, args: &[&str]) -> String {
@@ -1138,6 +1696,26 @@ mod tests {
         }
     }
 
+    /// A `claude` that keeps one server per directory, prints it for `mcp get` the way
+    /// Claude Code does, and logs every run.
+    const FAKE_CLAUDE: &str = r#"#!/bin/sh
+dir=$(pwd -P)
+printf '%s|%s\n' "$dir" "$*" >> 'LOG'
+entry='STATE'/$(printf %s "$dir" | tr / _)
+case "$1 $2" in
+"mcp get")
+    [ -f "$entry" ] || { echo "No MCP server found with name: $3" >&2; exit 1; }
+    cat "$entry" ;;
+"mcp add")
+    shift 6
+    command=$1
+    shift
+    printf 'archer:\n  Scope: Local config\n  Type: stdio\n  Command: %s\n  Args: %s\n' "$command" "$*" > "$entry" ;;
+"mcp remove")
+    rm "$entry" ;;
+esac
+"#;
+
     fn write_script(path: &Path, content: &str, mode: u32) {
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -1165,7 +1743,7 @@ mod tests {
         let report = fixture.init();
 
         let hooks = fixture.hooks();
-        assert_eq!(report.changes().len(), 4, "{report:?}");
+        assert_eq!(report.changes().len(), 5, "{report:?}");
         assert!(wrote(Hook::PostCommit)(&report.changes()[0]), "{report:?}");
         assert!(wrote(Hook::PostRewrite)(&report.changes()[1]), "{report:?}");
         assert_eq!(report.notices(), []);
@@ -1213,6 +1791,7 @@ mod tests {
                 Notice::AlreadyInstalled { path: fixture.hooks().join("post-commit") },
                 Notice::AlreadyInstalled { path: fixture.hooks().join("post-rewrite") },
                 Notice::ClaudeHooksInstalled { path: fixture.settings() },
+                Notice::McpServerAlreadyRegistered { dir: fixture.worktree() },
             ]
         );
         assert_eq!(fixture.manifest(), manifest);
@@ -1238,7 +1817,7 @@ mod tests {
 
         let report = fixture.uninstall();
 
-        assert_eq!(report.changes().len(), 5, "{report:?}");
+        assert_eq!(report.changes().len(), 6, "{report:?}");
         assert_eq!(report.notices(), []);
         assert_eq!(fs::read_to_string(&hook).unwrap(), original);
         assert_eq!(mode(&hook), 0o750);
@@ -1303,7 +1882,7 @@ mod tests {
         let fixture = Fixture::new();
         fixture.git(&["config", "core.hooksPath", ".githooks"]);
 
-        let error = init(&fixture.repo(), &fixture.archer()).unwrap_err();
+        let error = fixture.init_in(&fixture.repo(), &fixture.archer()).unwrap_err();
 
         assert!(matches!(error, InstallError::NoHooksDir { .. }), "{error:?}");
         assert!(!fixture.worktree().join(".githooks").exists());
@@ -1317,10 +1896,10 @@ mod tests {
         let moved = fixture.root().join("moved-archer");
         fs::copy(fixture.archer(), &moved).unwrap();
 
-        let report = init(&fixture.repo(), &moved).unwrap();
+        let report = fixture.init_in(&fixture.repo(), &moved).unwrap();
 
         let hook = fixture.hooks().join("post-commit");
-        assert_eq!(report.changes(), []);
+        assert_eq!(git_hook_changes(&report), []);
         assert_eq!(report.notices()[0], Notice::Updated { path: hook.clone() });
         assert!(fs::read_to_string(&hook).unwrap().contains(moved.to_str().unwrap()));
         assert_eq!(mode(&hook), 0o755);
@@ -1336,7 +1915,8 @@ mod tests {
         let edited = format!("{}echo mine\n", fs::read_to_string(&hook).unwrap());
         fs::write(&hook, &edited).unwrap();
 
-        let report = init(&fixture.repo(), &fixture.root().join("moved-archer")).unwrap();
+        let report =
+            fixture.init_in(&fixture.repo(), &fixture.root().join("moved-archer")).unwrap();
 
         assert_eq!(report.notices()[0], Notice::AlreadyInstalled { path: hook.clone() });
         assert_eq!(fs::read_to_string(&hook).unwrap(), edited);
@@ -1381,7 +1961,7 @@ mod tests {
         let names: Vec<_> =
             fs::read_dir(&husky).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(names, ["pre-commit"]);
-        assert_eq!(fixture.recorded(), ["excluded", "claude_hooks"]);
+        assert_eq!(fixture.recorded(), ["excluded", "claude_hooks", "mcp_server"]);
     }
 
     #[test]
@@ -1391,7 +1971,7 @@ mod tests {
         let linked = fixture.root().join("linked");
         fixture.git(&["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap()]);
 
-        init(&Repo::discover(&linked).unwrap(), &fixture.archer()).unwrap();
+        fixture.init_in(&Repo::discover(&linked).unwrap(), &fixture.archer()).unwrap();
 
         assert_eq!(mode(&fixture.hooks().join("post-commit")), 0o755);
         assert!(fixture.manifest().is_some());
@@ -1465,7 +2045,7 @@ mod tests {
             return;
         }
 
-        let error = init(&fixture.repo(), &fixture.archer()).unwrap_err();
+        let error = fixture.init_in(&fixture.repo(), &fixture.archer()).unwrap_err();
         fs::set_permissions(&hooks, fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(matches!(error, InstallError::Io { .. }), "{error:?}");
@@ -1481,7 +2061,7 @@ mod tests {
         write_script(&hook, "#!/bin/sh\necho mine\n", 0o755);
         write_script(&chained, "#!/bin/sh\necho older\n", 0o755);
 
-        let error = init(&fixture.repo(), &fixture.archer()).unwrap_err();
+        let error = fixture.init_in(&fixture.repo(), &fixture.archer()).unwrap_err();
 
         assert!(matches!(error, InstallError::ChainedHookTaken { .. }), "{error:?}");
         assert!(
@@ -1530,7 +2110,7 @@ mod tests {
         ] {
             fs::write(&manifest, &content).unwrap();
 
-            let error = uninstall(&fixture.repo()).unwrap_err();
+            let error = fixture.uninstall_in(&fixture.repo()).unwrap_err();
 
             assert!(matches!(error, InstallError::BadManifest { .. }), "{error:?}");
             assert!(error.to_string().contains(expected), "{error}");
@@ -1551,8 +2131,8 @@ mod tests {
         let hook = moved.join(".git/hooks/post-commit");
 
         fixture.git_in(&moved, &["commit", "-q", "--allow-empty", "-m", "First"]);
-        let again = init(&repo, &fixture.archer()).unwrap();
-        let removed = uninstall(&repo).unwrap();
+        let again = fixture.init_in(&repo, &fixture.archer()).unwrap();
+        let removed = fixture.uninstall_in(&repo).unwrap();
 
         assert!(touched.exists(), "the chained hook did not run after the move");
         assert_eq!(again.notices()[0], Notice::AlreadyInstalled { path: hook.clone() });
@@ -1571,16 +2151,21 @@ mod tests {
             write_script(&hook, "#!/bin/sh\necho mine\n", 0o750);
             let repo = fixture.repo();
             let start = std::sync::Barrier::new(RUNS);
+            // Without a `claude`, so that the runs race over the git hooks alone.
+            let no_claude = fixture.root().join("empty-bin");
+            fs::create_dir(&no_claude).unwrap();
 
             std::thread::scope(|scope| {
                 for _ in 0..RUNS {
                     scope.spawn(|| {
                         start.wait();
-                        let _ = init(&repo, &fixture.archer());
+                        let decline = Instructions::Decline;
+                        let _ =
+                            init(&repo, &fixture.archer(), Some(no_claude.as_os_str()), decline);
                     });
                 }
             });
-            uninstall(&repo).unwrap();
+            uninstall(&repo, Some(no_claude.as_os_str())).unwrap();
 
             assert_eq!(fs::read_to_string(&hook).unwrap(), "#!/bin/sh\necho mine\n");
             assert_eq!(mode(&hook), 0o750);
@@ -1604,7 +2189,7 @@ mod tests {
             return;
         }
 
-        assert!(uninstall(&fixture.repo()).is_err());
+        assert!(fixture.uninstall_in(&fixture.repo()).is_err());
         fs::set_permissions(&archers_post_commit, fs::Permissions::from_mode(0o755)).unwrap();
         let report = fixture.uninstall();
 
@@ -1649,7 +2234,7 @@ mod tests {
         assert_eq!(fs::read_to_string(underscore.join("post-commit")).unwrap(), stub);
         assert!(!underscore.join("post-rewrite").exists());
         assert!(!underscore.join("post-commit.archer-chained").exists());
-        assert_eq!(fixture.recorded(), ["excluded", "claude_hooks"]);
+        assert_eq!(fixture.recorded(), ["excluded", "claude_hooks", "mcp_server"]);
     }
 
     #[test]
@@ -1679,7 +2264,7 @@ mod tests {
         fs::create_dir(&shared).unwrap();
         fixture.git(&["config", "core.hooksPath", shared.to_str().unwrap()]);
 
-        let error = init(&fixture.repo(), &fixture.archer()).unwrap_err();
+        let error = fixture.init_in(&fixture.repo(), &fixture.archer()).unwrap_err();
 
         assert!(error.to_string().contains(shared.to_str().unwrap()), "{error}");
         assert!(error.to_string().contains("archer notify commit"), "{error}");
@@ -1746,7 +2331,7 @@ mod tests {
         assert_eq!(exclude_file(&fixture.repo()), fixture.exclude());
         assert_eq!(json_at(&fixture.settings()), archers_settings());
         assert_eq!(
-            report.changes()[2..],
+            report.changes()[2..4],
             [
                 Change::Excluded { line: ExcludeLine::ClaudeSettings, created: Created::Nothing },
                 Change::ClaudeHooks {
@@ -1766,7 +2351,7 @@ mod tests {
         let removed = fixture.uninstall();
 
         assert_eq!(
-            removed.changes(),
+            removed.changes()[1..],
             [
                 Undone::ClaudeHooks {
                     worktree: WorktreeId::Main,
@@ -1810,7 +2395,7 @@ mod tests {
         assert_eq!(merged["hooks"]["SessionStart"], archers_settings()["hooks"]["SessionStart"]);
         assert_eq!(mode(&fixture.settings()), 0o640);
         assert_eq!(
-            report.changes()[2..],
+            report.changes()[2..3],
             [Change::ClaudeHooks {
                 worktree: WorktreeId::Main,
                 created: Created::Nothing,
@@ -1860,7 +2445,7 @@ mod tests {
             fs::create_dir(fixture.worktree().join(".claude")).unwrap();
             fs::write(fixture.settings(), content).unwrap();
 
-            let error = init(&fixture.repo(), &fixture.archer()).unwrap_err();
+            let error = fixture.init_in(&fixture.repo(), &fixture.archer()).unwrap_err();
 
             assert!(matches!(error, InstallError::BadSettings { .. }), "{error:?}");
             let message = error.to_string();
@@ -1879,7 +2464,7 @@ mod tests {
         fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, fixture.worktree().join(".claude")).unwrap();
 
-        let error = init(&fixture.repo(), &fixture.archer()).unwrap_err();
+        let error = fixture.init_in(&fixture.repo(), &fixture.archer()).unwrap_err();
 
         assert!(error.to_string().contains("it is not a directory"), "{error}");
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
@@ -1907,7 +2492,8 @@ mod tests {
                 "model": "opus"
             })
         );
-        assert_eq!(fixture.manifest(), None);
+        assert_eq!(fixture.recorded(), ["excluded"]);
+        assert_eq!(fixture.git(&["status", "--porcelain", "--untracked-files=all"]), "");
     }
 
     #[test]
@@ -1921,13 +2507,15 @@ mod tests {
 
         let report = fixture.init();
 
-        assert_eq!(report.changes(), []);
+        assert!(
+            !report.changes().iter().any(|change| matches!(change, Change::ClaudeHooks { .. }))
+        );
         assert!(
             report.notices().contains(&Notice::ClaudeHooksInstalled { path: fixture.settings() })
         );
         assert_eq!(fs::read(fixture.settings()).unwrap(), settings);
         assert!(is_installed(&fixture.repo()).unwrap());
-        assert_eq!(fixture.recorded(), ["claude_hooks"]);
+        assert_eq!(fixture.recorded(), ["claude_hooks", "mcp_server"]);
     }
 
     #[test]
@@ -1983,7 +2571,7 @@ mod tests {
 
         assert!(!report.changes().iter().any(|change| matches!(change, Change::Excluded { .. })));
         assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
-        assert_eq!(fixture.recorded(), ["wrote", "wrote", "claude_hooks"]);
+        assert_eq!(fixture.recorded(), ["wrote", "wrote", "claude_hooks", "mcp_server"]);
     }
 
     #[test]
@@ -2011,11 +2599,12 @@ mod tests {
         fixture.git(&["worktree", "add", "-q", "-b", "gone", gone.to_str().unwrap()]);
         let linked_repo = Repo::discover(&linked).unwrap();
         fixture.init();
-        init(&linked_repo, &fixture.archer()).unwrap();
-        init(&Repo::discover(&gone).unwrap(), &fixture.archer()).unwrap();
+        fixture.init_in(&linked_repo, &fixture.archer()).unwrap();
+        fixture.init_in(&Repo::discover(&gone).unwrap(), &fixture.archer()).unwrap();
         fs::remove_dir_all(&gone).unwrap();
+        fixture.git(&["worktree", "prune"]);
 
-        let report = uninstall(&linked_repo).unwrap();
+        let report = fixture.uninstall_in(&linked_repo).unwrap();
 
         assert_eq!(report.notices(), []);
         assert!(!linked.join(".claude").exists());
@@ -2098,10 +2687,14 @@ mod tests {
         fixture.init();
         fs::write(fixture.settings(), "{}").unwrap();
 
-        fixture.uninstall();
+        let report = fixture.uninstall();
 
         assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{}");
-        assert_eq!(fixture.manifest(), None);
+        assert!(report.notices().contains(&Notice::ExcludeKept {
+            line: ExcludeLine::ClaudeSettings,
+            path: fixture.settings(),
+        }));
+        assert_eq!(fixture.recorded(), ["excluded"]);
     }
 
     #[test]
@@ -2113,14 +2706,16 @@ mod tests {
         let report = fixture.uninstall();
 
         let notices = report.notices();
-        let [Notice::ClaudeHooksKept { path, detail }] = notices.as_slice() else {
+        let [Notice::ClaudeHooksKept { path, detail }, Notice::ExcludeKept { .. }] =
+            notices.as_slice()
+        else {
             panic!("{report:?}");
         };
         assert_eq!(*path, fixture.settings());
         assert!(detail.starts_with("it is not valid JSON"), "{detail}");
         assert!(!fixture.hooks().join("post-commit").exists());
         assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), "{ broken");
-        assert_eq!(fixture.recorded(), ["claude_hooks"]);
+        assert_eq!(fixture.recorded(), ["excluded", "claude_hooks"]);
     }
 
     #[test]
@@ -2139,7 +2734,7 @@ mod tests {
         ] {
             fs::write(&manifest, content).unwrap();
 
-            let error = uninstall(&fixture.repo()).unwrap_err();
+            let error = fixture.uninstall_in(&fixture.repo()).unwrap_err();
 
             assert!(matches!(error, InstallError::BadManifest { .. }), "{content}: {error:?}");
         }
@@ -2161,11 +2756,11 @@ mod tests {
     fn a_moved_repository_is_restored_whole_by_uninstall() {
         let fixture = Fixture::new();
         let exclude = fs::read(fixture.exclude()).unwrap();
-        fixture.init();
+        init(&fixture.repo(), &fixture.archer(), None, Instructions::Decline).unwrap();
         let moved = fixture.root().join("moved");
         fs::rename(fixture.worktree(), &moved).unwrap();
 
-        let report = uninstall(&Repo::discover(&moved).unwrap()).unwrap();
+        let report = fixture.uninstall_in(&Repo::discover(&moved).unwrap()).unwrap();
 
         assert_eq!(report.notices(), []);
         assert!(!moved.join(".claude").exists());
@@ -2302,7 +2897,12 @@ mod tests {
         let report = fixture.init();
 
         let notices = report.notices();
-        let [.., Notice::SettingsNotReplaceable { detail, .. }] = notices.as_slice() else {
+        let [
+            ..,
+            Notice::SettingsNotReplaceable { detail, .. },
+            Notice::McpServerAlreadyRegistered { .. },
+        ] = notices.as_slice()
+        else {
             panic!("{report:?}");
         };
         assert_eq!(detail, "it is read-only");
@@ -2334,13 +2934,883 @@ mod tests {
     }
 
     #[test]
-    fn a_temporary_file_a_crash_left_does_not_keep_the_settings_directory() {
+    fn a_file_of_someone_elses_in_the_settings_directory_keeps_it_and_is_kept() {
         let fixture = Fixture::new();
         fixture.init();
-        fs::write(fixture.worktree().join(".claude/settings.local.json.archer-new"), "{").unwrap();
+        let theirs = fixture.worktree().join(".claude/settings.local.json.archer-new");
+        fs::write(&theirs, "{").unwrap();
 
         fixture.uninstall();
 
-        assert!(!fixture.worktree().join(".claude").exists());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "{");
+    }
+
+    #[test]
+    fn new_files_a_stopped_run_left_in_archers_folder_go_with_the_folder() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let stray = paths::install_dir(&fixture.worktree().join(".git")).join("new.1.0");
+        fs::write(&stray, "{").unwrap();
+
+        fixture.uninstall();
+
+        assert!(!paths::install_dir(&fixture.worktree().join(".git")).exists());
+    }
+
+    fn mcp_add_line(fixture: &Fixture) -> String {
+        format!(
+            "{}|mcp add --scope local archer -- {} mcp --agent claude\n",
+            fixture.worktree().display(),
+            fixture.archer().display()
+        )
+    }
+
+    fn mcp_get_line(fixture: &Fixture) -> String {
+        format!("{}|mcp get archer\n", fixture.worktree().display())
+    }
+
+    #[test]
+    fn init_registers_archers_mcp_server_in_local_scope_for_the_worktree() {
+        let fixture = Fixture::new();
+
+        let report = fixture.init();
+
+        let change = Change::McpServer {
+            worktree: WorktreeId::Main,
+            command: fixture.archer().display().to_string(),
+        };
+        assert!(report.changes().contains(&change), "{report:?}");
+        assert_eq!(
+            fixture.claude_log(),
+            format!("{}{}", mcp_get_line(&fixture), mcp_add_line(&fixture))
+        );
+        assert!(fixture.recorded().contains(&"mcp_server".to_owned()));
+    }
+
+    #[test]
+    fn a_second_init_leaves_the_registered_server_and_only_asks_claude_about_it() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let manifest = fixture.manifest();
+        let entry = fs::read(fixture.claude_entry(&fixture.worktree())).unwrap();
+
+        let report = fixture.init();
+
+        assert!(!report.changes().iter().any(|change| matches!(change, Change::McpServer { .. })));
+        assert!(
+            report
+                .notices()
+                .contains(&Notice::McpServerAlreadyRegistered { dir: fixture.worktree() })
+        );
+        let get = mcp_get_line(&fixture);
+        assert_eq!(fixture.claude_log(), format!("{get}{}{get}", mcp_add_line(&fixture)));
+        assert_eq!(fixture.manifest(), manifest);
+        assert_eq!(fs::read(fixture.claude_entry(&fixture.worktree())).unwrap(), entry);
+    }
+
+    #[test]
+    fn a_server_named_archer_that_runs_something_else_is_the_users_and_left_alone() {
+        let fixture = Fixture::new();
+        fixture.claude_has_server(&fixture.worktree(), "/usr/local/bin/their-archer", "serve");
+
+        let report = fixture.init();
+
+        assert!(
+            report.notices().contains(&Notice::McpServerTaken {
+                dir: fixture.worktree(),
+                command: "/usr/local/bin/their-archer serve".to_owned()
+            }),
+            "{report:?}"
+        );
+        assert!(!fixture.recorded().contains(&"mcp_server".to_owned()));
+        assert_eq!(fixture.claude_log(), mcp_get_line(&fixture));
+
+        fixture.uninstall();
+
+        assert!(fixture.claude_entry(&fixture.worktree()).exists());
+        assert!(!fixture.claude_log().contains("mcp remove"));
+    }
+
+    #[test]
+    fn without_claude_on_path_nothing_is_registered_and_the_command_is_given() {
+        let fixture = Fixture::new();
+        let empty = fixture.root().join("empty-bin");
+        fs::create_dir(&empty).unwrap();
+
+        let report = init(
+            &fixture.repo(),
+            &fixture.archer(),
+            Some(empty.as_os_str()),
+            Instructions::Decline,
+        )
+        .unwrap();
+
+        let command = format!(
+            "claude mcp add --scope local archer -- {} mcp --agent claude",
+            fixture.archer().display()
+        );
+        assert!(
+            report.notices().contains(&Notice::ClaudeNotFound { dir: fixture.worktree(), command }),
+            "{report:?}"
+        );
+        assert!(!fixture.recorded().contains(&"mcp_server".to_owned()));
+    }
+
+    #[test]
+    fn a_claude_that_runs_past_its_time_limit_is_stopped_with_everything_it_started() {
+        let fixture = Fixture::new();
+        let slow = fixture.root().join("slow-bin");
+        fs::create_dir(&slow).unwrap();
+        let late = fixture.root().join("written-after-the-limit");
+        let script = format!("#!/bin/sh\n(sleep 2; touch '{}') &\nsleep 30\n", late.display());
+        write_script(&slow.join("claude"), &script, 0o755);
+        let claude = super::Claude {
+            search_path: &with_system_tools(&slow),
+            time_limit: Duration::from_millis(300),
+        };
+        let started = Instant::now();
+
+        let report =
+            init_within(&fixture.repo(), &fixture.archer(), Some(claude), Instructions::Decline)
+                .unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!late.exists(), "a process `claude` started outlived the time limit");
+        assert!(
+            report.notices().iter().any(|notice| matches!(
+                notice,
+                Notice::ClaudeTimedOut { dir, command } if *dir == fixture.worktree()
+                    && command.starts_with("claude mcp add --scope local archer -- ")
+            )),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_failing_add_is_recorded_for_uninstall_to_check_and_what_it_said_is_shown_escaped() {
+        let fixture = Fixture::new();
+        let failing = fixture.root().join("failing-bin");
+        fs::create_dir(&failing).unwrap();
+        let script = "#!/bin/sh\n[ \"$2\" = get ] && exit 1\nprintf '\\033[31mconfig is broken\\n' >&2\nexit 2\n";
+        write_script(&failing.join("claude"), script, 0o755);
+
+        let report = init(
+            &fixture.repo(),
+            &fixture.archer(),
+            Some(&with_system_tools(&failing)),
+            Instructions::Decline,
+        )
+        .unwrap();
+
+        let notices = report.notices();
+        let Some(failed @ Notice::ClaudeFailed { detail, .. }) =
+            notices.iter().find(|notice| matches!(notice, Notice::ClaudeFailed { .. }))
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(detail, "\u{1b}[31mconfig is broken");
+        assert!(
+            failed.to_string().starts_with("`claude` failed: \\u{001B}[31mconfig is broken."),
+            "{failed}"
+        );
+        assert!(failed.to_string().contains("may or may not"), "{failed}");
+        assert!(fixture.recorded().contains(&"mcp_server".to_owned()));
+    }
+
+    #[test]
+    fn uninstall_removes_the_server_archer_registered_and_nothing_else() {
+        let fixture = Fixture::new();
+        fixture.init();
+
+        let report = fixture.uninstall();
+
+        assert!(
+            report.changes().contains(&Undone::McpServer { worktree: WorktreeId::Main }),
+            "{report:?}"
+        );
+        assert!(!fixture.claude_entry(&fixture.worktree()).exists());
+        assert!(fixture.claude_log().ends_with(&format!(
+            "{}|mcp remove --scope local archer\n",
+            fixture.worktree().display()
+        )));
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn uninstall_keeps_a_server_changed_since_init_and_its_record() {
+        let fixture = Fixture::new();
+        fixture.init();
+        fixture.claude_has_server(&fixture.worktree(), "/usr/local/bin/their-archer", "serve");
+
+        let report = fixture.uninstall();
+
+        assert_eq!(
+            report.notices(),
+            [Notice::McpServerChanged {
+                dir: fixture.worktree(),
+                command: "/usr/local/bin/their-archer serve".to_owned()
+            }]
+        );
+        assert!(fixture.claude_entry(&fixture.worktree()).exists());
+        assert!(!fixture.claude_log().contains("mcp remove"));
+        assert_eq!(fixture.recorded(), ["mcp_server"]);
+    }
+
+    fn archers_block() -> String {
+        super::claude::instructions::BLOCK.to_owned()
+    }
+
+    #[test]
+    fn init_with_instructions_creates_claude_local_md_and_keeps_it_out_of_git() {
+        let fixture = Fixture::new();
+
+        let report = fixture.init_with(Instructions::Add);
+
+        assert_eq!(fs::read_to_string(fixture.instructions()).unwrap(), archers_block());
+        assert!(report.changes().contains(&Change::Excluded {
+            line: ExcludeLine::ClaudeInstructions,
+            created: Created::Nothing
+        }));
+        assert!(report.changes().contains(&Change::ClaudeInstructions {
+            worktree: WorktreeId::Main,
+            created: Created::File
+        }));
+        assert!(fs::read_to_string(fixture.exclude()).unwrap().ends_with("\n/CLAUDE.local.md\n"));
+        assert_eq!(fixture.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+    }
+
+    #[test]
+    fn declined_instructions_are_left_out_without_a_word() {
+        let fixture = Fixture::new();
+
+        let report = fixture.init_with(Instructions::Decline);
+
+        assert!(!fixture.instructions().exists());
+        assert!(
+            !report.entries().iter().any(|entry| format!("{entry:?}").contains("Instructions"))
+        );
+    }
+
+    #[test]
+    fn instructions_nobody_was_asked_about_are_left_out_and_reported() {
+        let fixture = Fixture::new();
+
+        let report = fixture.init_with(Instructions::Unasked);
+
+        assert!(!fixture.instructions().exists());
+        assert!(
+            report
+                .notices()
+                .contains(&Notice::InstructionsNotAsked { path: fixture.instructions() })
+        );
+        assert!(would_add_instructions(&fixture.repo()).unwrap());
+    }
+
+    #[test]
+    fn current_instructions_are_left_as_they_are_and_need_no_question() {
+        let fixture = Fixture::new();
+        fixture.init_with(Instructions::Add);
+        let manifest = fixture.manifest();
+        let instructions = fs::read(fixture.instructions()).unwrap();
+
+        let report = fixture.init_with(Instructions::Unasked);
+
+        assert!(!would_add_instructions(&fixture.repo()).unwrap());
+        assert!(
+            report
+                .notices()
+                .contains(&Notice::InstructionsInstalled { path: fixture.instructions() })
+        );
+        assert!(
+            !report
+                .changes()
+                .iter()
+                .any(|change| matches!(change, Change::ClaudeInstructions { .. }))
+        );
+        assert_eq!(fixture.manifest(), manifest);
+        assert_eq!(fs::read(fixture.instructions()).unwrap(), instructions);
+    }
+
+    #[test]
+    fn the_users_text_around_the_block_is_kept_and_uninstall_removes_only_the_block() {
+        let fixture = Fixture::new();
+        fs::write(fixture.instructions(), "# Mine\n\nUse tabs.\n").unwrap();
+
+        fixture.init_with(Instructions::Add);
+
+        let block = archers_block();
+        assert_eq!(
+            fs::read_to_string(fixture.instructions()).unwrap(),
+            format!("# Mine\n\nUse tabs.\n\n{block}")
+        );
+        fs::write(
+            fixture.instructions(),
+            format!("# Mine\n\nUse tabs.\n\n{block}\nRun the tests first.\n"),
+        )
+        .unwrap();
+
+        let report = fixture.uninstall();
+
+        assert!(report.changes().contains(&Undone::ClaudeInstructions {
+            worktree: WorktreeId::Main,
+            deleted: Deleted::Nothing
+        }));
+        assert_eq!(
+            fs::read_to_string(fixture.instructions()).unwrap(),
+            "# Mine\n\nUse tabs.\n\n\nRun the tests first.\n"
+        );
+    }
+
+    #[test]
+    fn uninstall_deletes_the_instructions_file_archer_created_and_its_exclude_line() {
+        let fixture = Fixture::new();
+        let exclude = fs::read(fixture.exclude()).unwrap();
+        fixture.init_with(Instructions::Add);
+
+        let report = fixture.uninstall();
+
+        assert!(report.changes().contains(&Undone::ClaudeInstructions {
+            worktree: WorktreeId::Main,
+            deleted: Deleted::File
+        }));
+        assert!(!fixture.instructions().exists());
+        assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
+    }
+
+    #[test]
+    fn an_out_of_date_block_is_brought_up_to_date_in_place() {
+        let fixture = Fixture::new();
+        let old = "# Mine\n<!-- archer:begin -->\nOld words.\n<!-- archer:end -->\n# After\n";
+        fs::write(fixture.instructions(), old).unwrap();
+
+        let report = fixture.init_with(Instructions::Add);
+
+        assert_eq!(
+            fs::read_to_string(fixture.instructions()).unwrap(),
+            format!("# Mine\n{}# After\n", archers_block())
+        );
+        assert!(report.changes().contains(&Change::ClaudeInstructions {
+            worktree: WorktreeId::Main,
+            created: Created::Nothing
+        }));
+    }
+
+    #[test]
+    fn a_block_whose_markers_were_edited_is_left_alone_by_init_and_uninstall() {
+        let fixture = Fixture::new();
+        fixture.init_with(Instructions::Add);
+        let edited = fs::read_to_string(fixture.instructions())
+            .unwrap()
+            .replace("<!-- archer:end -->", "<!-- archer:end (mine now) -->");
+        fs::write(fixture.instructions(), &edited).unwrap();
+
+        let report = fixture.init_with(Instructions::Add);
+
+        assert!(report.notices().contains(&Notice::InstructionsLeftAlone {
+            path: fixture.instructions(),
+            problem: InstructionsProblem::MarkersEdited
+        }));
+        assert!(!would_add_instructions(&fixture.repo()).unwrap());
+
+        let report = fixture.uninstall();
+
+        assert!(report.notices().contains(&Notice::InstructionsKept {
+            path: fixture.instructions(),
+            problem: InstructionsProblem::MarkersEdited
+        }));
+        assert!(report.notices().contains(&Notice::ExcludeKept {
+            line: ExcludeLine::ClaudeInstructions,
+            path: fixture.instructions(),
+        }));
+        assert_eq!(fs::read_to_string(fixture.instructions()).unwrap(), edited);
+        assert_eq!(fixture.recorded(), ["excluded", "claude_instructions"]);
+    }
+
+    #[test]
+    fn an_instructions_file_git_tracks_is_left_alone() {
+        let fixture = Fixture::new();
+        fs::write(fixture.instructions(), "# Shared\n").unwrap();
+        fixture.git(&["add", "CLAUDE.local.md"]);
+
+        let report = fixture.init_with(Instructions::Add);
+
+        assert!(report.notices().contains(&Notice::InstructionsLeftAlone {
+            path: fixture.instructions(),
+            problem: InstructionsProblem::Tracked
+        }));
+        assert_eq!(fs::read_to_string(fixture.instructions()).unwrap(), "# Shared\n");
+    }
+
+    #[test]
+    fn init_without_mcp_runs_no_claude_and_says_nothing_of_it_and_uninstall_still_removes_the_server()
+     {
+        let fixture = Fixture::new();
+        fixture.init();
+        let manifest = fixture.manifest();
+        let log = fixture.claude_log();
+
+        let report = init(&fixture.repo(), &fixture.archer(), None, Instructions::Decline).unwrap();
+
+        assert_eq!(fixture.claude_log(), log);
+        assert!(!report.changes().iter().any(|change| matches!(change, Change::McpServer { .. })));
+        assert!(!report.notices().iter().any(|notice| matches!(
+            notice,
+            Notice::McpServerAlreadyRegistered { .. }
+                | Notice::McpServerTaken { .. }
+                | Notice::ClaudeNotFound { .. }
+                | Notice::ClaudeTimedOut { .. }
+                | Notice::ClaudeFailed { .. }
+        )));
+        assert_eq!(fixture.manifest(), manifest);
+
+        let report = fixture.uninstall();
+
+        assert!(report.changes().contains(&Undone::McpServer { worktree: WorktreeId::Main }));
+        assert!(!fixture.claude_entry(&fixture.worktree()).exists());
+    }
+
+    /// A `PATH` of `folder`, then the folders of the system's tools.
+    fn with_system_tools(folder: &Path) -> OsString {
+        let mut search_path = folder.as_os_str().to_owned();
+        search_path.push(":/usr/bin:/bin");
+        search_path
+    }
+
+    /// A folder holding a `claude` made of `script`.
+    fn claude_in(fixture: &Fixture, folder: &str, script: &str) -> PathBuf {
+        let dir = fixture.root().join(folder);
+        fs::create_dir(&dir).unwrap();
+        write_script(&dir.join("claude"), script, 0o755);
+        dir
+    }
+
+    #[test]
+    fn uninstall_keeps_the_record_and_gives_the_command_when_claude_mcp_get_fails() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let broken =
+            claude_in(&fixture, "broken-bin", "#!/bin/sh\necho 'config unreadable' >&2\nexit 1\n");
+
+        let report = uninstall(&fixture.repo(), Some(&with_system_tools(&broken))).unwrap();
+
+        let unverified = Notice::McpServerUnverified {
+            dir: fixture.worktree(),
+            command: "claude mcp remove --scope local archer".to_owned(),
+            because: Unverified::ClaudeFailed { detail: "config unreadable".to_owned() },
+        };
+        assert!(report.notices().contains(&unverified), "{report:?}");
+        let text = unverified.to_string();
+        assert!(text.starts_with("`claude` failed: config unreadable."), "{text}");
+        assert!(text.contains("\n    claude mcp remove --scope local archer\n"), "{text}");
+        assert!(text.contains("archer uninstall --forget-mcp"), "{text}");
+        assert_eq!(
+            serde_json::to_value(&unverified).unwrap(),
+            serde_json::json!({
+                "kind": "mcp_server_unverified",
+                "dir": fixture.worktree(),
+                "command": "claude mcp remove --scope local archer",
+                "because": "claude_failed",
+                "detail": "config unreadable",
+            })
+        );
+        assert_eq!(fixture.recorded(), ["mcp_server"]);
+        assert!(fixture.claude_entry(&fixture.worktree()).exists());
+    }
+
+    #[test]
+    fn uninstall_without_claude_keeps_the_server_and_names_both_ways_out() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let empty = fixture.root().join("empty-bin");
+        fs::create_dir(&empty).unwrap();
+
+        let report = uninstall(&fixture.repo(), Some(empty.as_os_str())).unwrap();
+
+        let unverified = Notice::McpServerUnverified {
+            dir: fixture.worktree(),
+            command: "claude mcp remove --scope local archer".to_owned(),
+            because: Unverified::NoClaude,
+        };
+        assert!(report.notices().contains(&unverified), "{report:?}");
+        let text = unverified.to_string();
+        assert!(text.starts_with("There is no `claude` on your PATH."), "{text}");
+        assert!(text.contains("archer uninstall --forget-mcp"), "{text}");
+        assert_eq!(fixture.recorded(), ["mcp_server"]);
+    }
+
+    #[test]
+    fn uninstall_with_a_claude_past_its_time_limit_keeps_the_server_and_names_both_ways_out() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let slow = claude_in(&fixture, "slow-bin", "#!/bin/sh\nsleep 30\n");
+        let claude = super::Claude {
+            search_path: &with_system_tools(&slow),
+            time_limit: Duration::from_millis(300),
+        };
+
+        let report = uninstall_within(&fixture.repo(), Some(claude)).unwrap();
+
+        let unverified = Notice::McpServerUnverified {
+            dir: fixture.worktree(),
+            command: "claude mcp remove --scope local archer".to_owned(),
+            because: Unverified::TimedOut,
+        };
+        assert!(report.notices().contains(&unverified), "{report:?}");
+        let text = unverified.to_string();
+        assert!(
+            text.starts_with("`claude` did not finish in time, so Archer stopped it."),
+            "{text}"
+        );
+        assert!(text.contains("archer uninstall --forget-mcp"), "{text}");
+        assert_eq!(fixture.recorded(), ["mcp_server"]);
+    }
+
+    #[test]
+    fn uninstall_forgetting_the_mcp_server_drops_its_record_without_running_claude() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let log = fixture.claude_log();
+
+        let report = uninstall(&fixture.repo(), None).unwrap();
+
+        assert_eq!(fixture.claude_log(), log);
+        assert!(
+            report.changes().contains(&Undone::McpServerForgotten {
+                worktree: WorktreeId::Main,
+                command: "claude mcp remove --scope local archer".to_owned(),
+            }),
+            "{report:?}"
+        );
+        assert!(!report.changes().contains(&Undone::McpServer { worktree: WorktreeId::Main }));
+        assert_eq!(report.notices(), []);
+        assert_eq!(fixture.manifest(), None);
+        assert!(fixture.claude_entry(&fixture.worktree()).exists());
+    }
+
+    #[test]
+    fn an_add_whose_child_outlives_the_time_limit_is_recorded_and_the_notice_says_to_check() {
+        let fixture = Fixture::new();
+        let state = fixture.claude_entry(&fixture.worktree());
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = ready ] && exit 0\n[ \"$2\" = get ] && exit 1\nprintf 'archer:\\n  Command: %s\\n  Args: mcp --agent claude\\n' \"$7\" > '{}'\n(sleep 30) &\nexit 0\n",
+            state.display()
+        );
+        let lingering = claude_in(&fixture, "lingering-bin", &script);
+        // macOS may hold a new program back the first time it runs, while it checks it.
+        Command::new(lingering.join("claude")).arg("ready").status().unwrap();
+        let claude = super::Claude {
+            search_path: &with_system_tools(&lingering),
+            time_limit: Duration::from_secs(3),
+        };
+
+        let report =
+            init_within(&fixture.repo(), &fixture.archer(), Some(claude), Instructions::Decline)
+                .unwrap();
+
+        let notices = report.notices();
+        let Some(timed_out @ Notice::ClaudeTimedOut { command, .. }) =
+            notices.iter().find(|notice| matches!(notice, Notice::ClaudeTimedOut { .. }))
+        else {
+            panic!("{report:?}");
+        };
+        assert!(command.starts_with("claude mcp add "), "{command}");
+        assert!(timed_out.to_string().contains("may or may not"), "{timed_out}");
+        assert!(timed_out.to_string().contains("claude mcp get archer"), "{timed_out}");
+        assert!(
+            fixture.recorded().contains(&"mcp_server".to_owned()),
+            "{report:?} {:?} {:?}",
+            fixture.recorded(),
+            fixture.manifest()
+        );
+
+        let report = fixture.uninstall();
+
+        assert!(report.changes().contains(&Undone::McpServer { worktree: WorktreeId::Main }));
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn the_server_archer_registered_for_an_archer_that_moved_is_registered_again() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let moved = fixture.root().join("moved-archer");
+        fs::copy(fixture.archer(), &moved).unwrap();
+
+        let report = fixture.init_in(&fixture.repo(), &moved).unwrap();
+
+        let change =
+            Change::McpServer { worktree: WorktreeId::Main, command: moved.display().to_string() };
+        assert!(report.changes().contains(&change), "{report:?}");
+        let dir = fixture.worktree().display().to_string();
+        assert!(
+            fixture.claude_log().ends_with(&format!(
+                "{dir}|mcp get archer\n{dir}|mcp remove --scope local archer\n\
+                 {dir}|mcp add --scope local archer -- {} mcp --agent claude\n",
+                moved.display()
+            )),
+            "{}",
+            fixture.claude_log()
+        );
+        assert!(fixture.manifest().unwrap().contains(moved.to_str().unwrap()));
+        assert_eq!(fixture.recorded().iter().filter(|kind| *kind == "mcp_server").count(), 1);
+    }
+
+    #[test]
+    fn uninstall_keeps_the_exclude_line_while_claude_local_md_holds_the_users_text() {
+        let fixture = Fixture::new();
+        fixture.init_with(Instructions::Add);
+        let mut text = fs::read_to_string(fixture.instructions()).unwrap();
+        text.push_str("\n- Prefer small commits.\n");
+        fs::write(fixture.instructions(), &text).unwrap();
+
+        let report = fixture.uninstall();
+
+        assert!(report.notices().contains(&Notice::ExcludeKept {
+            line: ExcludeLine::ClaudeInstructions,
+            path: fixture.instructions(),
+        }));
+        assert_eq!(
+            fs::read_to_string(fixture.instructions()).unwrap(),
+            "\n- Prefer small commits.\n"
+        );
+        assert!(fs::read_to_string(fixture.exclude()).unwrap().contains("\n/CLAUDE.local.md\n"));
+        assert_eq!(fixture.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(fixture.recorded(), ["excluded"]);
+
+        fs::remove_file(fixture.instructions()).unwrap();
+        fixture.uninstall();
+
+        assert_eq!(fixture.manifest(), None);
+        assert!(!fs::read_to_string(fixture.exclude()).unwrap().contains("/CLAUDE.local.md"));
+    }
+
+    #[test]
+    fn a_file_with_archers_temporary_name_is_never_deleted_and_no_temporary_file_is_left() {
+        let fixture = Fixture::new();
+        fs::write(fixture.instructions(), "# Mine\n").unwrap();
+        let taken = fixture.worktree().join("CLAUDE.local.md.archer-new");
+        fs::write(&taken, "also mine\n").unwrap();
+        fixture.git(&["add", "CLAUDE.local.md.archer-new"]);
+        let before: Vec<_> =
+            fs::read_dir(fixture.worktree()).unwrap().map(|e| e.unwrap().file_name()).collect();
+
+        fixture.init_with(Instructions::Add);
+        fixture.uninstall();
+
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "also mine\n");
+        let mut after: Vec<_> =
+            fs::read_dir(fixture.worktree()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let mut before = before;
+        before.sort();
+        after.sort();
+        assert_eq!(after, before);
+        assert_eq!(fs::read_to_string(fixture.instructions()).unwrap(), "# Mine\n");
+    }
+
+    #[test]
+    fn a_claude_in_the_main_worktree_is_never_run_from_a_linked_worktree_inside_it() {
+        let fixture = Fixture::new();
+        fixture.commit("First");
+        let planted_ran = fixture.root().join("planted-ran");
+        let planted = fixture.worktree().join("tools");
+        fs::create_dir(&planted).unwrap();
+        write_script(
+            &planted.join("claude"),
+            &format!("#!/bin/sh\ntouch '{}'\n", planted_ran.display()),
+            0o755,
+        );
+        let linked = fixture.worktree().join("linked");
+        fixture.git(&["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap()]);
+        let search_path = {
+            let mut search_path = planted.into_os_string();
+            search_path.push(":");
+            search_path.push(fixture.search_path());
+            search_path
+        };
+
+        init(
+            &Repo::discover(&linked).unwrap(),
+            &fixture.archer(),
+            Some(&search_path),
+            Instructions::Decline,
+        )
+        .unwrap();
+
+        assert!(!planted_ran.exists(), "a `claude` from the repository ran");
+        assert!(fixture.claude_log().contains("|mcp add"), "{}", fixture.claude_log());
+    }
+
+    #[test]
+    fn claude_runs_with_only_the_folders_archer_searched_on_its_path() {
+        let fixture = Fixture::new();
+        let seen = fixture.root().join("path-seen");
+        let in_repo = fixture.worktree().join("node_modules/.bin");
+        fs::create_dir_all(&in_repo).unwrap();
+        let recorder = claude_in(
+            &fixture,
+            "recording-bin",
+            &format!("#!/bin/sh\nprintf %s \"$PATH\" > '{}'\nexit 1\n", seen.display()),
+        );
+        let search_path = std::env::join_paths([in_repo.as_path(), recorder.as_path()]).unwrap();
+
+        init(&fixture.repo(), &fixture.archer(), Some(&search_path), Instructions::Decline)
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&seen).unwrap(), recorder.display().to_string());
+    }
+
+    #[test]
+    fn declined_instructions_leave_a_block_pasted_by_hand_unrecorded_and_unmentioned() {
+        let fixture = Fixture::new();
+        fs::write(fixture.instructions(), archers_block()).unwrap();
+
+        let report = fixture.init_with(Instructions::Decline);
+
+        assert!(
+            !report
+                .notices()
+                .iter()
+                .any(|notice| matches!(notice, Notice::InstructionsInstalled { .. }))
+        );
+        assert!(!fixture.recorded().contains(&"claude_instructions".to_owned()));
+        fixture.uninstall();
+        assert_eq!(fs::read_to_string(fixture.instructions()).unwrap(), archers_block());
+    }
+
+    #[test]
+    fn a_worktree_git_lists_but_archer_cannot_find_keeps_its_records_and_the_exclude_line() {
+        let fixture = Fixture::new();
+        let main = fixture.root().join("main");
+        let git_dir = fixture.root().join("separate.git");
+        fixture.git_in(
+            &fixture.root(),
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                git_dir.to_str().unwrap(),
+                main.to_str().unwrap(),
+            ],
+        );
+        fixture.git_in(&main, &["config", "core.excludesFile", "/dev/null"]);
+        fixture.git_in(&main, &["commit", "-q", "--allow-empty", "-m", "First"]);
+        let linked = fixture.root().join("linked");
+        fixture.git_in(&main, &["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap()]);
+        init(
+            &Repo::discover(&main).unwrap(),
+            &fixture.archer(),
+            Some(&fixture.search_path()),
+            Instructions::Add,
+        )
+        .unwrap();
+        let instructions = main.join("CLAUDE.local.md");
+        let mut text = fs::read_to_string(&instructions).unwrap();
+        text.push_str("\n- Prefer small commits.\n");
+        fs::write(&instructions, &text).unwrap();
+
+        let report =
+            uninstall(&Repo::discover(&linked).unwrap(), Some(&fixture.search_path())).unwrap();
+
+        let unreachable = Notice::WorktreeUnreachable { worktree: WorktreeId::Main };
+        assert_eq!(
+            report.notices().iter().filter(|notice| **notice == unreachable).count(),
+            1,
+            "{report:?}"
+        );
+        assert!(unreachable.to_string().contains("archer uninstall --forget-mcp"), "{unreachable}");
+        assert!(!fixture.claude_log().contains("mcp remove"), "{}", fixture.claude_log());
+        assert_eq!(fs::read_to_string(&instructions).unwrap(), text);
+        assert!(
+            fs::read_to_string(git_dir.join("info/exclude")).unwrap().contains("/CLAUDE.local.md")
+        );
+        assert_eq!(fixture.git_in(&main, &["status", "--porcelain", "--untracked-files=all"]), "");
+        let manifest = fs::read_to_string(paths::install_manifest(&git_dir)).unwrap();
+        for kind in ["mcp_server", "claude_instructions", "claude_hooks", "excluded"] {
+            assert!(manifest.contains(&format!("\"kind\":\"{kind}\"")), "{kind}: {manifest}");
+        }
+    }
+
+    #[test]
+    fn a_file_in_the_folder_of_linked_worktrees_is_not_a_worktree() {
+        let fixture = Fixture::new();
+        fixture.init_with(Instructions::Add);
+        let worktrees = fixture.worktree().join(".git/worktrees");
+        fs::create_dir_all(&worktrees).unwrap();
+        fs::write(worktrees.join(".DS_Store"), "").unwrap();
+
+        fixture.uninstall();
+
+        assert_eq!(fixture.manifest(), None);
+        assert!(!fixture.instructions().exists());
+    }
+
+    #[test]
+    fn a_current_block_archer_did_not_write_is_never_adopted() {
+        let fixture = Fixture::new();
+        fs::write(fixture.instructions(), archers_block()).unwrap();
+
+        let unasked = fixture.init_with(Instructions::Unasked);
+        let added = fixture.init_with(Instructions::Add);
+
+        let installed = Notice::InstructionsInstalled { path: fixture.instructions() };
+        let not_archers = Notice::InstructionsNotArchers { path: fixture.instructions() };
+        assert!(!unasked.notices().contains(&installed), "{unasked:?}");
+        assert!(!unasked.notices().contains(&not_archers), "{unasked:?}");
+        assert!(added.notices().contains(&not_archers), "{added:?}");
+        assert!(!added.notices().contains(&installed), "{added:?}");
+        assert!(!fixture.recorded().contains(&"claude_instructions".to_owned()));
+        fixture.uninstall();
+        assert_eq!(fs::read_to_string(fixture.instructions()).unwrap(), archers_block());
+    }
+
+    #[test]
+    fn a_server_already_registered_brings_a_stale_record_up_to_date() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let path = paths::install_manifest(&fixture.worktree().join(".git"));
+        let current = format!("\"command\":\"{}\"", fixture.archer().display());
+        let manifest = fs::read_to_string(&path).unwrap();
+        assert!(manifest.contains(&current), "{manifest}");
+        fs::write(&path, manifest.replace(&current, "\"command\":\"/old/archer\"")).unwrap();
+
+        let report = fixture.init();
+
+        assert!(
+            report
+                .notices()
+                .contains(&Notice::McpServerAlreadyRegistered { dir: fixture.worktree() })
+        );
+        let manifest = fs::read_to_string(&path).unwrap();
+        assert!(manifest.contains(&current), "{manifest}");
+        assert!(!manifest.contains("/old/archer"), "{manifest}");
+    }
+
+    #[test]
+    fn a_bare_repository_has_no_main_worktree_to_wait_for() {
+        let fixture = Fixture::new();
+        let bare = fixture.root().join("bare.git");
+        fixture.git_in(
+            &fixture.root(),
+            &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        );
+        let linked = fixture.root().join("linked");
+        fixture.git_in(
+            &bare,
+            &["worktree", "add", "-q", "--orphan", "-b", "side", linked.to_str().unwrap()],
+        );
+        fixture.git_in(&linked, &["config", "core.excludesFile", "/dev/null"]);
+        let repo = Repo::discover(&linked).unwrap();
+        init(&repo, &fixture.archer(), Some(&fixture.search_path()), Instructions::Add).unwrap();
+
+        let report = uninstall(&repo, Some(&fixture.search_path())).unwrap();
+
+        assert_eq!(report.notices(), [], "{report:?}");
+        assert!(!paths::install_manifest(&bare).exists());
+        assert!(
+            !fs::read_to_string(bare.join("info/exclude")).unwrap_or_default().contains("CLAUDE")
+        );
     }
 }

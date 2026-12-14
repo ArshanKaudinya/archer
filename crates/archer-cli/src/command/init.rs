@@ -2,14 +2,14 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use archer_core::context::analyzers::Analyzer;
 use archer_core::escape;
 use archer_core::git::Repo;
-use archer_core::install::{self, Change, Entry, Notice, Report, WorktreeId};
+use archer_core::install::{self, Change, Entry, Instructions, Notice, Report, WorktreeId};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
@@ -35,14 +35,35 @@ const ESLINT_CONFIGS: [&str; 12] = [
 /// A `package.json` larger than this is not read for its `eslintConfig`.
 const MAX_PACKAGE_JSON_BYTES: u64 = 1 << 20;
 
-pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
+/// Arguments of `archer init`.
+#[derive(Debug, Clone, Copy, clap::Args)]
+pub(crate) struct Args {
+    /// Add Archer's instructions for Claude Code to CLAUDE.local.md without asking.
+    #[arg(long, conflicts_with = "no_instructions")]
+    instructions: bool,
+    /// Leave Archer's instructions for Claude Code out without asking.
+    #[arg(long)]
+    no_instructions: bool,
+    /// Leave Claude Code's MCP servers alone: register no Archer server, and run no `claude`.
+    #[arg(long)]
+    no_mcp: bool,
+}
+
+/// The question `init` asks, on a terminal, before it writes Archer's instructions.
+const INSTRUCTIONS_QUESTION: &str =
+    "Add Archer's instructions for Claude Code to CLAUDE.local.md? [y/N] ";
+
+pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let archer = std::env::current_exe().map_err(|error| {
         Message(format!("could not find where this `archer` is installed: {error}"))
     })?;
     let repo = required_repo()?;
     let untrusted_tools = untrusted_tools(&repo)?;
-    let mut report = install::init(&repo, &archer)?;
-    if !archer_on_path(std::env::var_os("PATH").as_deref()) {
+    let instructions = instructions(args, &repo, out.is_json())?;
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    let mcp = (!args.no_mcp).then_some(search_path.as_os_str());
+    let mut report = install::init(&repo, &archer, mcp, instructions)?;
+    if !archer_on_path(Some(&search_path)) {
         report.notice(Notice::ArcherNotOnPath);
     }
 
@@ -69,7 +90,7 @@ pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
             Entry::Change(Change::ClaudeHooks { worktree, .. }) => {
                 out.line(format_args!(
                     "Added Archer's hooks to {}.",
-                    settings_shown(worktree, &repo)
+                    worktree_file_shown(worktree, &repo, install::claude_settings)
                 ))?;
             }
             Entry::Change(Change::Excluded { line, .. }) => {
@@ -77,6 +98,15 @@ pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
                     "Added {} to {}.",
                     line.as_str(),
                     exclude_file_shown(&repo)
+                ))?;
+            }
+            Entry::Change(Change::McpServer { .. }) => {
+                out.line("Registered Archer's MCP server with Claude Code.")?;
+            }
+            Entry::Change(Change::ClaudeInstructions { worktree, .. }) => {
+                out.line(format_args!(
+                    "Added Archer's instructions for Claude Code to {}.",
+                    worktree_file_shown(worktree, &repo, install::claude_instructions)
                 ))?;
             }
             Entry::Notice(notice) => {
@@ -92,6 +122,32 @@ pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
         out.line(hint)?;
     }
     Ok(())
+}
+
+/// Whether to add Archer's instructions for Claude Code: as a flag says, or else as the user
+/// answers on a terminal, asked only when there is something to write. Without a flag or a
+/// terminal, or with `--json`, nobody is asked.
+fn instructions(args: Args, repo: &Repo, json: bool) -> Result<Instructions, Failure> {
+    if args.instructions {
+        return Ok(Instructions::Add);
+    }
+    if args.no_instructions {
+        return Ok(Instructions::Decline);
+    }
+    let can_ask = !json && io::stdin().is_terminal() && io::stdout().is_terminal();
+    if !can_ask || !install::would_add_instructions(repo)? {
+        return Ok(Instructions::Unasked);
+    }
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(INSTRUCTIONS_QUESTION.as_bytes())?;
+    stdout.flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        Instructions::Add
+    } else {
+        Instructions::Decline
+    })
 }
 
 /// The version of [`InitReport`].
@@ -183,14 +239,23 @@ fn archer_on_path(search_path: Option<&OsStr>) -> bool {
     })
 }
 
-/// The Claude Code settings file of worktree `id`: relative when it is the worktree the
-/// command runs in, and otherwise named by the worktree, which may have moved.
-pub(super) fn settings_shown(id: &WorktreeId, repo: &Repo) -> String {
-    if WorktreeId::of(repo).is_ok_and(|current| current == *id) {
-        let settings = install::claude_settings(repo.worktree());
-        return shown_from(repo, &settings);
+/// The file `file` gives for worktree `id`, such as [`install::claude_settings`]: relative
+/// when it is the worktree the command runs in, and otherwise named by the worktree, which
+/// may have moved.
+pub(super) fn worktree_file_shown(
+    id: &WorktreeId,
+    repo: &Repo,
+    file: fn(&Path) -> PathBuf,
+) -> String {
+    if is_current(id, repo) {
+        return shown_from(repo, &file(repo.worktree()));
     }
-    format!("{} in {id}", shown_from(repo, &install::claude_settings(Path::new(""))))
+    format!("{} in {id}", shown_from(repo, &file(Path::new(""))))
+}
+
+/// Whether `id` is the worktree `repo` is, where the command runs.
+pub(super) fn is_current(id: &WorktreeId, repo: &Repo) -> bool {
+    WorktreeId::of(repo).is_ok_and(|current| current == *id)
 }
 
 /// The repository's `info/exclude`.

@@ -45,8 +45,9 @@ session:
 
 - the runner writes a session transcript to `transcripts/<case>-<run>.jsonl`, holding the
   request as the user's message, sent between the two commits;
-- it runs `archer init` in the repository after both commits, so no git hook reports the
-  commit first and the review reads the hook's transcript;
+- it runs `archer init --no-mcp --no-instructions` in the repository after both commits,
+  so no git hook reports the commit first and the review reads the hook's transcript; the
+  flags keep it from starting your Claude Code or writing `CLAUDE.local.md`;
 - it runs `archer hook claude post-tool-use` with the input Claude Code gives that hook
   after a `git commit` command: the session, the transcript's path and the command. The
   hook tags only a commit made while the command ran, so its `duration_ms` reaches back to

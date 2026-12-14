@@ -264,10 +264,12 @@ it into findings worth an agent's time. Against the design above:
   every 2 seconds, on one connection it keeps open. A guard enters raw mode and the
   alternate screen and leaves them when dropped, a panic hook leaves them too, and SIGTERM,
   SIGHUP, SIGINT and SIGQUIT end the screen as its quit key does, so every exit restores the
-  terminal. Without a terminal, or with `--json`, it prints what
-  `archer findings` prints. The MCP server's registration with each agent, the other
-  agents' hooks, editor extensions, and the live terminal's view of what is being
-  reviewed, what was sent and what the agent said are not built.
+  terminal. Without a terminal, or with `--json`, it prints what `archer findings` prints.
+  `archer init` registers the MCP server with Claude Code through `claude mcp add`, in
+  local scope for the worktree, and offers a block of instructions for Claude in the
+  worktree's `CLAUDE.local.md`. The MCP server's registration with the other agents, their
+  hooks, editor extensions, and the live terminal's view of what is being reviewed, what
+  was sent and what the agent said are not built.
 - **Learning:** not built.
 
 The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them. The crate

@@ -24,7 +24,20 @@ LSP, and you through `archer ui`.
   add instead.
 - `archer init` also adds Archer's hooks to the worktree's Claude Code settings,
   `.claude/settings.local.json`. It keeps everything else in the file, and keeps a file it
-  creates out of git.
+  creates out of git for as long as the file is there.
+- `archer init` registers Archer's MCP server with Claude Code for the worktree, through
+  `claude mcp add --scope local`, and leaves a server named `archer` that is not this
+  Archer's alone. It runs only a `claude` from outside the repository, with only those
+  folders on its `PATH`. Without `claude`, or when it fails or hangs, it prints the command
+  to run by hand. A server Archer registered for an `archer` that has moved is registered
+  again. `--no-mcp` skips the registration. `archer uninstall` removes the server only
+  while it is still the one Archer added, and keeps it, with the command to run, when it
+  cannot tell. `archer uninstall --forget-mcp` drops the record without running `claude`,
+  for a server that is already gone or a repository that has moved.
+- `archer init` offers to add Archer's instructions for Claude Code to the worktree's
+  `CLAUDE.local.md`, between marker comments, keeping the rest of the file. It asks on a
+  terminal; `--instructions` and `--no-instructions` answer for scripts. `archer uninstall`
+  removes only a block Archer wrote, and keeps the file out of git while it is there.
 - Claude Code integration. Claude's own commits are reviewed first, and their findings wake
   Claude as soon as the review is done. Findings Claude has not seen arrive at the end of
   its turn and with your next prompt. Claude records its verdicts with

@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -203,10 +204,23 @@ fn archer_evals_on(
     archer_evals_command(root, case_toml, args, model_url).output().unwrap()
 }
 
+/// Runs the runner with a `claude` first on `PATH` that only leaves [`claude_ran`] behind,
+/// so that no test ever starts the real one and a run that tries is caught.
 fn archer_evals_command(root: &Path, case_toml: &str, args: &[&str], model_url: &str) -> Command {
+    let tripwire = root.join("tripwire");
+    fs::create_dir_all(&tripwire).unwrap();
+    let claude = tripwire.join("claude");
+    fs::write(&claude, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", claude_ran(root).display()))
+        .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let search_path =
+        std::env::join_paths(std::iter::once(tripwire).chain(std::env::split_paths(&inherited)))
+            .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_archer-evals"));
     command
         .args(args)
+        .env("PATH", search_path)
         .current_dir(checkout(root, case_toml))
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("home/c"))
@@ -216,6 +230,11 @@ fn archer_evals_command(root: &Path, case_toml: &str, args: &[&str], model_url: 
         .env("ARCHER_MODEL_URL", model_url)
         .env_remove("ARCHER_MODEL");
     command
+}
+
+/// The file the tripwire `claude` of [`archer_evals_command`] creates when it runs.
+fn claude_ran(root: &Path) -> PathBuf {
+    root.join("claude-ran")
 }
 
 /// Whether an engine runs with the work folder's home, as `archer status` sees it.
@@ -337,6 +356,7 @@ fn a_cases_request_reaches_the_model_through_claude_codes_commit_hook() {
         "a request runs the intent pass: {users:#?}"
     );
     assert!(!engine_running(&work), "the runner left the engine running");
+    assert!(!claude_ran(&root).exists(), "`archer init` in the eval sandbox ran `claude`");
 }
 
 /// Who a signal is sent to: the runner alone, as `kill <pid>` does, or its whole process

@@ -299,7 +299,7 @@ pub(super) fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// `bytes` as one single-quoted shell word.
-fn single_quoted(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn single_quoted(bytes: &[u8]) -> Vec<u8> {
     let mut quoted = vec![b'\''];
     for &byte in bytes {
         if byte == b'\'' {

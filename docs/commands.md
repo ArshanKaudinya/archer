@@ -8,7 +8,8 @@ them. Back to the [README](../README.md). How findings reach agents is in
 Every command:
 
 - runs without asking questions and is safe to run twice, except
-  [`archer ui`](#archer-ui), which is a screen you work in when it runs in a terminal;
+  [`archer ui`](#archer-ui), which is a screen you work in when it runs in a terminal, and
+  [`archer init`](#archer-init) on a terminal, which asks one question;
 - prints results on stdout and errors on stderr, as `archer: <message>`;
 - prints each warning about the config it reads, such as a repository's
   `.archer/config.toml` setting a key only yours may set, on stderr, so that stdout holds
@@ -31,7 +32,7 @@ Every command:
 
 | Command | What it does |
 | --- | --- |
-| [`archer init`](#archer-init) | Installs the git hooks and the Claude Code hooks in this repository |
+| [`archer init`](#archer-init) | Installs the git hooks and the Claude Code hooks in this repository, registers Archer's MCP server with Claude Code, and offers Archer's instructions for Claude Code |
 | [`archer`](#archer) | Runs the engine that reviews commits |
 | [`archer status`](#archer-status) | Says whether the engine, the model and the queue are working |
 | [`archer findings`](#archer-findings) | Lists the findings of this repository |
@@ -66,7 +67,7 @@ shell reads an unquoted `#` as the start of a comment. Ids are shared by all rep
 ## `archer init`
 
 ```text
-archer init [--json]
+archer init [--instructions | --no-instructions] [--no-mcp] [--json]
 ```
 
 Makes the repository report its commits to Archer by installing two git hooks,
@@ -81,11 +82,51 @@ is kept out of git with a line in the repository's `info/exclude`.
 [agents.md](agents.md#claude-code) says exactly what is added and how your own settings
 are kept.
 
+Next it registers Archer's MCP server with Claude Code for this worktree, by running
+`claude mcp add --scope local archer -- <this archer> mcp --agent claude` in it, so that
+Claude Code sessions here have Archer's tools. It never edits Claude Code's own files.
+A server `init` registered for an `archer` that has moved since is registered again, for
+this one. [agents.md](agents.md#registration-with-claude-code) says when it leaves the
+server alone.
+With `--no-mcp` it runs no `claude`, changes nothing in Claude Code and says nothing about
+it, as a sandbox that must never start your Claude Code wants; `archer uninstall` still
+removes a server an earlier `init` registered.
+
+Last, it offers to add Archer's instructions for Claude Code to `CLAUDE.local.md` at the
+top of the worktree, Claude Code's personal instructions for the project: a short block
+that tells Claude to check Archer's findings after it commits and resolve each one. On a
+terminal, and without `--json`, it asks first, before it changes or prints anything else,
+and the answer is no unless you type `y`:
+
 ```text
+Add Archer's instructions for Claude Code to CLAUDE.local.md? [y/N]
+```
+
+This is the one question an Archer command asks. It is asked only when there is something
+to write, so a second `init` with the instructions current does not ask again.
+
+- `--instructions` adds them without asking.
+- `--no-instructions` leaves them out without asking, and says nothing about them.
+
+Only a block Archer wrote is Archer's. A current block it did not write, such as one you
+pasted, is never recorded, on any path, so `archer uninstall` leaves it; with
+`--instructions`, `init` says so.
+- Without a terminal or a flag, or with `--json`, `init` leaves them out and says that
+  `archer init --instructions` adds them.
+
+[agents.md](agents.md#instructions-for-claude-code) shows the block and how the rest of
+the file is kept. A `CLAUDE.local.md` it creates is kept out of git like the settings
+file.
+
+```text
+Add Archer's instructions for Claude Code to CLAUDE.local.md? [y/N] y
 Installed the post-commit hook.
 Installed the post-rewrite hook (your existing hook still runs after it).
 Added /.claude/settings.local.json to .git/info/exclude.
 Added Archer's hooks to .claude/settings.local.json.
+Registered Archer's MCP server with Claude Code.
+Added /CLAUDE.local.md to .git/info/exclude.
+Added Archer's instructions for Claude Code to CLAUDE.local.md.
 Next: run `archer` in a terminal and commit as usual.
 ```
 
@@ -95,6 +136,28 @@ Run again, it changes nothing and says so:
 The post-commit hook is already installed.
 The post-rewrite hook is already installed.
 Archer's Claude Code hooks are already in /Users/ana/src/shop/.claude/settings.local.json.
+Archer's MCP server is already registered with Claude Code.
+Archer's instructions for Claude Code are already in /Users/ana/src/shop/CLAUDE.local.md.
+```
+
+`init` looks for `claude` only in the folders of `PATH` outside the repository and its
+worktrees, and runs it with only those folders on its `PATH`, so that a repository cannot
+plant a `claude`, or a `node` for one, that Archer would run. When there is no `claude`
+there, `init` registers nothing and prints the command to run yourself:
+
+```text
+There is no `claude` on your PATH, so Archer changed nothing in Claude Code. Run this in /Users/ana/src/shop once there is:
+    claude mcp add --scope local archer -- /Users/ana/.cargo/bin/archer mcp --agent claude
+```
+
+When `claude` fails, or runs past 10 seconds and is stopped with everything it started,
+it may have registered the server all the same. `init` records the server, since
+`archer uninstall` checks with `claude mcp get archer` before it removes anything, and
+says how to check:
+
+```text
+`claude` did not finish in time, so Archer stopped it, and Claude Code's MCP servers may or may not have changed. Run `claude mcp get archer` in /Users/ana/src/shop to see, and this there if Archer's server is not as it should be:
+    claude mcp add --scope local archer -- /Users/ana/.cargo/bin/archer mcp --agent claude
 ```
 
 The exclude file is shown where it is, relative to the worktree when it is inside it.
@@ -180,16 +243,22 @@ repository.
   - `wrote` Archer's `hook` (`post-commit` or `post-rewrite`), whose content has the
     BLAKE3 hash `blake3`;
   - `moved` your `hook` to `<hook>.archer-chained`;
-  - `excluded`, with the `line` it added to the repository's `info/exclude`, always
-    `/.claude/settings.local.json`, and what Archer `created` for it: `nothing`, the
-    `file`, or the `file_and_directory` `info/` too:
+  - `excluded`, with the `line` it added to the repository's `info/exclude`,
+    `/.claude/settings.local.json` or `/CLAUDE.local.md`, and what Archer `created` for
+    it: `nothing`, the `file`, or the `file_and_directory` `info/` too:
     `{"kind": "excluded", "line": "/.claude/settings.local.json", "created": "nothing"}`;
   - `claude_hooks`, once for each worktree `init` added Claude Code hooks in, with the
     `worktree`, `main` or `worktrees/<id>` after its directory in the git directory, what
     Archer `created` for them (`nothing`, the settings `file`, or the
     `file_and_directory` `.claude/` too), and the `added_keys` Archer added, `hooks` or an
     event name such as `Stop`:
-    `{"kind": "claude_hooks", "worktree": "main", "created": "nothing", "added_keys": ["SessionStart"]}`.
+    `{"kind": "claude_hooks", "worktree": "main", "created": "nothing", "added_keys": ["SessionStart"]}`;
+  - `mcp_server`, once for each worktree `init` registered Archer's MCP server for, with
+    the `worktree` and the `command`, the `archer` the server runs:
+    `{"kind": "mcp_server", "worktree": "main", "command": "/Users/ana/.cargo/bin/archer"}`;
+  - `claude_instructions`, once for each worktree `init` added Archer's instructions to,
+    with the `worktree` and what Archer `created` for them, `nothing` or the `file`:
+    `{"kind": "claude_instructions", "worktree": "main", "created": "file"}`.
 - `notices` are everything else: `already_installed`, `updated` and `not_runnable`, each
   with the hook's `path`; `hooks_dir_tracked` with the hook's `path` and the `line` to
   add; `managed_hook` with the hook's `path`, the `manager` (`husky`, `husky_legacy`,
@@ -197,7 +266,16 @@ repository.
   settings file's `path`; `settings_tracked` with its `path` and the settings `hooks` to
   add by hand; `settings_not_replaceable` with its `path` and the `detail` of why;
   `similar_claude_hook` with its `path`, the `event` and the `command` that looks like
-  Archer's; and `archer_not_on_path`.
+  Archer's; `archer_not_on_path`; `mcp_server_already_registered` with the worktree's
+  `dir`; `mcp_server_taken` with the `dir` and the `command` the user's server runs, as
+  Claude Code shows it; `claude_not_found`, `claude_timed_out`, and `claude_failed` with
+  the `detail` of what `claude` said, each with the `dir` and the `command` to run there
+  by hand, two commands joined by `&&` when Archer was replacing its server for a moved
+  `archer`; `instructions_installed`, `instructions_not_asked` and
+  `instructions_not_archers`, each with the
+  instructions file's `path`; and `instructions_left_alone` with its `path` and the
+  `problem`: `tracked`, `markers_edited`, `not_a_file`, `too_large`, `not_utf8`,
+  `read_only` or `hard_linked`.
 - `untrusted_tools` takes the place of the line about `archer trust`: the tools it would
   name, such as `["eslint", "tsc"]`, or `[]`.
 
@@ -902,7 +980,7 @@ repository's worktrees, or the database cannot be used.
 ## `archer uninstall`
 
 ```text
-archer uninstall [--json]
+archer uninstall [--forget-mcp] [--json]
 ```
 
 Undoes what `archer init` recorded in the [install manifest](#the-install-manifest), in
@@ -911,6 +989,9 @@ removes the manifest and its lock once nothing is left in it. It never touches y
 findings.
 
 ```text
+Deleted CLAUDE.local.md, which `archer init` had created.
+Removed /CLAUDE.local.md from .git/info/exclude.
+Removed Archer's MCP server from Claude Code.
 Deleted .claude/settings.local.json and the .claude folder, which `archer init` had created.
 Removed /.claude/settings.local.json from .git/info/exclude.
 Removed the post-rewrite hook.
@@ -932,18 +1013,50 @@ else is left in it, and deletes a settings file and a `.claude/` directory, or t
 exclude file and `info/`, only if Archer created them and nothing else is left in them.
 The rest of each file stays as it was.
 
+It removes Archer's MCP server with `claude mcp remove --scope local archer`, in each
+worktree `init` registered it for, only while `claude mcp get archer` shows it still runs
+the `archer` `init` registered. It removes Archer's instructions from `CLAUDE.local.md`:
+the text between Archer's markers, the markers, and the blank line `init` put before them.
+It deletes the file only if Archer created it and nothing else is left in it. A line
+Archer added to `info/exclude` stays, with its record, for as long as the file it keeps
+out of git, `CLAUDE.local.md` or `.claude/settings.local.json`, is there in any worktree,
+or may be, in a worktree git lists that Archer cannot find, so that what you or Claude
+Code wrote in it is never committed by mistake.
+
 It never removes anything Archer did not create:
 
 - A file Archer wrote is removed only while it holds exactly what Archer wrote. If you
   changed it, it is kept and reported, and stays in the manifest.
 - A hook Archer moved aside goes back only if its original place is free; it never
   replaces a file. Otherwise it stays at `<hook>.archer-chained` and is reported.
-- A file or worktree that is already gone is dropped from the manifest.
+- A file that is already gone, or a worktree git no longer lists, is dropped from the
+  manifest.
+- What Archer recorded for a worktree git still lists but Archer cannot find, such as
+  the main worktree of a repository whose git directory is elsewhere, seen from a linked
+  worktree, or a worktree on a drive that is not mounted, stays in the manifest, with a
+  notice to run `archer uninstall` there, or `git worktree prune` first if it is gone.
 - A settings file it cannot read as JSON, or that is read-only or has other hard links,
   is left as it is, reported, and stays in the manifest.
 - If you changed `core.hooksPath` after `init`, the hooks Archer installed in the old
   directory no longer run, and `uninstall` finds whatever has those names in the new one,
   which does not match what Archer wrote, so it keeps those files and reports them.
+- An MCP server named `archer` that now runs something else is kept and reported, and
+  stays in the manifest. When `claude` is missing, fails or runs past 10 seconds,
+  including when `claude mcp get archer` fails for any reason, the server stays too, with
+  its record, and `uninstall` prints the command to run yourself, and the other way out,
+  `--forget-mcp`: Claude Code also fails `get` for a server it does not have, as after the
+  repository moved, since its local scope belongs to a path.
+- Instructions whose markers you edited are kept and reported, and stay in the manifest.
+
+`--forget-mcp` drops the record of Archer's MCP server without running `claude` at all,
+for a server that is already gone or a repository that has moved. It reports that as a
+change, says that Claude Code may still list a server named `archer` for that worktree,
+and gives the command that removes it:
+
+```text
+Forgot Archer's MCP server without running `claude`. Claude Code may still list a server named `archer` for this worktree; to remove it, run this here, or where the worktree was when Archer registered it:
+    claude mcp remove --scope local archer
+```
 
 With nothing left to undo, it prints `Nothing to remove.`
 
@@ -956,9 +1069,18 @@ or the `file_and_directory` (`.claude/` or `info/`) too:
 {"v": 1, "changes": [{"kind": "claude_hooks", "worktree": "main", "deleted": "file_and_directory"}, {"kind": "excluded", "line": "/.claude/settings.local.json", "deleted": "nothing"}, {"kind": "wrote", "hook": "post-rewrite"}, {"kind": "moved", "hook": "post-rewrite"}, {"kind": "wrote", "hook": "post-commit"}], "notices": []}
 ```
 
+`mcp_server` names the `worktree`, `mcp_server_forgotten` the `worktree` and the
+`command` that removes a server Claude Code may still list, and `claude_instructions` the
+`worktree` and what was `deleted`: `nothing` or the `file`.
+
 `notices` are what it kept: `edited` with the file's `path`, `original_taken` with `from`
-and `to`, or `claude_hooks_kept` with the settings file's `path` and the `detail` of what
-is wrong with it.
+and `to`, `claude_hooks_kept` with the settings file's `path` and the `detail` of what is
+wrong with it, `mcp_server_changed` with the worktree's `dir` and the `command` its server
+runs now, `mcp_server_unverified` with the `dir`, the remove `command` and `because`: `no_claude`,
+`timed_out`, or `claude_failed` with the `detail` of what `claude` said,
+`instructions_kept` with the instructions file's `path` and the `problem`, as for `init`,
+`exclude_kept` with the `line` and the `path` of the file it keeps out of git, and
+`worktree_unreachable` with the `worktree` Archer could not find.
 
 **Exit status:** 1 when the directory is not in a git worktree, the manifest cannot be
 used, or a file cannot be removed or moved. Running it again finishes what is left.
@@ -981,7 +1103,7 @@ which writes a proposed note that no review reads until you accept it; [agents.m
   with `archer resolve --agent`, and its review requests are tagged with it, as its commits
   are. Without it, the server offers no `resolve_finding` and no `propose_note`. Unlike
   `resolve`'s flag, it shows in `--help`, because you write it when you register the server
-  with an agent.
+  with an agent. [`archer init`](#archer-init) registers it with Claude Code for you.
 - Messages are JSON-RPC 2.0, one per line. Stdout carries responses and nothing else;
   errors that stop the server go to stderr.
 - It speaks protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`,

@@ -45,8 +45,9 @@ const EVIDENCE: &str = "for price in prices[1:]:";
 const BUG_LINE: u32 = 3;
 const TITLE: &str = "The first price is left out of the total";
 
-/// A git repository, a home and XDG directories of its own, removed when dropped. Short
-/// names keep the socket path under macOS's 104-byte limit.
+/// A git repository, a home and XDG directories of its own, and a `claude` that fails at
+/// everything first on `PATH`, so that `archer init` never runs the real one; removed when
+/// dropped. Short names keep the socket path under macOS's 104-byte limit.
 struct Sandbox {
     root: PathBuf,
     model_url: String,
@@ -59,10 +60,13 @@ impl Sandbox {
             format!("archer-l{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&root);
-        for dir in ["repo", "home", "c", "d", "s"] {
+        for dir in ["repo", "home", "c", "d", "s", "b"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let root = fs::canonicalize(root).unwrap();
+        let claude = root.join("b/claude");
+        fs::write(&claude, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
         let socket = root.join("s/archer/archer.sock");
         assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());
         let sandbox = Self { root, model_url: model_url.to_owned() };
@@ -94,8 +98,14 @@ impl Sandbox {
     /// Gives `command` this sandbox's home, XDG directories, model server and git identity,
     /// and runs it in the repository. Git passes all of it on to the hooks it runs.
     fn isolated<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let search_path = std::env::join_paths(
+            std::iter::once(self.root.join("b")).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
         command
             .current_dir(self.repo())
+            .env("PATH", search_path)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("c"))
             .env("XDG_DATA_HOME", self.root.join("d"))

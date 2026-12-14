@@ -162,17 +162,24 @@ pub(crate) fn repo_config(worktree: &Path) -> PathBuf {
     worktree.join(".archer").join("config.toml")
 }
 
+/// Archer's folder in the repository whose git directory is `git_dir`, which holds what
+/// `archer init` and `archer uninstall` keep there.
+#[must_use]
+pub(crate) fn install_dir(git_dir: &Path) -> PathBuf {
+    git_dir.join(APP_DIR)
+}
+
 /// The record of every file `archer init` changed in the repository whose git directory is `git_dir`.
 #[must_use]
 pub(crate) fn install_manifest(git_dir: &Path) -> PathBuf {
-    git_dir.join(APP_DIR).join("manifest.json")
+    install_dir(git_dir).join("manifest.json")
 }
 
 /// The lock held while `archer init` or `archer uninstall` changes the repository whose git
 /// directory is `git_dir`.
 #[must_use]
 pub(crate) fn install_lock(git_dir: &Path) -> PathBuf {
-    git_dir.join(APP_DIR).join("install.lock")
+    install_dir(git_dir).join("install.lock")
 }
 
 /// This repository's folder in Archer's cache, named by a hash of its git directory, so that

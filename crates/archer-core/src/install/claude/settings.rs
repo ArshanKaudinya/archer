@@ -41,10 +41,6 @@ pub(super) enum SettingsError {
     EventNotAnArray(&'static str),
     #[error("`{0}` appears more than once")]
     Duplicate(String),
-    #[error("it is read-only")]
-    ReadOnly,
-    #[error("it has other hard links, which a replacement would not keep")]
-    HardLinked,
     #[error("Archer could not find its way around it")]
     Unreadable,
 }

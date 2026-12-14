@@ -453,7 +453,7 @@ impl Work {
         commit: &CommitId,
         transcript: &Path,
     ) -> Result<(), RunError> {
-        self.archer(&["init", "--json"], repo)?;
+        self.archer(&["init", "--json", "--no-mcp", "--no-instructions"], repo)?;
         let committed_secs: i64 = self
             .git(&["log", "-1", "--format=%ct", commit.as_str()], repo, None)?
             .parse()

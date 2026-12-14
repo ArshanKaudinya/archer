@@ -121,6 +121,11 @@ findings.
 - Every command runs non-interactively and offers `--json`, except `archer mcp` and
   `archer lsp`, whose stdout is the protocol itself, and `archer ui`, which is interactive
   in a terminal. Without one, or with `--json`, it prints what `archer findings` prints.
+- The other exception to running non-interactively is `archer init`, which asks before it
+  writes Archer's instructions for Claude Code, and only when stdin and stdout are both
+  terminals and `--json` is not given. `--instructions` and `--no-instructions` answer for
+  a script. The question is asked in `archer-cli`; `archer-core` takes the answer as an
+  argument.
 - Results go to stdout and diagnostics to stderr.
 - Exit status is 0 on success and non-zero on failure.
 - Every command is safe to run twice.

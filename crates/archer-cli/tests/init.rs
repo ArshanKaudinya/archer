@@ -12,8 +12,28 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use archer_core::event::{Event, EventKind};
 
+/// A `claude` that keeps one MCP server per directory, prints it for `mcp get` the way
+/// Claude Code does, and logs every run, so that no test runs the real one.
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+dir=$(pwd -P)
+printf '%s|%s\n' "$dir" "$*" >> 'ROOT/claude.log'
+entry='ROOT/claude-state'/$(printf %s "$dir" | tr / _)
+case "$1 $2" in
+"mcp get")
+    [ -f "$entry" ] || { echo "No MCP server found with name: $3" >&2; exit 1; }
+    cat "$entry" ;;
+"mcp add")
+    shift 6
+    command=$1
+    shift
+    printf 'archer:\n  Scope: Local config\n  Type: stdio\n  Command: %s\n  Args: %s\n' "$command" "$*" > "$entry" ;;
+"mcp remove")
+    rm "$entry" ;;
+esac
+"#;
+
 /// A git repository, and a home and state directory for everything it runs, removed when
-/// dropped.
+/// dropped. Its `bin` folder, first on `PATH`, holds `archer` and a fake `claude`.
 struct Sandbox {
     root: PathBuf,
 }
@@ -25,13 +45,31 @@ impl Sandbox {
             format!("archer-i{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&root);
-        for dir in ["repo", "home", "s", "bin"] {
+        for dir in ["repo", "home", "s", "bin", "claude-state"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_archer"), root.join("bin/archer")).unwrap();
         let sandbox = Self { root: fs::canonicalize(root).unwrap() };
+        let claude = sandbox.root.join("bin/claude");
+        fs::write(&claude, FAKE_CLAUDE.replace("ROOT", &sandbox.root.display().to_string()))
+            .unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
         sandbox.git(&["init", "-q", "-b", "main"]);
         sandbox
+    }
+
+    /// What the fake `claude` was run with, one `<directory>|<arguments>` line a run.
+    fn claude_log(&self) -> String {
+        fs::read_to_string(self.root.join("claude.log")).unwrap_or_default()
+    }
+
+    /// Where the fake `claude` keeps the server `archer` of the repository.
+    fn claude_entry(&self) -> PathBuf {
+        self.root.join("claude-state").join(self.repo().to_str().unwrap().replace('/', "_"))
+    }
+
+    fn instructions(&self) -> PathBuf {
+        self.repo().join("CLAUDE.local.md")
     }
 
     fn repo(&self) -> PathBuf {
@@ -132,6 +170,12 @@ impl Drop for Sandbox {
     }
 }
 
+/// The `archer` `init` registers: the path the tests run it by, which is where it finds
+/// itself.
+fn archer_exe() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_archer"))
+}
+
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -144,11 +188,17 @@ fn init_installs_both_hooks_and_a_commit_is_recorded_through_them() {
 
     assert_eq!(
         stdout,
-        "Installed the post-commit hook.\n\
-         Installed the post-rewrite hook.\n\
-         Added /.claude/settings.local.json to .git/info/exclude.\n\
-         Added Archer's hooks to .claude/settings.local.json.\n\
-         Next: run `archer` in a terminal and commit as usual.\n"
+        format!(
+            "Installed the post-commit hook.\n\
+             Installed the post-rewrite hook.\n\
+             Added /.claude/settings.local.json to .git/info/exclude.\n\
+             Added Archer's hooks to .claude/settings.local.json.\n\
+             Registered Archer's MCP server with Claude Code.\n\
+             Archer did not add its instructions for Claude Code to {}, because it could not \
+             ask you. Run `archer init --instructions` to add them.\n\
+             Next: run `archer` in a terminal and commit as usual.\n",
+            sandbox.instructions().display()
+        )
     );
     assert_eq!(mode(&sandbox.hooks().join("post-commit")), 0o755);
     assert_eq!(mode(&sandbox.hooks().join("post-rewrite")), 0o755);
@@ -190,8 +240,12 @@ fn a_second_init_says_already_installed_and_changes_nothing() {
         format!(
             "The post-commit hook is already installed.\n\
              The post-rewrite hook is already installed.\n\
-             Archer's Claude Code hooks are already in {}.\n",
-            sandbox.settings().display()
+             Archer's Claude Code hooks are already in {}.\n\
+             Archer's MCP server is already registered with Claude Code.\n\
+             Archer did not add its instructions for Claude Code to {}, because it could not \
+             ask you. Run `archer init --instructions` to add them.\n",
+            sandbox.settings().display(),
+            sandbox.instructions().display()
         )
     );
     assert_eq!(sandbox.manifest(), manifest);
@@ -208,7 +262,21 @@ fn json_prints_the_report() {
     assert_eq!(report["v"], 1);
     assert_eq!(report["changes"][0]["kind"], "wrote");
     assert_eq!(report["changes"][0]["hook"], "post-commit");
-    assert_eq!(report["notices"], serde_json::json!([]));
+    assert_eq!(
+        report["changes"][4],
+        serde_json::json!({
+            "kind": "mcp_server",
+            "worktree": "main",
+            "command": archer_exe().display().to_string()
+        })
+    );
+    assert_eq!(
+        report["notices"],
+        serde_json::json!([{
+            "kind": "instructions_not_asked",
+            "path": sandbox.instructions().display().to_string()
+        }])
+    );
     assert_eq!(report["untrusted_tools"], serde_json::json!([]));
 }
 
@@ -222,7 +290,8 @@ fn uninstall_removes_the_hooks_and_then_has_nothing_to_remove() {
 
     assert_eq!(
         first,
-        "Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
+        "Removed Archer's MCP server from Claude Code.\n\
+         Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
          created.\n\
          Removed /.claude/settings.local.json from .git/info/exclude.\n\
          Removed the post-rewrite hook.\n\
@@ -242,7 +311,8 @@ fn uninstall_says_it_deleted_the_settings_file_and_folder_archer_created() {
 
     assert_eq!(
         stdout,
-        "Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
+        "Removed Archer's MCP server from Claude Code.\n\
+         Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
          created.\n\
          Removed /.claude/settings.local.json from .git/info/exclude.\n\
          Removed the post-rewrite hook.\n\
@@ -261,7 +331,8 @@ fn uninstall_says_it_deleted_the_settings_file_archer_created_in_the_users_claud
 
     assert_eq!(
         stdout,
-        "Deleted .claude/settings.local.json, which `archer init` had created.\n\
+        "Removed Archer's MCP server from Claude Code.\n\
+         Deleted .claude/settings.local.json, which `archer init` had created.\n\
          Removed /.claude/settings.local.json from .git/info/exclude.\n\
          Removed the post-rewrite hook.\n\
          Removed the post-commit hook.\n"
@@ -281,7 +352,8 @@ fn uninstall_says_it_removed_archers_hooks_from_the_users_own_settings() {
 
     assert_eq!(
         stdout,
-        "Removed Archer's hooks from .claude/settings.local.json.\n\
+        "Removed Archer's MCP server from Claude Code.\n\
+         Removed Archer's hooks from .claude/settings.local.json.\n\
          Removed the post-rewrite hook.\n\
          Removed the post-commit hook.\n"
     );
@@ -298,7 +370,8 @@ fn uninstall_says_it_deleted_the_exclude_file_archer_created() {
 
     assert_eq!(
         stdout,
-        "Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
+        "Removed Archer's MCP server from Claude Code.\n\
+         Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
          created.\n\
          Deleted .git/info/exclude, which `archer init` had created.\n\
          Removed the post-rewrite hook.\n\
@@ -318,7 +391,8 @@ fn uninstall_says_it_deleted_the_exclude_file_and_info_folder_archer_created() {
 
     assert_eq!(
         stdout,
-        "Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
+        "Removed Archer's MCP server from Claude Code.\n\
+         Deleted .claude/settings.local.json and the .claude folder, which `archer init` had \
          created.\n\
          Deleted .git/info/exclude and the info folder, which `archer init` had created.\n\
          Removed the post-rewrite hook.\n\
@@ -340,7 +414,8 @@ fn an_edited_hook_is_kept_and_reported() {
     assert_eq!(
         stdout,
         format!(
-            "Deleted .claude/settings.local.json and the .claude folder, which `archer init` \
+            "Removed Archer's MCP server from Claude Code.\n\
+         Deleted .claude/settings.local.json and the .claude folder, which `archer init` \
              had created.\n\
              Removed /.claude/settings.local.json from .git/info/exclude.\n\
              Removed the post-rewrite hook.\nKept {}: it changed after `archer init`. Delete \
@@ -497,6 +572,7 @@ fn uninstall_removes_the_settings_file_and_directory_archer_created() {
     assert_eq!(
         report["changes"],
         serde_json::json!([
+            {"kind": "mcp_server", "worktree": "main"},
             {"kind": "claude_hooks", "worktree": "main", "deleted": "file_and_directory"},
             {"kind": "excluded", "line": "/.claude/settings.local.json", "deleted": "nothing"},
             {"kind": "wrote", "hook": "post-rewrite"},
@@ -531,8 +607,9 @@ fn init_without_archer_on_path_installs_and_says_claude_code_will_not_find_it() 
     let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .find(|dir| dir.join("git").is_file())
         .unwrap();
-    if git.join("archer").exists() {
-        // An `archer` installed beside git is on every PATH git is on.
+    if git.join("archer").exists() || git.join("claude").exists() {
+        // An `archer` installed beside git is on every PATH git is on, and a real `claude`
+        // there must not run.
         return;
     }
 
@@ -556,8 +633,9 @@ fn json_without_archer_on_path_adds_the_notice_to_the_report() {
     let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .find(|dir| dir.join("git").is_file())
         .unwrap();
-    if git.join("archer").exists() {
-        // An `archer` installed beside git is on every PATH git is on.
+    if git.join("archer").exists() || git.join("claude").exists() {
+        // An `archer` installed beside git is on every PATH git is on, and a real `claude`
+        // there must not run.
         return;
     }
 
@@ -567,7 +645,13 @@ fn json_without_archer_on_path_adds_the_notice_to_the_report() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let keys: Vec<&String> = report.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["v", "changes", "notices", "untrusted_tools"]);
-    assert_eq!(report["notices"], serde_json::json!([{"kind": "archer_not_on_path"}]));
+    let kinds: Vec<&str> = report["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|notice| notice["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["claude_not_found", "instructions_not_asked", "archer_not_on_path"]);
     assert_eq!(report["untrusted_tools"], serde_json::json!([]));
 }
 
@@ -655,4 +739,178 @@ fn init_does_not_follow_a_linked_package_json() {
     let stdout = sandbox.archer_ok(&["init"]);
 
     assert!(!stdout.contains("archer trust"), "{stdout}");
+}
+
+#[test]
+fn init_registers_archers_mcp_server_with_claude_code_in_the_worktree() {
+    let sandbox = Sandbox::new();
+
+    sandbox.archer_ok(&["init"]);
+
+    let repo = sandbox.repo().display().to_string();
+    assert_eq!(
+        sandbox.claude_log(),
+        format!(
+            "{repo}|mcp get archer\n\
+             {repo}|mcp add --scope local archer -- {} mcp --agent claude\n",
+            archer_exe().display()
+        )
+    );
+}
+
+#[test]
+fn init_with_instructions_writes_claude_local_md_without_asking_and_keeps_it_out_of_git() {
+    let sandbox = Sandbox::new();
+
+    let stdout = sandbox.archer_ok(&["init", "--instructions"]);
+
+    assert!(
+        stdout.contains(
+            "Registered Archer's MCP server with Claude Code.\n\
+             Added /CLAUDE.local.md to .git/info/exclude.\n\
+             Added Archer's instructions for Claude Code to CLAUDE.local.md.\n"
+        ),
+        "{stdout}"
+    );
+    let instructions = fs::read_to_string(sandbox.instructions()).unwrap();
+    assert!(instructions.starts_with("<!-- archer:begin -->\n"), "{instructions}");
+    assert!(instructions.contains("`list_findings`"), "{instructions}");
+    assert!(instructions.contains("`resolve_finding`"), "{instructions}");
+    assert!(instructions.ends_with("<!-- archer:end -->\n"), "{instructions}");
+    let exclude = fs::read_to_string(sandbox.exclude()).unwrap();
+    assert!(exclude.lines().any(|line| line == "/CLAUDE.local.md"), "{exclude}");
+    assert_eq!(sandbox.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+}
+
+#[test]
+fn init_with_no_instructions_leaves_them_out_without_a_word() {
+    let sandbox = Sandbox::new();
+
+    let stdout = sandbox.archer_ok(&["init", "--no-instructions"]);
+
+    assert!(!stdout.contains("instructions"), "{stdout}");
+    assert!(!sandbox.instructions().exists());
+}
+
+#[test]
+fn a_second_init_with_current_instructions_neither_changes_nor_asks_about_them() {
+    let sandbox = Sandbox::new();
+    sandbox.archer_ok(&["init", "--instructions"]);
+    let instructions = fs::read(sandbox.instructions()).unwrap();
+
+    let stdout = sandbox.archer_ok(&["init"]);
+
+    assert!(
+        stdout.ends_with(&format!(
+            "Archer's instructions for Claude Code are already in {}.\n",
+            sandbox.instructions().display()
+        )),
+        "{stdout}"
+    );
+    assert_eq!(fs::read(sandbox.instructions()).unwrap(), instructions);
+}
+
+#[test]
+fn json_reports_the_instructions_as_a_change() {
+    let sandbox = Sandbox::new();
+
+    let stdout = sandbox.archer_ok(&["init", "--json", "--instructions"]);
+
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let changes = report["changes"].as_array().unwrap();
+    assert_eq!(
+        changes[changes.len() - 2..],
+        [
+            serde_json::json!({"kind": "excluded", "line": "/CLAUDE.local.md", "created": "nothing"}),
+            serde_json::json!({"kind": "claude_instructions", "worktree": "main", "created": "file"}),
+        ]
+    );
+    assert_eq!(report["notices"], serde_json::json!([]));
+}
+
+#[test]
+fn instructions_and_no_instructions_together_are_a_usage_error() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.archer(&["init", "--instructions", "--no-instructions"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!sandbox.hooks().join("post-commit").exists());
+}
+
+#[test]
+fn uninstall_removes_the_mcp_server_and_the_instructions_archer_added() {
+    let sandbox = Sandbox::new();
+    sandbox.archer_ok(&["init", "--instructions"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert!(
+        stdout.starts_with(
+            "Deleted CLAUDE.local.md, which `archer init` had created.\n\
+             Removed /CLAUDE.local.md from .git/info/exclude.\n\
+             Removed Archer's MCP server from Claude Code.\n"
+        ),
+        "{stdout}"
+    );
+    assert!(!sandbox.instructions().exists());
+    assert!(!sandbox.claude_entry().exists());
+    assert!(
+        sandbox
+            .claude_log()
+            .ends_with(&format!("{}|mcp remove --scope local archer\n", sandbox.repo().display()))
+    );
+    assert_eq!(sandbox.manifest(), None);
+}
+
+#[test]
+fn uninstall_with_forget_mcp_drops_the_server_record_without_running_claude() {
+    let sandbox = Sandbox::new();
+    sandbox.archer_ok(&["init", "--no-instructions"]);
+    let log = sandbox.claude_log();
+
+    let stdout = sandbox.archer_ok(&["uninstall", "--forget-mcp"]);
+
+    assert_eq!(sandbox.claude_log(), log);
+    assert!(
+        stdout.starts_with(
+            "Forgot Archer's MCP server without running `claude`. Claude Code may still list a \
+             server named `archer` for this worktree; to remove it, run this here, or where the \
+             worktree was when Archer registered it:\n    \
+             claude mcp remove --scope local archer\n"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Nothing to remove."), "{stdout}");
+    assert!(sandbox.claude_entry().exists());
+    assert_eq!(sandbox.manifest(), None);
+}
+
+#[test]
+fn init_with_no_mcp_runs_no_claude_and_says_nothing_of_it() {
+    let sandbox = Sandbox::new();
+
+    let stdout = sandbox.archer_ok(&["init", "--no-mcp", "--no-instructions"]);
+
+    assert_eq!(
+        stdout,
+        "Installed the post-commit hook.\n\
+         Installed the post-rewrite hook.\n\
+         Added /.claude/settings.local.json to .git/info/exclude.\n\
+         Added Archer's hooks to .claude/settings.local.json.\n\
+         Next: run `archer` in a terminal and commit as usual.\n"
+    );
+    assert_eq!(sandbox.claude_log(), "");
+}
+
+#[test]
+fn uninstall_removes_a_server_archer_registered_before_an_init_with_no_mcp() {
+    let sandbox = Sandbox::new();
+    sandbox.archer_ok(&["init", "--no-instructions"]);
+    sandbox.archer_ok(&["init", "--no-mcp", "--no-instructions"]);
+
+    let stdout = sandbox.archer_ok(&["uninstall"]);
+
+    assert!(stdout.starts_with("Removed Archer's MCP server from Claude Code.\n"), "{stdout}");
+    assert!(!sandbox.claude_entry().exists());
 }

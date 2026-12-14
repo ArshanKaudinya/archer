@@ -1085,7 +1085,8 @@ and validated like a review pass's output:
 `<git common dir>/archer/manifest.json`, which is `.git/archer/manifest.json` in a
 plain clone. `archer uninstall` reads it to undo exactly those changes, newest first.
 One manifest serves all the worktrees of a repository. After `archer init` in a fresh
-clone, it holds this, written on one line, with the hashes shortened here:
+clone, answering yes to its question, it holds this, written on one line, with the hashes
+shortened here:
 
 ```json
 {
@@ -1100,13 +1101,16 @@ clone, it holds this, written on one line, with the hashes shortened here:
       "created": "file_and_directory",
       "added_keys": ["hooks", "PostToolUse", "PostToolUseFailure", "Stop", "UserPromptSubmit",
                      "SessionStart"]
-    }
+    },
+    {"kind": "mcp_server", "worktree": "main", "command": "/Users/ana/.cargo/bin/archer"},
+    {"kind": "excluded", "line": "/CLAUDE.local.md", "created": "nothing"},
+    {"kind": "claude_instructions", "worktree": "main", "created": "file"}
   ]
 }
 ```
 
 - `changes` holds one record per change, in the order they were made. Its kinds are
-  `wrote`, `moved`, `excluded` and `claude_hooks`. Their fields are described once, with
+  `wrote`, `moved`, `excluded`, `claude_hooks`, `mcp_server` and `claude_instructions`. Their fields are described once, with
   the JSON `init` prints, in [commands.md](commands.md#the-install-manifest).
 - Each change is recorded before it is made, and the file is saved after every change, so
   a run that stops part way leaves a manifest `uninstall` can still use.
@@ -1117,6 +1121,9 @@ clone, it holds this, written on one line, with the hashes shortened here:
   has an unknown field, or has a `v` other than `1`.
 - `install.lock` beside it is an exclusive lock that `init` and `uninstall` hold while they
   run, so two runs take turns.
+- `new.<process id>.<n>` beside it is a file `init` or `uninstall` is about to rename over
+  a file of the worktree, such as `CLAUDE.local.md`, written here because git never shows
+  it. One a killed run left goes with the `archer/` directory.
 - A repository counts as one where Archer is installed while its manifest records anything.
   The Claude Code hooks act only in such a repository (see
   [agents.md](agents.md#where-the-hooks-go)).

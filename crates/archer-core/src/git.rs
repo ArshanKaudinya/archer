@@ -851,6 +851,18 @@ impl Repo {
                 .is_ok_and(|toplevel| self.is_at(Path::new(toplevel.trim_end_matches('\n')))))
     }
 
+    /// Whether the repository has a main worktree: it is not bare.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be run.
+    pub(crate) fn has_main_worktree(&self) -> Result<bool, GitError> {
+        let program = git_program(&[&self.worktree, &self.common_dir])?;
+        let mut command = git(program, &self.common_dir, &["config", "--bool", "core.bare"]);
+        let configured = output(&mut command)?;
+        Ok(!(configured.status.success() && configured.stdout.starts_with(b"true")))
+    }
+
     fn is_at(&self, path: &Path) -> bool {
         fs::canonicalize(path).is_ok_and(|path| path == self.worktree)
     }

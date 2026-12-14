@@ -161,16 +161,25 @@ archer init
 ```
 
 ```text
+Add Archer's instructions for Claude Code to CLAUDE.local.md? [y/N] y
 Installed the post-commit hook.
 Installed the post-rewrite hook.
 Added /.claude/settings.local.json to .git/info/exclude.
 Added Archer's hooks to .claude/settings.local.json.
+Registered Archer's MCP server with Claude Code.
+Added /CLAUDE.local.md to .git/info/exclude.
+Added Archer's instructions for Claude Code to CLAUDE.local.md.
 Next: run `archer` in a terminal and commit as usual.
 ```
 
-`init` adds two git hooks, and adds Archer's hooks to Claude Code's personal settings for
+First, `init` asks whether to add a few lines to `CLAUDE.local.md`, Claude Code's personal
+instructions for the project, telling Claude to check Archer's findings after it commits;
+answer `y` to add them. Then it adds two git hooks, and adds Archer's hooks to Claude Code's personal settings for
 this worktree, `.claude/settings.local.json`, which git ignores. It keeps any hooks and
-settings you already have. [docs/commands.md](docs/commands.md#archer-init) lists every case.
+settings you already have. It registers Archer's MCP server with Claude Code for this
+worktree, through `claude mcp add`, so that Claude can list findings and resolve them.
+Without `claude` on your `PATH`, it prints the command to run once
+there is. [docs/commands.md](docs/commands.md#archer-init) lists every case.
 If the repository uses eslint, tsc or clippy, `init` also says so: those tools run code from
 the repository, so Archer runs them only after you run `archer trust` there.
 
