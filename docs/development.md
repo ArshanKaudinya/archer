@@ -34,12 +34,9 @@ CI (`.github/workflows/ci.yml`) runs on every pull request and fails on any warn
 lint and API docs on Linux, tests on Linux and macOS, and `cargo check` with the minimum
 supported Rust.
 
-When you run `archer` by hand while developing, give it a home of its own, so it never
-touches your real config, database or repositories. Set `HOME` and every `XDG_*_HOME`
-variable to temporary directories, and work in a scratch git repository. The end-to-end
-tests in `crates/archer-cli/tests/` do the same. Tests and the eval runner also write
-`desktop_notifications = false` into that home's `[delivery]` config, so a critical
-finding never shows a real desktop notification.
+When you run `archer` by hand while developing, give it a home of its own, as the tests do
+(see [The test sandbox](#the-test-sandbox)), so it never touches your real config,
+database, repositories or agents.
 
 ## Workspace layout
 
@@ -122,10 +119,10 @@ findings.
   `archer lsp`, whose stdout is the protocol itself, and `archer ui`, which is interactive
   in a terminal. Without one, or with `--json`, it prints what `archer findings` prints.
 - The other exception to running non-interactively is `archer init`, which asks before it
-  writes Archer's instructions for Claude Code, and only when stdin and stdout are both
-  terminals and `--json` is not given. `--instructions` and `--no-instructions` answer for
-  a script. The question is asked in `archer-cli`; `archer-core` takes the answer as an
-  argument.
+  writes Archer's instructions for Claude Code, and with `--codex` for Codex, and only when
+  stdin and stdout are both terminals and `--json` is not given. `--instructions` and
+  `--no-instructions` answer for a script. The questions are asked in `archer-cli`;
+  `archer-core` takes the answers as arguments.
 - Results go to stdout and diagnostics to stderr.
 - Exit status is 0 on success and non-zero on failure.
 - Every command is safe to run twice.
@@ -144,7 +141,9 @@ with its `crossterm` backend.
   commands; drawing (`view.rs`) decides nothing. Both are unit tested, the drawing on
   ratatui's `TestBackend`.
 - It never blocks the engine: it reads, and writes only the verdict or snooze you ask for,
-  each in one short transaction.
+  each in one short transaction. It keeps one connection open and reads the findings again
+  after each change, and when SQLite's `data_version` changed or a snooze ended, checked
+  every 2 seconds.
 - When stdin or stdout is not a terminal it falls back to the plain lines of
   `archer findings`.
 - It respects `NO_COLOR` by using no color at all, only bold, dim and reverse video.
@@ -152,11 +151,47 @@ with its `crossterm` backend.
   and the alternate screen are entered through a guard that leaves both when dropped, a
   panic hook leaves them before the panic's message is printed, and SIGTERM, SIGHUP, SIGINT
   and SIGQUIT are caught with `signal-hook` and end the screen as `q` does, with exit status
-  128 plus the signal's number.
+  128 plus the signal's number. A signal does not end crossterm's wait for a key, so the
+  loop waits at most a tenth of a second at a time.
+- Text from the model and paths go through `archer_core::escape` before they are drawn.
+
+## Install conventions
+
+These hold for what `archer init` adds and `archer uninstall` removes, in
+`crates/archer-core/src/install/`: git hooks, agents' hook settings, instruction blocks,
+`info/exclude` lines and MCP registrations.
+
+- **Check first, then record, then change.** Every check that can fail runs before
+  anything changes. Each change is recorded in the install manifest before it is made, and
+  the manifest is saved after each one, so a run stopped at any point leaves a manifest
+  `uninstall` can finish from. What `init --codex` adds outside the repository goes in the
+  user-level manifest in the state directory, read and written the same way. Each manifest
+  has its own lock, so two runs take turns.
+- **Write atomically, in Archer's folder.** A file of the user's is changed by writing a new
+  file and renaming it over the old one, keeping its permission bits, and only while it
+  still holds what Archer read. The new file is written in Archer's own folder, the
+  manifest's (`<git common dir>/archer/`, or the state directory for Codex), where git
+  never shows it, and beside the target only when that folder is on another file system.
+- **Edit faithfully.** Archer changes only its own part of a file, between its markers or
+  in the keys it added, and leaves every other byte, indentation and line ending. A hook
+  settings file it cannot read safely, such as a link, a file over 1 MiB or JSON that does
+  not parse, stops `init` before anything changes. An instructions file in that state, and
+  any file a renamed copy would not be faithful to, a read-only or hard-linked one, is left
+  alone with a notice.
+- **Never delete what Archer did not create.** `uninstall` removes a file only while it
+  holds exactly what Archer wrote, a key only if Archer added it, and a file or folder only
+  if Archer created it and nothing else is left in it. Anything changed since stays,
+  reported, and stays in the manifest.
+- **Run agents' programs warily.** `claude` and `codex` are found only in folders of `PATH`
+  outside the repository and run with only those folders on their `PATH`, with an argument
+  vector and no shell, no input, and a 10-second limit that stops everything they started.
+  Archer never edits an agent's own files; when the program is missing or fails, it prints
+  the command to run by hand.
 
 ## Testing
 
-- Unit tests sit beside the code. End-to-end tests run the real binary.
+- Unit tests sit beside the code. End-to-end tests in `crates/archer-cli/tests/` run the
+  real binary, in the sandbox below.
 - `crates/archer-cli/tests/loop.rs` is the end-to-end check of the whole loop, from a commit
   to a finding delivered to Claude Code, against a stub model server; its ignored tests
   measure the 50 ms hook budget on a release build, with the engine stopped and running, with
@@ -172,6 +207,27 @@ with its `crossterm` backend.
   feature, enabled only from `[dev-dependencies]`. Shipped code never uses them.
 - Review quality is measured by the eval suite, run by hand against the local model on
   every prompt change. [evals/README.md](../evals/README.md) says how to run it and add cases.
+
+### The test sandbox
+
+A test, the eval runner, and you running `archer` by hand never touch the real home
+directory, config, database, repositories or agents. Every `archer` run gets:
+
+- `HOME` and every `XDG_*_HOME` variable pointed at temporary directories, and a scratch
+  git repository as its working directory;
+- `CODEX_HOME` pointed at a temporary directory, whenever the run may reach Codex's files;
+- `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and `GIT_CEILING_DIRECTORIES` at
+  the sandbox, so that neither your git config nor a repository around the sandbox applies;
+- `desktop_notifications = false` in the sandbox's global config, so a critical finding
+  never shows a real notification;
+- `ARCHER_MODEL_URL` pointed at a stub model server, when the run may call the model, never
+  at a live one.
+
+Agents' command-line programs are never the real ones. A test that reaches `claude` or
+`codex` puts a fake one first on `PATH`, a short shell script that logs how it was run and
+keeps its state in the sandbox, and leaves out of `PATH` every folder that holds a real
+`codex`. The eval runner passes `--no-mcp` to `archer init`, so it runs no agent program at
+all.
 
 ## Documentation and commits
 

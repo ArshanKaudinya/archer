@@ -5,10 +5,11 @@ How findings reach a coding agent, and how the agent answers. Back to the
 [architecture.md](architecture.md); for the commands, see [commands.md](commands.md).
 
 Archer installs its hooks in, and registers its MCP server with, two agents: Claude Code,
-with every `archer init`, and Codex, with `archer init --codex`. Cursor and Gemini CLI are
-planned, through their own hooks (see the [roadmap](architecture.md#roadmap)).
-Until then, Archer still reviews their commits through the git hooks, and any agent that
-speaks MCP can pull the findings from the [MCP server](#mcp-server).
+with every `archer init`, and Codex, with `archer init --codex`. Any other agent that
+speaks MCP, such as Cursor, can pull findings from the [MCP server](#mcp-server), added to
+its settings by hand, and git's hooks review its commits like anyone's. Adapters for
+Cursor and Gemini CLI are not planned for now (see the
+[roadmap](architecture.md#roadmap)).
 
 ## How Archer reaches agents
 
@@ -22,7 +23,8 @@ cannot know, and carry findings back:
 - **What the agent was asked.** Both reports carry the path of the session's transcript.
   The hook passes only the path and never reads the file. The review reads your latest
   requests to the agent from it as the change's intent (see
-  [context.md](context.md#intent)).
+  [context.md](context.md#intent)). Only Claude Code's transcript format is understood, so
+  a Codex session's requests do not reach the review.
 - **Delivery.** Findings reach the session through the hooks: a commit's findings as soon
   as its review finishes, and any the session has not seen at the end of its turn and with
   your next prompt.
@@ -562,9 +564,10 @@ its working directory, and talks to it on stdin and stdout.
 [commands.md](commands.md#archer-mcp) has the protocol details.
 
 `archer init` registers the server with Claude Code (see
-[below](#registration-with-claude-code)). For any other client, add it to the client's MCP
-settings by hand for now; registering it with each agent is a later step of the
-[roadmap](architecture.md#roadmap).
+[below](#registration-with-claude-code)), and `archer init --codex` with Codex (see
+[Archer's MCP server in Codex](#archers-mcp-server-in-codex)). For any other client, add
+it to the client's MCP settings by hand, as a stdio server that runs the command above in
+the repository.
 
 | Tool | Arguments | What it returns |
 | --- | --- | --- |

@@ -75,8 +75,10 @@ The reviewer is told what the change was meant to do, so it can tell a bug from 
 - **Your latest requests to the coding agent,** up to 3, newest last, each cut to 2 KiB.
   They come from the agent's session transcript, whose path the agent's hook reports with
   its commit or the end of its turn (see [agents.md](agents.md)). Only the last 8 MiB of
-  the transcript is read. A review of a commit you made yourself has no transcript, and
-  neither does `archer context`, which does not know the session.
+  the transcript is read. Archer understands Claude Code's transcript format and skips
+  every line it does not understand, so a Codex session's transcript gives no requests. A
+  review of a commit you made yourself has no transcript, and neither does
+  `archer context`, which does not know the session.
 - **The commit messages,** oldest first, each cut to 2 KiB, and at most 8 KiB together,
   keeping the newest.
 - **The branch** the newest commit is on, or for uncommitted changes the branch they were

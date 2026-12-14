@@ -9,7 +9,8 @@ Every command:
 
 - runs without asking questions and is safe to run twice, except
   [`archer ui`](#archer-ui), which is a screen you work in when it runs in a terminal, and
-  [`archer init`](#archer-init) on a terminal, which asks one question;
+  [`archer init`](#archer-init) on a terminal, which asks before it adds Archer's
+  instructions for an agent;
 - prints results on stdout and errors on stderr, as `archer: <message>`;
 - prints each warning about the config it reads, such as a repository's
   `.archer/config.toml` setting a key only yours may set, on stderr, so that stdout holds
@@ -35,7 +36,7 @@ Every command:
 | [`archer init`](#archer-init) | Installs the git hooks and the Claude Code hooks in this repository, registers Archer's MCP server with Claude Code, and offers Archer's instructions for Claude Code; with `--codex`, does the same for Codex, once for every repository |
 | [`archer`](#archer) | Runs the engine that reviews commits |
 | [`archer status`](#archer-status) | Says whether the engine, the model and the queue are working |
-| [`archer findings`](#archer-findings) | Lists the findings of this repository |
+| [`archer findings`](#archer-findings) | Lists the findings to act on in this repository, or those you choose |
 | [`archer show`](#archer-show) | Prints one finding in full |
 | [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
 | [`archer snooze`](#archer-snooze) | Hides a finding for a while |
@@ -102,17 +103,18 @@ and the answer is no unless you type `y`:
 Add Archer's instructions for Claude Code to CLAUDE.local.md? [y/N]
 ```
 
-This is the one question an Archer command asks. It is asked only when there is something
-to write, so a second `init` with the instructions current does not ask again.
+This question, and with `--codex` the same question for Codex, are the only ones an Archer
+command asks. It is asked only when there is something to write, so a second `init` with
+the instructions current does not ask again.
 
 - `--instructions` adds them without asking.
 - `--no-instructions` leaves them out without asking, and says nothing about them.
+- Without a terminal or a flag, or with `--json`, `init` leaves them out and says that
+  `archer init --instructions` adds them.
 
 Only a block Archer wrote is Archer's. A current block it did not write, such as one you
 pasted, is never recorded, on any path, so `archer uninstall` leaves it; with
 `--instructions`, `init` says so.
-- Without a terminal or a flag, or with `--json`, `init` leaves them out and says that
-  `archer init --instructions` adds them.
 
 [agents.md](agents.md#instructions-for-claude-code) shows the block and how the rest of
 the file is kept. A `CLAUDE.local.md` it creates is kept out of git like the settings
@@ -319,12 +321,12 @@ but the last are found before anything changes.
 archer [--json]
 ```
 
-Runs the engine: it takes events from the git hooks, the Claude Code hooks and
-`archer review`, reviews one job at a time, and prints what it does. It runs from any
-directory, because there is one engine per user; each review reads the config of its own
-repository. It never fails a job for the model server being down, or for your global
-config file being unreadable or invalid: jobs wait, without spending an attempt, until the
-server answers or the file is fixed, and the engine says why once:
+Runs the engine: it takes events from the git hooks, the agents' hooks, `archer review`
+and the MCP server's `request_review`, reviews one job at a time, and prints what it does.
+It runs from any directory, because there is one engine per user; each review reads the
+config of its own repository. It never fails a job for the model server being down, or for
+your global config file being unreadable or invalid: jobs wait, without spending an
+attempt, until the server answers or the file is fixed, and the engine says why once:
 
 ```text
 10:36:12Z config   config.toml is invalid: /Users/ana/.config/archer/config.toml is not a valid Archer config file: …; reviews wait until it is fixed
@@ -1228,7 +1230,8 @@ which writes a proposed note that no review reads until you accept it; [agents.m
   with `archer resolve --agent`, and its review requests are tagged with it, as its commits
   are. Without it, the server offers no `resolve_finding` and no `propose_note`. Unlike
   `resolve`'s flag, it shows in `--help`, because you write it when you register the server
-  with an agent. [`archer init`](#archer-init) registers it with Claude Code for you.
+  with an agent. [`archer init`](#archer-init) registers it with Claude Code for you, and
+  `archer init --codex` with Codex.
 - Messages are JSON-RPC 2.0, one per line. Stdout carries responses and nothing else;
   errors that stop the server go to stderr.
 - It speaks protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`,
@@ -1398,7 +1401,7 @@ instead, for either agent.
 
 It never disrupts Claude. Whatever its arguments or input, any failure prints nothing,
 exits 0 and writes one line to `archer.log`, as `notify` does. That includes an unknown
-event and an agent Archer has no hooks for yet. Working outside a git repository, or in
+event and an agent Archer has no hooks for. Working outside a git repository, or in
 one where Archer is not installed, is not a failure: the hook does nothing, exits 0 and
 logs nothing. Archer counts as installed while the repository's install manifest records
 anything. Arguments after the event are ignored.

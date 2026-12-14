@@ -781,7 +781,8 @@ about 30 that prompts are never tuned on. The cases include:
 - recall;
 - false delivered findings per clean commit;
 - precision;
-- p50 and p90 time per job, with context assembly reported separately;
+- p50 and p90 time per job, context assembly included, since Archer does not record it
+  separately;
 - calls per job.
 
 Each case runs 3 times with the call cache off, because results vary slightly even at

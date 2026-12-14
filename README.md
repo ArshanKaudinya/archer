@@ -5,60 +5,59 @@
 
 A local code reviewer that runs beside your coding agent.
 
-You run `archer` in a second terminal next to Claude Code. A model on your own machine
-reviews every commit, and the findings go back to Claude so it can check them and fix the
-real ones. Your code never leaves your computer.
+You run `archer` in a second terminal next to Claude Code or Codex. A model on your own
+machine reviews every commit, and the findings go back to the agent so it can check them and
+fix the real ones. Your code never leaves your computer.
 
-> **Status: the core loop and the context engine work from source.** Archer reviews each
-> commit with one correctness pass, gives the reviewer the code, rules and notes around the
-> change, and delivers findings to Claude Code and, with `archer init --codex`, Codex. There
-> are no releases or packages yet. Coming next: more review passes, other agents (Cursor,
-> Gemini CLI), more of the live terminal screen, learning from your verdicts, and
-> packaging. See the [roadmap](#roadmap).
+> **Status: the first four milestones work from source.** Archer reviews each commit with
+> the code, rules and notes around it, through several narrow review passes, and delivers
+> what it finds to Claude Code, Codex, any MCP client, your editor and your terminal. There
+> are no releases or packages yet. Coming next: learning from your verdicts, then
+> `archer doctor` and packaging. See the [roadmap](#roadmap).
 
 ## What it does
 
-Today:
+**Reviews every commit.**
 
-- **Reviews every commit.** A git hook tells Archer about each commit in under 50 ms and never
-  blocks it. Archer reviews the diff with a local model served by [Ollama](https://ollama.com).
-- **Shows the reviewer what matters around the change:** the callers and tests of the
-  changed code, its line history, why the change was made, your project's `CLAUDE.md` and
+- A git hook tells Archer about each commit in under 50 ms and never blocks it. Archer
+  reviews the diff with a local model served by [Ollama](https://ollama.com).
+- The reviewer sees what matters around the change: the callers and tests of the changed
+  code, its line history, why the change was made, your project's `CLAUDE.md` and
   `AGENTS.md` rules, your own notes, and warnings from linters. `archer context` shows
   exactly what a review reads.
-- **Keeps only grounded findings.** Each finding must quote the code it is about. A finding
-  whose quote is not in the diff the model was shown is dropped.
-- **Closes the loop with Claude Code.** Claude's own commits are reviewed first, and their
-  findings wake Claude as soon as the review is done. Claude checks each one, fixes the real
-  ones, and records its verdict with `archer resolve`.
-- **Works with Codex too.** `archer init --codex` adds Archer's hooks, MCP server and
-  instructions to Codex, once for every repository where Archer is installed; see
-  [agents.md](docs/agents.md#codex).
-- **Lets you work through findings from the keyboard.** `archer ui` lists this
-  repository's findings to act on, shows each in full, and accepts, rejects, marks fixed or
-  snoozes one with a key.
-- **Shows findings in your editor.** `archer lsp` marks the lines of each finding in the
-  files you open, where its code is now, and keeps the marks current as findings change; see
-  [Editors](#editors).
-- **Tells you about critical findings.** A review that finds a new critical bug shows one
-  desktop notification on macOS and Linux, which you can turn off with
-  `delivery.desktop_notifications`.
-- **Can note each review in `git log`.** With `delivery.git_notes = true`, each reviewed
-  commit gets a git note listing its findings, which `git log --notes=archer` shows; see
+- Triage skips changes with nothing to review. Correctness, security and intent passes
+  each ask a narrow question, and a whole-change pass looks up callers, notes and history
+  for what a risky change breaks elsewhere; see [docs/review.md](docs/review.md).
+- Each finding must quote the code it is about, and is dropped when its quote is not in
+  the diff. Only severe and confident findings are pushed to an agent; the rest are listed
+  for you as report-only.
+- A rejected finding is never raised again: its fingerprint survives line changes.
+- Hooks save events to a spool, so commits made while Archer is stopped are reviewed when
+  it next starts.
+
+**Delivers findings where you work.**
+
+- **Claude Code.** `archer init` adds Archer's hooks, registers its MCP server and offers
+  a few lines of instructions in `CLAUDE.local.md`. Claude's own commits are reviewed
+  first, and their findings wake Claude as soon as the review is done. Claude checks each
+  one, fixes the real ones, and records its verdict.
+- **Codex.** `archer init --codex` adds Archer's hooks, MCP server and instructions to
+  Codex, once for every repository where Archer is installed; see
+  [docs/agents.md](docs/agents.md#codex).
+- **Any MCP client.** `archer mcp` serves findings, review requests and notes to any agent
+  that speaks the Model Context Protocol; see [MCP](#mcp).
+- **Your editor.** `archer lsp` marks the lines of each finding in the files you open,
+  where its code is now, with quick fixes to snooze, reject, accept or mark it fixed; see
+  [Editors](#editors). `archer export --sarif` writes findings for SARIF viewers and code
+  scanning.
+- **Your terminal.** `archer findings` lists the findings to act on and `archer show`
+  prints one. `archer ui` works through them from the keyboard, a key per verdict, and
+  `archer status --count` puts their number in your shell prompt.
+- **Your desktop.** A review that finds a new critical bug shows one desktop notification
+  on macOS and Linux, which you can turn off with `delivery.desktop_notifications`.
+- **`git log`.** With `delivery.git_notes = true`, each reviewed commit gets a git note
+  listing its findings, which `git log --notes=archer` shows; see
   [Git notes](docs/commands.md#git-notes).
-- **Never raises a rejected finding again.** A finding has a fingerprint that survives line
-  changes, so the same claim is not repeated after someone rejects it.
-- **Works without the engine running.** Hooks save events to a spool, and the engine
-  reviews them when it next starts.
-
-Planned:
-
-- **More passes:** specialist passes for contracts and tests.
-- **More agents:** adapters for Cursor and Gemini CLI.
-- **More of the live terminal:** what is being reviewed, what was sent, and what the agent
-  said, beside the findings `archer ui` shows.
-- **Learning:** accepted, rejected and missed findings build a memory per repository, so
-  reviews improve the longer Archer runs.
 
 ## How it fits together
 
@@ -80,7 +79,9 @@ The diagram shows the whole design. Phase 1 built the path from the git and Clau
 hooks, through the job queue, one review pass and the findings store, back to Claude Code
 and to you. Phase 2 built the context engine, with its notes and code index. Phase 3 built
 the review engine: triage, correctness, security and intent passes, a whole-change pass for
-risky changes, merging, a delivery gate, refutation and a time budget per review.
+risky changes, merging, a delivery gate, refutation and a time budget per review. Phase 4
+built delivery: the MCP server, the Claude Code and Codex adapters, the language server,
+`archer ui`, SARIF export, desktop notifications and git notes. Learning comes next.
 [docs/architecture.md](docs/architecture.md) explains each part, and
 [docs/review.md](docs/review.md) the review engine.
 
@@ -94,9 +95,10 @@ risky changes, merging, a delivery gate, refutation and a time budget per review
 - **[Ollama](https://ollama.com)** and the default model, `qwen2.5-coder:14b`. The model is
   about a 9 GB download and needs roughly 12 GB of free memory with Archer's default
   context window, so plan on a Mac with at least 16 GB of memory.
-- **[Claude Code](https://docs.anthropic.com/en/docs/claude-code)**, for findings to reach
-  an agent. Without it, Archer still reviews your commits and you read the findings with
-  `archer findings`.
+- **A coding agent**, for findings to reach one:
+  [Claude Code](https://docs.anthropic.com/en/docs/claude-code), Codex, or any agent that
+  speaks MCP. Without one, Archer still reviews your commits, and you read the findings in
+  your terminal or editor.
 - **Optional:** the linters you already use (ruff, gitleaks, semgrep, eslint, tsc, clippy),
   and the `nomic-embed-text` model in Ollama to find notes by meaning. Archer uses each one
   it finds and works without them.
@@ -137,7 +139,7 @@ cargo install --locked --path crates/archer-cli
 ```
 
 `cargo install` puts `archer` in `~/.cargo/bin`. That directory must be on your `PATH`,
-because the hooks Archer installs, and Claude Code, run `archer` by name. Check:
+because the hooks Archer installs, and your agent, run `archer` by name. Check:
 
 ```sh
 which archer
@@ -157,7 +159,7 @@ archer 0.0.0
 ```
 
 Terminals that were already open, and anything started from them, keep the old `PATH`.
-Open new terminals for the steps below, including the one you start Claude Code in.
+Open new terminals for the steps below, including the one you start your agent in.
 
 **3. Set up your repository.**
 
@@ -180,14 +182,22 @@ Next: run `archer` in a terminal and commit as usual.
 
 First, `init` asks whether to add a few lines to `CLAUDE.local.md`, Claude Code's personal
 instructions for the project, telling Claude to check Archer's findings after it commits;
-answer `y` to add them. Then it adds two git hooks, and adds Archer's hooks to Claude Code's personal settings for
-this worktree, `.claude/settings.local.json`, which git ignores. It keeps any hooks and
-settings you already have. It registers Archer's MCP server with Claude Code for this
-worktree, through `claude mcp add`, so that Claude can list findings and resolve them.
-Without `claude` on your `PATH`, it prints the command to run once
-there is. [docs/commands.md](docs/commands.md#archer-init) lists every case.
-If the repository uses eslint, tsc or clippy, `init` also says so: those tools run code from
-the repository, so Archer runs them only after you run `archer trust` there.
+answer `y` to add them. Then it adds two git hooks, and adds Archer's hooks to Claude
+Code's personal settings for this worktree, `.claude/settings.local.json`, which git
+ignores. It keeps any hooks and settings you already have. It registers Archer's MCP server
+with Claude Code for this worktree, through `claude mcp add`, so that Claude can list
+findings and resolve them. Without `claude` on your `PATH`, it prints the command to run
+once there is. [docs/commands.md](docs/commands.md#archer-init) lists every case. If the
+repository uses eslint, tsc or clippy, `init` also says so: those tools run code from the
+repository, so Archer runs them only after you run `archer trust` there.
+
+**Using Codex?** Run `archer init --codex` as well. Codex has no hooks file for one
+project, so this adds Archer's hooks to `~/.codex/hooks.json`, registers Archer's MCP
+server with `codex mcp add`, and offers instructions in `~/.codex/AGENTS.md`, once for you;
+the hooks act only in repositories where Archer is installed. Codex runs a new hook only
+once you trust it: open `/hooks` in Codex and trust Archer's.
+[docs/agents.md](docs/agents.md#codex) says what Codex gets and how it differs from Claude
+Code.
 
 **4. Start Archer in a second terminal.** It runs from any directory and serves all your
 repositories. Leave it open.
@@ -202,7 +212,7 @@ archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 10:35:02Z model    qwen2.5-coder:14b@sha256:0a8c2669… is ready
 ```
 
-**5. Work with Claude Code as usual.** Start a new Claude Code session in the repository,
+**5. Work with your agent as usual.** Start a new Claude Code session in the repository,
 because Claude Code reads its hooks when a session starts. When Claude commits, Archer
 reviews the commit and prints what it found:
 
@@ -230,8 +240,9 @@ If it is real, fix it and run `archer resolve 1 fixed --agent claude`. If it is 
 ```
 
 Commits you make yourself are reviewed too. Claude sees their findings at the end of its
-turn or with your next prompt. [docs/agents.md](docs/agents.md) explains how delivery
-works.
+turn or with your next prompt. Codex has no hook that can wake it later, so it gets its
+findings when its turn ends, or when its next session starts.
+[docs/agents.md](docs/agents.md) explains how delivery works.
 
 **6. Check on Archer and its findings.**
 
@@ -279,7 +290,7 @@ leaves your findings in Archer's database.
 
 ## Editors
 
-`archer lsp` is a language server that marks each open finding in the files you open: a
+`archer lsp` is a language server that marks each finding to act on in the files you open: a
 warning, or information for a report-only finding, on the lines whose code it quotes. Your
 editor starts it in the worktree; [docs/commands.md](docs/commands.md#archer-lsp) says what
 it shows and how. It runs beside your other language servers. Each mark's quick fixes snooze,
@@ -311,10 +322,30 @@ name = "python"
 language-servers = ["pylsp", "archer"]
 ```
 
-**VS Code** and **Zed** start only the language servers an extension provides. Until Archer
-ships extensions for them, VS Code needs a generic language server client extension pointed
-at `archer lsp`, and in VS Code `archer export --sarif` with the SARIF Viewer also shows
-findings (see [docs/commands.md](docs/commands.md#editors-and-code-scanning)).
+**VS Code** and **Zed** start only the language servers an extension provides, and Archer
+ships no extension. In VS Code, a generic language server client extension pointed at
+`archer lsp` works, and `archer export --sarif` with the SARIF Viewer also shows findings
+(see [docs/commands.md](docs/commands.md#editors-and-code-scanning)).
+
+## MCP
+
+`archer mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdin
+and stdout. `archer init` registers it with Claude Code, and `archer init --codex` with
+Codex. Any other agent that speaks MCP can use it too: add a stdio server to the agent's MCP
+settings that runs this command with the repository as its working directory:
+
+```sh
+archer mcp --agent <claude|codex|cursor|gemini>
+```
+
+The agent can then list findings and read one in full (`list_findings`, `get_finding`),
+ask for a review (`request_review`) and search the repository's notes (`search_notes`).
+`--agent` names the agent, so that its verdicts count as that agent's, never as yours; with
+it the server also offers `resolve_finding`, and `propose_note`, which writes a proposal no
+review reads until you move it into the notes folder. Without `--agent`, as for an agent
+not in that list, the server offers neither, so it cannot change a finding or write into
+the repository.
+[docs/agents.md](docs/agents.md#mcp-server) describes each tool and what the agent reads.
 
 ## What the reviewer reads
 
@@ -388,9 +419,9 @@ you configure, which is Ollama on `http://127.0.0.1:11434` unless you change it,
 if you turn on `context.github_issues`, GitHub's `gh` fetching the issue a commit links to.
 A repository's own `.archer/config.toml` cannot change the model or the server or turn on
 the network, so a cloned repository cannot send your code anywhere. The code of a
-repository you [trust](#what-the-reviewer-reads) runs as you, like any build of it. Findings, the queue and logs stay in local files
-that only you can read; [docs/data-model.md](docs/data-model.md#where-data-lives) lists every
-path.
+repository you [trust](#what-the-reviewer-reads) runs as you, like any build of it.
+Findings, the queue and logs stay in local files that only you can read;
+[docs/data-model.md](docs/data-model.md#where-data-lives) lists every path.
 
 ## Roadmap
 
@@ -399,9 +430,19 @@ path.
 | M1 · Core loop | Engine, job queue, git hooks, findings store, Claude Code adapter | Done |
 | M2 · Context engine | Symbols, callers, tests, static analysis, notes, context budgeting | Done |
 | M3 · Review engine | Triage, specialist passes, refutation, caching | Built; being measured |
-| M4 · Delivery | MCP server, Cursor / Codex / Gemini adapters, LSP, live terminal | Next |
-| M5 · Learning | Finding lifecycle, suppressions, stats, self-tuning, bug memory | Planned |
+| M4 · Delivery | MCP server, Claude Code and Codex adapters, LSP, live terminal, SARIF, notes | Built |
+| M5 · Learning | Finding lifecycle, suppressions, stats, self-tuning, bug memory | Next |
 | M6 · v0.1 | `archer doctor`, packaging, docs | Planned |
+
+M3 is measured on the [eval suite](evals/README.md) ([results](docs/review.md#results));
+its goal, that agents accept at least 40% of the findings delivered to them, needs real
+use to measure. Of the live terminal, `archer ui` is built; a view of what is being
+reviewed, what was sent and what the agent said is not.
+
+Adapters for Cursor and Gemini CLI are not planned for now: Cursor's hook documentation
+has moved to a domain we have not verified, and Gemini CLI has been replaced by
+Antigravity CLI. Both still work through [MCP](#mcp), and git's hooks review their commits
+like anyone's.
 
 ## Documentation
 
@@ -410,11 +451,11 @@ path.
 | [docs/commands.md](docs/commands.md) | Every command: what it does, what it prints, its JSON and exit status |
 | [docs/context.md](docs/context.md) | What the reviewer reads, notes, `archer trust`, what it costs, and troubleshooting |
 | [docs/review.md](docs/review.md) | How a review turns a change into findings: triage, passes, merging, the gate, refutation and the time budget |
-| [docs/agents.md](docs/agents.md) | How findings reach Claude Code, the hooks `archer init` installs, and how Claude answers |
+| [docs/agents.md](docs/agents.md) | How findings reach Claude Code, Codex and any MCP client: the hooks, the MCP server and its registration, and how an agent answers |
 | [docs/configuration.md](docs/configuration.md) | Every setting, its default, and how the global and repository files layer |
 | [docs/data-model.md](docs/data-model.md) | Where Archer keeps its files, and the events, database, findings and install manifest |
 | [docs/architecture.md](docs/architecture.md) | What Archer is meant to become, how its parts fit, and what is built |
-| [docs/development.md](docs/development.md) | Toolchain, everyday commands, workspace layout and code conventions |
+| [docs/development.md](docs/development.md) | Toolchain, everyday commands, workspace layout, code, terminal and install conventions, and the test sandbox |
 | [evals/README.md](evals/README.md) | The eval suite: its cases, how to run it against your model, and how it scores |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose and make a change |
 | [CHANGELOG.md](CHANGELOG.md) | What changed, for users |

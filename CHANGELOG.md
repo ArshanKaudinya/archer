@@ -8,20 +8,21 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The first working version, built from source: the core loop, the context engine that
-gives the reviewer the code, rules and notes around each change, and the review engine that
-turns them into findings worth an agent's time. It supports macOS, with Linux best-effort.
-Findings reach Claude Code and Codex through their hooks, any agent that speaks MCP,
-editors through LSP, and you through `archer ui`.
+gives the reviewer the code, rules and notes around each change, the review engine that
+turns them into findings worth an agent's time, and their delivery. It supports macOS, with
+Linux best-effort. Findings reach Claude Code and Codex through their hooks and MCP, any
+other agent that speaks MCP, editors through LSP and SARIF, and you through `archer ui`,
+your shell prompt, desktop notifications and git notes.
 
 ### Added
 
 - `archer` runs the engine in a terminal of its own. It reviews each commit with a local
   model served by Ollama and prints what it reviews and finds. Events that arrive while it
   is stopped are saved and reviewed when it next starts.
-- `archer init` sets up a repository. It installs `post-commit` and `post-rewrite` git
-  hooks that report each commit in under 50 ms and never fail it. A hook you already had
-  still runs after Archer's, and for husky, pre-commit and lefthook it prints the line to
-  add instead.
+- `archer init` sets up a repository. It installs `post-commit` and `post-rewrite` git hooks
+  that report each commit in under 50 ms and never fail it. A hook you already had still
+  runs after Archer's, and for husky, pre-commit and lefthook it prints the line to add
+  instead.
 - `archer init` also adds Archer's hooks to the worktree's Claude Code settings,
   `.claude/settings.local.json`. It keeps everything else in the file, and keeps a file it
   creates out of git for as long as the file is there.
@@ -30,46 +31,52 @@ editors through LSP, and you through `archer ui`.
   Archer's alone. It runs only a `claude` from outside the repository, with only those
   folders on its `PATH`. Without `claude`, or when it fails or hangs, it prints the command
   to run by hand. A server Archer registered for an `archer` that has moved is registered
-  again. `--no-mcp` skips the registration. `archer uninstall` removes the server only
-  while it is still the one Archer added, and keeps it, with the command to run, when it
-  cannot tell. `archer uninstall --forget-mcp` drops the record without running `claude`,
-  for a server that is already gone or a repository that has moved.
+  again. `--no-mcp` skips the registration. `archer uninstall` removes the server only while
+  it is still the one Archer added, and keeps it, with the command to run, when it cannot
+  tell. `archer uninstall --forget-mcp` drops the record without running `claude`, for a
+  server that is already gone or a repository that has moved.
 - `archer init` offers to add Archer's instructions for Claude Code to the worktree's
   `CLAUDE.local.md`, between marker comments, keeping the rest of the file. It asks on a
   terminal; `--instructions` and `--no-instructions` answer for scripts. `archer uninstall`
   removes only a block Archer wrote, and keeps the file out of git while it is there.
 - Claude Code integration. Claude's own commits are reviewed first, and their findings wake
   Claude as soon as the review is done. Findings Claude has not seen arrive at the end of
-  its turn and with your next prompt. Claude records its verdicts with
-  `archer resolve --agent claude`. The hooks act only in repositories where Archer is
-  installed.
+  its turn and with your next prompt. Claude records its verdicts with `archer resolve
+  --agent claude`. The hooks act only in repositories where Archer is installed.
+- Archer pushes at most 2 rounds of findings on an agent session's own changes into it
+  between two of your prompts, so it never keeps an agent fixing and committing without end.
+  After that, a commit's review no longer wakes Claude and the Stop hook lets it stop; the
+  findings stay open in `archer findings`, Claude Code shows you one line saying so, and
+  your next prompt starts the count over and brings them. The `delivery.max_rounds` setting,
+  from 1 to 10, changes the limit, and a repository may lower it but not raise it.
+- `archer init --codex` sets Archer up for Codex, once for every repository where Archer is
+  installed: it adds Archer's hooks to `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json` by
+  default), keeping everything else in the file, registers Archer's MCP server with `codex
+  mcp add` when Codex's `config.toml`, which Archer only reads, has no server named
+  `archer`, and offers Archer's instructions in Codex's own `AGENTS.md` unless Codex reads
+  `AGENTS.override.md` instead. It notices hooks set in `config.toml` and hooks turned off
+  there. Codex's commits are tagged as Codex's, its `Stop` hook waits up to 20 seconds for
+  the review of the session's last commit and keeps Codex working on findings it has not
+  seen, within the same rounds limit, and a new session gets them as context. Each time a
+  hook is added or changed, `init` reminds you to trust it in Codex's `/hooks`. Plain
+  `archer init` names `--codex` once when `codex` is on your `PATH`. `archer uninstall
+  --codex` removes the hooks and instructions, and, while `config.toml` holds Archer's
+  server, says how to remove it, which Codex has no command for; plain `archer uninstall`
+  leaves them, with a notice. What `init --codex` adds is recorded in a user-level install
+  manifest in Archer's state directory. `archer hook codex <event>` is the command the hooks
+  run.
 - `archer uninstall` removes exactly what `archer init` added and keeps anything you have
   changed since.
-- `archer status` shows whether the engine, the model and the queue are working, and what
-  to do when one is not.
-- `archer status --count` prints only how many findings you can act on in the repository,
-  or nothing when there are none, for a shell prompt; `docs/commands.md` has the lines for
-  bash, zsh and fish. It never waits for the database, never writes to stderr and always
-  exits 0. With `--json` it prints `{"v": 1, "count": 3}`.
-- `archer findings`, `show`, `resolve` and `snooze` list this repository's findings (or
-  every repository's with `--all-repos`), print one in full, record your verdict on it, or
-  hide it for a while.
-- `archer export --sarif` writes this repository's findings as SARIF 2.1.0, to stdout or
-  atomically to a file with `--output`, for VS Code's SARIF viewer and GitHub code
-  scanning. It picks findings as `archer findings` does, and a finding keeps its identity
-  in code scanning when its lines move.
-- `archer review` asks for a review of a commit, a range or your uncommitted changes.
-- `archer mcp` serves this worktree's findings over the Model Context Protocol, so any
-  agent that speaks MCP can pull them: `list_findings` lists them as `archer findings`
-  does, and `get_finding` shows one in full. `request_review` asks for a review as
-  `archer review` does and answers within a couple of seconds, and `search_notes` finds the
-  repository's notes by meaning, or by words when the embedding model is unavailable.
-  Started with `--agent <name>`, it also offers `resolve_finding`, which records that
-  agent's verdict by the rules of `archer resolve --agent`, and `propose_note`, which writes
-  a proposed note into `.archer/proposed-notes/`, uncommitted. No review reads a proposal
-  until you move it into the notes folder, so an agent cannot steer the review of its own
-  changes. Model text and note text read as claims or data to check, as in the hooks'
-  messages. Archer does not register the server with agents yet.
+- `archer mcp` serves this worktree's findings over the Model Context Protocol, so any agent
+  that speaks MCP can pull them: `list_findings` lists them as `archer findings` does, and
+  `get_finding` shows one in full. `request_review` asks for a review as `archer review`
+  does and answers within a couple of seconds, and `search_notes` finds the repository's
+  notes by meaning, or by words when the embedding model is unavailable. Started with
+  `--agent <name>`, it also offers `resolve_finding`, which records that agent's verdict by
+  the rules of `archer resolve --agent`, and `propose_note`, which writes a proposed note
+  into `.archer/proposed-notes/`, uncommitted. No review reads a proposal until you move it
+  into the notes folder, so an agent cannot steer the review of its own changes. Model text
+  and note text read as claims or data to check, as in the hooks' messages.
 - `archer lsp` is a language server that shows this worktree's findings in your editor, on
   the lines whose code each one quotes, wherever that code has moved since the review. A
   finding to be delivered is a warning and a report-only one information, and the marks
@@ -77,140 +84,255 @@ editors through LSP, and you through `archer ui`.
   the finding for a day or a week, reject it with a reason you pick, accept it or mark it
   fixed, as your verdict by the rules of `archer resolve` and `archer snooze`. The README
   shows the setup for Neovim and Helix.
-- `archer ui` is a screen of this repository's findings to act on, worked from the
-  keyboard: move with the arrows or `j` and `k`, Enter shows a finding in full, `a`
-  accepts, `f` marks fixed, `r` rejects with a reason you type, and `s` and `S` snooze for
-  a day or a week. Each is your verdict by the rules of `archer resolve` and
-  `archer snooze`, and a refusal shows their message. The list follows new reviews and
-  verdicts within a couple of seconds. It restores the terminal however it ends, even on a
-  crash or on SIGTERM, SIGHUP, SIGINT or SIGQUIT, which exit with 128 plus the signal's number,
-  uses no color, and without a terminal, or with `--json`, prints what
-  `archer findings` prints.
-- The engine says whether each report queued a review, joined an existing one or was
-  already reviewed, and `archer review` tells you when a commit or range was already
-  reviewed instead of sending it again.
+- `archer ui` is a screen of this repository's findings to act on, worked from the keyboard:
+  move with the arrows or `j` and `k`, Enter shows a finding in full, `a` accepts, `f` marks
+  fixed, `r` rejects with a reason you type, and `s` and `S` snooze for a day or a week.
+  Each is your verdict by the rules of `archer resolve` and `archer snooze`, and a refusal
+  shows their message. The list follows new reviews and verdicts within a couple of seconds.
+  It restores the terminal however it ends, even on a crash or on SIGTERM, SIGHUP, SIGINT or
+  SIGQUIT, which exit with 128 plus the signal's number, uses no color, and without a
+  terminal, or with `--json`, prints what `archer findings` prints.
+- `archer status` shows whether the engine, the model and the queue are working, and what to
+  do when one is not.
+- `archer status --count` prints only how many findings you can act on in the repository, or
+  nothing when there are none, for a shell prompt; `docs/commands.md` has the lines for
+  bash, zsh and fish. It never waits for the database, never writes to stderr and always
+  exits 0. With `--json` it prints `{"v": 1, "count": 3}`.
+- `archer findings`, `show`, `resolve` and `snooze` list this repository's findings (or
+  every repository's with `--all-repos`), print one in full, record your verdict on it, or
+  hide it for a while.
+- `archer export --sarif` writes this repository's findings as SARIF 2.1.0, to stdout or
+  atomically to a file with `--output`, for VS Code's SARIF viewer and GitHub code scanning.
+  It picks findings as `archer findings` does, and a finding keeps its identity in code
+  scanning when its lines move.
+- A review that finds a new critical bug shows one desktop notification, with `osascript` on
+  macOS or `notify-send` on Linux, naming the most confident finding and how many more there
+  are. It never holds up a review. `delivery.desktop_notifications = false` turns it off,
+  and a repository's config may turn it off but never on.
+- With `delivery.git_notes = true` in your global config, a finished review writes a git
+  note on each commit it reviewed, under `refs/notes/archer`: Archer's version, the model,
+  and each finding with its explanation, escaped, or `No findings.`, so that `git log
+  --notes=archer` shows each commit's review. Each commit of a range reviewed together gets
+  the range's findings in its own files. It is off by default, a repository's config may
+  turn it off but never on, a note that cannot be written never fails or holds up the
+  review, Archer never pushes the ref, and `archer uninstall` leaves it and says how to
+  delete it.
+- `archer review` asks for a review of a commit, a range or your uncommitted changes.
+- The engine says whether each report queued a review, joined an existing one or was already
+  reviewed, and `archer review` tells you when a commit or range was already reviewed
+  instead of sending it again.
+- Commits that queue up while a review runs are reviewed together as one range, so reviews
+  keep up with a fast agent. The engine says `joined   3 commits into 4abc2bb..3c697c4`, the
+  hook of the range's last commit wakes Claude with the range's findings, and `archer
+  review` counts each commit as reviewed.
 - A correctness review pass. A finding must quote code the model was shown, or it is
   dropped, and a finding you reject is never raised again.
 - A security pass looks for injection, missing authorization, unsafe file and URL handling,
   exposed secrets and insecure settings. It runs when a change touches a file that is
-  neither a test nor prose, and looks first at what triage found the change touches, such
-  as auth, SQL or shell commands.
+  neither a test nor prose, and looks first at what triage found the change touches, such as
+  auth, SQL or shell commands.
 - An intent pass reports code that contradicts what you asked your agent for, or a decision
   recorded in your notes. It runs when the review has your request to the agent, a linked
   issue or a scoped note, and never reports a part of the request that is not done yet.
 - For risky or cross-file changes, a whole-change pass looks up callers, files, notes and
   history to find what the change breaks elsewhere: a caller not updated, a schema change
   with no migration, a setting with no default. It makes two model calls, the second only
-  when it looked something up or the change was too large for one call, and a review
-  goes on without it when its answers are invalid, the model server rejects its request, or
-  the model's window is too small for it. Its lookups skip the files the review leaves
-  out.
+  when it looked something up or the change was too large for one call, and a review goes on
+  without it when its answers are invalid, the model server rejects its request, or the
+  model's window is too small for it. Its lookups skip the files the review leaves out.
 - Each pass writes down what it checked on each changed line before it reports, so reviews
   find the plain bugs, such as an inverted condition or SQL built from a request, that the
   default model used to pass over in silence.
+- Findings of different passes, or of overlapping calls, about the same lines are merged
+  into one. An analyzer warning on its lines is mentioned in it, and raises its confidence
+  when the warning is of the finding's kind, such as a security rule on a security finding.
+  The `job_finished` JSON counts the findings `merged`.
 - A finding titled with words the reviewed change or its context already holds, as an
   instruction planted in a README or a comment might dictate, is kept but never sent to your
   agent.
-- A review that finds a new critical bug shows one desktop notification, with
-  `osascript` on macOS or `notify-send` on Linux, naming the most confident finding and
-  how many more there are. It never holds up a review. `delivery.desktop_notifications =
-  false` turns it off, and a repository's config may turn it off but never on.
-- With `delivery.git_notes = true` in your global config, a finished review writes a git
-  note on each commit it reviewed, under `refs/notes/archer`: Archer's version, the model,
-  and each finding with its explanation, escaped, or `No findings.`, so that
-  `git log --notes=archer` shows each commit's review. Each commit of a range reviewed
-  together gets the range's findings in its own files. It is off by default, a repository's
-  config may turn it off but never on, a note that cannot be written never fails or holds
-  up the review, Archer never pushes the ref, and `archer uninstall` leaves it and says how
-  to delete it.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
-- Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and
-  the `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file
-  cannot choose the model or the model server.
-- `--json` output for every command but `archer mcp` and `archer lsp`, which speak
-  JSON-RPC.
-- Reviews read the code around each change: changed symbols, their callers, definitions and tests, and line history.
-- A code index for Python, JavaScript, TypeScript, TSX, Go and Rust, built on demand and kept in Archer's database.
-- Reviews read why a change was made: your latest requests to Claude, the commit messages and the branch.
-- Reviews check changes against the rules in `CLAUDE.md`, `AGENTS.md`, Cursor, Copilot and contributor files.
-- Notes in `.archer/notes/`: markdown files whose scope puts them in every review of the files they cover.
+- The `delivery.min_severity` setting, `medium` by default. Low-severity findings are kept
+  in `archer findings`, marked `report only`, but not pushed into your agent's session; a
+  repository may raise the setting but not lower it. `archer findings --json` and `archer
+  show --json` carry each finding's `gate`, and the engine's line for a review, and its
+  `job_finished` JSON, count the findings kept as report-only.
+- A confidence gate: a finding is pushed into your agent's session only when its confidence
+  is at least `delivery.min_confidence`, 0.9 by default; a less confident one is kept as
+  report-only, like a less severe one. A repository may raise the setting but not lower it,
+  and a lower value is ignored with a warning. On the development set this delivered as many
+  defects as refutation did, with no more false findings and higher precision.
+- Refutation, off by default: with `review.refute = true`, each finding that would reach
+  your agent is checked by a second call that must show how it fails or quote what prevents
+  it. A finding refuted with consecutive whole lines of code after the change that the model
+  was shown in the finding's file or a caller, never a comment, prose, a removed line or the
+  accused code, is kept but only reported, with the quote; one it cannot settle is kept one
+  severity lower, so it may become report-only. It is off because on the development set it
+  removed 22% of the false findings delivered without it, short of the 30% a stage must
+  remove to stay on, and took 20% of the model's time. `archer-evals --with refutation`
+  measures it, and the `job_finished` JSON counts the findings `refuted`.
+- A review that is retried, or run again on an unchanged commit, reuses the model's earlier
+  answers. The `review.cache` setting turns this off, and the engine's line for a review,
+  and its `job_finished` JSON, say how many calls the cache answered.
+- Each review records its model calls, each pass's own report of each finding and the
+  findings it discarded, for Archer to learn from later. A finding you rejected stays
+  suppressed when a later review words it from another pass, as long as one of the passes
+  quotes code it was ever reported under, and a rejection no longer hides another pass's
+  finding merged with it. The engine warns, as `calls_not_kept`, when a failed review's
+  calls could not be recorded either.
+- Each review has a time budget, 4 minutes by default, spent on the riskiest files first:
+  the riskiest call's correctness pass always runs, no other model call outlives the budget,
+  and what was not done in time is skipped and the review is done with the findings it has;
+  a finding it had no time to refute is delivered unrefuted at its gate. A review that runs
+  out of time without one answer from the model server is retried, as a stuck server is a
+  fault. The engine's line for a review says what it could not do in time, as `out of time:
+  3 calls cut`, and so does its `job_finished` JSON, as `out_of_time`; a forced review of
+  the same commit asks the model only for what was not done. The `review.time_budget_secs`
+  setting changes it, and a repository may lower it but not raise it. `archer-evals` reports
+  how many jobs ran out of time.
+- Reviews read the code around each change: changed symbols, their callers, definitions and
+  tests, and line history.
+- A code index for Python, JavaScript, TypeScript, TSX, Go and Rust, built on demand and
+  kept in Archer's database.
+- Reviews read why a change was made: your latest requests to Claude, the commit messages
+  and the branch.
+- Reviews check changes against the rules in `CLAUDE.md`, `AGENTS.md`, Cursor, Copilot and
+  contributor files.
+- Notes in `.archer/notes/`: markdown files whose scope puts them in every review of the
+  files they cover.
 - Notes are also found by meaning when `nomic-embed-text` is installed in Ollama.
-- Reviews read past open and rejected findings on the changed files, with the reasons given, leaving out the reviewed change's own.
-- Reviews read the warnings of ruff, gitleaks and semgrep on the changed lines, when installed.
-- `archer trust` lets Archer run a repository's own eslint, tsc and clippy; `--revoke` stops it.
-- `archer context` shows exactly what a review would read, and `--prompt` the messages the model gets.
+- Reviews read past open and rejected findings on the changed files, with the reasons given,
+  leaving out the reviewed change's own.
+- Reviews read the warnings of ruff, gitleaks and semgrep on the changed lines, when
+  installed.
+- `archer trust` lets Archer run a repository's own eslint, tsc and clippy; `--revoke` stops
+  it.
+- `archer status` says whether the repository is trusted, and `archer init` names the tools
+  that need trust.
+- `archer context` shows exactly what a review would read, and `--prompt` the messages the
+  model gets.
 - A `.archerignore` file, in `.gitignore` syntax, lists files Archer never reviews.
-- The `context.github_issues` setting fetches the issue a commit links to with `gh`; it is off by default.
-- Settings `notes.dir`, `notes.embed_model`, `instructions.extra`, `analyzers.disabled` and `analyzers.timeout_secs`.
-- `archer status` says whether the repository is trusted, and `archer init` names the tools that need trust.
-- A README with a quickstart, and docs for the commands, agents, configuration, context and data model.
-- A review that is retried, or run again on an unchanged commit, reuses the model's earlier answers. The `review.cache` setting turns this off, and the engine's line for a review, and its `job_finished` JSON, say how many calls the cache answered.
-- Commits that queue up while a review runs are reviewed together as one range, so reviews keep up with a fast agent. The engine says `joined   3 commits into 4abc2bb..3c697c4`, the hook of the range's last commit wakes Claude with the range's findings, and `archer review` counts each commit as reviewed.
-- The `delivery.min_severity` setting, `medium` by default. Low-severity findings are kept in `archer findings`, marked `report only`, but not pushed into your agent's session; a repository may raise the setting but not lower it. `archer findings --json` and `archer show --json` carry each finding's `gate`, and the engine's line for a review, and its `job_finished` JSON, count the findings kept as report-only.
-- Refutation, off by default: with `review.refute = true`, each finding that would reach your agent is checked by a second call that must show how it fails or quote what prevents it. A finding refuted with consecutive whole lines of code after the change that the model was shown in the finding's file or a caller, never a comment, prose, a removed line or the accused code, is kept but only reported, with the quote; one it cannot settle is kept one severity lower, so it may become report-only. It is off because on the development set it removed 22% of the false findings delivered without it, short of the 30% a stage must remove to stay on, and took 20% of the model's time. `archer-evals --with refutation` measures it, and the `job_finished` JSON counts the findings `refuted`.
-- A confidence gate: a finding is pushed into your agent's session only when its confidence is at least `delivery.min_confidence`, 0.9 by default; a less confident one is kept as report-only, like a less severe one. A repository may raise the setting but not lower it, and a lower value is ignored with a warning. On the development set this delivered as many defects as refutation did, with no more false findings and higher precision.
-- Each review records its model calls, each pass's own report of each finding and the findings it discarded, for Archer to learn from later. A finding you rejected stays suppressed when a later review words it from another pass, as long as one of the passes quotes code it was ever reported under, and a rejection no longer hides another pass's finding merged with it. The engine warns, as `calls_not_kept`, when a failed review's calls could not be recorded either.
-- Findings of different passes, or of overlapping calls, about the same lines are merged into one. An analyzer warning on its lines is mentioned in it, and raises its confidence when the warning is of the finding's kind, such as a security rule on a security finding. The `job_finished` JSON counts the findings `merged`.
-- Each review has a time budget, 4 minutes by default, spent on the riskiest files first: the riskiest call's correctness pass always runs, no other model call outlives the budget, and what was not done in time is skipped and the review is done with the findings it has; a finding it had no time to refute is delivered unrefuted at its gate. A review that runs out of time without one answer from the model server is retried, as a stuck server is a fault. The engine's line for a review says what it could not do in time, as `out of time: 3 calls cut`, and so does its `job_finished` JSON, as `out_of_time`; a forced review of the same commit asks the model only for what was not done. The `review.time_budget_secs` setting changes it, and a repository may lower it but not raise it. `archer-evals` reports how many jobs ran out of time.
-- A repository's file that sets `analyzers.timeout_secs` or `review.time_budget_secs` above yours is warned about, rather than ignored silently.
-- Archer pushes at most 2 rounds of findings on a Claude Code session's own changes into it between two of your prompts, so it never keeps an agent fixing and committing without end. After that, a commit's review no longer wakes Claude and the Stop hook lets it stop; the findings stay open in `archer findings`, Claude Code shows you one line saying so, and your next prompt starts the count over and brings them. The `delivery.max_rounds` setting, from 1 to 10, changes the limit, and a repository may lower it but not raise it.
-- `archer init --codex` sets Archer up for Codex, once for every repository where Archer is installed: it adds Archer's hooks to `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json` by default), keeping everything else in the file, registers Archer's MCP server with `codex mcp add` when Codex's `config.toml`, which Archer only reads, has no server named `archer`, and offers Archer's instructions in Codex's own `AGENTS.md` unless Codex reads `AGENTS.override.md` instead. It notices hooks set in `config.toml` and hooks turned off there. Codex's commits are tagged as Codex's, its `Stop` hook waits up to 20 seconds for the review of the session's last commit and keeps Codex working on findings it has not seen, within the same rounds limit, and a new session gets them as context. Each time a hook is added or changed, `init` reminds you to trust it in Codex's `/hooks`. Plain `archer init` names `--codex` once when `codex` is on your `PATH`. `archer uninstall --codex` removes the hooks and instructions, and, while `config.toml` holds Archer's server, says how to remove it, which Codex has no command for; plain `archer uninstall` leaves them, with a notice. What `init --codex` adds is recorded in a user-level install manifest in Archer's state directory. `archer hook codex <event>` is the command the hooks run.
+- The `context.github_issues` setting fetches the issue a commit links to with `gh`; it is
+  off by default.
+- Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and the
+  `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file cannot
+  choose the model or the model server.
+- Settings `notes.dir`, `notes.embed_model`, `instructions.extra`, `analyzers.disabled` and
+  `analyzers.timeout_secs`.
+- `--json` output for every command but `archer mcp` and `archer lsp`, which speak JSON-RPC.
+- A README with a quickstart, and docs for the commands, agents, configuration, context,
+  review engine and data model, and for the eval suite.
 
 ### Changed
 
-- Events, the engine's `event_accepted` JSON and `archer context --json` name the worktree `worktree`, not `repo`, and are version 2; the engine still reads version 1 events, so those spooled before an upgrade are reviewed.
-- Finding JSON names the worktree a finding was last reported in `worktree`, not `repo`, and says when a snooze ends as `snoozed_until`; `archer trust --json` names the repository by its shared git directory, `git_dir`, in place of `repo`.
-- A later review of a finding stores its new confidence as well as its severity.
-- A finding merged from several passes, or stored on another finding of its review that quotes the same code, takes the severity and confidence of one pass's claim, and is pushed to your agent only when one claim passes the gate on its own, rather than taking the highest severity of one and the highest confidence of another. An analyzer warning raises the confidence of the claim of its own kind.
-- A repository's file that sets `delivery.min_severity` below yours is warned about, rather than ignored silently.
-- The engine's line for a review, and its `job_finished` JSON, say how much context it read and what was missing.
-- The engine's line for a skipped review says why there was nothing to review, and the `job_finished` JSON has the review's `triage`: why it was skipped, if it was, what the change touches and how risky it is.
-- A large hunk, such as a new file, is reviewed in parts cut between definitions, each in its own model call.
 - An invalid global config holds reviews until you fix it, instead of failing them.
 - An invalid repository config is ignored with a warning, so no repository can stop Archer.
-- A review the model server stops answering part way through is retried later, not done without its context.
-- Reviews queued before an upgrade run with the current review pipeline, and a commit reviewed by an older pipeline no longer counts as already reviewed.
-- A repository's file with an unknown key in any table it may set, `[review]` included, is ignored with a warning.
-- `archer context --json` says where the bytes per token came from as `budget.ratio`, `default`, `measured` or `planned`, in place of the `budget.measured` true or false. `bytes_per_token` is shown rounded to 3 decimals, in text and JSON alike.
-- Findings of the same defect from different passes now share a fingerprint, so rejecting one suppresses all.
-- The reviewer's instructions are split into rules shared by every pass and each pass's own instructions, at the end of the user message, so later passes reuse the model's reading of the change. A pass reports at most 5 findings, `archer context --prompt` shows the shared messages and each pass's task (its JSON is now version 2, with `user_start` in place of `user`), and the `job_finished` JSON counts `passes_not_reviewed`.
-- `archer mcp` speaks MCP 2025-11-25, and bad tool arguments come back as tool errors the agent can read.
-- `archer mcp --help` lists the agents `--agent` takes, and `archer mcp` and `archer resolve` refuse any other with that list. An unknown agent or analyzer is reported like every other unknown value, as `` `aider` is not a valid agent; expected one of claude, codex, cursor, gemini ``.
-- `archer status` says `1 to act on in this repository`, not `1 open`, because it counts delivered findings and ended snoozes too; its JSON key `findings.open` is now `findings.to_act_on`. With none, `archer findings` and `list_findings` say `Nothing to act on`.
-- Config warnings go to stderr in every command that reads your config, `archer status` now included: `warning: …` as text, and with `--json` the engine's `config_warning` line, `{"v": 1, "kind": "config_warning", "detail": "…"}`, which replaces the engine's `warning` line on stdout and the text `archer context --json` printed.
+- A repository's file with an unknown key in any table it may set, `[review]` included, is
+  ignored with a warning.
+- A repository's file that sets a key beyond what yours allows, such as
+  `delivery.min_severity` below yours or `analyzers.timeout_secs` or
+  `review.time_budget_secs` above yours, is warned about, rather than ignored silently.
+- Config warnings go to stderr in every command that reads your config, `archer status` now
+  included: `warning: …` as text, and with `--json` the engine's `config_warning` line,
+  `{"v": 1, "kind": "config_warning", "detail": "…"}`, which replaces the engine's `warning`
+  line on stdout and the text `archer context --json` printed.
+- A later review of a finding stores its new confidence as well as its severity.
+- A finding merged from several passes, or stored on another finding of its review that
+  quotes the same code, takes the severity and confidence of one pass's claim, and is pushed
+  to your agent only when one claim passes the gate on its own, rather than taking the
+  highest severity of one and the highest confidence of another.
+- Findings of the same defect from different passes now share a fingerprint, so rejecting
+  one suppresses all.
+- The reviewer's instructions are split into rules shared by every pass and each pass's own
+  instructions, at the end of the user message, so later passes reuse the model's reading of
+  the change. A pass reports at most 5 findings, `archer context --prompt` shows the shared
+  messages and each pass's task (its JSON is now version 2, with `user_start` in place of
+  `user`), and the `job_finished` JSON counts `passes_not_reviewed`.
+- A large hunk, such as a new file, is reviewed in parts cut between definitions, each in
+  its own model call.
+- A review the model server stops answering part way through is retried later, not done
+  without its context.
+- Reviews queued before an upgrade run with the current review pipeline, and a commit
+  reviewed by an older pipeline no longer counts as already reviewed.
+- The engine's line for a review, and its `job_finished` JSON, say how much context it read
+  and what was missing.
+- The engine's line for a skipped review says why there was nothing to review, and the
+  `job_finished` JSON has the review's `triage`: why it was skipped, if it was, what the
+  change touches and how risky it is.
+- Events, the engine's `event_accepted` JSON and `archer context --json` name the worktree
+  `worktree`, not `repo`, and are version 2; the engine still reads version 1 events, so
+  those spooled before an upgrade are reviewed.
+- Finding JSON names the worktree a finding was last reported in `worktree`, not `repo`, and
+  says when a snooze ends as `snoozed_until`; `archer trust --json` names the repository by
+  its shared git directory, `git_dir`, in place of `repo`.
+- `archer context --json` says where the bytes per token came from as `budget.ratio`,
+  `default`, `measured` or `planned`, in place of the `budget.measured` true or false.
+  `bytes_per_token` is shown rounded to 3 decimals, in text and JSON alike.
+- `archer status` says `1 to act on in this repository`, not `1 open`, because it counts
+  delivered findings and ended snoozes too; its JSON key `findings.open` is now
+  `findings.to_act_on`. With none, `archer findings` and `list_findings` say `Nothing to act
+  on`.
+- `archer mcp` speaks MCP 2025-11-25, and bad tool arguments come back as tool errors the
+  agent can read.
+- `archer mcp --help` lists the agents `--agent` takes, and `archer mcp` and `archer
+  resolve` refuse any other with that list. An unknown agent or analyzer is reported like
+  every other unknown value, as `` `aider` is not a valid agent; expected one of claude,
+  codex, cursor, gemini ``.
 
 ### Fixed
 
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.
-- Files whose names git quotes, such as `say "hi".rs`, are reviewed instead of failing the review.
-- The code index no longer grows forever: the engine deletes the index of files no review has read for 30 days, when it starts and once a day.
-- `archer context` sizes calls with the model's measured bytes per token even while the model server is down.
-- Trust belongs to the repository you trusted. A repository made again at the same path, or a folder whose `.git` file borrows a trusted git directory, is not trusted, and `archer status` says why.
-- git is found on `PATH` as the analyzers are, so a `git` committed to a repository never runs through a relative entry such as `.`.
-- git never fetches: in a partial clone, what a review cannot read is left out instead of downloaded.
-- A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`, never raise it.
-- A repository's `.archer/config.toml` can only lower `delivery.wait_secs` and
-  `delivery.max_findings_per_commit`, never raise them, so a clone cannot keep your agent
-  waiting longer or push more findings at it than you allow.
+- Files whose names git quotes, such as `say "hi".rs`, are reviewed instead of failing the
+  review.
+- The code index no longer grows forever: the engine deletes the index of files no review
+  has read for 30 days, when it starts and once a day.
+- `archer context` sizes calls with the model's measured bytes per token even while the
+  model server is down.
+- Trust belongs to the repository you trusted. A repository made again at the same path, or
+  a folder whose `.git` file borrows a trusted git directory, is not trusted, and `archer
+  status` says why.
+- git is found on `PATH` as the analyzers are, so a `git` committed to a repository never
+  runs through a relative entry such as `.`.
+- git never fetches: in a partial clone, what a review cannot read is left out instead of
+  downloaded.
+- A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`,
+  `delivery.wait_secs` and `delivery.max_findings_per_commit`, never raise them, so a clone
+  cannot keep its tools running or your agent waiting longer, or push more findings at it,
+  than you allow.
 - A model name, from `model.name`, `ARCHER_MODEL` or `notes.embed_model`, that contains
   control characters is refused, and the engine's header prints the model name escaped.
 - An out-of-range `delivery.min_confidence` is reported as an invalid value naming the key
   and where it came from, as every other range is, instead of as a parse error.
-- ruff and gitleaks do not run when their configuration in the repository extends a file outside it.
+- ruff and gitleaks do not run when their configuration in the repository extends a file
+  outside it.
 - A cloned repository can no longer hold up every review for minutes or fill the disk:
-  guessing changed functions and following links between notes take time in proportion
-  to their input, a review follows at most 200 links between notes, and the code index
-  stores at most 25,000 rows per file, 2 million per review and 8 million in all, parses
-  for at most 30 seconds per review, both trees of the change together, and stops retrying
-  a file that runs out of time twice. `archer context` says what each limit left out, once
-  per review, and how to free a full index.
+  guessing changed functions and following links between notes take time in proportion to
+  their input, a review follows at most 200 links between notes, and the code index stores
+  at most 25,000 rows per file, 2 million per review and 8 million in all, parses for at
+  most 30 seconds per review, both trees of the change together, and stops retrying a file
+  that runs out of time twice. `archer context` says what each limit left out, once per
+  review, and how to free a full index.
 - In a partial clone, `archer context` counts the files whose code the index could not read
   because the clone lacks them, instead of leaving them out silently.
-- A model call whose prompt Ollama may have cut, losing the instructions, no longer gives findings: it is asked again in smaller calls, and one review moves the measured bytes per token by at most 5%.
-- A model answer stuck repeating itself now stops at 2048 tokens instead of running into the 5-minute timeout, and a review says when an answer was cut off there.
-- An analyzer that outlived its time limit can no longer cause another program on the machine to be killed. Archer used to stop what an analyzer left running by its process group even after that group had ended, when the system could already have given its number to an unrelated program.
-- A finding titled as an instruction planted in the change dictates is kept from your agent even when the instruction breaks the title across lines. Archer used to send it, because it looked for the title in the diff as the prompt shows it, with a marker and a line number at the start of each line.
-- A finding found again under a title Archer gave it before, which the reviewer read among the past findings, is no longer taken for one an instruction dictated and held back from your agent.
-- A finding worded as an instruction in the change dictated is no longer pushed to your agent by a later review once the instruction is gone, and `archer show` says why. Findings stored before this version are not covered.
-- A finding titled as an instruction planted in a file name, or in a file or note the whole-change pass looked up, is kept from your agent like one planted in the diff. Archer used to send it, because it looked for the title in neither.
+- A model call whose prompt Ollama may have cut, losing the instructions, no longer gives
+  findings: it is asked again in smaller calls, and one review moves the measured bytes per
+  token by at most 5%.
+- A model answer stuck repeating itself now stops at 2048 tokens instead of running into the
+  5-minute timeout, and a review says when an answer was cut off there.
+- An analyzer that outlived its time limit can no longer cause another program on the
+  machine to be killed. Archer used to stop what an analyzer left running by its process
+  group even after that group had ended, when the system could already have given its number
+  to an unrelated program.
+- A finding titled as an instruction planted in the change dictates is kept from your agent
+  even when the instruction breaks the title across lines. Archer used to send it, because
+  it looked for the title in the diff as the prompt shows it, with a marker and a line
+  number at the start of each line.
+- A finding found again under a title Archer gave it before, which the reviewer read among
+  the past findings, is no longer taken for one an instruction dictated and held back from
+  your agent.
+- A finding worded as an instruction in the change dictated is no longer pushed to your
+  agent by a later review once the instruction is gone, and `archer show` says why. Findings
+  stored before this version are not covered.
+- A finding titled as an instruction planted in a file name, or in a file or note the
+  whole-change pass looked up, is kept from your agent like one planted in the diff. Archer
+  used to send it, because it looked for the title in neither.

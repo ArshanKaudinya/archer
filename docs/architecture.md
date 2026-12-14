@@ -1,16 +1,17 @@
 # Architecture
 
 This document describes what Archer is meant to become. Phase 1, the core loop, Phase 2,
-the context engine, and Phase 3, the review engine, are built: [What is built](#what-is-built) says which parts of
-the design exist and lists the modules, and the [roadmap](#roadmap) says what comes next.
+the context engine, Phase 3, the review engine, and Phase 4, delivery, are built:
+[What is built](#what-is-built) says which parts of the design exist and lists the modules,
+and the [roadmap](#roadmap) says what comes next.
 Back to the [README](../README.md).
 
 ## What Archer is
 
 Archer reviews every commit with a model running on your own machine and sends its findings
-back to whoever wrote the code: a coding agent such as Claude Code, Cursor, Codex or Gemini
-CLI, or you. You run `archer` in a terminal beside your agent, and it shows what it is
-reviewing, what it found, and what the agent said in reply.
+back to whoever wrote the code: a coding agent such as Claude Code or Codex, or you. You
+run `archer` in a terminal beside your agent, and it shows what it is reviewing, what it
+found, and what the agent said in reply.
 
 ## Principles
 
@@ -44,7 +45,8 @@ git hooks / agent hooks / CLI
 
 ### Triggers and the job queue
 
-- A git `post-commit` hook, agent turn-end hooks, and `archer review` all add jobs.
+- The git `post-commit` and `post-rewrite` hooks, agents' commit and turn-end hooks,
+  `archer review` and the MCP server's `request_review` all add jobs.
 - The queue is stored in SQLite and survives restarts. A job is identified by repository,
   commit (or a hash of uncommitted changes) and pipeline version, so running one twice is a
   no-op.
@@ -118,8 +120,8 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
 
 - **Agents:** pushed through each agent's hooks; pulled through an MCP server
   (`list_findings`, `resolve_finding`, `request_review`, notes tools).
-- **Editors:** a small language server shows open findings as diagnostics where their code
-  is now, with quick actions that record your verdict on them. SARIF export.
+- **Editors:** a small language server shows the findings to act on as diagnostics where
+  their code is now, with quick actions that record your verdict on them. SARIF export.
 - **You:** the live terminal, plain CLI commands, notifications for critical findings, and,
   when you turn them on, git notes that show each commit's review in `git log`.
 
@@ -159,15 +161,20 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
 - **Model output is checked by deserializing it** into strict types: unknown fields are
   rejected and values are range-checked. Each pass also sends its JSON schema to the model.
 - **Dependencies for the core loop:** `clap`, `rusqlite` (bundled SQLite), `serde` and
-  `serde_json`, `toml`, `ureq` (blocking HTTP to Ollama), `thiserror`, `blake3`
-  (fingerprints and content hashes), and `tempfile` for tests only.
+  `serde_json`, `toml`, `ureq` (blocking HTTP to Ollama, without TLS, since Archer speaks
+  only to the model server), `thiserror`, `blake3` (fingerprints and content hashes), and
+  `tempfile` for tests only. `serde_json`'s `preserve_order` feature sends each pass's JSON
+  schema to the model with its properties in the order written, so the model quotes its
+  evidence before it judges. `archer-cli`'s tests also read Archer's database with
+  `rusqlite` directly.
 - **Dependencies for the context engine:** `tree-sitter` with `tree-sitter-rust`,
   `tree-sitter-python`, `tree-sitter-go`, `tree-sitter-javascript` and
   `tree-sitter-typescript`, to parse code by its structure for the code index. `rusqlite`'s
   `array` feature lets a query take a tree's blob ids as one parameter. `rustix` puts each
   analyzer in a process group of its own, so a time limit stops everything it started, waits
   for the analyzer without reaping it, so that the group it stops is never one whose number
-  was reused, and checks that Archer's cache folders belong to you.
+  was reused, and checks that Archer's cache folders belong to you. The eval runner uses it
+  to stop the engine it started, however the runner ends.
 - **Dependencies for the live terminal:** `ratatui`, which lays out and draws the screen,
   diffing each frame so only what changed is written, and tests it on a backend in memory,
   and `crossterm`, its backend, which switches raw mode and the alternate screen and reads
@@ -188,10 +195,14 @@ How the code is built and tested is in [development.md](development.md).
 
 Phase 1 built the loop from a commit to a finding in front of Claude Code or you. Phase 2
 built the context engine that every review reads. Phase 3 built the review engine that turns
-it into findings worth an agent's time. Against the design above:
+it into findings worth an agent's time. Phase 4 built delivery: the MCP server, the Codex
+adapter and the registration of both agents, the language server, the live terminal's
+findings screen, SARIF export, desktop notifications and git notes. Against the design
+above:
 
 - **Triggers and the job queue:** built, with the git hooks, Claude Code's and Codex's
-  hooks and `archer review` as triggers, and queued commits joined into one range.
+  hooks, `archer review` and `request_review` as triggers, and queued commits joined into
+  one range.
 - **Context engine:** every source in the table above, read from the code under review and
   packed into the model calls of the review by `context::assemble`, and shown by
   `archer context`. Lockfiles, vendored, binary and generated files, and files matched by
@@ -255,7 +266,7 @@ it into findings worth an agent's time. Against the design above:
   seconds; each commit of a range gets the range's findings in its own files. A note that
   cannot be written is reported, never retried, and never fails the review, and
   `archer uninstall` leaves the ref. The language server, `archer lsp`,
-  shows a worktree's actionable findings in the documents an editor opens, each placed by
+  shows a worktree's findings to act on in the documents an editor opens, each placed by
   finding the code it quotes in the editor's text; it keeps one read connection to the
   database and checks SQLite's `data_version` every 2 seconds to republish when findings
   change, reading stdin on a thread of its own so its loop stays synchronous. Its quick
@@ -279,10 +290,13 @@ it into findings worth an agent's time. Against the design above:
   a block in `$CODEX_HOME/AGENTS.md`, once for every repository, recorded in a user-level
   manifest in the state directory. One editor of agents' JSON hook settings serves both
   agents, keyed by each agent's schema, and one runner of an agent's command-line program
-  serves both registrations. Cursor's and Gemini CLI's hooks and registration, editor
-  extensions, and the live terminal's view of what is being reviewed, what was sent and
-  what the agent said are not built.
-- **Learning:** not built.
+  serves both registrations. Editor extensions, and the live terminal's view of what is
+  being reviewed, what was sent and what the agent said, are not built. Cursor and Gemini
+  CLI get no adapter (see the [roadmap](#roadmap)); they use the MCP server, and the git
+  hooks review their commits.
+- **Learning:** not built, and next. What exists for it: a rejected finding is not raised
+  again, and each review records its model calls, each pass's report of each finding and
+  the candidates it discarded, for learning to read.
 
 The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them. The crate
 exports only what `archer-cli` and `archer-evals` use, and the types those items' signatures
@@ -291,7 +305,7 @@ expose; every other module and item is private to the crate, marked (private) be
 | Module | What it does |
 | --- | --- |
 | `actionable` | Which findings you can act on now, the default selection of every command and server that lists them |
-| `agent` | The coding agents Archer knows: `claude`, `codex`, `cursor` and `gemini` |
+| `agent` | The coding agents an event, a verdict or `archer mcp --agent` may name: `claude`, `codex`, `cursor` and `gemini`; only the first two have hooks |
 | `closed_set` | The `closed_set!` macro, which declares a closed set of values and their text forms once, and the error for a value outside one |
 | `config` | Defaults, the global and repository config files, and environment overrides |
 | `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |
@@ -329,7 +343,11 @@ and `Content-Length` headers for LSP.
 | --- | --- | --- |
 | M1 · Core loop (done) | Engine, queue, git hooks, findings store, Claude Code adapter, `archer init` | A commit is reviewed end to end and no commit is ever blocked |
 | M2 · Context engine (done) | Symbols, callers, tests, analyzers, notes, budgeter | The assembled context for a review can be inspected |
-| M3 · Review engine | Triage, specialist passes, refutation, caching | Agents accept at least 40% of delivered findings |
-| M4 · Delivery | MCP, other agent adapters, LSP, live terminal | The loop works in four agents |
+| M3 · Review engine (built, being measured) | Triage, specialist passes, refutation, caching | Agents accept at least 40% of delivered findings |
+| M4 · Delivery (built) | MCP server, Claude Code and Codex adapters, LSP, live terminal, SARIF, notes | The loop works in Claude Code and Codex, and any MCP client pulls findings |
 | M5 · Learning | Lifecycle, suppressions, stats, self-tuning, bug memory | Rejected findings never return |
 | M6 · v0.1 | `archer doctor`, packaging, docs | First review within five minutes of install |
+
+Cursor and Gemini CLI adapters are not planned for now: Cursor's hook documentation has
+moved to a domain we have not verified, and Gemini CLI has been replaced by Antigravity
+CLI. Both still work through the MCP server.

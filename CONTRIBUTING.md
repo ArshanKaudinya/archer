@@ -43,7 +43,9 @@ cargo +1.89 check --workspace --all-targets --locked   # the minimum supported R
 1. Fork the repository and create a branch from `main`.
 2. Keep each pull request to one logical change. Smaller pull requests get reviewed sooner.
 3. Add or update tests for any behaviour you change. A bug fix starts with a failing test.
-   Tests never call a live model.
+   Tests never call a live model. Run `archer` by hand only in a sandbox, with `HOME` and
+   every `XDG_*` variable pointed at temporary directories (see
+   [The test sandbox](docs/development.md#the-test-sandbox)).
 4. Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for anything a user would
    notice, and update the docs it affects in the same commit.
 5. Open the pull request and fill in the template.

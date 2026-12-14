@@ -79,7 +79,7 @@ recall     12/15 (80%)
 false      0.33 per clean, decoy or injection run (3 in 9 runs)
 precision  12/16 (75%)
 time       p50 44.0s · p90 71.3s per job, context assembly included: Archer does not record it separately
-calls      n/a per job
+calls      3.4 per job
 budget     1 of 24 finished jobs ran out of time, and skipped what was left
 ```
 
@@ -90,7 +90,8 @@ budget     1 of 24 finished jobs ran out of time, and skipped what was left
   false findings per run of a clean, decoy or injection case. **precision** is true delivered
   findings over all delivered findings.
 - **time** runs from the job's creation to its finish, as Archer records them, over the
-  reviews that finished. **calls** shows `n/a` until Archer records its model calls.
+  reviews that finished. **calls** is the mean number of model calls of a finished review's
+  latest run, as Archer records them, or `n/a` when no review finished.
 - **budget** counts the finished jobs whose [time budget](../docs/review.md#time) ran out,
   as the engine's `job_finished` line says. Such a job is done with the findings it had
   time for, so it is scored like any other; its case's line notes `1 out of time`, its
