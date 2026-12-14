@@ -31,6 +31,9 @@ Today:
 - **Closes the loop with Claude Code.** Claude's own commits are reviewed first, and their
   findings wake Claude as soon as the review is done. Claude checks each one, fixes the real
   ones, and records its verdict with `archer resolve`.
+- **Lets you work through findings from the keyboard.** `archer ui` lists this
+  repository's findings to act on, shows each in full, and accepts, rejects, marks fixed or
+  snoozes one with a key.
 - **Shows findings in your editor.** `archer lsp` marks the lines of each finding in the
   files you open, where its code is now, and keeps the marks current as findings change; see
   [Editors](#editors).
@@ -46,8 +49,8 @@ Planned:
 
 - **More passes:** specialist passes for contracts and tests.
 - **More agents:** an MCP server, and adapters for Codex, Cursor and Gemini CLI.
-- **A live terminal screen** that shows what is being reviewed, what was sent, and what the
-  agent said.
+- **More of the live terminal:** what is being reviewed, what was sent, and what the agent
+  said, beside the findings `archer ui` shows.
 - **Learning:** accepted, rejected and missed findings build a memory per repository, so
   reviews improve the longer Archer runs.
 
@@ -238,7 +241,8 @@ archer findings
 ```
 
 `archer show 1` prints a finding in full. `archer resolve 1 fixed` records your own
-verdict, and `archer snooze 1 7d` hides a finding for a week.
+verdict, and `archer snooze 1 7d` hides a finding for a week. `archer ui` does all of this
+from one screen, a key per action, and keeps it current as reviews finish.
 
 **7. Remove Archer from the repository** when you are done with it:
 

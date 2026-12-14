@@ -119,7 +119,8 @@ findings.
 ## Command-line conventions
 
 - Every command runs non-interactively and offers `--json`, except `archer mcp` and
-  `archer lsp`, whose stdout is the protocol itself.
+  `archer lsp`, whose stdout is the protocol itself, and `archer ui`, which is interactive
+  in a terminal. Without one, or with `--json`, it prints what `archer findings` prints.
 - Results go to stdout and diagnostics to stderr.
 - Exit status is 0 on success and non-zero on failure.
 - Every command is safe to run twice.
@@ -129,11 +130,24 @@ findings.
 
 ## Terminal interface conventions
 
-- The terminal UI renders engine state and holds no logic of its own.
-- It never blocks the engine.
-- When output is not a terminal it falls back to plain lines.
-- It respects `NO_COLOR`.
-- It restores the terminal on every exit path, including a crash.
+These hold for `archer ui`, in `crates/archer-cli/src/command/ui/`, built on `ratatui`
+with its `crossterm` backend.
+
+- The terminal UI renders state and holds no logic of its own. A key turns the screen's
+  state into the next and an effect, such as recording a verdict, in a pure function
+  (`screen.rs`); the command carries the effect out through the same helpers as the plain
+  commands; drawing (`view.rs`) decides nothing. Both are unit tested, the drawing on
+  ratatui's `TestBackend`.
+- It never blocks the engine: it reads, and writes only the verdict or snooze you ask for,
+  each in one short transaction.
+- When stdin or stdout is not a terminal it falls back to the plain lines of
+  `archer findings`.
+- It respects `NO_COLOR` by using no color at all, only bold, dim and reverse video.
+- It restores the terminal on every exit path, including a crash and a signal: raw mode
+  and the alternate screen are entered through a guard that leaves both when dropped, a
+  panic hook leaves them before the panic's message is printed, and SIGTERM, SIGHUP, SIGINT
+  and SIGQUIT are caught with `signal-hook` and end the screen as `q` does, with exit status
+  128 plus the signal's number.
 
 ## Testing
 

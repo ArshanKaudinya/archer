@@ -41,7 +41,8 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     Ok(())
 }
 
-fn describe(finding: &Finding, now: Timestamp) -> Vec<String> {
+/// What `archer show` prints of `finding` at `now`, one line at a time.
+pub(super) fn describe(finding: &Finding, now: Timestamp) -> Vec<String> {
     let commit = finding.commit.as_ref().map_or_else(
         || "Uncommitted changes".to_owned(),
         |commit| format!("Commit {}", commit.short()),

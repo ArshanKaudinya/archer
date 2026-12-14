@@ -7,7 +7,8 @@ them. Back to the [README](../README.md). How findings reach agents is in
 
 Every command:
 
-- runs without asking questions and is safe to run twice;
+- runs without asking questions and is safe to run twice, except
+  [`archer ui`](#archer-ui), which is a screen you work in when it runs in a terminal;
 - prints results on stdout and errors on stderr, as `archer: <message>`;
 - prints each warning about the config it reads, such as a repository's
   `.archer/config.toml` setting a key only yours may set, on stderr, so that stdout holds
@@ -24,7 +25,8 @@ Every command:
   [`archer context --prompt`](#archer-context) prints, and the engine's
   [`event_accepted`](#archer) line. The exceptions are
   [`archer mcp`](#archer-mcp) and [`archer lsp`](#archer-lsp), whose stdout already carries
-  nothing but JSON-RPC messages, so `--json` is a usage error there.
+  nothing but JSON-RPC messages, so `--json` is a usage error there. `archer ui --json`
+  prints the document of `archer findings --json`, since a program cannot use a screen.
 
 | Command | What it does |
 | --- | --- |
@@ -35,6 +37,7 @@ Every command:
 | [`archer show`](#archer-show) | Prints one finding in full |
 | [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
 | [`archer snooze`](#archer-snooze) | Hides a finding for a while |
+| [`archer ui`](#archer-ui) | Lists the findings to act on in this repository and records your verdicts, from the keyboard |
 | [`archer export`](#archer-export) | Writes the findings of this repository as SARIF, for editors and code scanning |
 | [`archer review`](#archer-review) | Asks for a review of a commit, a range or your uncommitted changes |
 | [`archer context`](#archer-context) | Shows what a review would read, without reviewing |
@@ -51,6 +54,7 @@ Every command:
 | 0 | The command did what was asked, or it was already done |
 | 1 | The command failed; the reason is on stderr, or on stdout as JSON with `--json` |
 | 2 | The command line could not be read, such as an unknown flag or a malformed argument |
+| 128 + n | Signal n stopped [`archer ui`](#archer-ui), which restored the terminal first |
 
 ## Finding ids
 
@@ -581,6 +585,65 @@ changed.
 **Exit status:** 1 when the finding does not exist or is in a state that cannot be
 snoozed, such as `#43 is accepted; only open, delivered or snoozed findings can be
 snoozed.` 2 when the duration cannot be read.
+
+## `archer ui`
+
+```text
+archer ui [--json]
+```
+
+A screen of the findings to act on in the repository you are in, from every worktree's
+reviews, which you work through from the keyboard. It lists what
+[`archer findings`](#archer-findings) lists by default, in the same order and the same
+columns, under a line that counts them:
+
+```text
+Archer: 2 findings to act on in ~/src/shop
+> #43  high  payments/refund.py:88  Refund can exceed the captured amount
+  #39  med   api/routes.py:142-150  New endpoint has no rate limit (delivered)
+
+↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze day/week  q quit
+```
+
+| Key | What it does |
+| --- | --- |
+| ↑ ↓, `k` `j` | Move the selection; on a finding shown in full, scroll |
+| Enter | Show the selected finding in full, as [`archer show`](#archer-show) prints it; Enter or Esc goes back |
+| `a` | Accept the finding |
+| `f` | Mark it fixed |
+| `r` | Reject it: type why on the line that asks, then Enter; Esc cancels |
+| `s`, `S` | Snooze it for a day, or a week |
+| `q`, Esc, Ctrl-C | Quit; on a finding shown in full Esc goes back, and while you type a reason only Ctrl-C quits |
+
+- The keys that change a finding work on the selected one, or on the one shown in full.
+  Each records your verdict, with actor `user`, through what
+  [`archer resolve`](#archer-resolve) and [`archer snooze`](#archer-snooze) use, so the
+  same rules apply and a refusal says the same thing on the line above the keys, such as
+  `#43 is fixed, which is final.` A rejection with an empty reason is refused as
+  `archer resolve` refuses one without `--reason`. Accept and fixed record
+  `no reason given`.
+- After each change, and whenever the database changed or a snooze ended, checked every
+  2 seconds, it reads the findings again, so a review that finishes or an agent's verdict
+  shows up. The selection stays on its finding while it is listed. A finding shown in full
+  that leaves the list goes back to the list, saying so.
+- Text from the model and paths are shown escaped, as the other commands show them. No
+  color is used, only bold, dim and reverse video, so `NO_COLOR` needs nothing more.
+- It restores the terminal however it ends: on a key that quits, on an error, on a crash,
+  and when SIGTERM, SIGHUP (its terminal closed), SIGINT sent by another process or SIGQUIT
+  stops it, which it notices
+  within a tenth of a second and handles as a key that quits.
+- When stdin or stdout is not a terminal, as in `archer ui | cat`, it prints what
+  `archer findings` prints and exits.
+- It never creates the database. Without one, or with no review of this repository yet, it
+  prints `No reviews yet.` and exits.
+
+**JSON:** `--json` prints the document of [`archer findings --json`](#archer-findings) and
+shows no screen.
+
+**Exit status:** 1 when the current directory is not in a git worktree, or the terminal
+cannot be set up. 128 plus the signal's number when a signal stopped it, as a shell reports
+a process a signal killed: 129 for SIGHUP, 130 for SIGINT, 131 for SIGQUIT and 143 for
+SIGTERM.
 
 ## `archer export`
 

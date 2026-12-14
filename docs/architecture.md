@@ -138,7 +138,7 @@ delivered, accepted, fixed, rejected, snoozed, stale. A rejected finding never c
 | Crate | Role |
 | --- | --- |
 | `archer-core` | The engine: queue, context, review passes, findings, learning |
-| `archer-cli` | The `archer` binary: its commands, the MCP server and the language server now; the live terminal later |
+| `archer-cli` | The `archer` binary: its commands, the MCP server, the language server and the live terminal |
 | `archer-evals` | The eval runner, which drives the `archer` binary on `evals/cases/`; never shipped |
 
 More crates will be split out of `archer-core` when a boundary becomes clear, not before.
@@ -167,6 +167,13 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   analyzer in a process group of its own, so a time limit stops everything it started, waits
   for the analyzer without reaping it, so that the group it stops is never one whose number
   was reused, and checks that Archer's cache folders belong to you.
+- **Dependencies for the live terminal:** `ratatui`, which lays out and draws the screen,
+  diffing each frame so only what changed is written, and tests it on a backend in memory,
+  and `crossterm`, its backend, which switches raw mode and the alternate screen and reads
+  keys. Only `ratatui`'s `crossterm` backend is built, and its `unstable-rendered-line-info`
+  feature counts the rows a wrapped finding takes, so that scrolling stops at its end.
+  `signal-hook`, already a dependency of `crossterm`, catches the signals that would kill
+  the screen in raw mode, through its flag API, which needs no `unsafe`.
 
 Events, the database schema, findings, the install manifest and file locations are
 specified in [data-model.md](data-model.md).
@@ -248,9 +255,19 @@ it into findings worth an agent's time. Against the design above:
   actions snooze, reject, accept or mark fixed a finding through the helpers `archer snooze`
   and `archer resolve` use, writing on a connection opened for the action, and Reject asks
   the editor for a reason with a request of the server's own, whose answer the loop routes
-  back by id. The MCP
-  server's registration with each agent, the other agents' hooks, editor extensions and the
-  live terminal are not built.
+  back by id. The live terminal, `archer ui`, lists the findings to act on in the
+  repository as `archer findings` does, shows one as `archer show` does, and records your
+  verdicts and snoozes through the helpers `archer resolve` and `archer snooze` use. A key
+  turns the screen's state into the next state and an effect, in a pure function, and the
+  command carries the effect out, so the screen holds no logic. It reads the findings again
+  after each change, and when SQLite's `data_version` changed or a snooze ended, checked
+  every 2 seconds, on one connection it keeps open. A guard enters raw mode and the
+  alternate screen and leaves them when dropped, a panic hook leaves them too, and SIGTERM,
+  SIGHUP, SIGINT and SIGQUIT end the screen as its quit key does, so every exit restores the
+  terminal. Without a terminal, or with `--json`, it prints what
+  `archer findings` prints. The MCP server's registration with each agent, the other
+  agents' hooks, editor extensions, and the live terminal's view of what is being
+  reviewed, what was sent and what the agent said are not built.
 - **Learning:** not built.
 
 The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them. The crate

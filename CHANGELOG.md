@@ -10,8 +10,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The first working version, built from source: the core loop, the context engine that
 gives the reviewer the code, rules and notes around each change, and the review engine that
 turns them into findings worth an agent's time. It supports macOS, with Linux best-effort.
-Findings reach Claude Code through its hooks, any agent that speaks MCP, and editors through
-LSP.
+Findings reach Claude Code through its hooks, any agent that speaks MCP, editors through
+LSP, and you through `archer ui`.
 
 ### Added
 
@@ -60,6 +60,15 @@ LSP.
   the finding for a day or a week, reject it with a reason you pick, accept it or mark it
   fixed, as your verdict by the rules of `archer resolve` and `archer snooze`. The README
   shows the setup for Neovim and Helix.
+- `archer ui` is a screen of this repository's findings to act on, worked from the
+  keyboard: move with the arrows or `j` and `k`, Enter shows a finding in full, `a`
+  accepts, `f` marks fixed, `r` rejects with a reason you type, and `s` and `S` snooze for
+  a day or a week. Each is your verdict by the rules of `archer resolve` and
+  `archer snooze`, and a refusal shows their message. The list follows new reviews and
+  verdicts within a couple of seconds. It restores the terminal however it ends, even on a
+  crash or on SIGTERM, SIGHUP, SIGINT or SIGQUIT, which exit with 128 plus the signal's number,
+  uses no color, and without a terminal, or with `--json`, prints what
+  `archer findings` prints.
 - The engine says whether each report queued a review, joined an existing one or was
   already reviewed, and `archer review` tells you when a commit or range was already
   reviewed instead of sending it again.

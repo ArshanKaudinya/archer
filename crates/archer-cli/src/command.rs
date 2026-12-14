@@ -16,6 +16,7 @@ pub(crate) mod show;
 pub(crate) mod snooze;
 pub(crate) mod status;
 pub(crate) mod trust;
+pub(crate) mod ui;
 pub(crate) mod uninstall;
 
 use std::env;

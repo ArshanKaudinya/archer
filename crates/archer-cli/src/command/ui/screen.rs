@@ -1,0 +1,475 @@
+//! What the screen shows and how a key changes it. Nothing here reads the database or the
+//! terminal: a key turns one [`Screen`] into the next, and into the [`Effect`] the caller
+//! carries out, so that every key can be tested without either.
+
+use archer_core::finding::{Finding, FindingId, Verdict};
+use archer_core::time::Timestamp;
+
+use crate::command::snooze::SnoozeLength;
+
+/// A key the screen responds to, read from the terminal by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Key {
+    Up,
+    Down,
+    Enter,
+    Esc,
+    Backspace,
+    Char(char),
+    /// Ctrl-C, which quits whatever the screen is doing.
+    Interrupt,
+}
+
+/// What the screen is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// Listing the findings, one of them selected.
+    List,
+    /// Showing finding `id` in full, from row `scroll`.
+    Detail { id: FindingId, scroll: u16 },
+    /// Asking why finding `id` is rejected, with what has been typed so far.
+    Reason { id: FindingId, input: String },
+}
+
+/// A request a key makes of the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Effect {
+    Quit,
+    Change(Change),
+}
+
+/// A change to a finding, recorded as your verdict or snooze.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Change {
+    Verdict { id: FindingId, verdict: Verdict, reason: Option<String> },
+    Snooze { id: FindingId, length: SnoozeLength },
+}
+
+/// Everything the screen shows.
+#[derive(Debug, Clone)]
+pub(super) struct Screen {
+    findings: Vec<Finding>,
+    /// When `findings` were read, which decides whether a snooze shows as ended.
+    read_at: Timestamp,
+    selected: usize,
+    mode: Mode,
+    /// The outcome of the last change, or why the findings could not be read again.
+    status: Option<String>,
+    /// The furthest a finding shown in full can scroll at the terminal's current size.
+    scroll_limit: u16,
+}
+
+impl Screen {
+    /// A list of `findings`, read at `read_at`, with the first selected.
+    pub(super) fn new(findings: Vec<Finding>, read_at: Timestamp) -> Screen {
+        Screen { findings, read_at, selected: 0, mode: Mode::List, status: None, scroll_limit: 0 }
+    }
+
+    pub(super) fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    pub(super) fn read_at(&self) -> Timestamp {
+        self.read_at
+    }
+
+    /// The selected row, when there is one.
+    pub(super) fn selected(&self) -> Option<usize> {
+        (!self.findings.is_empty()).then_some(self.selected)
+    }
+
+    pub(super) fn mode(&self) -> &Mode {
+        &self.mode
+    }
+
+    pub(super) fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// The finding `id`, if it is still listed.
+    pub(super) fn finding(&self, id: FindingId) -> Option<&Finding> {
+        self.findings.iter().find(|finding| finding.id == id)
+    }
+
+    /// The screen after `key`, and what the caller must do for it. Any key clears the
+    /// status line, which says what the key before it did.
+    pub(super) fn on_key(mut self, key: Key) -> (Screen, Option<Effect>) {
+        self.status = None;
+        if key == Key::Interrupt {
+            return (self, Some(Effect::Quit));
+        }
+        match std::mem::replace(&mut self.mode, Mode::List) {
+            Mode::List => self.on_list_key(key),
+            Mode::Detail { id, scroll } => self.on_detail_key(id, scroll, key),
+            Mode::Reason { id, input } => self.on_reason_key(id, input, key),
+        }
+    }
+
+    fn on_list_key(mut self, key: Key) -> (Screen, Option<Effect>) {
+        let id = self.findings.get(self.selected).map(|finding| finding.id);
+        match (key, id) {
+            (Key::Char('q') | Key::Esc, _) => return (self, Some(Effect::Quit)),
+            (Key::Up | Key::Char('k'), _) => self.selected = self.selected.saturating_sub(1),
+            (Key::Down | Key::Char('j'), _) => {
+                self.selected = (self.selected + 1).min(self.findings.len().saturating_sub(1));
+            }
+            (Key::Enter, Some(id)) => self.mode = Mode::Detail { id, scroll: 0 },
+            (_, Some(id)) => return self.act(id, key),
+            (_, None) => {}
+        }
+        (self, None)
+    }
+
+    fn on_detail_key(mut self, id: FindingId, scroll: u16, key: Key) -> (Screen, Option<Effect>) {
+        self.mode = match key {
+            Key::Char('q') => return (self, Some(Effect::Quit)),
+            Key::Enter | Key::Esc => Mode::List,
+            Key::Up | Key::Char('k') => Mode::Detail { id, scroll: scroll.saturating_sub(1) },
+            Key::Down | Key::Char('j') => {
+                Mode::Detail { id, scroll: scroll.saturating_add(1).min(self.scroll_limit) }
+            }
+            _ => {
+                self.mode = Mode::Detail { id, scroll };
+                return self.act(id, key);
+            }
+        };
+        (self, None)
+    }
+
+    fn on_reason_key(
+        mut self,
+        id: FindingId,
+        mut input: String,
+        key: Key,
+    ) -> (Screen, Option<Effect>) {
+        match key {
+            Key::Enter => {
+                let change =
+                    Change::Verdict { id, verdict: Verdict::Rejected, reason: Some(input) };
+                return (self, Some(Effect::Change(change)));
+            }
+            Key::Esc => return (self, None),
+            Key::Backspace => {
+                input.pop();
+            }
+            Key::Char(typed) if !typed.is_control() => input.push(typed),
+            _ => {}
+        }
+        self.mode = Mode::Reason { id, input };
+        (self, None)
+    }
+
+    /// What an action key does to finding `id`: records a change, or asks for a reason.
+    /// Any other key does nothing.
+    fn act(mut self, id: FindingId, key: Key) -> (Screen, Option<Effect>) {
+        let change = match key {
+            Key::Char('a') => Change::Verdict { id, verdict: Verdict::Accepted, reason: None },
+            Key::Char('f') => Change::Verdict { id, verdict: Verdict::Fixed, reason: None },
+            Key::Char('s') => Change::Snooze { id, length: SnoozeLength::DAY },
+            Key::Char('S') => Change::Snooze { id, length: SnoozeLength::WEEK },
+            Key::Char('r') => {
+                self.mode = Mode::Reason { id, input: String::new() };
+                return (self, None);
+            }
+            _ => return (self, None),
+        };
+        (self, Some(Effect::Change(change)))
+    }
+
+    /// The screen after a change was carried out: `outcome` on the status line, and back to
+    /// the list, since the finding has usually left it.
+    pub(super) fn changed(mut self, outcome: String) -> Screen {
+        self.mode = Mode::List;
+        self.status = Some(outcome);
+        self
+    }
+
+    /// The screen with `findings`, read again at `read_at`. The selection stays on the same
+    /// finding while it is listed, and on the same row otherwise. A finding shown in full
+    /// that is no longer listed goes back to the list, saying so.
+    pub(super) fn reread(mut self, findings: Vec<Finding>, read_at: Timestamp) -> Screen {
+        let selected_id = self.findings.get(self.selected).map(|finding| finding.id);
+        self.findings = findings;
+        self.read_at = read_at;
+        self.selected = selected_id
+            .and_then(|id| self.findings.iter().position(|finding| finding.id == id))
+            .unwrap_or(self.selected)
+            .min(self.findings.len().saturating_sub(1));
+        if let Mode::Detail { id, .. } = self.mode
+            && self.finding(id).is_none()
+        {
+            self.mode = Mode::List;
+            self.status = Some(format!("#{id} is no longer to act on."));
+        }
+        self
+    }
+
+    /// The screen after the findings could not be read again: those last read stay, and
+    /// `failure` shows on the status line.
+    pub(super) fn reread_failed(mut self, failure: String) -> Screen {
+        self.status = Some(failure);
+        self
+    }
+
+    /// The screen at a terminal size where a finding shown in full scrolls at most `limit`
+    /// rows.
+    pub(super) fn with_scroll_limit(mut self, limit: u16) -> Screen {
+        self.scroll_limit = limit;
+        if let Mode::Detail { scroll, .. } = &mut self.mode {
+            *scroll = (*scroll).min(limit);
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use archer_core::finding::Severity;
+
+    use super::*;
+    use crate::command::ui::fixture::Fixture;
+
+    fn screen(fixture: &Fixture) -> Screen {
+        Screen::new(fixture.findings(), Timestamp::now())
+    }
+
+    /// `screen` after each of `keys`, with the effect of the last.
+    fn press(screen: Screen, keys: &[Key]) -> (Screen, Option<Effect>) {
+        keys.iter().fold((screen, None), |(screen, _), &key| screen.on_key(key))
+    }
+
+    fn three() -> Fixture {
+        Fixture::with(&[
+            (Severity::High, "src/a.rs", "First"),
+            (Severity::Medium, "src/b.rs", "Second"),
+            (Severity::Low, "src/c.rs", "Third"),
+        ])
+    }
+
+    fn id_of(screen: &Screen, row: usize) -> FindingId {
+        screen.findings()[row].id
+    }
+
+    #[test]
+    fn down_and_up_move_the_selection_and_stop_at_either_end() {
+        let fixture = three();
+
+        let (screen, effect) = press(screen(&fixture), &[Key::Down, Key::Char('j')]);
+        assert_eq!((screen.selected(), effect), (Some(2), None));
+        let (screen, _) = press(screen, &[Key::Down]);
+        assert_eq!(screen.selected(), Some(2));
+        let (screen, _) = press(screen, &[Key::Up, Key::Char('k'), Key::Up]);
+        assert_eq!(screen.selected(), Some(0));
+    }
+
+    #[test]
+    fn q_esc_and_ctrl_c_quit_the_list() {
+        let fixture = three();
+
+        for key in [Key::Char('q'), Key::Esc, Key::Interrupt] {
+            assert_eq!(screen(&fixture).on_key(key).1, Some(Effect::Quit), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn action_keys_ask_for_your_verdict_or_snooze_on_the_selected_finding() {
+        let fixture = three();
+        let selected = id_of(&screen(&fixture), 1);
+        let verdict = |verdict| Change::Verdict { id: selected, verdict, reason: None };
+        let snooze = |length| Change::Snooze { id: selected, length };
+
+        for (key, change) in [
+            ('a', verdict(Verdict::Accepted)),
+            ('f', verdict(Verdict::Fixed)),
+            ('s', snooze(SnoozeLength::DAY)),
+            ('S', snooze(SnoozeLength::WEEK)),
+        ] {
+            let (screen, effect) = press(screen(&fixture), &[Key::Down, Key::Char(key)]);
+            assert_eq!(effect, Some(Effect::Change(change)), "{key}");
+            assert_eq!(screen.mode(), &Mode::List);
+        }
+    }
+
+    #[test]
+    fn other_keys_do_nothing_in_the_list() {
+        let fixture = three();
+
+        for key in [Key::Backspace, Key::Char('x'), Key::Char('A')] {
+            let (screen, effect) = screen(&fixture).on_key(key);
+            assert_eq!((screen.mode(), screen.selected(), effect), (&Mode::List, Some(0), None));
+        }
+    }
+
+    #[test]
+    fn an_empty_list_moves_nowhere_acts_on_nothing_and_still_quits() {
+        let screen = Screen::new(Vec::new(), Timestamp::now());
+
+        for key in [Key::Up, Key::Down, Key::Enter, Key::Char('a'), Key::Char('r')] {
+            let (after, effect) = screen.clone().on_key(key);
+            assert_eq!((after.mode(), after.selected(), effect), (&Mode::List, None, None));
+        }
+        assert_eq!(screen.on_key(Key::Char('q')).1, Some(Effect::Quit));
+    }
+
+    #[test]
+    fn enter_shows_the_selected_finding_and_enter_or_esc_go_back() {
+        let fixture = three();
+        let (screen, effect) = press(screen(&fixture), &[Key::Down, Key::Enter]);
+        let shown = id_of(&screen, 1);
+        assert_eq!((screen.mode(), effect), (&Mode::Detail { id: shown, scroll: 0 }, None));
+
+        for key in [Key::Enter, Key::Esc] {
+            let (back, effect) = screen.clone().on_key(key);
+            assert_eq!((back.mode(), back.selected(), effect), (&Mode::List, Some(1), None));
+        }
+        assert_eq!(screen.clone().on_key(Key::Char('q')).1, Some(Effect::Quit));
+        assert_eq!(screen.on_key(Key::Interrupt).1, Some(Effect::Quit));
+    }
+
+    #[test]
+    fn a_finding_shown_in_full_scrolls_within_its_limit() {
+        let fixture = three();
+        let (screen, _) = press(screen(&fixture).with_scroll_limit(2), &[Key::Enter]);
+        let id = id_of(&screen, 0);
+
+        let (screen, _) = press(screen, &[Key::Down, Key::Char('j'), Key::Down]);
+        assert_eq!(screen.mode(), &Mode::Detail { id, scroll: 2 });
+        let (screen, _) = press(screen, &[Key::Up, Key::Char('k'), Key::Up]);
+        assert_eq!(screen.mode(), &Mode::Detail { id, scroll: 0 });
+        let (screen, _) = press(screen, &[Key::Down, Key::Down]);
+        assert_eq!(screen.with_scroll_limit(1).mode(), &Mode::Detail { id, scroll: 1 });
+    }
+
+    #[test]
+    fn action_keys_act_on_the_finding_shown_in_full() {
+        let fixture = three();
+        let (screen, _) = press(screen(&fixture), &[Key::Down, Key::Down, Key::Enter]);
+        let shown = id_of(&screen, 2);
+
+        let (_, effect) = screen.clone().on_key(Key::Char('f'));
+        let fixed = Change::Verdict { id: shown, verdict: Verdict::Fixed, reason: None };
+        assert_eq!(effect, Some(Effect::Change(fixed)));
+        let (asking, effect) = screen.on_key(Key::Char('r'));
+        assert_eq!(
+            (asking.mode(), effect),
+            (&Mode::Reason { id: shown, input: String::new() }, None)
+        );
+    }
+
+    #[test]
+    fn r_asks_for_a_reason_and_enter_rejects_with_what_was_typed() {
+        let fixture = three();
+        let id = id_of(&screen(&fixture), 0);
+        let typed: Vec<Key> = "Handled in caller".chars().map(Key::Char).collect();
+
+        let (screen, effect) = press(screen(&fixture), &[Key::Char('r')]);
+        assert_eq!((screen.mode(), effect), (&Mode::Reason { id, input: String::new() }, None));
+        let (screen, _) = press(screen, &typed);
+        let (screen, _) = press(screen, &[Key::Char('x'), Key::Backspace]);
+        assert_eq!(screen.mode(), &Mode::Reason { id, input: "Handled in caller".to_owned() });
+        let (screen, effect) = press(screen, &[Key::Enter]);
+
+        let rejected = Change::Verdict {
+            id,
+            verdict: Verdict::Rejected,
+            reason: Some("Handled in caller".to_owned()),
+        };
+        assert_eq!(effect, Some(Effect::Change(rejected)));
+        assert_eq!(screen.changed("Rejected.".to_owned()).mode(), &Mode::List);
+    }
+
+    #[test]
+    fn keys_that_act_elsewhere_are_typed_into_the_reason() {
+        let fixture = three();
+        let id = id_of(&screen(&fixture), 0);
+
+        let keys = [Key::Char('r'), Key::Char('q'), Key::Char('j'), Key::Char('a'), Key::Up];
+        let (screen, effect) = press(screen(&fixture), &keys);
+
+        assert_eq!((screen.mode(), effect), (&Mode::Reason { id, input: "qja".to_owned() }, None));
+    }
+
+    #[test]
+    fn control_characters_are_not_typed_into_the_reason() {
+        let fixture = three();
+        let id = id_of(&screen(&fixture), 0);
+
+        let keys =
+            [Key::Char('r'), Key::Char('\u{1b}'), Key::Char('\t'), Key::Char('o'), Key::Char('k')];
+        let (screen, _) = press(screen(&fixture), &keys);
+
+        assert_eq!(screen.mode(), &Mode::Reason { id, input: "ok".to_owned() });
+    }
+
+    #[test]
+    fn esc_cancels_the_reason_and_records_nothing() {
+        let fixture = three();
+
+        let (screen, effect) = press(screen(&fixture), &[Key::Char('r'), Key::Char('n'), Key::Esc]);
+
+        assert_eq!((screen.mode(), effect), (&Mode::List, None));
+    }
+
+    #[test]
+    fn an_empty_reason_is_sent_for_archer_resolve_s_rules_to_refuse() {
+        let fixture = three();
+        let id = id_of(&screen(&fixture), 0);
+
+        let (_, effect) = press(screen(&fixture), &[Key::Char('r'), Key::Enter]);
+
+        let rejected =
+            Change::Verdict { id, verdict: Verdict::Rejected, reason: Some(String::new()) };
+        assert_eq!(effect, Some(Effect::Change(rejected)));
+    }
+
+    #[test]
+    fn ctrl_c_quits_while_typing_a_reason() {
+        let fixture = three();
+
+        let (_, effect) = press(screen(&fixture), &[Key::Char('r'), Key::Interrupt]);
+
+        assert_eq!(effect, Some(Effect::Quit));
+    }
+
+    #[test]
+    fn a_change_shows_its_outcome_until_the_next_key() {
+        let fixture = three();
+
+        let screen = screen(&fixture).changed("#2 is fixed, which is final.".to_owned());
+        assert_eq!(screen.status(), Some("#2 is fixed, which is final."));
+        let (screen, _) = screen.on_key(Key::Down);
+        assert_eq!(screen.status(), None);
+    }
+
+    #[test]
+    fn reading_again_keeps_the_selected_finding_or_else_its_row() {
+        let fixture = three();
+        let all = fixture.findings();
+        let (screen, _) = press(Screen::new(all.clone(), Timestamp::now()), &[Key::Down]);
+
+        let without_first = screen.reread(all[1..].to_vec(), Timestamp::now());
+        assert_eq!(without_first.selected(), Some(0));
+        assert_eq!(id_of(&without_first, 0), all[1].id);
+
+        let without_selected =
+            without_first.reread(vec![all[0].clone(), all[2].clone()], Timestamp::now());
+        assert_eq!(without_selected.selected(), Some(0));
+
+        let (at_end, _) =
+            press(Screen::new(all.clone(), Timestamp::now()), &[Key::Down, Key::Down]);
+        assert_eq!(at_end.reread(all[..1].to_vec(), Timestamp::now()).selected(), Some(0));
+    }
+
+    #[test]
+    fn a_finding_shown_in_full_that_leaves_the_list_goes_back_to_it() {
+        let fixture = three();
+        let all = fixture.findings();
+        let (screen, _) = press(Screen::new(all.clone(), Timestamp::now()), &[Key::Enter]);
+
+        let kept = screen.clone().reread(all.clone(), Timestamp::now());
+        assert_eq!(kept.mode(), &Mode::Detail { id: all[0].id, scroll: 0 });
+        let gone = screen.reread(all[1..].to_vec(), Timestamp::now());
+        assert_eq!(gone.mode(), &Mode::List);
+        assert_eq!(gone.status(), Some(format!("#{} is no longer to act on.", all[0].id).as_str()));
+    }
+}

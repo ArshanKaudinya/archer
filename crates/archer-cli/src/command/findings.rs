@@ -33,6 +33,17 @@ pub(crate) struct Args {
     limit: Option<u32>,
 }
 
+impl Args {
+    /// `archer findings` with no flags: the findings to act on in this repository.
+    pub(super) fn actionable_here() -> Args {
+        Args {
+            selection: StateSelection { states: Vec::new(), all: false },
+            all_repos: false,
+            limit: None,
+        }
+    }
+}
+
 /// The states findings are picked in, shared with `archer export` so both pick alike.
 #[derive(Debug, clap::Args)]
 pub(super) struct StateSelection {
@@ -150,7 +161,7 @@ pub(super) fn select(
 }
 
 /// One line per finding, with the id, severity and location columns aligned.
-fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
+pub(super) fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
     let ids: Vec<String> = findings.iter().map(|finding| format!("#{}", finding.id)).collect();
     let locations: Vec<String> = findings.iter().map(short_location).collect();
     let id_width = ids.iter().map(|id| id.chars().count()).max().unwrap_or(0);

@@ -43,15 +43,20 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     };
     let (resolution, until) = record(&mut store, id, length, Timestamp::now())?;
 
-    let changed = resolution == Resolution::Changed;
     if out.is_json() {
+        let changed = resolution == Resolution::Changed;
         let result = SnoozeResult { id, snoozed_until: until.as_millis(), changed };
         return Ok(out.json(&Envelope::new(SNOOZE_RESULT_VERSION, result))?);
     }
-    if changed {
-        Ok(out.line(format!("Snoozed #{id} for {length}."))?)
-    } else {
-        Ok(out.line(format!("#{id} was already snoozed until then."))?)
+    Ok(out.line(summary(id, length, resolution))?)
+}
+
+/// What a recorded snooze is reported as: `Snoozed #43 for 7 days.`, or
+/// `#43 was already snoozed until then.`
+pub(crate) fn summary(id: FindingId, length: SnoozeLength, resolution: Resolution) -> String {
+    match resolution {
+        Resolution::Changed => format!("Snoozed #{id} for {length}."),
+        Resolution::Unchanged => format!("#{id} was already snoozed until then."),
     }
 }
 
