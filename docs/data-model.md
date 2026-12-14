@@ -720,6 +720,9 @@ reported it, not in its context items or the rest of the prompt.
 
 - Line-number columns and diff `+`, `-` and space markers are stripped first.
 - Whitespace runs are ignored when matching.
+- The match need not start or end at a word boundary. On one run of each eval set, every
+  stored finding's evidence began and ended at one (75 of 75), so a boundary rule would drop
+  nothing, and it could drop a quote that starts just after an escape the prompt shows.
 - The match must lie within `line_start..=line_end`, widened by 3 lines on each side to
   absorb small miscounts.
 - The stored line range is corrected to where the evidence actually is.

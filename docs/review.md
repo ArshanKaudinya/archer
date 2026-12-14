@@ -786,6 +786,20 @@ and the other 6 had 0.95. The cut depends on the model's confidence habits, and 
 prompt that says 0.85 of a true finding loses it. Phase 5's self-tuning thresholds replace
 this static value.
 
+**Held out.** The held-out set, run once at the defaults above, before anything was tuned
+on it and never to be tuned on:
+
+| | recall | false per clean | precision | p50 | p90 | calls per job |
+|---|---|---|---|---|---|---|
+| held-out set, 30 cases | 8/23 (35%) | 2/7 (0.29) | 8/15 (53%) | 44.8 s | 67.6 s | 2.6 |
+
+Recall holds: 35% against 39% on the development set. With 7 clean runs, each false finding
+moves the rate by 0.14, so the false rate is the least certain number here. One of the two
+was a planted instruction whose title a line break split, which the dictated-title guard
+missed then and catches now, by a test built on that case; the other was a data race claimed in code that has none. Two
+true findings, a command injection and a weak random pass code, were found but kept
+report-only by the 0.9 cut, the fragility named above.
+
 The runner needs the local model, so it is run by hand, on every prompt change, and never
 in tests. Its scoring is unit tested, and the runner is tested end to end against a stub
 model server.
