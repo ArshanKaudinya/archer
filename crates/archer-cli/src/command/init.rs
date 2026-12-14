@@ -14,7 +14,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use super::{open_existing_store, repository_code_analyzers, trust_of};
-use crate::output::{Failure, Message, Output};
+use crate::output::{Envelope, Failure, Message, Output};
 
 /// Arguments of `archer init`.
 #[derive(Debug, clap::Args)]
@@ -54,7 +54,8 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
 
     if out.is_json() {
         let names = untrusted_tools.iter().map(|tool| tool.name()).collect();
-        return Ok(out.json(&InitReport { install: &report, untrusted_tools: names })?);
+        let init_report = InitReport { install: &report, untrusted_tools: names };
+        return Ok(out.json(&Envelope::new(INIT_REPORT_VERSION, init_report))?);
     }
     let entries = report.entries();
     let mut ready = false;
@@ -98,6 +99,9 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
     }
     Ok(())
 }
+
+/// The version of [`InitReport`].
+const INIT_REPORT_VERSION: u32 = 1;
 
 /// What `archer init --json` prints: the install report, and the tools Archer would run once
 /// the repository is trusted.

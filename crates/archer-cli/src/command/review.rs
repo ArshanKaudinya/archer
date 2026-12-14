@@ -12,11 +12,17 @@ use archer_core::time::Timestamp;
 use serde_json::{Value, json};
 
 use super::open_existing;
-use crate::output::{Failure, Message, Output};
+use crate::output::{Envelope, Failure, Message, Output};
 
 /// How long a person waits to record the request in the spool, which a drain locks for a
 /// moment. A hook gets far less, but a person can spare this rather than see it fail.
 const SEND_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The version of what `--json` prints once a review was asked for, or was not needed.
+const REVIEW_REQUEST_VERSION: u32 = 1;
+
+/// The version of [`nothing_to_review`].
+const NOTHING_TO_REVIEW_VERSION: u32 = 1;
 
 /// Arguments of `archer review`.
 #[derive(Debug, clap::Args)]
@@ -37,19 +43,20 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let requested = request(&paths, &repo, target.as_deref(), force, None)?;
     if out.is_json() {
         let document = match &requested {
-            Requested::NothingToReview => {
-                let target = target_json(&ReviewTarget::Worktree);
-                json!({ "v": 1, "target": target, "nothing_to_review": true })
-            }
-            Requested::AlreadyReviewed(target) => {
-                json!({ "v": 1, "target": target_json(target), "already_reviewed": true })
-            }
+            Requested::NothingToReview => nothing_to_review(),
+            Requested::AlreadyReviewed(target) => Envelope::new(
+                REVIEW_REQUEST_VERSION,
+                json!({ "target": target_json(target), "already_reviewed": true }),
+            ),
             Requested::Sent(target, wake) => {
                 let engine = match wake {
                     Wake::Woken => "woken",
                     Wake::NoAnswer => "no_answer",
                 };
-                json!({ "v": 1, "target": target_json(target), "engine": engine })
+                Envelope::new(
+                    REVIEW_REQUEST_VERSION,
+                    json!({ "target": target_json(target), "engine": engine }),
+                )
             }
         };
         out.json(&document)?;
@@ -168,8 +175,14 @@ pub(super) fn describe(target: &ReviewTarget) -> String {
     }
 }
 
+/// What `--json` prints when there are no uncommitted changes to review.
+pub(super) fn nothing_to_review() -> Envelope<Value> {
+    let target = target_json(&ReviewTarget::Worktree);
+    Envelope::new(NOTHING_TO_REVIEW_VERSION, json!({ "target": target, "nothing_to_review": true }))
+}
+
 /// The target as an event spells it.
-pub(super) fn target_json(target: &ReviewTarget) -> Value {
+fn target_json(target: &ReviewTarget) -> Value {
     match target {
         ReviewTarget::Commit(id) => json!({ "commit": id.as_str() }),
         ReviewTarget::Range { base, head } => {

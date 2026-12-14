@@ -9,7 +9,7 @@ use archer_core::time::Timestamp;
 use serde::Serialize;
 
 use super::{finding_failure, no_such_finding, open_existing_store, parse_id};
-use crate::output::{Failure, Output};
+use crate::output::{Envelope, Failure, Output};
 
 const MAX_MINUTES: u64 = 365 * 24 * 60;
 
@@ -25,10 +25,12 @@ pub(crate) struct Args {
     length: SnoozeLength,
 }
 
+/// The version of [`SnoozeResult`].
+const SNOOZE_RESULT_VERSION: u32 = 1;
+
 /// What `--json` prints.
 #[derive(Serialize)]
 struct SnoozeResult {
-    v: u32,
     id: FindingId,
     snoozed_until: i64,
     changed: bool,
@@ -43,12 +45,8 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 
     let changed = resolution == Resolution::Changed;
     if out.is_json() {
-        return Ok(out.json(&SnoozeResult {
-            v: 1,
-            id,
-            snoozed_until: until.as_millis(),
-            changed,
-        })?);
+        let result = SnoozeResult { id, snoozed_until: until.as_millis(), changed };
+        return Ok(out.json(&Envelope::new(SNOOZE_RESULT_VERSION, result))?);
     }
     if changed {
         Ok(out.line(format!("Snoozed #{id} for {length}."))?)

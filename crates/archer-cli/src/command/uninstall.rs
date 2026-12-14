@@ -4,7 +4,10 @@ use archer_core::git::Repo;
 use archer_core::install::{self, Deleted, Entry, Undone};
 
 use super::init::{exclude_file_shown, settings_shown};
-use crate::output::{Failure, Message, Output};
+use crate::output::{Envelope, Failure, Message, Output};
+
+/// The version of what `--json` prints: the uninstall report.
+const UNINSTALL_REPORT_VERSION: u32 = 1;
 
 /// Arguments of `archer uninstall`.
 #[derive(Debug, clap::Args)]
@@ -17,7 +20,7 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
     let report = install::uninstall(&repo)?;
 
     if out.is_json() {
-        return Ok(out.json(&report)?);
+        return Ok(out.json(&Envelope::new(UNINSTALL_REPORT_VERSION, &report))?);
     }
     if !report.entries().iter().any(|entry| matches!(entry, Entry::Change(_))) {
         out.line("Nothing to remove.")?;

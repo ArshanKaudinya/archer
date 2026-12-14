@@ -250,7 +250,7 @@ impl Server {
                 "codeActionProvider": { "codeActionKinds": [QUICKFIX] },
                 "executeCommandProvider": { "commands": commands },
             },
-            "serverInfo": { "name": "archer", "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": "archer", "version": archer_core::VERSION },
         }))
     }
 

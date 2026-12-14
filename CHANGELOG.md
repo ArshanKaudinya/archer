@@ -9,8 +9,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The first working version, built from source: the core loop, the context engine that
 gives the reviewer the code, rules and notes around each change, and the review engine that
-turns them into findings worth an agent's time. It supports macOS, with Linux best-effort,
-and Claude Code as the only agent.
+turns them into findings worth an agent's time. It supports macOS, with Linux best-effort.
+Findings reach Claude Code through its hooks, any agent that speaks MCP, and editors through
+LSP.
 
 ### Added
 
@@ -93,7 +94,8 @@ and Claude Code as the only agent.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and
   the `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file
   cannot choose the model or the model server.
-- `--json` output for every command but `archer mcp`, which speaks JSON-RPC.
+- `--json` output for every command but `archer mcp` and `archer lsp`, which speak
+  JSON-RPC.
 - Reviews read the code around each change: changed symbols, their callers, definitions and tests, and line history.
 - A code index for Python, JavaScript, TypeScript, TSX, Go and Rust, built on demand and kept in Archer's database.
 - Reviews read why a change was made: your latest requests to Claude, the commit messages and the branch.

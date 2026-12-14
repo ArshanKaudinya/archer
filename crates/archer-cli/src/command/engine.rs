@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::context::home_instructions;
 use super::current_repo;
-use crate::output::{Failure, Output};
+use crate::output::{Envelope, Failure, Output};
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 
@@ -27,10 +27,12 @@ const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {}
 
+/// The version of every line `--json` prints.
+const LINE_VERSION: u32 = 1;
+
 /// One activity as a JSON line.
 #[derive(Serialize)]
 struct ActivityLine<'a> {
-    v: u32,
     #[serde(flatten)]
     activity: &'a Activity,
     at: Timestamp,
@@ -61,7 +63,7 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         Start::Started(engine) => engine,
         Start::AlreadyRunning => {
             if out.is_json() {
-                out.json(&json!({ "v": 1, "kind": "already_running" }))?;
+                out.json(&Envelope::new(LINE_VERSION, json!({ "kind": "already_running" })))?;
             } else {
                 out.line("Archer is already running. See `archer status`.")?;
             }
@@ -95,7 +97,8 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
 
 fn warn(out: &mut Output, warning: &ConfigWarning) -> io::Result<()> {
     if out.is_json() {
-        out.json(&json!({ "v": 1, "kind": "warning", "message": warning.to_string() }))
+        let line = json!({ "kind": "warning", "message": warning.to_string() });
+        out.json(&Envelope::new(LINE_VERSION, line))
     } else {
         writeln!(io::stderr().lock(), "warning: {}", escape::for_display(&warning.to_string()))
     }
@@ -103,7 +106,7 @@ fn warn(out: &mut Output, warning: &ConfigWarning) -> io::Result<()> {
 
 fn show(out: &mut Output, activity: &Activity, at: Timestamp) -> io::Result<()> {
     if out.is_json() {
-        out.json(&ActivityLine { v: 1, activity, at })
+        out.json(&Envelope::new(LINE_VERSION, ActivityLine { activity, at }))
     } else {
         out.line(format_args!("{} {activity}", clock(at)))
     }
@@ -123,7 +126,8 @@ mod tests {
     use archer_core::engine::Activity;
     use archer_core::time::Timestamp;
 
-    use super::{ActivityLine, clock};
+    use super::{ActivityLine, LINE_VERSION, clock};
+    use crate::output::Envelope;
 
     #[test]
     fn the_clock_shows_utc_time_of_day() {
@@ -135,10 +139,10 @@ mod tests {
     #[test]
     fn a_json_line_carries_the_version_the_activity_and_its_time() {
         let activity = Activity::Listening { socket: PathBuf::from("/s/archer.sock") };
-        let line = ActivityLine { v: 1, activity: &activity, at: Timestamp::from_millis(7) };
+        let line = ActivityLine { activity: &activity, at: Timestamp::from_millis(7) };
 
         assert_eq!(
-            serde_json::to_string(&line).unwrap(),
+            serde_json::to_string(&Envelope::new(LINE_VERSION, line)).unwrap(),
             r#"{"v":1,"kind":"listening","socket":"/s/archer.sock","at":7}"#
         );
     }

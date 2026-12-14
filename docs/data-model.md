@@ -12,8 +12,9 @@ that read and write it, see [commands.md](commands.md).
 - Paths inside a repository are relative to its root, use `/` and are never absolute.
 - A value from a closed set is stored as lowercase `snake_case` text. The Rust enum is the
   single source of truth, and a `CHECK` constraint mirrors it wherever the set is fixed.
-- Every JSON document Archer writes for another program carries `"v": 1`. A reader rejects
-  a version it does not know rather than guessing.
+- Every JSON document Archer writes for another program carries its version `v`, which
+  changes only when the document's shape does. A reader rejects a version it does not know
+  rather than guessing.
 - Locks are advisory file locks (`std::fs::File::lock`), released by the operating system
   when their process exits, even after a crash.
 

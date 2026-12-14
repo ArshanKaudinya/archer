@@ -20,7 +20,7 @@ use archer_core::trust::Trust;
 use serde_json::{Value, json};
 
 use super::{current_repo, trust_of, utc_day};
-use crate::output::{Failure, Message, Output};
+use crate::output::{Envelope, Failure, Message, Output};
 
 /// Long enough for a local server to answer, short enough not to keep a person waiting.
 const MODEL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -94,7 +94,7 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
 
     let status = Status { engine_running, model, model_check, queue, findings, trust };
     if out.is_json() {
-        out.json(&to_json(&status))?;
+        out.json(&Envelope::new(STATUS_VERSION, to_json(&status)))?;
     } else {
         for line in to_lines(&status) {
             out.line(line)?;
@@ -201,6 +201,10 @@ fn findings_text(findings: &Findings) -> String {
     }
 }
 
+/// The version of what `--json` prints.
+const STATUS_VERSION: u32 = 1;
+
+/// The body of what `--json` prints.
 fn to_json(status: &Status) -> Value {
     let mut model = json!({
         "name": status.model.name,
@@ -236,7 +240,6 @@ fn to_json(status: &Status) -> Value {
     );
 
     json!({
-        "v": 1,
         "engine": { "running": status.engine_running },
         "model": model,
         "queue": queue,
@@ -277,7 +280,10 @@ mod tests {
     use archer_core::time::Timestamp;
     use serde_json::json;
 
-    use super::{Findings, LastFailure, Queue, Status, Trust, to_json, to_lines, truncated};
+    use super::{
+        Envelope, Findings, LastFailure, Queue, STATUS_VERSION, Status, Trust, to_json, to_lines,
+        truncated,
+    };
 
     const SHA: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 
@@ -401,7 +407,7 @@ mod tests {
         status.trust = None;
 
         assert_eq!(
-            to_json(&status),
+            serde_json::to_string(&Envelope::new(STATUS_VERSION, to_json(&status))).unwrap(),
             json!({
                 "v": 1,
                 "engine": { "running": false },
@@ -416,6 +422,7 @@ mod tests {
                 "findings": null,
                 "trust": null,
             })
+            .to_string()
         );
     }
 

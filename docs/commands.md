@@ -11,7 +11,9 @@ Every command:
 - prints results on stdout and errors on stderr, as `archer: <message>`;
 - prints JSON instead of text with `--json`, errors included, as
   `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout.
-  Every JSON document carries `"v": 1`. The exceptions are
+  Every JSON document carries its version `v` first, and the version changes only when the
+  document's shape does. All are at version 1 except the messages that
+  [`archer context --prompt`](#archer-context) prints, at version 2. The exceptions are
   [`archer mcp`](#archer-mcp) and [`archer lsp`](#archer-lsp), whose stdout already carries
   nothing but JSON-RPC messages, so `--json` is a usage error there.
 

@@ -12,7 +12,7 @@ use archer_core::trust;
 use serde::Serialize;
 
 use super::{open_existing_store, repository_code_analyzers, utc_day};
-use crate::output::{Failure, Message, Output};
+use crate::output::{Envelope, Failure, Message, Output};
 
 /// Arguments of `archer trust`.
 #[derive(Debug, Clone, Copy, clap::Args)]
@@ -30,10 +30,12 @@ enum Outcome {
     WasNotTrusted,
 }
 
+/// The version of [`Report`].
+const REPORT_VERSION: u32 = 1;
+
 /// What `--json` prints.
 #[derive(Serialize)]
 struct Report<'a> {
-    v: u32,
     git_dir: &'a Path,
     trusted: bool,
     since: Option<Timestamp>,
@@ -53,13 +55,8 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
             Outcome::Revoked => (false, None, true),
             Outcome::WasNotTrusted => (false, None, false),
         };
-        return Ok(out.json(&Report {
-            v: 1,
-            git_dir: repo.common_dir(),
-            trusted,
-            since,
-            changed,
-        })?);
+        let report = Report { git_dir: repo.common_dir(), trusted, since, changed };
+        return Ok(out.json(&Envelope::new(REPORT_VERSION, report))?);
     }
     let message = match outcome {
         Outcome::Granted(_) => format!(

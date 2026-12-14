@@ -492,7 +492,7 @@ pub enum Entry<C> {
 
 /// What [`init`] or [`uninstall`] did, in order: one hook after the other for `init`, each
 /// a [`Change`], and newest change first for `uninstall`, each [`Undone`]. It serializes
-/// as `{"v": 1, "changes": […], "notices": […]}`.
+/// as `{"changes": […], "notices": […]}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report<C> {
     entries: Vec<Entry<C>>,
@@ -543,8 +543,7 @@ impl<C: Clone> Report<C> {
 
 impl<C: Clone + Serialize> Serialize for Report<C> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut report = serializer.serialize_struct("Report", 3)?;
-        report.serialize_field("v", &1)?;
+        let mut report = serializer.serialize_struct("Report", 2)?;
         report.serialize_field("changes", &self.changes())?;
         report.serialize_field("notices", &self.notices())?;
         report.end()

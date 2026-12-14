@@ -193,3 +193,28 @@ fn json_prints_one_activity_per_line_and_already_running_as_json() {
     assert_eq!(status["engine"]["running"], true);
     assert_eq!(status["findings"], serde_json::Value::Null);
 }
+
+#[test]
+fn json_prints_a_config_warning_as_a_versioned_line_first() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.root.join("home/shop");
+    fs::create_dir_all(repo.join(".archer")).unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(init.success());
+    fs::write(repo.join(".archer/config.toml"), "[model]\nurl = \"http://elsewhere\"\n").unwrap();
+
+    let mut child = sandbox.archer(&["--json"]).current_dir(&repo).spawn().unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
+    let _engine = Engine(child);
+
+    assert!(first.starts_with(r#"{"v":1,"kind":"warning","message":"#), "{first}");
+    let warning: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert!(warning["message"].as_str().unwrap().contains("`model.url`"), "{warning}");
+}

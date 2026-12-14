@@ -36,13 +36,41 @@ impl Output {
         writeln!(self.stdout, "{text}")
     }
 
-    /// Writes `value` as one line of JSON.
-    pub(crate) fn json(&mut self, value: &impl Serialize) -> io::Result<()> {
+    /// Writes `document` as one line of JSON.
+    pub(crate) fn json(&mut self, document: &Envelope<impl Serialize>) -> io::Result<()> {
+        self.json_line(document)
+    }
+
+    /// Writes `message` as one line of JSON as it is, for a command that answers in another
+    /// program's format rather than with a document of Archer's own.
+    pub(crate) fn foreign_json(&mut self, message: &impl Serialize) -> io::Result<()> {
+        self.json_line(message)
+    }
+
+    fn json_line(&mut self, value: &impl Serialize) -> io::Result<()> {
         // `io::Error::from` keeps the kind of a write error, so a closed pipe stays recognisable.
         serde_json::to_writer(&mut self.stdout, value).map_err(io::Error::from)?;
         writeln!(self.stdout)
     }
 }
+
+/// A JSON document as Archer prints it: its version `v` first, then the fields of its body.
+/// A document's version changes only when its shape does.
+#[derive(Serialize)]
+pub(crate) struct Envelope<T> {
+    v: u32,
+    #[serde(flatten)]
+    body: T,
+}
+
+impl<T> Envelope<T> {
+    pub(crate) fn new(v: u32, body: T) -> Self {
+        Self { v, body }
+    }
+}
+
+/// The version of the document that reports a failure.
+const ERROR_VERSION: u32 = 1;
 
 /// A failure explained in words, for errors that start in the CLI itself.
 #[derive(Debug)]
@@ -67,9 +95,8 @@ pub(crate) fn report(error: &dyn Error, json: bool) {
     let causes = new_causes(error);
 
     if json {
-        let value =
-            serde_json::json!({ "v": 1, "error": { "message": message, "causes": causes } });
-        let _ = Output::new(true).json(&value);
+        let body = serde_json::json!({ "error": { "message": message, "causes": causes } });
+        let _ = Output::new(true).json(&Envelope::new(ERROR_VERSION, body));
     } else {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(stderr, "archer: {}", escape::for_display(&message));
@@ -111,6 +138,11 @@ mod tests {
     use std::error::Error;
     use std::fmt;
 
+    use serde::Serialize;
+    use serde_json::json;
+
+    use super::Envelope;
+
     #[derive(Debug)]
     struct Layer(&'static str, Option<Box<Layer>>);
 
@@ -144,6 +176,33 @@ mod tests {
         assert_eq!(
             super::one_line(&error),
             r"cannot run\u{2028}git: bad ref \u{001B}[2J: line\nbreak"
+        );
+    }
+
+    #[derive(Serialize)]
+    struct Inner {
+        kind: &'static str,
+    }
+
+    #[derive(Serialize)]
+    struct Body {
+        zebra: u8,
+        #[serde(flatten)]
+        inner: Inner,
+        apple: Option<u8>,
+    }
+
+    #[test]
+    fn an_envelope_puts_the_version_first_and_keeps_the_body_in_order() {
+        let body = Body { zebra: 1, inner: Inner { kind: "k" }, apple: None };
+
+        assert_eq!(
+            serde_json::to_string(&Envelope::new(3, body)).unwrap(),
+            r#"{"v":3,"zebra":1,"kind":"k","apple":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Envelope::new(1, json!({ "zebra": 1, "apple": [] }))).unwrap(),
+            r#"{"v":1,"zebra":1,"apple":[]}"#
         );
     }
 }

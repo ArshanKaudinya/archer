@@ -362,10 +362,15 @@ fn uncommitted_changes_are_read_from_the_worktree() {
     sandbox.with_two_commits();
 
     let clean = stdout(&sandbox.context(&[]));
+    let clean_json = stdout(&sandbox.context(&["--json"]));
+    let clean_prompts = stdout(&sandbox.context(&["--prompt", "--json"]));
     sandbox.write("src/pay.rs", PAY_BEFORE);
     let json = sandbox.json(&[]);
 
     assert_eq!(clean, "Nothing to review: no uncommitted changes.\n");
+    let nothing = "{\"v\":1,\"target\":{\"worktree\":null},\"nothing_to_review\":true}\n";
+    assert_eq!(clean_json, nothing);
+    assert_eq!(clean_prompts, nothing);
     assert_eq!(json["target"], json!({ "worktree": null }));
     assert_eq!(json["items"][0]["title"], "src/pay.rs");
     assert!(json["items"][0]["text"].as_str().unwrap().contains("-\t    amount.min(100)\n"));

@@ -10,7 +10,7 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use serde::Serialize;
 
 use super::{current_repo, display_worktree, line_suffix, open_existing_store};
-use crate::output::{Failure, Message, Output};
+use crate::output::{Envelope, Failure, Message, Output};
 
 /// The widest the location column gets. Longer paths are shortened in the middle.
 const MAX_LOCATION_CHARS: usize = 40;
@@ -58,10 +58,12 @@ impl StateSelection {
     }
 }
 
-/// What `--json` prints: a versioned object, so later versions can add fields.
+/// The version of [`Listing`].
+const LISTING_VERSION: u32 = 1;
+
+/// What `--json` prints: an object, so later versions can add fields.
 #[derive(Serialize)]
 struct Listing<'a> {
-    v: u32,
     findings: &'a [Finding],
 }
 
@@ -72,7 +74,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let findings = load(args, now)?;
 
     if out.is_json() {
-        return Ok(out.json(&Listing { v: 1, findings: &findings })?);
+        return Ok(out.json(&Envelope::new(LISTING_VERSION, Listing { findings: &findings }))?);
     }
     if findings.is_empty() {
         let message = if default_states { "Nothing to act on." } else { "No findings." };

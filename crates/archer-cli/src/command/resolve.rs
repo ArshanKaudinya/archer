@@ -9,7 +9,7 @@ use serde::Serialize;
 use archer_core::store::Store;
 
 use super::{finding_failure, no_such_finding, open_existing_store, parse_id};
-use crate::output::{Failure, Message, Output};
+use crate::output::{Envelope, Failure, Message, Output};
 
 /// Recorded for an accepted or fixed verdict given without a reason.
 const NO_REASON: &str = "no reason given";
@@ -35,10 +35,12 @@ pub(crate) struct Args {
     agent: Option<Agent>,
 }
 
+/// The version of [`Resolved`].
+const RESOLVED_VERSION: u32 = 1;
+
 /// What `--json` prints.
 #[derive(Serialize)]
 struct Resolved {
-    v: u32,
     id: FindingId,
     state: State,
     changed: bool,
@@ -59,7 +61,10 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 
     if out.is_json() {
         let changed = resolution == Resolution::Changed;
-        return Ok(out.json(&Resolved { v: 1, id, state: verdict.state(), changed })?);
+        return Ok(out.json(&Envelope::new(
+            RESOLVED_VERSION,
+            Resolved { id, state: verdict.state(), changed },
+        ))?);
     }
     Ok(out.line(summary(id, verdict, resolution))?)
 }

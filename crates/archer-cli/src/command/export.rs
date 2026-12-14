@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use super::findings::{self, StateSelection};
 use super::{current_repo, open_existing_store};
-use crate::output::{Failure, Message, Output};
+use crate::output::{Envelope, Failure, Message, Output};
 
 /// How many names a temporary file may try before giving up, should earlier ones be taken.
 const TEMPORARY_NAME_ATTEMPTS: u32 = 100;
@@ -45,10 +45,12 @@ struct FormatFlag {
     sarif: bool,
 }
 
+/// The version of [`Written`].
+const WRITTEN_VERSION: u32 = 1;
+
 /// What `--json` prints after writing a file.
 #[derive(Serialize)]
 struct Written {
-    v: u32,
     path: String,
     results: usize,
 }
@@ -67,7 +69,9 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     write_replacing(&target, document.as_bytes())?;
     if out.is_json() {
         let path = target.to_string_lossy().into_owned();
-        return Ok(out.json(&Written { v: 1, path, results: findings.len() })?);
+        return Ok(
+            out.json(&Envelope::new(WRITTEN_VERSION, Written { path, results: findings.len() }))?
+        );
     }
     let noun = if findings.len() == 1 { "finding" } else { "findings" };
     let count = grouped(u64::try_from(findings.len()).unwrap_or(u64::MAX));

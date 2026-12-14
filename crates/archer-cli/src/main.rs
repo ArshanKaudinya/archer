@@ -16,7 +16,7 @@ use crate::output::Output;
 ///
 /// Run `archer` with no command to start reviewing.
 #[derive(Debug, Parser)]
-#[command(name = "archer", version, about, long_about = None)]
+#[command(name = "archer", version = archer_core::VERSION, about, long_about = None)]
 struct Cli {
     /// Print JSON instead of text.
     #[arg(long, global = true)]

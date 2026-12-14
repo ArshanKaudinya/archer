@@ -446,11 +446,11 @@ fn deliver_unseen(
         Claim::Findings(claimed) => {
             let message = deliver::message(&claimed, findings.len(), Batch::Unseen, Agent::Claude);
             if let Some(text) = message {
-                out.json(&findings_output(&text))?;
+                out.foreign_json(&findings_output(&text))?;
             }
         }
         Claim::Limited { rounds } => {
-            out.json(&json!({ "systemMessage": deliver::rounds_note(rounds) }))?;
+            out.foreign_json(&json!({ "systemMessage": deliver::rounds_note(rounds) }))?;
         }
         Claim::Withheld => {}
     }

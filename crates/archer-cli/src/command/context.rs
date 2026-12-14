@@ -20,11 +20,10 @@ use archer_core::paths::Paths;
 use archer_core::queue::Target;
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
-use serde::Serialize;
 use serde_json::json;
 
-use super::review::{describe, resolve, target_json};
-use crate::output::{Failure, Message, Output};
+use super::review::{describe, nothing_to_review, resolve};
+use crate::output::{Envelope, Failure, Message, Output};
 
 /// How long a step runs before stderr says what Archer is doing.
 const SLOW: Duration = Duration::from_secs(1);
@@ -42,13 +41,11 @@ pub(crate) struct Args {
     prompt: bool,
 }
 
-/// The Context JSON.
-#[derive(Serialize)]
-struct Document<'a> {
-    v: u32,
-    #[serde(flatten)]
-    context: &'a Context,
-}
+/// The version of the Context JSON.
+const CONTEXT_VERSION: u32 = 1;
+
+/// The version of what `--prompt --json` prints: the messages of each call.
+const PROMPTS_VERSION: u32 = 2;
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let paths = Paths::from_env()?;
@@ -67,8 +64,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         ReviewTarget::Worktree => {
             let Some(snapshot) = repo.uncommitted_changes()? else {
                 if out.is_json() {
-                    let target = target_json(&shown);
-                    out.json(&json!({ "v": 1, "target": target, "nothing_to_review": true }))?;
+                    out.json(&nothing_to_review())?;
                 } else {
                     out.line("Nothing to review: no uncommitted changes.")?;
                 }
@@ -122,9 +118,9 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
                     json!({ "system": messages.system, "user_start": messages.user_start, "tasks": tasks })
                 })
                 .collect();
-            out.json(&json!({ "v": 2, "calls": calls }))?;
+            out.json(&Envelope::new(PROMPTS_VERSION, json!({ "calls": calls })))?;
         } else {
-            out.json(&Document { v: 1, context: &context })?;
+            out.json(&Envelope::new(CONTEXT_VERSION, &context))?;
         }
     } else if args.prompt {
         print_prompts(out, &context)?;

@@ -239,7 +239,7 @@ fn dispatch(
             Ok(json!({
                 "protocolVersion": version.as_str(),
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "archer", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "archer", "version": archer_core::VERSION },
                 "instructions": instructions(workspace.agent),
             }))
         }

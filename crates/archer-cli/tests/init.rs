@@ -203,6 +203,7 @@ fn json_prints_the_report() {
 
     let stdout = sandbox.archer_ok(&["init", "--json"]);
 
+    assert!(stdout.starts_with(r#"{"v":1,"changes":"#), "{stdout}");
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["v"], 1);
     assert_eq!(report["changes"][0]["kind"], "wrote");
@@ -489,9 +490,10 @@ fn uninstall_removes_the_settings_file_and_directory_archer_created() {
     let exclude = fs::read(sandbox.exclude()).unwrap();
     sandbox.archer_ok(&["init"]);
 
-    let report: serde_json::Value =
-        serde_json::from_str(&sandbox.archer_ok(&["uninstall", "--json"])).unwrap();
+    let stdout = sandbox.archer_ok(&["uninstall", "--json"]);
 
+    assert!(stdout.starts_with(r#"{"v":1,"changes":"#), "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(
         report["changes"],
         serde_json::json!([

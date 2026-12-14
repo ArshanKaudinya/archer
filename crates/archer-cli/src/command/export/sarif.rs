@@ -166,7 +166,7 @@ pub(super) fn log(findings: &[Finding]) -> Log<'_> {
             tool: Tool {
                 driver: Driver {
                     name: TOOL_NAME,
-                    version: env!("CARGO_PKG_VERSION"),
+                    version: archer_core::VERSION,
                     information_uri: Some(env!("CARGO_PKG_REPOSITORY"))
                         .filter(|uri| !uri.is_empty()),
                     rules,
