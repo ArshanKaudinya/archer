@@ -49,9 +49,11 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         Ollama::connect(&model.url, &model.name, model.timeout)
             .map(|ollama| Box::new(ollama) as Box<dyn Backend>)
     });
+    let search_path = env::var_os("PATH").unwrap_or_default();
     let setup = Setup {
         connect,
-        search_path: env::var_os("PATH").unwrap_or_default(),
+        notifier: engine::desktop_notifier(search_path.clone()),
+        search_path,
         home_instructions: home_instructions(),
     };
 

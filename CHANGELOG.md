@@ -70,6 +70,10 @@ and Claude Code as the only agent.
 - A finding titled with words the reviewed change or its context already holds, as an
   instruction planted in a README or a comment might dictate, is kept but never sent to your
   agent.
+- A review that finds a new critical bug shows one desktop notification, with
+  `osascript` on macOS or `notify-send` on Linux, naming the most confident finding and
+  how many more there are. It never holds up a review. `delivery.desktop_notifications =
+  false` turns it off, and a repository's config may turn it off but never on.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and

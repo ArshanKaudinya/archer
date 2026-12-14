@@ -260,7 +260,8 @@ impl Work {
 
     /// Writes the global config: the model when one is named, the call cache off, so that
     /// every run asks the model rather than replaying the run before it, the stages `with`
-    /// names turned on, and the agent's commit hook waiting as little as it may.
+    /// names turned on, the agent's commit hook waiting as little as it may, and desktop
+    /// notifications off, so that a critical finding never shows a real one.
     fn write_config(&self, model: Option<&str>, with: &[Stage]) -> Result<(), RunError> {
         let mut config = toml::Table::new();
         if let Some(model) = model {
@@ -276,6 +277,7 @@ impl Work {
         config.insert("review".to_owned(), toml::Value::Table(review));
         let mut delivery = toml::Table::new();
         delivery.insert("wait_secs".to_owned(), toml::Value::Integer(HOOK_WAIT_SECS));
+        delivery.insert("desktop_notifications".to_owned(), toml::Value::Boolean(false));
         config.insert("delivery".to_owned(), toml::Value::Table(delivery));
         let path = self.root.join("config/archer/config.toml");
         fs::write(&path, config.to_string()).map_err(io_error("write", &path))
@@ -854,6 +856,16 @@ mod tests {
         assert_eq!(review(&written_config(&[Stage::Refutation])).get("refute"), Some(&true.into()));
         assert_eq!(review(&written_config(&[])).get("refute"), None);
         assert_eq!(review(&written_config(&[])).get("cache"), Some(&false.into()));
+    }
+
+    #[test]
+    fn archers_config_turns_desktop_notifications_off() {
+        let config = written_config(&[]);
+
+        assert_eq!(
+            config["delivery"].as_table().unwrap().get("desktop_notifications"),
+            Some(&false.into())
+        );
     }
 
     #[test]

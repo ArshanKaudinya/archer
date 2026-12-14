@@ -31,6 +31,9 @@ Today:
 - **Closes the loop with Claude Code.** Claude's own commits are reviewed first, and their
   findings wake Claude as soon as the review is done. Claude checks each one, fixes the real
   ones, and records its verdict with `archer resolve`.
+- **Tells you about critical findings.** A review that finds a new critical bug shows one
+  desktop notification on macOS and Linux, which you can turn off with
+  `delivery.desktop_notifications`.
 - **Never raises a rejected finding again.** A finding has a fingerprint that survives line
   changes, so the same claim is not repeated after someone rejects it.
 - **Works without the engine running.** Hooks save events to a spool, and the engine

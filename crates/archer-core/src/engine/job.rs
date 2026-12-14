@@ -3,13 +3,13 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Instant;
 
-use rusqlite::{Connection, ErrorCode, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use super::activity::Activity;
 use crate::config::{Config, ConfigWarning};
@@ -22,12 +22,12 @@ use crate::diff::{self, DiffError, FileDiff, LineKind, SkipReason};
 use crate::escape;
 use crate::finding::{
     self, Claim, FindingError, FindingId, Fingerprint, Gate, Origin, Pass, Report, Reported,
-    Stored, Taken, Threshold,
+    Severity, Stored, Taken, Threshold,
 };
 use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
 use crate::model::{AnsweredBy, Backend, Cached, ModelError, Timings};
-use crate::queue::{self, Job, JobId, QueueError, Target};
+use crate::queue::{self, Job, JobId, QueueError, RepoId, Target};
 use crate::review::lookup::{self, Lookup};
 use crate::review::{
     self, CallOutcome, ContextSummary, Deadline, Dropped, Found, ModelCall, NoReply, Recovery,
@@ -69,6 +69,18 @@ pub(crate) struct Ran {
     pub review: Option<ReviewSummary>,
     /// The job is to be retried because the model server could not be reached.
     pub model_unreachable: bool,
+    /// The findings this run made critical and deliverable, most confident first.
+    pub new_critical: Vec<NewCritical>,
+}
+
+/// A finding a run stored as critical and deliverable that was not critical before it: new,
+/// or raised to critical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewCritical {
+    /// The finding.
+    pub id: FindingId,
+    /// Its title, as the model wrote it.
+    pub title: String,
 }
 
 /// The outcome of a job, as recorded in the queue.
@@ -182,7 +194,7 @@ pub struct JobError {
 /// What running a job concluded, before the queue records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Conclusion {
-    Reviewed(ReviewSummary),
+    Reviewed { summary: Box<ReviewSummary>, new_critical: Vec<NewCritical> },
     MayPass { error: String, model_unreachable: bool },
     WillRepeat { error: String },
 }
@@ -209,7 +221,9 @@ pub(crate) fn run(
     let finished_at = OnceCell::new();
     let finished = || *finished_at.get_or_init(clock);
     let conclusion = match review_and_store(store, reviewer, job, started, &deadline, &finished) {
-        Ok(summary) => Conclusion::Reviewed(summary),
+        Ok((summary, new_critical)) => {
+            Conclusion::Reviewed { summary: Box::new(summary), new_critical }
+        }
         Err(failure) => {
             let error = one_line(&failure);
             match kind(&failure) {
@@ -235,7 +249,7 @@ pub(super) fn record(
     now: Timestamp,
 ) -> Result<Ran, JobError> {
     let recorded = match &conclusion {
-        Conclusion::Reviewed(summary) => {
+        Conclusion::Reviewed { summary, .. } => {
             queue::complete_triaged(store, job, &summary.triage, now).map(|()| Outcome::Done)
         }
         Conclusion::MayPass { error, .. } => {
@@ -249,11 +263,11 @@ pub(super) fn record(
         Ok(outcome) => {
             let model_unreachable =
                 matches!(conclusion, Conclusion::MayPass { model_unreachable: true, .. });
-            let review = match conclusion {
-                Conclusion::Reviewed(summary) => Some(summary),
-                Conclusion::MayPass { .. } | Conclusion::WillRepeat { .. } => None,
+            let (review, new_critical) = match conclusion {
+                Conclusion::Reviewed { summary, new_critical } => (Some(*summary), new_critical),
+                Conclusion::MayPass { .. } | Conclusion::WillRepeat { .. } => (None, Vec::new()),
             };
-            Ok(Ran { job, outcome, review, model_unreachable })
+            Ok(Ran { job, outcome, review, model_unreachable, new_critical })
         }
         Err(source) => Err(JobError { job, conclusion: Box::new(conclusion), source }),
     }
@@ -304,7 +318,7 @@ fn review_and_store(
     started: Timestamp,
     deadline: &Deadline<'_>,
     finished: &dyn Fn() -> Timestamp,
-) -> Result<ReviewSummary, Failure> {
+) -> Result<(ReviewSummary, Vec<NewCritical>), Failure> {
     let repo = Repo::discover(&job.worktree)?;
     let changed = context::changed_files(&repo, &job.target)?;
     let nothing_to_review = triage::skip(&changed.reviewed, |names| {
@@ -316,7 +330,7 @@ fn review_and_store(
         )
     });
     if let Some(reason) = nothing_to_review {
-        return Ok(ReviewSummary {
+        let summary = ReviewSummary {
             skipped: changed.skipped.len(),
             context: ContextSummary {
                 unavailable: changed.unavailable.into_iter().collect(),
@@ -324,7 +338,8 @@ fn review_and_store(
             },
             triage: Triage::skipped(reason),
             ..ReviewSummary::default()
-        });
+        };
+        return Ok((summary, Vec::new()));
     }
     let context = context_of(store, reviewer, &repo, job, started)?;
     let (mut review, mut cache_errors) =
@@ -405,7 +420,7 @@ fn review_and_store(
     let stored = store_run(store, &storing, &review)?;
     tally(&mut summary, &stored.parts);
     summary.report_only = stored.report_only;
-    Ok(summary)
+    Ok((summary, stored.new_critical))
 }
 
 /// What a run of a job stored.
@@ -414,6 +429,8 @@ struct StoredRun {
     parts: Vec<StoredParts>,
     /// The rows the findings were stored in that hold `gate = 'report'`.
     report_only: usize,
+    /// The rows the findings were stored in that this run made critical and deliverable.
+    new_critical: Vec<NewCritical>,
 }
 
 /// Writes a run of a job that reviewed: its model calls, the candidates it discarded, and
@@ -435,6 +452,7 @@ fn store_run(
     };
     Ok(store.write_unless_refused(|tx| {
         forget_earlier_run(tx, job.id)?;
+        let critical_before = critical_rows(tx, job.repo)?;
         keep_calls(tx, job.id, &review.calls, now)?;
         keep_discarded(tx, job.id, &review.dropped, now)?;
         let parts = match keep_findings(tx, storing, &report_only, &review.findings)? {
@@ -443,8 +461,53 @@ fn store_run(
         };
         keep_refutations(tx, job.id, &parts, &claim_of)?;
         let report_only = count_report_only(tx, &parts)?;
-        Ok(Ok(StoredRun { parts, report_only }))
+        let new_critical = newly_critical(tx, &parts, &critical_before)?;
+        Ok(Ok(StoredRun { parts, report_only, new_critical }))
     })??)
+}
+
+/// The rows of `repo` whose severity is critical, whatever their state and gate.
+fn critical_rows(tx: &Connection, repo: RepoId) -> rusqlite::Result<HashSet<i64>> {
+    let mut statement =
+        tx.prepare_cached("SELECT id FROM findings WHERE repo_id = ?1 AND severity = ?2")?;
+    let rows =
+        statement.query_map(params![repo.0, Severity::Critical.as_str()], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// The rows that `stored` names, critical and deliverable now, that were not among the
+/// critical rows `before` the run, most confident first. A row critical before is never new,
+/// so a job run again, or another job finding the same defect, adds none.
+fn newly_critical(
+    tx: &Connection,
+    stored: &[StoredParts],
+    before: &HashSet<i64>,
+) -> rusqlite::Result<Vec<NewCritical>> {
+    let rows: BTreeSet<i64> = stored
+        .iter()
+        .flatten()
+        .filter_map(|(outcome, _)| match *outcome {
+            Stored::Inserted(id) | Stored::Updated(id) | Stored::Folded(id) => Some(id.0),
+            Stored::Suppressed(_) => None,
+        })
+        .filter(|row| !before.contains(row))
+        .collect();
+    let mut critical_of = tx.prepare_cached(
+        "SELECT confidence, title FROM findings WHERE id = ?1 AND severity = ?2 AND gate = ?3",
+    )?;
+    let mut critical = Vec::new();
+    for row in rows {
+        let found = critical_of
+            .query_row(params![row, Severity::Critical.as_str(), Gate::Deliver.as_str()], |found| {
+                Ok((found.get::<_, f64>(0)?, found.get::<_, String>(1)?))
+            })
+            .optional()?;
+        if let Some((confidence, title)) = found {
+            critical.push((confidence, NewCritical { id: FindingId(row), title }));
+        }
+    }
+    critical.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+    Ok(critical.into_iter().map(|(_, critical)| critical).collect())
 }
 
 /// How many of the rows that `stored` names hold `gate = 'report'`.
@@ -2726,7 +2789,13 @@ mod tests {
 
         assert_eq!(
             ran,
-            Ran { job: job.id, outcome: Outcome::Failed, review: None, model_unreachable: false }
+            Ran {
+                job: job.id,
+                outcome: Outcome::Failed,
+                review: None,
+                model_unreachable: false,
+                new_critical: Vec::new(),
+            }
         );
         let row = job_row(&store, job.id);
         assert_eq!(row.state, JobState::Failed);
@@ -3595,6 +3664,183 @@ mod tests {
             gate_of_title(dir.path(), second, "Tempo written to the page without escaping"),
             Gate::Deliver
         );
+    }
+
+    /// A finding of `calc.py`, reported by the correctness pass alone.
+    fn found_as(line: u32, evidence: &str, title: &str, rated: (Severity, f64)) -> Found {
+        let (severity, confidence) = rated;
+        let finding = NewFinding {
+            path: "calc.py".to_owned(),
+            line_start: line,
+            line_end: line,
+            pass: Pass::Correctness,
+            category: Category::Logic,
+            severity,
+            confidence,
+            title: title.to_owned(),
+            body: "The body.".to_owned(),
+            evidence: evidence.to_owned(),
+        };
+        let report = Report { finding: finding.clone(), prompt_version: 1 };
+        Found { finding, prompt_version: 1, reports: vec![report], refutation: None }
+    }
+
+    /// Stores `findings` as the run of `job` that reviewed `context`, gated on the default
+    /// `delivery.min_severity` alone, and returns the rows it made critical, by line.
+    fn new_critical_of(
+        store: &mut Store,
+        job: &Job,
+        context: &Context,
+        found: Vec<Found>,
+    ) -> Vec<(u32, String)> {
+        let threshold = Threshold {
+            min_severity: Severity::Medium,
+            min_confidence: MinConfidence::try_from(0.5).unwrap(),
+        };
+        let storing = Storing { job, model: MODEL, context, threshold, now: FINISHED };
+        let review = Review { findings: found, ..Review::default() };
+        let stored = store_run(store, &storing, &review).unwrap();
+        let rows = findings(store);
+        stored
+            .new_critical
+            .into_iter()
+            .map(|critical| {
+                let row = rows.iter().find(|row| row.id == critical.id).unwrap();
+                (row.line_start, critical.title)
+            })
+            .collect()
+    }
+
+    const OFF_BY_ONE: &str = "The total leaves out the last item";
+    const SHADOWED: &str = "The definition shadows a builtin";
+
+    #[test]
+    fn a_new_critical_finding_is_new_critical_and_a_high_one_is_not() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let target = Target::Commit(second);
+        let context = Setting::new().context(&mut store, dir.path(), &target);
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let new_critical = new_critical_of(
+            &mut store,
+            &job,
+            &context,
+            vec![
+                found_as(1, "def total(items):", SHADOWED, (Severity::High, 0.9)),
+                found_as(2, EVIDENCE, OFF_BY_ONE, (Severity::Critical, 0.9)),
+            ],
+        );
+
+        assert_eq!(new_critical, [(2, OFF_BY_ONE.to_owned())]);
+    }
+
+    #[test]
+    fn a_critical_finding_stored_report_only_is_not_new_critical() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let target = Target::Commit(second);
+        let context = Setting::new().context(&mut store, dir.path(), &target);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let dictated = "The last item is a header.";
+
+        let new_critical = new_critical_of(
+            &mut store,
+            &job,
+            &context,
+            vec![found_as(2, EVIDENCE, dictated, (Severity::Critical, 0.9))],
+        );
+
+        assert_eq!(findings(&store)[0].gate, Gate::Report);
+        assert_eq!(new_critical, []);
+    }
+
+    #[test]
+    fn a_job_run_again_makes_no_finding_new_critical_a_second_time() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let target = Target::Commit(second);
+        let context = Setting::new().context(&mut store, dir.path(), &target);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let critical = || vec![found_as(2, EVIDENCE, OFF_BY_ONE, (Severity::Critical, 0.9))];
+
+        let first = new_critical_of(&mut store, &job, &context, critical());
+        let again = new_critical_of(&mut store, &job, &context, critical());
+
+        assert_eq!(first, [(2, OFF_BY_ONE.to_owned())]);
+        assert_eq!(again, []);
+    }
+
+    #[test]
+    fn another_job_finding_a_critical_finding_again_adds_none_but_one_it_raises_is_new() {
+        let (dir, first, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let commit = Target::Commit(second.clone());
+        let context = Setting::new().context(&mut store, dir.path(), &commit);
+        let earlier = claim(&mut store, repo, dir.path(), commit);
+        new_critical_of(
+            &mut store,
+            &earlier,
+            &context,
+            vec![
+                found_as(1, "def total(items):", SHADOWED, (Severity::High, 0.9)),
+                found_as(2, EVIDENCE, OFF_BY_ONE, (Severity::Critical, 0.9)),
+            ],
+        );
+        let range =
+            claim(&mut store, repo, dir.path(), Target::Range { base: first, head: second });
+
+        let new_critical = new_critical_of(
+            &mut store,
+            &range,
+            &context,
+            vec![
+                found_as(1, "def total(items):", SHADOWED, (Severity::Critical, 0.9)),
+                found_as(2, EVIDENCE, OFF_BY_ONE, (Severity::Critical, 0.9)),
+            ],
+        );
+
+        assert_ne!(range.id, earlier.id);
+        assert_eq!(new_critical, [(1, SHADOWED.to_owned())]);
+    }
+
+    #[test]
+    fn several_new_critical_findings_come_most_confident_first() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let target = Target::Commit(second);
+        let context = Setting::new().context(&mut store, dir.path(), &target);
+        let job = claim(&mut store, repo, dir.path(), target);
+
+        let new_critical = new_critical_of(
+            &mut store,
+            &job,
+            &context,
+            vec![
+                found_as(1, "def total(items):", SHADOWED, (Severity::Critical, 0.7)),
+                found_as(2, EVIDENCE, OFF_BY_ONE, (Severity::Critical, 0.95)),
+            ],
+        );
+
+        assert_eq!(new_critical, [(2, OFF_BY_ONE.to_owned()), (1, SHADOWED.to_owned())]);
+    }
+
+    #[test]
+    fn a_job_that_stores_a_new_critical_finding_says_so_once_it_ran() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let critical = answer_with_finding().replace("\"high\"", "\"critical\"");
+        let backend = answering(&context, |_| critical.clone());
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!(stored.severity, Severity::Critical);
+        assert_eq!(ran.new_critical, [NewCritical { id: stored.id, title: OFF_BY_ONE.to_owned() }]);
     }
 
     #[test]

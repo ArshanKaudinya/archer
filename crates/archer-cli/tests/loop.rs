@@ -63,7 +63,22 @@ impl Sandbox {
         let root = fs::canonicalize(root).unwrap();
         let socket = root.join("s/archer/archer.sock");
         assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());
-        Self { root, model_url: model_url.to_owned() }
+        let sandbox = Self { root, model_url: model_url.to_owned() };
+        sandbox.configure("");
+        sandbox
+    }
+
+    /// Writes `text` as the global config, with desktop notifications always off, as a
+    /// review that finds a critical bug would otherwise show a real one.
+    fn configure(&self, text: &str) {
+        let off = "[delivery]\ndesktop_notifications = false\n";
+        let text = if text.contains("[delivery]\n") {
+            text.replacen("[delivery]\n", off, 1)
+        } else {
+            format!("{text}{off}")
+        };
+        fs::create_dir_all(self.root.join("c/archer")).unwrap();
+        fs::write(self.root.join("c/archer/config.toml"), text).unwrap();
     }
 
     fn repo(&self) -> PathBuf {
@@ -708,10 +723,8 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
     const CONTEXT_TOKENS: u64 = 8192;
     let model = StubModel::start();
     let sandbox = Sandbox::new(&model.url);
-    let config = sandbox.root.join("c/archer/config.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
     let text = format!("[model]\ncontext_tokens = {CONTEXT_TOKENS}\n\n[review]\nrefute = true\n");
-    fs::write(&config, text).unwrap();
+    sandbox.configure(&text);
     sandbox.install();
     fs::write(sandbox.repo().join("stats.py"), long_functions(40)).unwrap();
     sandbox.git(&["add", "stats.py"]);

@@ -61,6 +61,7 @@ impl Sandbox {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let sandbox = Self { root: fs::canonicalize(root).unwrap() };
+        sandbox.configure("");
         sandbox.git(&["init", "-q", "-b", "main"], &[]);
         sandbox
     }
@@ -147,7 +148,15 @@ impl Sandbox {
         UnixListener::bind(socket).unwrap()
     }
 
+    /// Writes `text` as the global config, with desktop notifications always off, so that no
+    /// test can show a real one.
     fn configure(&self, text: &str) {
+        let off = "[delivery]\ndesktop_notifications = false\n";
+        let text = if text.contains("[delivery]\n") {
+            text.replacen("[delivery]\n", off, 1)
+        } else {
+            format!("{text}{off}")
+        };
         fs::create_dir_all(self.root.join("c/archer")).unwrap();
         fs::write(self.root.join("c/archer/config.toml"), text).unwrap();
     }

@@ -278,11 +278,13 @@ lock, the next start replaces the socket, and a review that was cut off runs aga
 
 The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
 `config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `commits_joined`,
-`job_started`, `job_finished`, `snoozes_reopened`, `index_pruned`, `index_prune_failed`,
+`job_started`, `job_finished`, `notified`, `notification_failed`,
+`notifications_unavailable`, `snoozes_reopened`, `index_pruned`, `index_prune_failed`,
 `call_cache_prune_failed` and `calls_not_kept`. `config_invalid`, `config_warning`,
-`index_prune_failed`, `call_cache_prune_failed` and `calls_not_kept` carry the message as
-`detail`; `calls_not_kept`, for a review that failed and whose model calls could not be
-recorded either, also names the `job`,
+`notification_failed`, `notifications_unavailable`, `index_prune_failed`,
+`call_cache_prune_failed` and `calls_not_kept` carry the message as `detail`;
+`calls_not_kept`, for a review that failed and whose model calls could not be recorded
+either, and `notification_failed` also name the `job`,
 and `index_pruned` counts the file versions it deleted as `files`. An `event_accepted`
 line counts what the event did to the queue: `queued` new jobs, finished jobs for the same
 target `requeued` (as a forced review does), jobs `merged` into the existing job for the
@@ -348,6 +350,27 @@ the `context` the review read; and its `triage`:
   broken `.archerignore` ignores nothing.
 - A failed or retried job has `"summary": null`, and a retry carries `retry_at`:
   `"outcome": {"state": "retry", "retry_at": 1765532114000}`.
+
+A review that stored a new critical finding that is delivered, one it did not already have
+at critical, shows one desktop notification once its findings are stored, unless
+[`delivery.desktop_notifications`](configuration.md#keys) is off. Its title is
+`Archer: critical finding in shop` and its text the most confident finding's title, escaped
+and cut short, then `archer show 43` and, with several, `and 2 more`. The engine says so
+after the review's line:
+
+```text
+10:35:09Z notify   critical finding #43 in shop
+```
+
+```json
+{"v": 1, "kind": "notified", "job": 12, "finding": 43, "more": 0, "worktree": "/Users/ana/src/shop", "at": 1765532109000}
+```
+
+The notification never holds up or fails a review: its program, `osascript` on macOS or
+`notify-send` on Linux, is stopped after 2 seconds, and a failure is one line,
+`warning  could not show the desktop notification of job 12: …`. Where the program is
+missing, or on another system, nothing is shown, and the engine says so once a run:
+`notify   desktop notifications cannot be shown: notify-send is not installed, or not on PATH; …`.
 
 A config warning printed at start is `{"v": 1, "kind": "warning", "message": "…"}`, and a
 running engine is `{"v": 1, "kind": "already_running"}`.

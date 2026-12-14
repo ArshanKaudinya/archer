@@ -58,7 +58,8 @@ The hook waits for the review before it delivers the findings. The runner's conf
 `delivery.wait_secs` to 10, the least Archer allows, so the hook returns within 10 seconds
 and the runner's own wait, with its time limit and its check that the engine still runs,
 decides when a review has taken too long. A finding the hook delivered still counts:
-`archer findings --all` lists it.
+`archer findings --all` lists it. The config also turns `delivery.desktop_notifications`
+off, so a critical finding never shows a desktop notification while the suite runs.
 
 ## Reading the output
 

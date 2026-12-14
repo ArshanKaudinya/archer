@@ -26,9 +26,12 @@ impl Sandbox {
             format!("archer-e{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&root);
-        for dir in ["home", "c", "d", "s"] {
+        for dir in ["home", "c/archer", "d", "s"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
+        // A review that finds a critical bug would otherwise show a real notification.
+        let config = "[delivery]\ndesktop_notifications = false\n";
+        fs::write(root.join("c/archer/config.toml"), config).unwrap();
         let root = fs::canonicalize(root).unwrap();
         let socket = root.join("s/archer/archer.sock");
         assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());

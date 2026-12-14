@@ -229,10 +229,13 @@ it into findings worth an agent's time. Against the design above:
   which is retried. A finding the budget leaves unrefuted keeps its gate.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
-- **Delivery:** Claude Code's hooks, the CLI, SARIF export with `archer export`, and the
-  MCP server with its read tools, `list_findings` and `get_finding`. The MCP server's other
-  tools, its registration with each agent, the other agents' hooks, the language server,
-  notifications and the live terminal are not built.
+- **Delivery:** Claude Code's hooks, the CLI, SARIF export with `archer export`, the MCP
+  server with its read tools, `list_findings` and `get_finding`, and a desktop notification
+  for a review that stores a new critical finding that is delivered: one per review, shown
+  with `osascript` or `notify-send` once its findings are stored, and stopped after 2
+  seconds so that it never holds up the next review. The MCP server's other tools, its
+  registration with each agent, the other agents' hooks, the language server and the live
+  terminal are not built.
 - **Learning:** not built.
 
 The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
@@ -244,7 +247,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |
 | `deliver` | Which findings an agent session sees next, the message it reads, and recognising a shell command that commits |
 | `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers |
-| `engine` | Taking events, running one job at a time on a worker thread, and reporting what it does |
+| `engine` | Taking events, running one job at a time on a worker thread, notifying you of new critical findings, and reporting what it does |
 | `escape` | Making text from outside Archer safe to print on one line |
 | `event` | Events and their one-line JSON encoding |
 | `finding` | Fingerprints, storage, lifecycle transitions, verdicts and deliveries |

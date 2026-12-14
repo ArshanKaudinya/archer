@@ -23,6 +23,7 @@ const DEFAULT_CONTEXT_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
 const DEFAULT_WAIT_SECS: u64 = 540;
 const DEFAULT_MIN_SEVERITY: Severity = Severity::Medium;
+const DEFAULT_DESKTOP_NOTIFICATIONS: bool = true;
 const DEFAULT_GITHUB_ISSUES: bool = false;
 const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
@@ -90,6 +91,8 @@ pub struct DeliveryConfig {
     /// The least severity and confidence pushed into an agent's session; a finding with less
     /// of either is only listed.
     pub threshold: Threshold,
+    /// Whether a review that finds a new critical finding shows a desktop notification.
+    pub desktop_notifications: bool,
 }
 
 /// The `[context]` table.
@@ -518,6 +521,7 @@ fn resolve(
             wait_secs,
             min_severity,
             min_confidence,
+            desktop_notifications,
         }) = repo.delivery
         {
             settings.max_findings_per_commit.apply(max_findings_per_commit, &origin);
@@ -528,6 +532,8 @@ fn resolve(
             let at_least = |value, limit| LoweredMinimum::Confidence { value, limit };
             let setting = &mut settings.min_confidence;
             warnings.extend(raise_only(setting, min_confidence, file, &origin, at_least));
+            // A clone may make Archer quieter, never louder.
+            settings.desktop_notifications.apply(desktop_notifications.filter(|on| !on), &origin);
         }
         if let Some(RepoNotesTable { dir, embed_model }) = repo.notes {
             if embed_model.is_some() {
@@ -656,6 +662,7 @@ struct DeliveryTable {
     wait_secs: Option<u64>,
     min_severity: Option<Severity>,
     min_confidence: Option<MinConfidence>,
+    desktop_notifications: Option<bool>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -733,6 +740,7 @@ struct Settings {
     wait_secs: Setting<u64>,
     min_severity: Setting<Severity>,
     min_confidence: Setting<MinConfidence>,
+    desktop_notifications: Setting<bool>,
     github_issues: Setting<bool>,
     notes_dir: Setting<String>,
     embed_model: Setting<String>,
@@ -757,6 +765,7 @@ impl Default for Settings {
             wait_secs: Setting::built_in(DEFAULT_WAIT_SECS),
             min_severity: Setting::built_in(DEFAULT_MIN_SEVERITY),
             min_confidence: Setting::built_in(MinConfidence::DEFAULT),
+            desktop_notifications: Setting::built_in(DEFAULT_DESKTOP_NOTIFICATIONS),
             github_issues: Setting::built_in(DEFAULT_GITHUB_ISSUES),
             notes_dir: Setting::built_in(DEFAULT_NOTES_DIR.to_owned()),
             embed_model: Setting::built_in(DEFAULT_EMBED_MODEL.to_owned()),
@@ -781,12 +790,18 @@ impl Settings {
     }
 
     fn apply_delivery(&mut self, table: DeliveryTable, origin: &Origin) {
-        let DeliveryTable { max_findings_per_commit, wait_secs, min_severity, min_confidence } =
-            table;
+        let DeliveryTable {
+            max_findings_per_commit,
+            wait_secs,
+            min_severity,
+            min_confidence,
+            desktop_notifications,
+        } = table;
         self.max_findings_per_commit.apply(max_findings_per_commit, origin);
         self.wait_secs.apply(wait_secs, origin);
         self.min_severity.apply(min_severity, origin);
         self.min_confidence.apply(min_confidence, origin);
+        self.desktop_notifications.apply(desktop_notifications, origin);
     }
 
     fn apply_context(&mut self, table: ContextTable, origin: &Origin) {
@@ -828,6 +843,7 @@ impl Settings {
             wait_secs,
             min_severity,
             min_confidence,
+            desktop_notifications,
             github_issues,
             notes_dir,
             embed_model,
@@ -898,6 +914,7 @@ impl Settings {
                     min_severity: min_severity.value,
                     min_confidence: min_confidence.value,
                 },
+                desktop_notifications.value,
             )?,
             context: ContextConfig { github_issues: github_issues.value },
             notes: NotesConfig {
@@ -915,6 +932,7 @@ fn validate_delivery(
     max_findings_per_commit: Setting<u32>,
     wait_secs: Setting<u64>,
     threshold: Threshold,
+    desktop_notifications: bool,
 ) -> Result<DeliveryConfig, ConfigError> {
     let max_findings_per_commit = check(
         "delivery.max_findings_per_commit",
@@ -928,7 +946,12 @@ fn validate_delivery(
         |secs| WAIT_SECS_RANGE.contains(secs),
         in_range(&WAIT_SECS_RANGE),
     )?;
-    Ok(DeliveryConfig { max_findings_per_commit, wait: Duration::from_secs(wait_secs), threshold })
+    Ok(DeliveryConfig {
+        max_findings_per_commit,
+        wait: Duration::from_secs(wait_secs),
+        threshold,
+        desktop_notifications,
+    })
 }
 
 fn validate_analyzers(
@@ -1076,6 +1099,7 @@ mod tests {
                     min_severity: Severity::Medium,
                     min_confidence: MinConfidence::DEFAULT,
                 },
+                desktop_notifications: true,
             },
             context: ContextConfig { github_issues: false },
             notes: NotesConfig {
@@ -1676,6 +1700,48 @@ mod tests {
                 minimum: LoweredMinimum::Severity { value: Severity::Low, limit: Severity::Medium },
             }]
         );
+    }
+
+    #[test]
+    fn the_global_file_turns_desktop_notifications_off() {
+        let config = global_only("[delivery]\ndesktop_notifications = false\n").unwrap().config;
+
+        assert!(!config.delivery.desktop_notifications);
+        assert!(defaults().delivery.desktop_notifications);
+    }
+
+    #[test]
+    fn a_repository_file_may_turn_desktop_notifications_off_but_never_on() {
+        let notifications = |global: bool, repo: bool| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[delivery]\ndesktop_notifications = {global}"))),
+                Some((Path::new(REPO), &format!("[delivery]\ndesktop_notifications = {repo}"))),
+                env(&[]),
+            )
+            .unwrap()
+            .config
+            .delivery
+            .desktop_notifications
+        };
+
+        assert!(!notifications(true, false));
+        assert!(!notifications(false, true));
+        assert!(notifications(true, true));
+        assert!(
+            !repo_only("[delivery]\ndesktop_notifications = false\n")
+                .warnings
+                .iter()
+                .any(|warning| warning.to_string().contains("desktop_notifications"))
+        );
+    }
+
+    #[test]
+    fn desktop_notifications_must_be_true_or_false() {
+        let error = global_only("[delivery]\ndesktop_notifications = \"no\"\n").unwrap_err();
+
+        let message = error.to_string();
+        assert!(matches!(error, ConfigError::Parse { .. }), "{error:?}");
+        assert!(message.contains("desktop_notifications"), "{message}");
     }
 
     #[test]

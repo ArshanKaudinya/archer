@@ -9,6 +9,7 @@ use super::job::{OutOfTime, Outcome, ReviewSummary};
 use crate::context::Unavailable;
 use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventKind;
+use crate::finding::FindingId;
 use crate::number::grouped;
 use crate::queue::{JobId, Target};
 use crate::review::NothingToReview;
@@ -141,6 +142,32 @@ pub enum Activity {
         /// Why they could not be kept.
         detail: String,
     },
+    /// A finished review stored new critical findings, and one desktop notification showed
+    /// the most confident of them.
+    Notified {
+        /// The job.
+        job: JobId,
+        /// The finding the notification names.
+        finding: FindingId,
+        /// How many other new critical findings the notification counts.
+        more: usize,
+        /// The worktree the review came from.
+        worktree: PathBuf,
+    },
+    /// The desktop notification of a finished review could not be shown. The review is
+    /// stored all the same.
+    NotificationFailed {
+        /// The job.
+        job: JobId,
+        /// Why.
+        detail: String,
+    },
+    /// Desktop notifications cannot be shown on this system, as its program for them is
+    /// missing. Reported once per engine run.
+    NotificationsUnavailable {
+        /// Why.
+        detail: String,
+    },
 }
 
 /// What kind of event arrived.
@@ -255,6 +282,26 @@ impl fmt::Display for Activity {
             Activity::CallsNotKept { job, detail } => write!(
                 f,
                 "warning  could not keep the model calls of job {job}, whose review failed: {}",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+            Activity::Notified { finding, more: 0, worktree, .. } => {
+                write!(f, "notify   critical finding #{finding} in {}", name(worktree))
+            }
+            Activity::Notified { finding, more, worktree, .. } => {
+                write!(
+                    f,
+                    "notify   critical finding #{finding} and {more} more in {}",
+                    name(worktree)
+                )
+            }
+            Activity::NotificationFailed { job, detail } => write!(
+                f,
+                "warning  could not show the desktop notification of job {job}: {}",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+            Activity::NotificationsUnavailable { detail } => write!(
+                f,
+                "notify   desktop notifications cannot be shown: {}",
                 for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
         }
@@ -800,6 +847,53 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&unkept).unwrap(),
             r#"{"kind":"calls_not_kept","job":12,"detail":"disk full\u001b[2J"}"#
+        );
+    }
+
+    #[test]
+    fn a_notification_names_its_finding_how_many_more_and_the_repository() {
+        let notified = |more| Activity::Notified {
+            job: JobId(12),
+            finding: FindingId(43),
+            more,
+            worktree: PathBuf::from("/src/shop"),
+        };
+
+        assert_eq!(notified(0).to_string(), "notify   critical finding #43 in shop");
+        assert_eq!(notified(2).to_string(), "notify   critical finding #43 and 2 more in shop");
+        assert_eq!(
+            serde_json::to_string(&notified(2)).unwrap(),
+            r#"{"kind":"notified","job":12,"finding":43,"more":2,"worktree":"/src/shop"}"#
+        );
+    }
+
+    #[test]
+    fn a_notification_that_failed_or_cannot_be_shown_says_why() {
+        let failed = Activity::NotificationFailed {
+            job: JobId(12),
+            detail: "notify-send failed: exit status: 1: no bus\u{1b}[2J".to_owned(),
+        };
+        let unavailable = Activity::NotificationsUnavailable {
+            detail: "osascript is not installed, or not on PATH".to_owned(),
+        };
+
+        assert_eq!(
+            failed.to_string(),
+            "warning  could not show the desktop notification of job 12: notify-send failed: \
+             exit status: 1: no bus\\u{001B}[2J"
+        );
+        assert_eq!(
+            unavailable.to_string(),
+            "notify   desktop notifications cannot be shown: osascript is not installed, or not \
+             on PATH"
+        );
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            r#"{"kind":"notification_failed","job":12,"detail":"notify-send failed: exit status: 1: no bus\u001b[2J"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&unavailable).unwrap(),
+            r#"{"kind":"notifications_unavailable","detail":"osascript is not installed, or not on PATH"}"#
         );
     }
 

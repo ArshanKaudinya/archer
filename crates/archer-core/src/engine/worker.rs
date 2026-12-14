@@ -1,5 +1,6 @@
-//! The worker thread: connects to the model, runs one claimed job at a time, and prunes
-//! the code index and the call cache between jobs.
+//! The worker thread: connects to the model, runs one claimed job at a time, notifies you
+//! of the new critical findings a job stored, and prunes the code index and the call cache
+//! between jobs.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::activity::Activity;
 use super::job::{self, JobError, Ran, Reviewer};
 use super::join;
+use super::notification;
 use super::{EngineError, Setup, Stop, is_busy};
 use crate::config::{Config, ConfigError};
 use crate::index;
@@ -51,6 +53,8 @@ pub(super) struct Worker {
     pub activity: Sender<Activity>,
     /// The config warnings reported in this run, each reported once.
     pub warned: HashSet<String>,
+    /// Whether this run said that desktop notifications cannot be shown here.
+    pub notifications_unavailable_reported: bool,
 }
 
 enum Waited {
@@ -212,6 +216,18 @@ impl Worker {
             outcome: ran.outcome,
             summary: ran.review.map(Box::new),
         });
+        if loaded.config.delivery.desktop_notifications {
+            let notified = notification::notify(
+                &self.setup.notifier,
+                &mut self.notifications_unavailable_reported,
+                ran.job,
+                &job.worktree,
+                &ran.new_critical,
+            );
+            if let Some(activity) = notified {
+                self.report(activity);
+            }
+        }
         Ok(next)
     }
 

@@ -9,6 +9,7 @@ mod accept;
 mod activity;
 mod job;
 mod join;
+mod notification;
 mod worker;
 
 use std::collections::HashSet;
@@ -24,6 +25,7 @@ use self::accept::{AcceptError, Accepted, accept};
 pub use self::activity::{Activity, EventType};
 pub use self::job::{JobError, OutOfTime, Outcome, ReviewSummary};
 pub(crate) use self::job::{read_archerignore, skip_reason};
+pub use self::notification::{DesktopNotification, Notifier, NotifyError, desktop_notifier};
 use self::worker::{Backoff, RECONNECT, Worker};
 use crate::event::Event;
 use crate::finding::{self, FindingError};
@@ -61,6 +63,8 @@ pub struct Setup {
     pub search_path: OsString,
     /// The user's own `~/.claude/CLAUDE.md`, which may not exist.
     pub home_instructions: Option<PathBuf>,
+    /// Shows the desktop notification of a review that stored new critical findings.
+    pub notifier: Notifier,
 }
 
 /// What [`start`] found.
@@ -210,6 +214,7 @@ impl Engine {
             wake: woken,
             activity: sender,
             warned: HashSet::new(),
+            notifications_unavailable_reported: false,
         };
         let handle = thread::Builder::new()
             .name("archer-worker".to_owned())
@@ -404,6 +409,7 @@ fn is_busy(error: &StoreError) -> bool {
 mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Mutex;
@@ -544,6 +550,48 @@ mod tests {
         answers(paths, dir, commit, &answer)
     }
 
+    /// A model that finds the bug in `commit` and rates it critical.
+    fn finds_a_critical_bug(paths: &Paths, dir: &Path, commit: &CommitId) -> Replay {
+        let answer = json!({"reasoning": "", "findings": [{
+            "path": "calc.py",
+            "evidence": EVIDENCE,
+            "line_start": 2,
+            "line_end": 2,
+            "title": "The total leaves out the last item",
+            "body": "Subtracting one changes the sum, not the number of items.",
+            "category": "logic",
+            "severity": "critical",
+            "confidence": 0.9,
+        }]});
+        answers(paths, dir, commit, &answer)
+    }
+
+    type Shown = Arc<Mutex<Vec<DesktopNotification>>>;
+
+    /// A notifier that keeps what it is asked to show, and shows nothing.
+    fn recording() -> (Notifier, Shown) {
+        let shown = Shown::default();
+        let kept = Arc::clone(&shown);
+        let notifier: Notifier = Box::new(move |notification| {
+            kept.lock().unwrap().push(notification.clone());
+            Ok(())
+        });
+        (notifier, shown)
+    }
+
+    /// An engine in `paths` that reviews `commit` in `dir`, found by `model`, with `notifier`.
+    fn reviewing(
+        paths: &Paths,
+        dir: &Path,
+        commit: &CommitId,
+        model: Replay,
+        notifier: Notifier,
+    ) -> Running {
+        paths.create_state_dir().unwrap();
+        spool_append(&paths.spool(), &commit_event(dir, commit), PATIENCE).unwrap();
+        Running::new(started_notifying(paths, connect_to(model), notifier))
+    }
+
     fn unreachable() -> ModelError {
         ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() }
     }
@@ -611,13 +659,22 @@ mod tests {
         Event::new(dir.to_owned(), EventKind::Commit(commit.clone()), Timestamp::now()).unwrap()
     }
 
-    /// Runs no analyzer and reads no instruction file of the user's own.
+    /// Runs no analyzer, reads no instruction file of the user's own and shows no desktop
+    /// notification.
     fn setup(connect: Connect) -> Setup {
-        Setup { connect, search_path: OsString::new(), home_instructions: None }
+        setup_notifying(connect, Box::new(|_| Ok(())))
+    }
+
+    fn setup_notifying(connect: Connect, notifier: Notifier) -> Setup {
+        Setup { connect, search_path: OsString::new(), home_instructions: None, notifier }
     }
 
     fn started(paths: &Paths, connect: Connect) -> Engine {
-        match start(paths, setup(connect)).unwrap() {
+        started_notifying(paths, connect, Box::new(|_| Ok(())))
+    }
+
+    fn started_notifying(paths: &Paths, connect: Connect, notifier: Notifier) -> Engine {
+        match start(paths, setup_notifying(connect, notifier)).unwrap() {
             Start::Started(engine) => engine,
             Start::AlreadyRunning => panic!("another engine holds the lock"),
         }
@@ -1347,6 +1404,111 @@ mod tests {
             .collect();
         let [Activity::ConfigWarning { detail }] = &warnings[..] else { panic!("{warnings:?}") };
         assert!(detail.contains("model.name"), "{detail}");
+        engine.stop();
+    }
+
+    fn is_done(activity: &Activity) -> bool {
+        matches!(activity, Activity::JobFinished { outcome: Outcome::Done, .. })
+    }
+
+    #[test]
+    fn a_new_critical_finding_shows_one_desktop_notification_once_its_review_is_stored() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, worktree, commit) = repo_with_bug();
+        let (notifier, shown) = recording();
+        let model = finds_a_critical_bug(&paths, dir.path(), &commit);
+        let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
+
+        let seen = engine.until(|activity| matches!(activity, Activity::Notified { .. }));
+
+        let [stored] = open_findings(&paths).try_into().unwrap();
+        let [.., finished, last] = seen.as_slice() else { panic!("{seen:?}") };
+        assert!(is_done(finished), "{seen:?}");
+        let job = job_of(finished);
+        assert_eq!(
+            *last,
+            Activity::Notified { job, finding: stored.id, more: 0, worktree: worktree.clone() }
+        );
+        let name = worktree.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            *shown.lock().unwrap(),
+            [DesktopNotification {
+                title: format!("Archer: critical finding in {name}"),
+                body: format!("The total leaves out the last item · archer show {}", stored.id),
+                worktree,
+            }]
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn a_repository_that_turns_notifications_off_gets_none() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        fs::create_dir_all(dir.path().join(".archer")).unwrap();
+        let off = "[delivery]\ndesktop_notifications = false\n";
+        fs::write(dir.path().join(".archer/config.toml"), off).unwrap();
+        let (notifier, shown) = recording();
+        let model = finds_a_critical_bug(&paths, dir.path(), &commit);
+        let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
+
+        let seen = engine.until(is_job_finished);
+        engine.stop();
+
+        assert!(is_done(seen.last().unwrap()), "{seen:?}");
+        assert_eq!(open_findings(&paths)[0].severity, finding::Severity::Critical);
+        assert_eq!(*shown.lock().unwrap(), []);
+    }
+
+    #[test]
+    fn a_missing_notification_program_fails_no_review_and_is_reported() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let nowhere = TempDir::new().unwrap();
+        let notifier = desktop_notifier(nowhere.path().as_os_str().to_owned());
+        let model = finds_a_critical_bug(&paths, dir.path(), &commit);
+        let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
+
+        let seen =
+            engine.until(|activity| matches!(activity, Activity::NotificationsUnavailable { .. }));
+
+        let [.., finished, Activity::NotificationsUnavailable { detail }] = seen.as_slice() else {
+            panic!("{seen:?}")
+        };
+        assert!(is_done(finished), "{seen:?}");
+        assert!(detail.contains("is not installed, or not on PATH"), "{detail}");
+        engine.stop();
+    }
+
+    #[test]
+    fn a_hung_notification_program_is_stopped_after_two_seconds_and_fails_no_review() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let bin = TempDir::new().unwrap();
+        for program in ["osascript", "notify-send"] {
+            let path = bin.path().join(program);
+            fs::write(&path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let notifier = desktop_notifier(bin.path().as_os_str().to_owned());
+        let model = finds_a_critical_bug(&paths, dir.path(), &commit);
+        let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
+
+        engine.until(is_job_finished);
+        let finished_at = Instant::now();
+        let seen = engine.until(|activity| matches!(activity, Activity::NotificationFailed { .. }));
+        let waited = finished_at.elapsed();
+
+        let [Activity::NotificationFailed { detail, .. }] = seen.as_slice() else {
+            panic!("{seen:?}")
+        };
+        assert!(detail.contains("did not finish within 2s"), "{detail}");
+        assert!(waited < PATIENCE, "{waited:?}");
+        assert!(is_done(engine.seen.iter().find(|activity| is_job_finished(activity)).unwrap()));
         engine.stop();
     }
 

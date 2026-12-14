@@ -35,7 +35,9 @@ Rust.
 When you run `archer` by hand while developing, give it a home of its own, so it never
 touches your real config, database or repositories. Set `HOME` and every `XDG_*_HOME`
 variable to temporary directories, and work in a scratch git repository. The end-to-end
-tests in `crates/archer-cli/tests/` do the same.
+tests in `crates/archer-cli/tests/` do the same. Tests and the eval runner also write
+`desktop_notifications = false` into that home's `[delivery]` config, so a critical
+finding never shows a real desktop notification.
 
 ## Workspace layout
 
