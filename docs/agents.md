@@ -425,10 +425,11 @@ that changes Codex everywhere, it happens only with `--codex`.
   never creates Archer's database or upgrades it: without a database at the current
   version, it does nothing.
 - **Hooks in `config.toml`.** Archer reads Codex's `config.toml`, and never writes it.
-  When the file sets hooks of its own in a `[hooks]` table, Codex loads both those and
-  `hooks.json`, and warns about it; when it says `[features] hooks = false`, Codex runs no
-  hooks at all. `init --codex` says so in either case, and installs Archer's hooks all the
-  same.
+  When the file sets hooks of its own, as `[[hooks.<Event>]]` tables for any event Codex
+  documents, Codex loads both those and `hooks.json`, and warns about it; the records of
+  hooks you trusted, in `[hooks.state]`, are not hooks. When it says
+  `[features] hooks = false`, Codex runs no hooks at all. `init --codex` says so in either
+  case, and installs Archer's hooks all the same.
 - **Your hooks file stays as it is,** with the guarantees Claude Code's settings have (see
   [Where the hooks go](#where-the-hooks-go)): the same editor, keyed by each agent's
   schema, keeps every other key, hook and byte, and its indentation and line endings; an

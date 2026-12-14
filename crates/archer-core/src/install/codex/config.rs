@@ -14,13 +14,32 @@ use crate::agent::Agent;
 /// The arguments of Archer's server, after the `archer` that runs it.
 const SERVER_ARGS: [&str; 3] = ["mcp", "--agent", Agent::Codex.as_str()];
 
+/// Every hook event Codex documents. Inline hooks are `[[hooks.<event>]]` arrays, beside
+/// keys of `[hooks]` that are not hooks, such as the trust records in `[hooks.state]`.
+const HOOK_EVENTS: [&str; 14] = [
+    "SessionStart",
+    "SessionEnd",
+    "SubagentStart",
+    "SubagentStop",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "PreModelRequest",
+    "PostModelRequest",
+    "PreCompact",
+    "PostCompact",
+    "Stop",
+    "Interrupt",
+];
+
 /// What Archer reads of Codex's `config.toml`. A missing file holds nothing.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::install) struct CodexConfig {
     /// The server named `archer`, if Codex has one.
     pub(in crate::install) archer_server: Option<Server>,
-    /// Whether the file sets hooks of its own, in a `[hooks]` table, which Codex loads
-    /// beside `hooks.json`, with a warning.
+    /// Whether the file sets hooks of its own, in `[[hooks.<event>]]` tables, which Codex
+    /// loads beside `hooks.json`, with a warning.
     pub(in crate::install) inline_hooks: bool,
     /// Whether `[features] hooks = false` turns every hook off.
     pub(in crate::install) hooks_disabled: bool,
@@ -88,7 +107,11 @@ fn parse(table: &Table) -> CodexConfig {
         .and_then(|features| features.get("hooks"))
         .and_then(Value::as_bool)
         == Some(false);
-    CodexConfig { archer_server, inline_hooks: table.contains_key("hooks"), hooks_disabled }
+    let inline_hooks = table
+        .get("hooks")
+        .and_then(Value::as_table)
+        .is_some_and(|hooks| HOOK_EVENTS.iter().any(|event| hooks.contains_key(*event)));
+    CodexConfig { archer_server, inline_hooks, hooks_disabled }
 }
 
 #[cfg(test)]
@@ -135,6 +158,15 @@ mod tests {
         assert!(parsed("[features]\nhooks = false\n").hooks_disabled);
         assert!(!parsed("[features]\nhooks = true\n").hooks_disabled);
         assert_eq!(parsed(""), CodexConfig::default());
+    }
+
+    #[test]
+    fn hook_trust_records_are_not_inline_hooks() {
+        let config = parsed(
+            "[hooks.state.\"/x/hooks.json:session_start:0:0\"]\ntrusted_hash = \"sha256:00\"\n",
+        );
+
+        assert_eq!(config, CodexConfig::default());
     }
 
     #[test]
