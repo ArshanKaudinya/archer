@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::{ExitCode, ExitStatus};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use rustix::process::{Signal, getpid, kill_process};
 
@@ -29,7 +30,7 @@ use crate::runner::{GUARD_ENGINE, Settings, Stage};
 )]
 struct Cli {
     /// The set of cases to run. Tune prompts on `dev` only.
-    #[arg(long, value_enum, default_value_t = Set::Dev)]
+    #[arg(long, default_value_t = Set::Dev, value_parser = set_parser())]
     set: Set,
     /// Run only this case. Repeat it to run several.
     #[arg(long = "case", value_name = "NAME")]
@@ -42,7 +43,7 @@ struct Cli {
     model: Option<String>,
     /// Review with this stage, which Archer leaves off by default, to measure what it adds.
     /// Repeat it for several.
-    #[arg(long, value_enum, value_name = "STAGE")]
+    #[arg(long, value_name = "STAGE", value_parser = stage_parser())]
     with: Vec<Stage>,
     /// A new or empty folder for the repositories and Archer's home, by default
     /// `target/evals/<unix time>`.
@@ -53,6 +54,14 @@ struct Cli {
     json: bool,
     #[command(subcommand)]
     internal: Option<Internal>,
+}
+
+fn set_parser() -> impl TypedValueParser<Value = Set> {
+    PossibleValuesParser::new(Set::ALL.map(Set::as_str)).try_map(|text| text.parse::<Set>())
+}
+
+fn stage_parser() -> impl TypedValueParser<Value = Stage> {
+    PossibleValuesParser::new(Stage::ALL.map(Stage::as_str)).try_map(|text| text.parse::<Stage>())
 }
 
 /// What the runner starts `archer-evals` itself for.
@@ -110,4 +119,28 @@ fn run(cli: Cli) -> Result<(), String> {
         print!("{}", report.text());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::{Cli, Set, Stage};
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn set_and_stage_take_their_names_and_set_defaults_to_dev() {
+        let default = Cli::try_parse_from(["archer-evals"]).unwrap();
+        let chosen =
+            Cli::try_parse_from(["archer-evals", "--set", "heldout", "--with", "refutation"])
+                .unwrap();
+
+        assert_eq!((default.set, default.with), (Set::Dev, Vec::new()));
+        assert_eq!((chosen.set, chosen.with), (Set::Heldout, vec![Stage::Refutation]));
+        assert!(Cli::try_parse_from(["archer-evals", "--set", "Dev"]).is_err());
+    }
 }

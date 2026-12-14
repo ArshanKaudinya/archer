@@ -12,14 +12,15 @@ use archer_core::paths::Paths;
 
 use self::tools::{Workspace, Worktree};
 use super::current_repo;
+use super::resolve::agent_parser;
 use crate::output::{Failure, Output};
 
 /// Arguments of `archer mcp`.
 #[derive(Debug, Clone, Copy, clap::Args)]
 pub(crate) struct Args {
-    /// The coding agent this server serves: claude, codex, cursor or gemini. With it, the
-    /// agent can resolve findings and add notes, and its verdicts count as that agent's.
-    #[arg(long, value_name = "AGENT")]
+    /// The coding agent this server serves. With it, the agent can resolve findings and add
+    /// notes, and its verdicts count as that agent's.
+    #[arg(long, value_name = "AGENT", value_parser = agent_parser())]
     agent: Option<Agent>,
 }
 

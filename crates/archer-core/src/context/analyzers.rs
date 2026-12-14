@@ -25,8 +25,10 @@ use std::ops::RangeInclusive;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use crate::closed_set::UnknownValue;
 use crate::escape;
 use crate::git::{Blob, BlobError, BlobId, GitError, Repo, TreeId};
 use crate::paths::repository_cache;
@@ -109,6 +111,18 @@ impl Analyzer {
 impl fmt::Display for Analyzer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+impl FromStr for Analyzer {
+    type Err = UnknownValue;
+
+    /// Parses the analyzer's [`name`](Analyzer::name).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Analyzer::ALL
+            .into_iter()
+            .find(|analyzer| analyzer.name() == s)
+            .ok_or_else(|| UnknownValue::new("analyzer", s, Analyzer::ALL.map(Analyzer::name)))
     }
 }
 
@@ -1037,6 +1051,18 @@ mod tests {
 
         assert_eq!(names, ["ruff", "gitleaks", "semgrep", "eslint", "tsc", "clippy"]);
         assert_eq!(Analyzer::Clippy.to_string(), "clippy");
+    }
+
+    #[test]
+    fn an_analyzer_parses_from_its_name_only() {
+        for analyzer in Analyzer::ALL {
+            assert_eq!(analyzer.name().parse::<Analyzer>(), Ok(analyzer));
+        }
+        assert_eq!(
+            "Ruff".parse::<Analyzer>().unwrap_err().to_string(),
+            "`Ruff` is not a valid analyzer; expected one of ruff, gitleaks, semgrep, eslint, \
+             tsc, clippy"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@
 
 pub mod actionable;
 pub mod agent;
+pub mod closed_set;
 pub mod config;
 pub mod context;
 pub mod deliver;

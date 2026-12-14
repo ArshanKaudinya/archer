@@ -13,6 +13,8 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::agent::Agent;
+use crate::closed_set;
+use crate::closed_set::UnknownValue;
 use crate::escape;
 use crate::git::CommitId;
 use crate::queue::{JobId, RepoId};
@@ -56,83 +58,6 @@ impl FromStr for FindingId {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("`{0}` is not a finding id; ids are whole numbers from 1, such as 43")]
 pub struct InvalidFindingId(String);
-
-/// A value that is not in one of the closed sets of this module.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{value}` is not a valid {set}; expected one of {expected}")]
-pub struct UnknownValue {
-    set: &'static str,
-    value: String,
-    expected: String,
-}
-
-impl UnknownValue {
-    fn new<'a>(set: &'static str, value: &str, expected: impl Iterator<Item = &'a str>) -> Self {
-        Self {
-            set,
-            value: escape::for_display(value).into_owned(),
-            expected: expected.collect::<Vec<_>>().join(", "),
-        }
-    }
-}
-
-/// Declares a closed set whose text form, used in the database, in JSON and on the command
-/// line, is written once per value.
-macro_rules! closed_set {
-    (
-        $(#[$meta:meta])*
-        $name:ident as $set:literal {
-            $( $(#[$variant_meta:meta])* $variant:ident = $text:literal, )+
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum $name {
-            $( $(#[$variant_meta])* $variant, )+
-        }
-
-        impl $name {
-            /// Every value, in declaration order.
-            pub const ALL: [$name; [$($text),+].len()] = [$($name::$variant),+];
-
-            /// The text stored in the database and used in JSON.
-            #[must_use]
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $( $name::$variant => $text, )+
-                }
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = UnknownValue;
-
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
-                $name::ALL.iter().copied().find(|value| value.as_str() == s).ok_or_else(|| {
-                    UnknownValue::new($set, s, $name::ALL.iter().map(|value| value.as_str()))
-                })
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(self.as_str())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
-            }
-        }
-    };
-}
 
 closed_set! {
     /// How much harm the defect a finding describes could do. Ordered from least to most.

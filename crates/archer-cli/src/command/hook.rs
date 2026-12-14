@@ -52,12 +52,16 @@ const WAKE_STATUS: u8 = 2;
 /// Arguments of `archer hook`. Clap takes them as they are and [`parse`] reads them, so
 /// that no argument an agent passes can make the hook fail.
 #[derive(Debug, clap::Args)]
-#[command(override_usage = "archer hook claude <post-tool-use|post-tool-use-failure|stop|\
-                            user-prompt-submit|session-start>")]
+#[command(override_usage = usage())]
 pub(crate) struct Args {
     /// The agent, then its hook event. The event's input is read as JSON from stdin.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
     args: Vec<String>,
+}
+
+/// `archer hook claude <post-tool-use|…>`, listing every event Archer handles.
+fn usage() -> String {
+    format!("archer hook claude <{}>", ClaudeEvent::ALL.map(ClaudeEvent::argument).join("|"))
 }
 
 /// The fields of Claude Code's hook input that every event uses.
@@ -511,7 +515,7 @@ mod tests {
     use archer_core::ipc::Wake;
     use archer_core::time::Timestamp;
 
-    use super::{ClaudeEvent, Stop, ToolUse, engine_runs, made_during, parse};
+    use super::{ClaudeEvent, Stop, ToolUse, engine_runs, made_during, parse, usage};
 
     #[test]
     fn an_engine_too_busy_to_answer_the_wake_up_still_counts_as_running() {
@@ -528,6 +532,15 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!((busy, woken, stopped), (true, true, false));
+    }
+
+    #[test]
+    fn usage_lists_every_claude_event() {
+        assert_eq!(
+            usage(),
+            "archer hook claude <post-tool-use|post-tool-use-failure|stop|user-prompt-submit|\
+             session-start>"
+        );
     }
 
     fn parse_words(args: &str) -> Result<ClaudeEvent, String> {
@@ -550,7 +563,7 @@ mod tests {
             ("claude", "no Claude Code hook given"),
             ("claude Stop", "`Stop` is not a Claude Code hook Archer handles"),
             ("codex stop", "Archer has no hooks for codex yet"),
-            ("aider stop", "`aider` is not a supported agent"),
+            ("aider stop", "`aider` is not a valid agent"),
         ] {
             let error = parse_words(args).unwrap_err();
             assert!(error.starts_with(expected), "{args}: {error}");

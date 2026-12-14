@@ -16,8 +16,8 @@ use archer_core::queue::{self, Job, JobId, JobState, QueueError, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use rustix::process::{Pid, Signal, kill_process};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::case::{Case, Set};
@@ -56,19 +56,11 @@ pub(crate) struct Settings {
     pub(crate) with: Vec<Stage>,
 }
 
-/// A stage of the review that Archer leaves off by default and the suite can turn on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Stage {
-    /// The second call that tries to refute each finding that could be delivered.
-    Refutation,
-}
-
-impl Stage {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Stage::Refutation => "refutation",
-        }
+archer_core::closed_set! {
+    /// A stage of the review that Archer leaves off by default and the suite can turn on.
+    Stage as "stage" {
+        /// The second call that tries to refute each finding that could be delivered.
+        Refutation = "refutation",
     }
 }
 
@@ -816,6 +808,12 @@ mod tests {
 
         let text = fs::read_to_string(work.root.join("config/archer/config.toml")).unwrap();
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn stages_are_spelled_as_the_reports_spell_them() {
+        assert_eq!(Stage::ALL.map(Stage::as_str), ["refutation"]);
+        assert_eq!(serde_json::to_string(&Stage::Refutation).unwrap(), "\"refutation\"");
     }
 
     #[test]

@@ -22,8 +22,8 @@ use crate::output::{Failure, Message, Output};
                             archer notify [--agent <AGENT>] [--session <ID>] rewrite <amend|rebase>")]
 pub(crate) struct Args {
     /// `commit` after a commit, or `rewrite amend|rebase` after a rewrite, with git's
-    /// `<old> <new>` lines on stdin. `--agent <claude|codex|cursor|gemini>` and
-    /// `--session <id>` name the agent session that caused it.
+    /// `<old> <new>` lines on stdin. `--agent <agent>`, one of the agents Archer supports,
+    /// and `--session <id>` name the agent session that caused it.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
     args: Vec<String>,
 }
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn invalid_arguments_are_explained() {
         for (args, expected) in [
-            ("--agent bogus commit", "`bogus` is not a supported agent"),
+            ("--agent bogus commit", "`bogus` is not a valid agent"),
             ("commit --agent", "`--agent` needs a value"),
             ("--bogus commit", "`--bogus` is not an option"),
             ("", "no event given"),

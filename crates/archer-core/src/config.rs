@@ -1076,17 +1076,11 @@ fn parse_analyzers(setting: Setting<Vec<String>>) -> Result<BTreeSet<Analyzer>, 
     names
         .iter()
         .map(|name| {
-            Analyzer::ALL.into_iter().find(|analyzer| analyzer.name() == name).ok_or_else(|| {
-                let known: Vec<&str> = Analyzer::ALL.into_iter().map(Analyzer::name).collect();
-                ConfigError::Invalid {
-                    key: "analyzers.disabled",
-                    value: format!("{names:?}"),
-                    origin: origin.clone(),
-                    requirement: format!(
-                        "{name:?} is not an analyzer; every entry must be one of {}",
-                        known.join(", ")
-                    ),
-                }
+            name.parse::<Analyzer>().map_err(|error| ConfigError::Invalid {
+                key: "analyzers.disabled",
+                value: format!("{names:?}"),
+                origin: origin.clone(),
+                requirement: error.to_string(),
             })
         })
         .collect()
@@ -1540,9 +1534,8 @@ mod tests {
         assert_global_rejects_with(
             "[analyzers]\ndisabled = [\"ruff\", \"eslnt\"]\n",
             &format!(
-                "invalid analyzers.disabled = [\"ruff\", \"eslnt\"] from {GLOBAL}: \"eslnt\" is \
-                 not an analyzer; every entry must be one of ruff, gitleaks, semgrep, eslint, tsc, \
-                 clippy"
+                "invalid analyzers.disabled = [\"ruff\", \"eslnt\"] from {GLOBAL}: `eslnt` is \
+                 not a valid analyzer; expected one of ruff, gitleaks, semgrep, eslint, tsc, clippy"
             ),
         );
         assert_global_rejects("[analyzers]\ndisabled = [\"Ruff\"]\n", "analyzers.disabled");

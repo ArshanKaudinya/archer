@@ -1,63 +1,30 @@
 //! The coding agents Archer works with.
 
-use std::fmt;
-use std::str::FromStr;
+use crate::closed_set;
 
-/// A coding agent with an Archer adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Agent {
-    /// Claude Code.
-    Claude,
-    /// Codex CLI.
-    Codex,
-    /// Cursor.
-    Cursor,
-    /// Gemini CLI.
-    Gemini,
-}
-
-impl Agent {
-    /// Every agent, in a stable order.
-    pub const ALL: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Cursor, Agent::Gemini];
-
-    /// The name used in events, the database and on the command line.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-            Agent::Cursor => "cursor",
-            Agent::Gemini => "gemini",
-        }
-    }
-}
-
-impl fmt::Display for Agent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// A name that is not one of [`Agent::ALL`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` is not a supported agent; expected one of claude, codex, cursor, gemini")]
-pub struct UnknownAgent(String);
-
-impl FromStr for Agent {
-    type Err = UnknownAgent;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Agent::ALL
-            .into_iter()
-            .find(|agent| agent.as_str() == s)
-            .ok_or_else(|| UnknownAgent(s.to_owned()))
+closed_set! {
+    /// A coding agent with an Archer adapter. Its text form is the name used in events, the
+    /// database and on the command line.
+    Agent as "agent" {
+        /// Claude Code.
+        Claude = "claude",
+        /// Codex CLI.
+        Codex = "codex",
+        /// Cursor.
+        Cursor = "cursor",
+        /// Gemini CLI.
+        Gemini = "gemini",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_pinned() {
+        assert_eq!(Agent::ALL.map(Agent::as_str), ["claude", "codex", "cursor", "gemini"]);
+    }
 
     #[test]
     fn names_round_trip_through_str_and_serde() {
@@ -70,8 +37,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_names_are_rejected() {
+    fn unknown_names_are_rejected_with_the_supported_ones() {
         assert!("Claude".parse::<Agent>().is_err());
-        assert!("aider".parse::<Agent>().is_err());
+        assert_eq!(
+            "aider".parse::<Agent>().unwrap_err().to_string(),
+            "`aider` is not a valid agent; expected one of claude, codex, cursor, gemini"
+        );
     }
 }

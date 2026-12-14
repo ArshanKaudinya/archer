@@ -31,7 +31,7 @@ pub(crate) struct Args {
 
     /// The coding agent giving the verdict, for agents resolving the findings delivered to
     /// them.
-    #[arg(long, hide = true, value_name = "AGENT")]
+    #[arg(long, hide = true, value_name = "AGENT", value_parser = agent_parser())]
     agent: Option<Agent>,
 }
 
@@ -136,6 +136,11 @@ fn verb(verdict: Verdict) -> &'static str {
     }
 }
 
+/// Parses `--agent`, so that `--help` lists every agent Archer supports.
+pub(super) fn agent_parser() -> impl TypedValueParser<Value = Agent> {
+    PossibleValuesParser::new(Agent::ALL.map(Agent::as_str)).try_map(|text| text.parse::<Agent>())
+}
+
 fn verdict_parser() -> impl TypedValueParser<Value = Verdict> {
     let values =
         Verdict::ALL.map(|verdict| PossibleValue::new(verdict.as_str()).alias(verb(verdict)));
@@ -145,4 +150,32 @@ fn verdict_parser() -> impl TypedValueParser<Value = Verdict> {
             .find(|&verdict| verb(verdict) == text)
             .map_or_else(|| text.parse::<Verdict>(), Ok)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Arg, Command};
+
+    use super::*;
+
+    #[test]
+    fn agent_parser_lists_and_takes_every_agent_and_nothing_else() {
+        let command = Command::new("resolve")
+            .arg(Arg::new("agent").long("agent").value_parser(agent_parser()));
+        let listed: Vec<String> = command
+            .get_arguments()
+            .flat_map(Arg::get_possible_values)
+            .map(|value| value.get_name().to_owned())
+            .collect();
+
+        assert_eq!(listed, ["claude", "codex", "cursor", "gemini"]);
+        for agent in Agent::ALL {
+            let matches = command
+                .clone()
+                .try_get_matches_from(["resolve", "--agent", agent.as_str()])
+                .unwrap();
+            assert_eq!(matches.get_one::<Agent>("agent"), Some(&agent));
+        }
+        assert!(command.try_get_matches_from(["resolve", "--agent", "Claude"]).is_err());
+    }
 }

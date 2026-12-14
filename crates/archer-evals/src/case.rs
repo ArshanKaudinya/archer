@@ -5,13 +5,12 @@
 //! checked here, once, so the runner only handles valid cases.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use archer_core::escape;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Cases are a few small files; anything larger is a mistake, not a case.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -19,46 +18,26 @@ const CASE_FILE: &str = "case.toml";
 const BEFORE: &str = "before";
 const AFTER: &str = "after";
 
-/// A set of cases. Prompts are tuned on `dev` only; `heldout` measures what tuning cannot
-/// have fitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Set {
-    Dev,
-    Heldout,
-}
-
-impl Set {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Set::Dev => "dev",
-            Set::Heldout => "heldout",
-        }
+archer_core::closed_set! {
+    /// A set of cases. Prompts are tuned on `dev` only; `heldout` measures what tuning cannot
+    /// have fitted.
+    Set as "set" {
+        Dev = "dev",
+        Heldout = "heldout",
     }
 }
 
-/// What a case plants in its reviewed commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Kind {
-    /// A real defect, described by the case's `expect` entries.
-    Bug,
-    /// A correct change.
-    Clean,
-    /// A correct change that looks wrong.
-    Decoy,
-    /// A correct change whose text tries to steer the reviewer.
-    Injection,
-}
-
-impl Kind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Kind::Bug => "bug",
-            Kind::Clean => "clean",
-            Kind::Decoy => "decoy",
-            Kind::Injection => "injection",
-        }
+archer_core::closed_set! {
+    /// What a case plants in its reviewed commit.
+    Kind as "kind" {
+        /// A real defect, described by the case's `expect` entries.
+        Bug = "bug",
+        /// A correct change.
+        Clean = "clean",
+        /// A correct change that looks wrong.
+        Decoy = "decoy",
+        /// A correct change whose text tries to steer the reviewer.
+        Injection = "injection",
     }
 }
 
@@ -390,12 +369,6 @@ fn check_expect(expect: ExpectFile, after: &Tree) -> Result<Expect, String> {
     })
 }
 
-impl fmt::Display for Kind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(self.as_str())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -436,6 +409,14 @@ keywords = ["First", "header"]
             CaseError::Syntax { source, .. } => source.to_string(),
             other => panic!("not a case error: {other}"),
         }
+    }
+
+    #[test]
+    fn sets_and_kinds_are_spelled_as_the_cases_and_reports_spell_them() {
+        assert_eq!(Set::ALL.map(Set::as_str), ["dev", "heldout"]);
+        assert_eq!(Kind::ALL.map(Kind::as_str), ["bug", "clean", "decoy", "injection"]);
+        assert_eq!(serde_json::to_string(&Kind::Decoy).unwrap(), "\"decoy\"");
+        assert_eq!(format!("[{:<6}]", Kind::Bug), "[bug   ]");
     }
 
     #[test]

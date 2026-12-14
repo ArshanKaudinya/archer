@@ -75,6 +75,13 @@ A new crate is split out of `archer-core` only when a boundary has become clear.
   silencing is right, do it on the smallest scope with a comment saying why.
 - `unsafe` is forbidden across the workspace.
 - Public items have doc comments. Comments explain why, not what.
+- A closed set of values with one text form is declared with `closed_set!`
+  (`archer_core::closed_set`), which writes each value and its text once and derives `ALL`,
+  `as_str`, `Display`, `FromStr`, serde and the error that lists the values from them. A
+  command-line argument takes it with `PossibleValuesParser::new(T::ALL.map(T::as_str))`, so
+  that `--help` lists its values. A set the macro cannot express, such as one with two text
+  forms, keeps one `ALL` array and derives its parsing, usage and error lists from that.
+  Doc comments do not repeat the values; they point to the type.
 
 ## Errors
 

@@ -9,6 +9,7 @@ use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::agent::Agent;
+use crate::closed_set;
 use crate::escape;
 use crate::git::{CommitId, Snapshot};
 use crate::review::Triage;
@@ -147,48 +148,19 @@ impl Priority {
     }
 }
 
-/// Where a job is in its life: `queued → running → done | failed | cancelled`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum JobState {
-    /// Waiting to run once its next attempt is due.
-    Queued,
-    /// Being reviewed now.
-    Running,
-    /// Reviewed.
-    Done,
-    /// Ended with an error that cannot be retried.
-    Failed,
-    /// Superseded before it ran.
-    Cancelled,
-}
-
-impl JobState {
-    const ALL: [JobState; 5] = [
-        JobState::Queued,
-        JobState::Running,
-        JobState::Done,
-        JobState::Failed,
-        JobState::Cancelled,
-    ];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            JobState::Queued => "queued",
-            JobState::Running => "running",
-            JobState::Done => "done",
-            JobState::Failed => "failed",
-            JobState::Cancelled => "cancelled",
-        }
-    }
-
-    fn parse(s: &str) -> Option<JobState> {
-        JobState::ALL.into_iter().find(|state| state.as_str() == s)
-    }
-}
-
-impl fmt::Display for JobState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+closed_set! {
+    /// Where a job is in its life: `queued → running → done | failed | cancelled`.
+    JobState as "job state" {
+        /// Waiting to run once its next attempt is due.
+        Queued = "queued",
+        /// Being reviewed now.
+        Running = "running",
+        /// Reviewed.
+        Done = "done",
+        /// Ended with an error that cannot be retried.
+        Failed = "failed",
+        /// Superseded before it ran.
+        Cancelled = "cancelled",
     }
 }
 
@@ -1249,12 +1221,9 @@ fn current_state(conn: &Connection, id: JobId) -> rusqlite::Result<Option<String
 fn not_running(id: JobId, state: Option<&str>) -> QueueError {
     match state {
         None => QueueError::UnknownJob { id },
-        Some(state) => match JobState::parse(state) {
-            Some(state) => QueueError::NotRunning { id, state },
-            None => QueueError::InvalidRow {
-                id,
-                detail: escape::for_display(&format!("unknown state `{state}`")).into_owned(),
-            },
+        Some(state) => match state.parse::<JobState>() {
+            Ok(state) => QueueError::NotRunning { id, state },
+            Err(error) => QueueError::InvalidRow { id, detail: error.to_string() },
         },
     }
 }
@@ -1283,7 +1252,7 @@ fn parse_job(id: JobId, row: &Row<'_>) -> Result<Job, String> {
         target: Target::decode(&kind, &target)?,
         priority: Priority::from_value(priority)
             .ok_or_else(|| format!("unknown priority {priority}"))?,
-        state: JobState::parse(&state).ok_or_else(|| format!("unknown state `{state}`"))?,
+        state: state.parse::<JobState>().map_err(|e| e.to_string())?,
         attempts: column(row, "attempts")?,
         agent: agent.map(|agent| agent.parse::<Agent>()).transpose().map_err(|e| e.to_string())?,
         session: column(row, "session")?,
@@ -1375,6 +1344,14 @@ mod tests {
         assert_eq!(claim_next(store, T0).unwrap().unwrap().id, id);
         complete(store, id, T0).unwrap();
         id
+    }
+
+    #[test]
+    fn job_states_are_stored_as_the_check_constraint_spells_them() {
+        assert_eq!(
+            JobState::ALL.map(JobState::as_str),
+            ["queued", "running", "done", "failed", "cancelled"]
+        );
     }
 
     #[test]

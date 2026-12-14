@@ -258,6 +258,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | --- | --- |
 | `actionable` | Which findings you can act on now, the default selection of every command and server that lists them |
 | `agent` | The coding agents Archer knows: `claude`, `codex`, `cursor` and `gemini` |
+| `closed_set` | The `closed_set!` macro, which declares a closed set of values and their text forms once, and the error for a value outside one |
 | `config` | Defaults, the global and repository config files, and environment overrides |
 | `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |
 | `deliver` | Which findings an agent session sees next, how many rounds of them it may be pushed between two of your prompts, the message it reads, and recognising a shell command that commits |

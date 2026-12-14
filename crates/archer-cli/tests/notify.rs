@@ -292,7 +292,7 @@ fn an_unknown_agent_exits_0_records_nothing_and_logs_one_line() {
     let log = sandbox.log();
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(
-        log.contains("archer notify --agent bogus commit: `bogus` is not a supported agent"),
+        log.contains("archer notify --agent bogus commit: `bogus` is not a valid agent"),
         "{log}"
     );
 }
