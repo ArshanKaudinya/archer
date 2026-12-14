@@ -13,6 +13,7 @@ use tree_sitter::{
 
 use super::language::{Grammar, Language};
 use super::{Definition, DefinitionKind, Import, IndexError, Reference, ReferenceKind};
+use crate::truncate;
 
 /// Larger files are recorded as too large without being parsed.
 pub(crate) const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -401,11 +402,7 @@ pub(crate) fn compact_text(node: Node<'_>, source: &[u8]) -> String {
 
 /// `text`, cut to at most `max_bytes` on a character boundary.
 pub(crate) fn capped(text: &str, max_bytes: usize) -> String {
-    let mut end = text.len().min(max_bytes);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.get(..end).unwrap_or_default().to_owned()
+    truncate::to_bytes(text, max_bytes).to_owned()
 }
 
 /// From the start of the definition to its body, or the whole definition when it has no

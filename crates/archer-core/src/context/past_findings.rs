@@ -9,10 +9,10 @@ use crate::finding::{self, Finding, FindingError, PastFinding, State};
 use crate::git::CommitId;
 use crate::queue::{JobId, RepoId};
 use crate::store::Store;
+use crate::truncate;
 
 const MAX_FINDINGS_PER_PATH: usize = 10;
 const MAX_LINE_BYTES: usize = 300;
-const CUT_MARK: char = '…';
 
 /// The findings of the change under review itself. They are left out of its past findings,
 /// so a review of an unchanged target sends the same prompts as the one before it, and the
@@ -83,11 +83,18 @@ fn entry(past: &PastFinding) -> PastEntry {
         format!("lines {}-{}", finding.line_start, finding.line_end)
     };
     let lead = format!("- {}, {range}, {}: ", finding.state, finding.category);
-    let first = capped(&format!("{lead}{}", one_line(&finding.title)));
+    let first =
+        truncate::to_bytes_marked(&format!("{lead}{}", one_line(&finding.title)), MAX_LINE_BYTES);
     let title = first.get(lead.len()..).unwrap_or_default().to_owned();
-    let mut details = vec![capped(&format!("  evidence: {}", one_line(&finding.evidence)))];
+    let mut details = vec![truncate::to_bytes_marked(
+        &format!("  evidence: {}", one_line(&finding.evidence)),
+        MAX_LINE_BYTES,
+    )];
     if let Some(reason) = &past.rejection_reason {
-        details.push(capped(&format!("  reason: {}", one_line(reason))));
+        details.push(truncate::to_bytes_marked(
+            &format!("  reason: {}", one_line(reason)),
+            MAX_LINE_BYTES,
+        ));
     }
     PastEntry { lead, title, dictated: finding.dictated, details }
 }
@@ -97,18 +104,6 @@ fn entry(past: &PastFinding) -> PastEntry {
 fn one_line(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     escape_for_prompt(&collapsed).into_owned()
-}
-
-/// `line`, cut to [`MAX_LINE_BYTES`] on a character boundary, ending in `…` when cut.
-fn capped(line: &str) -> String {
-    if line.len() <= MAX_LINE_BYTES {
-        return line.to_owned();
-    }
-    let mut cut = MAX_LINE_BYTES - CUT_MARK.len_utf8();
-    while !line.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}{CUT_MARK}", &line[..cut])
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
 use crate::finding::{Gate, NewFinding, Severity, Threshold, normalize_evidence};
 use crate::git::{Blob, Repo};
 use crate::model::Backend;
+use crate::truncate;
 
 /// The most findings of one review that are refuted.
 const MAX_REFUTED: usize = 5;
@@ -30,7 +31,6 @@ const EXCERPT_SIZES: [u32; 3] = [EXCERPT_LINES, EXCERPT_LINES / 2, EXCERPT_LINES
 /// A line of the excerpt is cut to this many bytes, so one minified line cannot fill the
 /// prompt.
 const MAX_LINE_BYTES: usize = 240;
-const CUT_MARK: char = '…';
 /// A larger file shows no excerpt.
 const MAX_FILE_BYTES: u64 = 1 << 20;
 /// The answer is five short fields. A cap well below a pass's leaves the prompt the room that
@@ -358,7 +358,7 @@ impl Excerpt {
         let lines = all
             .get(usize::try_from(first - 1).ok()?..usize::try_from(last).ok()?)?
             .iter()
-            .map(|line| capped(&escape_for_prompt(line)))
+            .map(|line| truncate::to_bytes_marked(&escape_for_prompt(line), MAX_LINE_BYTES))
             .collect();
         Some(Excerpt { first, lines })
     }
@@ -366,18 +366,6 @@ impl Excerpt {
     fn last(&self) -> u32 {
         self.first + u32::try_from(self.lines.len()).unwrap_or(u32::MAX) - 1
     }
-}
-
-/// `line`, cut to [`MAX_LINE_BYTES`] on a character boundary, ending in `…` when cut.
-fn capped(line: &str) -> String {
-    if line.len() <= MAX_LINE_BYTES {
-        return line.to_owned();
-    }
-    let mut cut = MAX_LINE_BYTES - CUT_MARK.len_utf8();
-    while !line.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}{CUT_MARK}", &line[..cut])
 }
 
 /// The task that ends the user message of a refutation: its instructions, with `claim`
@@ -668,6 +656,7 @@ mod tests {
     use crate::finding::{Category, MinConfidence, Pass, Report};
     use crate::model::{AnsweredBy, ChatRequest, ChatResponse, ModelError, StopReason};
     use crate::review::CallOutcome;
+    use crate::truncate::CUT_MARK;
 
     /// An example of `prompts/refutation.md`: its diff, the file after the change, and the
     /// claim.

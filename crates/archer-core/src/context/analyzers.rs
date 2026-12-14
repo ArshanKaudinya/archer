@@ -33,6 +33,7 @@ use crate::escape;
 use crate::git::{Blob, BlobError, BlobId, GitError, Repo, TreeId};
 use crate::paths::repository_cache;
 use crate::process::{self, Failure, Limits};
+use crate::truncate;
 
 /// The most hints kept from one analyzer.
 pub(super) const MAX_HINTS: usize = 50;
@@ -889,14 +890,7 @@ fn first_changed_line(changed: &[RangeInclusive<u32>], start: u32, end: u32) -> 
 
 /// The longest start of `text` of at most `max_bytes` bytes that ends on a character.
 fn cut_to(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    truncate::to_bytes(text, max_bytes)
 }
 
 #[cfg(test)]

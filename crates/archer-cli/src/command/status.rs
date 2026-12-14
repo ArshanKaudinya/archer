@@ -171,7 +171,9 @@ fn model_text(model: &ModelConfig, error: Option<&ModelError>) -> String {
         Some(ModelError::ModelNotFound { .. }) => {
             format!("model not pulled · run `ollama pull {}`", escape::for_display(&model.name))
         }
-        Some(error) => truncated(&error.to_string(), MAX_ERROR_CHARS),
+        Some(error) => {
+            escape::for_display_truncated(&error.to_string(), MAX_ERROR_CHARS).into_owned()
+        }
     };
     format!("{} at {} · {state}", escape::for_display(&model.name), escape::for_display(&model.url))
 }
@@ -188,7 +190,9 @@ fn queue_text(queue: Option<&Queue>) -> String {
 fn failure_text(failure: &LastFailure) -> String {
     let target = short(&failure.target);
     match &failure.error {
-        Some(error) => format!("{target}: {}", truncated(error, MAX_ERROR_CHARS)),
+        Some(error) => {
+            format!("{target}: {}", escape::for_display_truncated(error, MAX_ERROR_CHARS))
+        }
         None => target,
     }
 }
@@ -262,14 +266,6 @@ fn short(target: &Target) -> String {
     }
 }
 
-/// `text` escaped, keeping at most `max_chars` of its characters and adding `…` when cut.
-fn truncated(text: &str, max_chars: usize) -> String {
-    match text.char_indices().nth(max_chars) {
-        None => escape::for_display(text).into_owned(),
-        Some((cut, _)) => format!("{}…", escape::for_display(&text[..cut])),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -282,7 +278,6 @@ mod tests {
 
     use super::{
         Envelope, Findings, LastFailure, Queue, STATUS_VERSION, Status, Trust, to_json, to_lines,
-        truncated,
     };
 
     const SHA: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
@@ -467,12 +462,5 @@ mod tests {
     #[test]
     fn json_says_an_untrusted_repository_has_no_since() {
         assert_eq!(to_json(&nothing_set_up())["trust"], json!({ "trusted": false, "since": null }));
-    }
-
-    #[test]
-    fn truncated_escapes_and_cuts_by_characters() {
-        assert_eq!(truncated("a\u{202E}b\tc", 10), "a\\u{202E}b\\tc");
-        assert_eq!(truncated("naïve text", 5), "naïve…");
-        assert_eq!(truncated("short", 5), "short");
     }
 }

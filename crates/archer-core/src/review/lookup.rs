@@ -27,6 +27,7 @@ use crate::model::ModelError;
 use crate::queue::Target;
 use crate::store::Store;
 use crate::time::Timestamp;
+use crate::truncate;
 
 /// The most lookups one plan may ask for, as its schema says.
 pub(crate) const MAX_LOOKUPS: usize = 4;
@@ -42,7 +43,6 @@ const MAX_TITLE_BYTES: usize = 200;
 const MAX_LINE_BYTES: usize = 240;
 const MAX_BLOB_BYTES: u64 = 1 << 20;
 const HISTORY_TIME_LIMIT: Duration = Duration::from_secs(5);
-const CUT_MARK: char = '…';
 /// What stands between a line's number and its text in what `read_file` answers.
 const NUMBER_SEPARATOR: char = '\t';
 
@@ -75,7 +75,7 @@ impl Lookup {
                 format!("line_history {}, lines {start} to {end}", escape_path(path))
             }
         };
-        cut_line(&title, MAX_TITLE_BYTES)
+        truncate::to_bytes_marked(&title, MAX_TITLE_BYTES)
     }
 }
 
@@ -169,7 +169,7 @@ impl<'a> Sources<'a> {
         let first = usize::try_from(start - 1).unwrap_or(usize::MAX);
         let mut out = String::new();
         for (number, line) in (start..=last).zip(lines.iter().skip(first)) {
-            let line = cut_line(&escape_for_prompt(line), MAX_LINE_BYTES);
+            let line = truncate::to_bytes_marked(&escape_for_prompt(line), MAX_LINE_BYTES);
             let _ = writeln!(out, "{number}{NUMBER_SEPARATOR}{line}");
         }
         if last < end {
@@ -239,7 +239,9 @@ impl<'a> Sources<'a> {
                     let index = usize::try_from(located.item.line).ok()?.checked_sub(1)?;
                     text.lines().nth(index)
                 })
-                .map(|line| cut_line(&escape_for_prompt(line.trim()), MAX_LINE_BYTES))
+                .map(|line| {
+                    truncate::to_bytes_marked(&escape_for_prompt(line.trim()), MAX_LINE_BYTES)
+                })
                 .unwrap_or_default();
             let _ = writeln!(
                 out,
@@ -502,18 +504,6 @@ pub(crate) fn unnumbered(line: &str) -> &str {
         }
         _ => line,
     }
-}
-
-/// `line` cut to at most `max_bytes`, on a character boundary, marked where it was cut.
-fn cut_line(line: &str, max_bytes: usize) -> String {
-    if line.len() <= max_bytes {
-        return line.to_owned();
-    }
-    let mut end = max_bytes - CUT_MARK.len_utf8();
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{CUT_MARK}", &line[..end])
 }
 
 #[cfg(test)]

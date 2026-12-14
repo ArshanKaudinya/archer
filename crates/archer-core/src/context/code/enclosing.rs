@@ -14,6 +14,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 use crate::diff::{Hunk, Line, LineKind};
+use crate::truncate;
 
 /// The most lines of one file's hunks read. Hunks past them are not read, so a huge diff
 /// costs no more than this many lines.
@@ -257,11 +258,7 @@ fn own_lines_of_declarations(hunk: &Hunk) -> HashMap<&str, RangeInclusive<u32>> 
 /// The start of `text` that is read: at most [`MAX_LINE_BYTES`], cut on a character
 /// boundary.
 fn considered(text: &str) -> &str {
-    let mut end = text.len().min(MAX_LINE_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    truncate::to_bytes(text, MAX_LINE_BYTES)
 }
 
 /// The function a line declares, if it clearly declares one:

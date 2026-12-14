@@ -32,6 +32,7 @@ pub mod queue;
 pub mod review;
 pub mod store;
 pub mod time;
+mod truncate;
 pub mod trust;
 
 /// The version of Archer this crate was built as.

@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use super::LeftOut;
 use crate::diff::{escape_for_prompt, escape_path};
 use crate::git::{Blob, BlobError, BlobId, BlobReader, GitError, Repo};
+use crate::truncate;
 
 /// Call sites shown per symbol, as `docs/context.md` says.
 pub(super) const MAX_SITES: usize = 5;
@@ -23,7 +24,6 @@ const MAX_BLOB_BYTES: u64 = 1 << 20;
 /// covers hundreds of files of typical size, and bounds the time a change touching many
 /// widely used symbols spends reading.
 pub(super) const MAX_BYTES_READ: u64 = 32 << 20;
-const CUT_MARK: char = '…';
 /// What separates the number of a line of an excerpt from its content.
 const NUMBER_SEPARATOR: &str = "  \t";
 
@@ -202,7 +202,10 @@ impl Window<'_> {
             let Some(raw) = usize::try_from(number - 1).ok().and_then(|at| lines.get(at)) else {
                 break;
             };
-            let shown = capped(&escape_for_prompt(&String::from_utf8_lossy(raw)));
+            let shown = truncate::to_bytes_marked(
+                &escape_for_prompt(&String::from_utf8_lossy(raw)),
+                MAX_SITE_LINE_BYTES,
+            );
             let _ = write!(text, "\n{number:>width$}{NUMBER_SEPARATOR}{shown}");
         }
         text
@@ -252,18 +255,6 @@ fn lines_of(content: &[u8]) -> Vec<&[u8]> {
         return Vec::new();
     }
     body.split(|byte| *byte == b'\n').collect()
-}
-
-/// `line`, cut to [`MAX_SITE_LINE_BYTES`] on a character boundary, ending in `…` when cut.
-fn capped(line: &str) -> String {
-    if line.len() <= MAX_SITE_LINE_BYTES {
-        return line.to_owned();
-    }
-    let mut cut = MAX_SITE_LINE_BYTES - CUT_MARK.len_utf8();
-    while !line.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}{CUT_MARK}", &line[..cut])
 }
 
 #[cfg(test)]

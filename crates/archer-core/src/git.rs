@@ -25,6 +25,7 @@ pub use grep::{TreeLine, WordMatches, WordSearch};
 pub use history::{LineHistoryError, PastCommit};
 
 use crate::process;
+use crate::truncate::{self, CUT_MARK};
 
 const STDERR_LIMIT: usize = 2048;
 const TEMPORARY_INDEX_PREFIX: &str = "archer-temporary-index";
@@ -1222,11 +1223,7 @@ fn shorten(text: &str) -> String {
     if text.len() <= STDERR_LIMIT {
         return text.to_owned();
     }
-    let mut end = STDERR_LIMIT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
+    format!("{}{CUT_MARK}", truncate::to_bytes(text, STDERR_LIMIT))
 }
 
 #[cfg(test)]

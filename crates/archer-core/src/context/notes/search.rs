@@ -13,6 +13,7 @@ use super::Note;
 use crate::model::{Embedder, ModelError, OllamaEmbedder};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
+use crate::truncate;
 
 /// The most notes one search finds.
 pub const SEARCH_LIMIT: usize = 3;
@@ -281,11 +282,7 @@ fn content_hash(text: &str) -> String {
 
 /// The first [`MAX_QUERY_BYTES`] of `query`, cut at a character boundary.
 fn capped(query: &str) -> &str {
-    let mut end = query.len().min(MAX_QUERY_BYTES);
-    while !query.is_char_boundary(end) {
-        end -= 1;
-    }
-    &query[..end]
+    truncate::to_bytes(query, MAX_QUERY_BYTES)
 }
 
 /// The cosine of the angle between `a` and `b`, or 0 when either is all zeros. Summed in

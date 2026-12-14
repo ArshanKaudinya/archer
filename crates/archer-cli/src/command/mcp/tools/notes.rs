@@ -247,10 +247,14 @@ fn found_text(found: &[&Note], searched_by: &SearchedBy) -> String {
             "\n[{kind}] {path}  {title}",
             kind = note.kind.as_str(),
             path = escape::for_display(&note.path),
-            title = cut(title, MAX_TITLE_CHARS),
+            title = escape::for_display_truncated(title, MAX_TITLE_CHARS),
         );
         if !excerpt.is_empty() {
-            let _ = write!(text, "\n{QUOTE_INDENT}{}", cut(excerpt, MAX_EXCERPT_CHARS));
+            let _ = write!(
+                text,
+                "\n{QUOTE_INDENT}{}",
+                escape::for_display_truncated(excerpt, MAX_EXCERPT_CHARS)
+            );
         }
     }
     text
@@ -262,14 +266,6 @@ fn title_and_excerpt(note: &Note) -> (&str, &str) {
     let (first, rest) = note.body.split_once('\n').unwrap_or((&note.body, ""));
     let title = first.trim_start_matches('#').trim();
     if title.is_empty() { (&note.name, rest.trim()) } else { (title, rest.trim()) }
-}
-
-/// `text` escaped onto one line, cut to `max_chars` characters with `…` when longer.
-fn cut(text: &str, max_chars: usize) -> String {
-    match text.char_indices().nth(max_chars) {
-        None => escape::for_display(text).into_owned(),
-        Some((end, _)) => format!("{}…", escape::for_display(&text[..end])),
-    }
 }
 
 /// Writes the note `arguments` describe as a proposal, which no review reads, and names the

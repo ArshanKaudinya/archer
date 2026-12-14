@@ -280,6 +280,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `review` | Prompts, planning the model calls of a review, output validation, grounding and merging |
 | `store` | The SQLite database: connections, transactions and migrations |
 | `time` | Points in time, as Unix milliseconds in UTC |
+| `truncate` | Cutting text to a budget of bytes without splitting a character, and the mark of a cut (private) |
 | `trust` | Whether you let Archer run a repository's own tools, set with `archer trust` |
 
 `archer-cli` has one module per command in `crates/archer-cli/src/command/`, `output.rs`,

@@ -14,6 +14,8 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use crate::truncate::CUT_MARK;
+
 /// `text`, with every character that could break or disguise a line escaped.
 #[must_use]
 pub fn for_display(text: &str) -> Cow<'_, str> {
@@ -27,13 +29,14 @@ pub fn for_display(text: &str) -> Cow<'_, str> {
 
 /// Like [`for_display`], keeping at most `max_chars` characters of `text` and appending `…`
 /// when it cuts.
-pub(crate) fn for_display_truncated(text: &str, max_chars: usize) -> Cow<'_, str> {
+#[must_use]
+pub fn for_display_truncated(text: &str, max_chars: usize) -> Cow<'_, str> {
     match text.char_indices().nth(max_chars) {
         None => for_display(text),
         Some((cut, _)) => {
             let mut escaped = String::with_capacity(cut + 8);
             push_escaped(&mut escaped, &text[..cut]);
-            escaped.push('…');
+            escaped.push(CUT_MARK);
             Cow::Owned(escaped)
         }
     }

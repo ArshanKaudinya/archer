@@ -23,6 +23,7 @@ use crate::diff::escape_for_prompt;
 use crate::escape;
 use crate::git::{CommitId, CommitInfo, GitError, Repo};
 use crate::time::Timestamp;
+use crate::truncate;
 
 /// How much of the end of a transcript is read. Older requests matter less than the cost of
 /// reading a transcript of tens of megabytes.
@@ -250,10 +251,7 @@ pub(super) fn cut(mut text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
     }
-    let mut end = max_bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = truncate::to_bytes(&text, max_bytes).len();
     text.truncate(end);
     text.push_str(CUT_MARKER);
     text
