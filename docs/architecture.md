@@ -152,8 +152,9 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   needs no C library.
 - **One trait for model backends,** implemented by Ollama, and in tests by a replay backend
   that serves the responses a test records for it. Only `archer-core`'s test builds compile
-  it. Its embedding counterpart, `ReplayEmbedder`, is still public, because `archer-cli`'s
-  tests use it too.
+  it. Its embedding counterpart, `ReplayEmbedder`, and the `ModelError::NoRecording` it
+  returns are public only behind `archer-core`'s `test-support` feature, which only
+  `archer-cli`'s dev-dependencies enable, so the shipped binary carries neither.
 - **Model output is checked by deserializing it** into strict types: unknown fields are
   rejected and values are range-checked. Each pass also sends its JSON schema to the model.
 - **Dependencies for the core loop:** `clap`, `rusqlite` (bundled SQLite), `serde` and

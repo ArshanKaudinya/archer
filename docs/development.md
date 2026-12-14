@@ -149,6 +149,8 @@ findings.
   exceptions are tests of a deadline itself, which compare the times of two runs or assert
   bounds with wide margins.
 - Model calls in tests are replayed from recordings. No test calls a live model.
+- Test doubles another crate's tests need live behind `archer-core`'s `test-support`
+  feature, enabled only from `[dev-dependencies]`. Shipped code never uses them.
 - Review quality is measured by the eval suite, run by hand against the local model on
   every prompt change. [evals/README.md](../evals/README.md) says how to run it and add cases.
 

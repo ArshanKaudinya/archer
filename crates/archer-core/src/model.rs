@@ -1,10 +1,11 @@
 //! Model backends: the Ollama client and the call cache, for chat and for embeddings, and
-//! the replay backends that tests use.
+//! the replay backends that tests use, behind the `test-support` feature outside this crate.
 
 mod cached;
 mod ollama;
 #[cfg(test)]
 mod replay;
+#[cfg(any(test, feature = "test-support"))]
 mod replay_embedder;
 
 use std::time::Duration;
@@ -14,6 +15,7 @@ pub(crate) use ollama::with_default_tag;
 pub use ollama::{Ollama, OllamaEmbedder};
 #[cfg(test)]
 pub(crate) use replay::Replay;
+#[cfg(any(test, feature = "test-support"))]
 pub use replay_embedder::ReplayEmbedder;
 
 /// One prompt sent to a model, with the JSON schema its answer must follow.
@@ -223,6 +225,7 @@ pub enum ModelError {
         detail: String,
     },
     /// A replay backend has no recording for a request.
+    #[cfg(any(test, feature = "test-support"))]
     #[error(
         "no recorded model response for request key {key}: a test fixture is missing; record one for this request"
     )]
@@ -245,10 +248,11 @@ impl ModelError {
             // request.
             ModelError::Http { status, .. } => *status == 429 || *status >= 500,
             ModelError::InvalidResponse { .. }
-            // A replay backend answers the same request the same way.
-            | ModelError::NoRecording { .. }
             // A backend's URL does not change while it runs.
             | ModelError::InvalidUrl { .. } => false,
+            // A replay backend answers the same request the same way.
+            #[cfg(any(test, feature = "test-support"))]
+            ModelError::NoRecording { .. } => false,
         }
     }
 }
