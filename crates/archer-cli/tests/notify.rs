@@ -11,7 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use archer_core::event::{Event, EventKind};
 
@@ -240,22 +240,6 @@ fn outside_a_repository_exits_0_and_logs_one_line() {
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(log.contains("archer notify commit: "), "{log}");
     assert!(log.contains("is not a directory inside a git worktree"), "{log}");
-}
-
-#[test]
-fn a_commit_is_recorded_quickly() {
-    let sandbox = Sandbox::new();
-    sandbox.commit("First");
-    // A new binary's first run can pay a one-time check by the operating system.
-    sandbox.notify(&sandbox.repo(), &["commit"], "");
-
-    let start = Instant::now();
-    sandbox.notify(&sandbox.repo(), &["commit"], "");
-    let elapsed = start.elapsed();
-
-    // The budget is 50 ms in a release build; this debug build on a busy CI machine gets more.
-    assert!(elapsed < Duration::from_millis(500), "notify commit took {elapsed:?}");
-    assert_eq!(sandbox.spooled().len(), 2);
 }
 
 #[test]

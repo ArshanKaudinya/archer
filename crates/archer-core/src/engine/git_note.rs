@@ -156,12 +156,90 @@ fn entry(found: &Finding) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use tempfile::TempDir;
 
     use super::*;
     use crate::finding::{Category, FindingId, Pass, Severity, fingerprint};
-    use crate::queue::{JobId, RepoId};
+    use crate::queue::{Enqueued, JobId, NewJob, Priority, RepoId, Request};
     use crate::time::Timestamp;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada Author")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada Author")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn commit_file(dir: &Path, contents: &str) -> CommitId {
+        fs::write(dir.join("calc.py"), contents).unwrap();
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", "Change calc.py"]);
+        run_git(dir, &["rev-parse", "HEAD"]).parse().unwrap()
+    }
+
+    #[test]
+    fn a_worktree_made_into_another_repository_since_its_review_gets_no_note() {
+        let dir = TempDir::new().unwrap();
+        let main = dir.path().join("shop");
+        fs::create_dir(&main).unwrap();
+        run_git(&main, &["init", "-q", "-b", "main"]);
+        commit_file(&main, "total = 1\n");
+        let linked = dir.path().join("shop-feature");
+        run_git(&main, &["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()]);
+        let reviewed = commit_file(&linked, "total = 2\n");
+        let mut store = Store::open_in_memory().unwrap();
+        let common_dir = Repo::discover(&linked).unwrap().common_dir().to_owned();
+        let repo =
+            queue::register_repo(&mut store, &common_dir, Timestamp::from_millis(0)).unwrap();
+        let new_job = NewJob {
+            repo,
+            worktree: fs::canonicalize(&linked).unwrap(),
+            target: Target::Commit(reviewed),
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            transcript: None,
+            requested: Request::Event,
+        };
+        let Enqueued::New(id) =
+            queue::enqueue(&mut store, &new_job, Timestamp::from_millis(0)).unwrap()
+        else {
+            panic!("expected a new job");
+        };
+        let job = queue::get(&store, id).unwrap().unwrap();
+        fs::remove_dir_all(&linked).unwrap();
+        run_git(&main, &["worktree", "prune"]);
+        fs::create_dir(&linked).unwrap();
+        run_git(&linked, &["init", "-q", "-b", "main"]);
+        commit_file(&linked, "unrelated = 1\n");
+
+        let written = write_within(&store, &job, "m", Duration::from_secs(60));
+
+        let Err(NoteError::NotTheReviewedRepository { worktree }) = written else {
+            panic!("expected NotTheReviewedRepository, got {written:?}");
+        };
+        assert_eq!(worktree, job.worktree);
+        for repository in [&linked, &main] {
+            assert_eq!(run_git(repository, &["for-each-ref", "refs/notes/"]), "");
+        }
+    }
 
     fn finding(id: i64, title: &str, body: &str) -> Finding {
         Finding {

@@ -11,6 +11,7 @@ use super::item::{Item, Source};
 use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
 use crate::escape;
 use crate::git::{CommitId, LineHistoryError, PastCommit, Repo};
+use crate::time::Timestamp;
 
 /// Commits read per range.
 const COMMITS_PER_RANGE: usize = 5;
@@ -205,26 +206,13 @@ pub(crate) fn commit_lines(commits: &[PastCommit]) -> String {
         let short_id = id.get(..SHORT_ID_LEN).unwrap_or(id);
         let fix = if commit.is_fix { FIX_MARK } else { "" };
         let subject = cut(escape_for_prompt(&commit.subject).into_owned(), MAX_SUBJECT_BYTES);
-        let _ = write!(text, "{short_id} {} {fix}{subject}", utc_date(commit.author_time_ms));
+        let _ = write!(
+            text,
+            "{short_id} {} {fix}{subject}",
+            Timestamp::from_millis(commit.author_time_ms).utc_date()
+        );
     }
     text
-}
-
-/// The UTC date of `millis` after the epoch, as `YYYY-MM-DD`, after Howard Hinnant's
-/// `civil_from_days`.
-fn utc_date(millis: i64) -> String {
-    let days = millis.div_euclid(86_400_000);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[cfg(test)]
@@ -524,14 +512,5 @@ mod tests {
             context.left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
             ["changed lines have no history once 5 s were spent reading it: 3 ranges"]
         );
-    }
-
-    #[test]
-    fn dates_are_utc_days() {
-        assert_eq!(utc_date(0), "1970-01-01");
-        assert_eq!(utc_date(-1), "1969-12-31");
-        assert_eq!(utc_date(1_700_000_000_000), "2023-11-14");
-        assert_eq!(utc_date(951_782_400_000), "2000-02-29");
-        assert_eq!(utc_date(4_107_542_399_000), "2100-02-28");
     }
 }

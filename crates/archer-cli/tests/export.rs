@@ -500,6 +500,25 @@ fn output_replaces_the_file_whole_and_says_how_many_it_wrote() {
 }
 
 #[test]
+fn output_keeps_the_permission_bits_of_the_file_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new("permissions");
+    let repo = sandbox.git_repo("shop");
+    let mut store = sandbox.store();
+    seed(&mut store, &repo, &[refund()]);
+    let private = repo.join("private.sarif");
+    fs::write(&private, "old").unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let written = sandbox.archer(&repo, &["export", "--sarif", "--output", "private.sarif"]);
+
+    assert!(written.status.success(), "{}", stderr(&written));
+    assert_ne!(fs::read_to_string(&private).unwrap(), "old");
+    assert_eq!(fs::metadata(&private).unwrap().permissions().mode() & 0o7777, 0o600);
+}
+
+#[test]
 fn output_counts_one_finding_in_the_singular() {
     let sandbox = Sandbox::new("singular");
     let repo = sandbox.git_repo("shop");

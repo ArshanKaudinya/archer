@@ -17,7 +17,7 @@ publish = false
 archer-core = { path = "crates/archer-core" }
 blake3 = "1.8"
 clap = { version = "4", features = ["derive"] }
-crossterm = { version = "0.29", default-features = false, features = ["events"] }
+crossterm = "0.29"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 rusqlite = { version = "0.44", features = ["array", "bundled"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }

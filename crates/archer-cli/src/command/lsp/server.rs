@@ -38,6 +38,10 @@ const NO_WORKTREE: &str =
 /// How many log messages wait for `initialize` to be answered; later ones are dropped.
 const MAX_HELD_LOGS: usize = 16;
 
+/// How many requests for a reason to reject wait for the client's answer; asking once more
+/// forgets the oldest.
+const MAX_AWAITING_REASONS: usize = 16;
+
 /// The protocol's `MessageType` of a message to log or show.
 #[derive(Debug, Clone, Copy)]
 enum MessageType {
@@ -74,7 +78,7 @@ struct Running {
     /// The id of the next request the server sends the client.
     next_request_id: u64,
     /// The findings whose rejection waits for a reason, by the id of the request that asked
-    /// the client for it.
+    /// the client for it; at most [`MAX_AWAITING_REASONS`].
     awaiting_reason: BTreeMap<u64, FindingId>,
 }
 
@@ -390,8 +394,9 @@ impl Running {
         Value::Array(offered)
     }
 
-    /// Carries out the quick action `params` names. Reject first asks the client for a
-    /// reason, and is carried out when it answers.
+    /// Carries out the quick action `params` names. Reject first checks that the finding is
+    /// one of the worktree's, then asks the client for a reason, and is carried out when it
+    /// answers.
     fn execute(
         &mut self,
         params: ExecuteCommandParams,
@@ -418,13 +423,16 @@ impl Running {
                 format!("`{}` takes one argument, a finding's number", shown()),
             )
         })?;
-        if self.findings.is_none() {
+        let Some(findings) = &self.findings else {
             outgoing.push(show(MessageType::Warning, NO_WORKTREE));
             return Ok(Value::Null);
-        }
+        };
         let change = match action {
             Action::Reject => {
-                self.ask_reason(id, outgoing);
+                match actions::open_for(findings, id) {
+                    Ok(_) => self.ask_reason(id, outgoing),
+                    Err(refusal) => outgoing.push(show(MessageType::Warning, &refusal)),
+                }
                 return Ok(Value::Null);
             }
             Action::SnoozeForADay => Change::Snooze(SnoozeLength::DAY),
@@ -440,6 +448,9 @@ impl Running {
     fn ask_reason(&mut self, id: FindingId, outgoing: &mut Vec<Value>) {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
+        if self.awaiting_reason.len() >= MAX_AWAITING_REASONS {
+            self.awaiting_reason.pop_first();
+        }
         self.awaiting_reason.insert(request_id, id);
         outgoing.push(jsonrpc::request(
             request_id,

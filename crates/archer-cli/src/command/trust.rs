@@ -11,7 +11,7 @@ use archer_core::time::Timestamp;
 use archer_core::trust;
 use serde::Serialize;
 
-use super::{open_existing_store, repository_code_analyzers, required_repo, utc_day};
+use super::{open_existing_store, repository_code_analyzers, required_repo};
 use crate::output::{Envelope, Failure, Output};
 
 /// Arguments of `archer trust`.
@@ -63,7 +63,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
             repository_code_analyzers().map(Analyzer::as_str).collect::<Vec<_>>().join(", ")
         ),
         Outcome::AlreadyTrusted(since) => {
-            format!("This repository is already trusted, since {}.", utc_day(since))
+            format!("This repository is already trusted, since {}.", since.utc_date())
         }
         Outcome::Revoked => "Archer will no longer run this repository's own tools.".to_owned(),
         Outcome::WasNotTrusted => "This repository was not trusted.".to_owned(),

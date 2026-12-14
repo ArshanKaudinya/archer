@@ -116,7 +116,7 @@ pub(crate) type Failure = Box<dyn Error>;
 /// results.
 pub(crate) fn report(error: &dyn Error, json: bool) {
     let message = error.to_string();
-    let causes = new_causes(error);
+    let causes = escape::new_causes(error);
 
     if json {
         let body = serde_json::json!({ "error": { "message": message, "causes": causes } });
@@ -130,37 +130,8 @@ pub(crate) fn report(error: &dyn Error, json: bool) {
     }
 }
 
-/// `error` and every cause not already part of its message, joined with `: ` and escaped onto
-/// one line.
-pub(crate) fn one_line(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    for cause in new_causes(error) {
-        text.push_str(": ");
-        text.push_str(&cause);
-    }
-    escape::for_display(&text).into_owned()
-}
-
-/// The messages of `error`'s causes, leaving out any already contained in what came before.
-fn new_causes(error: &dyn Error) -> Vec<String> {
-    let mut said = error.to_string();
-    let mut causes = Vec::new();
-    let mut cause = error.source();
-    while let Some(source) = cause {
-        let text = source.to_string();
-        if !said.contains(&text) {
-            said.push_str(&text);
-            causes.push(text);
-        }
-        cause = source.source();
-    }
-    causes
-}
-
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-    use std::fmt;
     use std::path::PathBuf;
 
     use archer_core::config::ConfigWarning;
@@ -169,42 +140,6 @@ mod tests {
     use serde_json::json;
 
     use super::Envelope;
-
-    #[derive(Debug)]
-    struct Layer(&'static str, Option<Box<Layer>>);
-
-    impl fmt::Display for Layer {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(self.0)
-        }
-    }
-
-    impl Error for Layer {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            self.1.as_deref().map(|layer| layer as &(dyn Error + 'static))
-        }
-    }
-
-    #[test]
-    fn a_cause_already_in_the_message_is_not_repeated() {
-        let error = Layer(
-            "could not open the database: disk full",
-            Some(Box::new(Layer("disk full", Some(Box::new(Layer("errno 28", None)))))),
-        );
-
-        assert_eq!(super::new_causes(&error), ["errno 28"]);
-    }
-
-    #[test]
-    fn one_line_joins_new_causes_and_escapes_them() {
-        let error = Layer("bad ref \u{1b}[2J", Some(Box::new(Layer("line\nbreak", None))));
-        let error = Layer("cannot run\u{2028}git", Some(Box::new(error)));
-
-        assert_eq!(
-            super::one_line(&error),
-            r"cannot run\u{2028}git: bad ref \u{001B}[2J: line\nbreak"
-        );
-    }
 
     #[test]
     fn a_config_warning_is_escaped_as_text_and_left_to_json_to_escape() {

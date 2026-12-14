@@ -4,7 +4,7 @@ use std::path::Path;
 
 use rusqlite::ErrorCode;
 
-use super::job::one_line;
+use crate::escape;
 use crate::event::{Event, EventKind, ReviewTarget};
 use crate::git::{GitError, Repo};
 use crate::queue::{self, Enqueued, JobId, NewJob, Priority, QueueError, RepoId, Request, Target};
@@ -55,8 +55,9 @@ pub(crate) enum AcceptError {
 ///
 /// # Errors
 ///
-/// [`AcceptError::Rejected`] when the event names something that is not there,
-/// [`AcceptError::Transient`] when git or the database failed in a way a retry may pass, and
+/// [`AcceptError::Rejected`] when the event names something that is not there or git fails
+/// on its repository, [`AcceptError::Transient`] when the database failed in a way a retry
+/// may pass, and
 /// [`AcceptError::Fatal`] when only the user can make the database usable again.
 pub(crate) fn accept(
     store: &mut Store,
@@ -64,7 +65,7 @@ pub(crate) fn accept(
     now: Timestamp,
 ) -> Result<Accepted, AcceptError> {
     apply(store, event, now).map_err(|failure| {
-        let detail = one_line(&failure);
+        let detail = escape::error_line(&failure);
         match class(&failure) {
             Class::Transient => AcceptError::Transient { detail },
             Class::Rejected => AcceptError::Rejected { detail },
@@ -158,19 +159,15 @@ enum Class {
     Fatal,
 }
 
-/// Whether the same event may be accepted later. Only a missing git, a file operation or
-/// a database that is busy, short of resources or failing I/O may pass. A database only the
-/// user can repair fails every event, so it is fatal. Everything else repeats for the same
-/// event, and calling it transient would keep it in the spool forever.
+/// Whether the same event may be accepted later. Only a database that is busy, short of
+/// resources or failing I/O may pass, and it fails every event alike. A database only the
+/// user can repair fails every event, so it is fatal. Everything else, git failing in any
+/// way included, is about this event's repository: a drain stops at a transient event, so
+/// calling it transient would hold up every later event, from every repository.
 /// No arm is a catch-all, so a new error variant does not compile until it is classified.
 fn class(failure: &Failure) -> Class {
     match failure {
-        Failure::Git(
-            // Installing git, or a file operation tried again, may succeed with the same event,
-            // and git stopped at its time limit may finish another time.
-            GitError::GitNotFound | GitError::Io { .. } | GitError::TimedOut { .. },
-        )
-        | Failure::Queue(QueueError::Store(StoreError::Busy { .. } | StoreError::Unreadable { .. })) => {
+        Failure::Queue(QueueError::Store(StoreError::Busy { .. } | StoreError::Unreadable { .. })) => {
             Class::Transient
         }
 
@@ -188,8 +185,14 @@ fn class(failure: &Failure) -> Class {
         }
 
         Failure::Git(
+            // Which git is usable depends on the repository's folders, and `PATH` is read once.
+            GitError::GitNotFound
+            // A file operation, such as a temporary index in a git folder that cannot be
+            // written, or git at its time limit, fails on this repository only.
+            | GitError::Io { .. }
+            | GitError::TimedOut { .. }
             // Git ran and failed, and fails the same way on the same repository and input.
-            GitError::CommandFailed { .. }
+            | GitError::CommandFailed { .. }
             // The worktree or the commit is not there, or git will not use it.
             | GitError::NotARepository { .. }
             | GitError::UnknownRevision { .. }
@@ -745,19 +748,13 @@ mod tests {
     }
 
     #[test]
-    fn failures_are_transient_only_if_they_may_pass_and_fatal_only_if_the_database_is_unusable() {
+    fn only_database_failures_that_may_pass_are_transient_and_git_failures_are_rejected() {
         use std::os::unix::process::ExitStatusExt;
         use std::process::ExitStatus;
 
         let path = PathBuf::from("/src/shop");
         let query = |code| StoreError::Query { path: path.clone(), source: sqlite(code) };
         let transient = [
-            Failure::Git(GitError::GitNotFound),
-            Failure::Git(GitError::Io {
-                action: "run git in",
-                path: path.clone(),
-                source: std::io::Error::other("interrupted"),
-            }),
             Failure::Queue(QueueError::Store(StoreError::Busy {
                 path: path.clone(),
                 source: sqlite(rusqlite::ffi::SQLITE_BUSY),
@@ -772,6 +769,16 @@ mod tests {
             )))),
         ];
         let rejected = [
+            Failure::Git(GitError::GitNotFound),
+            Failure::Git(GitError::Io {
+                action: "create a temporary index",
+                path: path.clone(),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            }),
+            Failure::Git(GitError::TimedOut {
+                command: "git add -A".to_owned(),
+                limit: std::time::Duration::from_secs(60),
+            }),
             Failure::Git(GitError::CommandFailed {
                 command: "git rev-parse".to_owned(),
                 status: ExitStatus::from_raw(128 << 8),

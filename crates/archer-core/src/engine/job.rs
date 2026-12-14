@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::error::Error;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Instant;
@@ -225,7 +224,7 @@ pub(crate) fn run(
             Conclusion::Reviewed { summary: Box::new(summary), new_critical }
         }
         Err(failure) => {
-            let error = one_line(&failure);
+            let error = escape::error_line(&failure);
             match kind(&failure) {
                 Kind::Transient => {
                     Conclusion::MayPass { error, model_unreachable: is_unreachable(&failure) }
@@ -797,7 +796,7 @@ fn keep_failed_calls(
         Ok(())
     });
     if let Err(unkept) = kept {
-        (reviewer.report)(Activity::CallsNotKept { job: id, detail: with_causes(&unkept) });
+        (reviewer.report)(Activity::CallsNotKept { job: id, detail: escape::error_line(&unkept) });
     }
 }
 
@@ -1193,27 +1192,6 @@ fn is_io(error: &rusqlite::Error) -> bool {
                 | ErrorCode::CannotOpen
         )
     )
-}
-
-/// The error and its causes on one line, with control characters escaped, because it is
-/// stored for `archer status` and may quote git, the model or the repository.
-pub(super) fn one_line(error: &dyn Error) -> String {
-    escape::for_display(&with_causes(error)).into_owned()
-}
-
-/// The error followed by each of its causes that it does not already say.
-fn with_causes(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut cause = error.source();
-    while let Some(source) = cause {
-        let detail = source.to_string();
-        if !text.contains(&detail) {
-            text.push_str(": ");
-            text.push_str(&detail);
-        }
-        cause = source.source();
-    }
-    text
 }
 
 #[cfg(test)]
@@ -4378,7 +4356,10 @@ mod tests {
             source: std::io::Error::other("disk\nfull"),
         });
 
-        assert_eq!(one_line(&failure), "could not read /repo/\\u{001B}[2Jindex: disk\\nfull");
+        assert_eq!(
+            escape::error_line(&failure),
+            "could not read /repo/\\u{001B}[2Jindex: disk\\nfull"
+        );
     }
 
     /// The JSON stored as `jobs.triage` for `job`, `Null` when there is none.

@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use archer_core::actionable::{self, Scope};
+use archer_core::escape;
 use archer_core::finding::{Finding, FindingId, Gate, Severity};
 use archer_core::git::Repo;
 use archer_core::queue;
@@ -13,7 +14,7 @@ use archer_core::store::{DataVersion, Store};
 use archer_core::time::Timestamp;
 
 use crate::command::open_existing;
-use crate::output::{self, Failure};
+use crate::output::Failure;
 
 /// A git worktree, and the repository it belongs to.
 #[derive(Debug, Clone)]
@@ -126,7 +127,7 @@ impl Findings {
     pub(super) fn refresh(&mut self, now: Timestamp) -> Result<bool, String> {
         let snooze_ended = self.next_snooze_end.is_some_and(|end| end <= now);
         self.read_if_changed(now, snooze_ended)
-            .map_err(|failure| output::one_line(failure.as_ref()))
+            .map_err(|failure| escape::error_line(failure.as_ref()))
     }
 
     fn read_if_changed(&mut self, now: Timestamp, snooze_ended: bool) -> Result<bool, Failure> {

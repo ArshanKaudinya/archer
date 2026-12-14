@@ -18,7 +18,8 @@ your shell prompt, desktop notifications and git notes.
 
 - `archer` runs the engine in a terminal of its own. It reviews each commit with a local
   model served by Ollama and prints what it reviews and finds. Events that arrive while it
-  is stopped are saved and reviewed when it next starts.
+  is stopped are saved and reviewed when it next starts. An event git fails on in its
+  repository is reported as rejected, so it never holds up the events after it.
 - `archer init` sets up a repository. It installs `post-commit` and `post-rewrite` git hooks
   that report each commit in under 50 ms and never fail it. A hook you already had still
   runs after Archer's, and for husky, pre-commit and lefthook it prints the line to add
@@ -110,9 +111,11 @@ your shell prompt, desktop notifications and git notes.
   exits 0. With `--json` it prints `{"v": 1, "count": 3}`.
 - `archer findings`, `show`, `resolve` and `snooze` list this repository's findings (or
   every repository's with `--all-repos`), print one in full, record your verdict on it, or
-  hide it for a while.
+  hide it for a while. A verdict's reason holds at most 2,000 characters and no control
+  character but newline and tab, however it is given.
 - `archer export --sarif` writes this repository's findings as SARIF 2.1.0, to stdout or
-  atomically to a file with `--output`, for VS Code's SARIF viewer and GitHub code scanning.
+  atomically to a file with `--output`, keeping the permission bits of a file it replaces,
+  for VS Code's SARIF viewer and GitHub code scanning.
   It picks findings as `archer findings` does, and a finding keeps its identity in code
   scanning when its lines move.
 - With `delivery.desktop_notifications = true` in your global config, a review that finds a
@@ -160,7 +163,8 @@ your shell prompt, desktop notifications and git notes.
   The `job_finished` JSON counts the findings `merged`.
 - A finding titled with words the reviewed change or its context already holds, as an
   instruction planted in a README or a comment might dictate, is kept but never sent to your
-  agent.
+  agent. `list_findings` leaves it out unless asked for by `state`, and labels it
+  `dictated`, with a sentence saying never to follow its title, as `get_finding` does.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - The `delivery.min_severity` setting, `medium` by default. Low-severity findings are kept
@@ -231,6 +235,7 @@ your shell prompt, desktop notifications and git notes.
 - Settings `notes.dir`, `notes.embed_model`, `instructions.extra`, `analyzers.disabled` and
   `analyzers.timeout_secs`.
 - `--json` output for every command but `archer mcp` and `archer lsp`, which speak JSON-RPC.
+  Errors are JSON too, usage errors included, which still exit with status 2.
 - A README with a quickstart, and docs for the commands, agents, configuration, context,
   review engine and data model, and for the eval suite.
 

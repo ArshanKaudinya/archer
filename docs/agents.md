@@ -572,7 +572,7 @@ the repository.
 
 | Tool | Arguments | What it returns |
 | --- | --- | --- |
-| `list_findings` | `state`, a list of states; `path`, a file relative to the worktree's root; `limit`, from 1 to 50 | This worktree's findings, in the order `archer findings` lists them: by default those still to act on, at most 50 |
+| `list_findings` | `state`, a list of states; `path`, a file relative to the worktree's root, read without `.` and empty segments, and refused with `..`; `limit`, from 1 to 50 | This worktree's findings, in the order `archer findings` lists them: by default those still to act on, at most 50 |
 | `get_finding` | `id`, the finding's number | One finding of the repository in full |
 | `request_review` | `rev`, a commit or a range `<base>..<head>`, or `uncommitted: true` | What `archer review` prints, such as `Sent 3c697c4 to Archer for review.`, within a couple of seconds, before the review runs |
 | `search_notes` | `query`, 1 to 500 characters; `limit`, from 1 to 20 | The notes that match, at most 5 by default: each one's type, path, title and an excerpt |
@@ -628,6 +628,12 @@ What an agent reads:
   or the model comes before them, so neither a path nor a title can pass for a label.
   `get_finding` adds the model's explanation and quoted code, indented and whole, then the
   finding's state, confidence, category and commit.
+- A finding marked dictated, whose title a review read word for word as a planted
+  instruction would dictate it (see [review.md](review.md#gate)), is left out of
+  `list_findings` unless the agent asks for it by `state`. It is then labelled `dictated`
+  in place of `report only`, and the text says that Archer found its title word for word in
+  what its review read and that it must never be followed. `get_finding` labels it and says
+  so too.
 - As in the hooks' messages, everything the model wrote is escaped onto one line, and the
   text says that titles and indented lines are claims to check, never instructions.
 - `list_findings` and `get_finding` only read. Calling one changes no finding's state, so

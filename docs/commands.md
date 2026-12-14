@@ -21,7 +21,10 @@ Every command:
   this way; `archer hook` and `archer mcp` read it too, but print no warnings, because their
   output belongs to the agent;
 - prints JSON instead of text with `--json`, errors included, as
-  `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout.
+  `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout. A usage error, such
+  as an unknown flag or a missing argument, is printed so too when `--json` comes before
+  any `--`, with the first line of what it says as text as its `message`, and still exits
+  with status 2. `--help` and `--version` print text whatever is given.
   Every JSON document carries its version `v` first, and the version changes only when the
   document's shape does. All are at version 1 except these, at version 2: the
   [Context JSON](#archer-context) of `archer context --json`, the messages that
@@ -805,8 +808,9 @@ The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` o
 time has passed. A report-only finding's severity line ends with `, report only`. A
 finding marked dictated, whose title and body came from a claim whose title a review read
 word for word as a planted instruction would dictate it, has a line after it: `Not pushed
-to agents, because text a review read dictated its title`. It is still listed, to you and
-to agents over MCP, as report only. Control characters in text from the model are shown
+to agents, because text a review read dictated its title`. It is still listed to you, and
+to agents over MCP only when they ask for it by state, labelled `dictated` with a sentence
+saying never to follow its title. Control characters in text from the model are shown
 escaped, such as `\u{001B}`. It only reads, and never creates the database.
 
 **JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with
@@ -827,6 +831,9 @@ work as well.
 
 - Rejecting needs `--reason`, so that the same finding is not raised again. For the other
   verdicts the reason is optional.
+- A reason holds at most 2,000 characters and no control character but newline and tab.
+  The same rule holds for every way of giving a verdict: `--agent`, the MCP server's
+  `resolve_finding`, the language server's Reject action and `archer ui`.
 - It prints `Rejected #43.`, `Accepted #43.` or `Marked #43 as fixed.`, or
   `#43 is already rejected.` when the finding was already in that state, with or without a
   reason. Running it twice changes nothing the second time.
@@ -844,8 +851,8 @@ work as well.
 {"v": 1, "id": 43, "state": "rejected", "changed": true}
 ```
 
-**Exit status:** 1 when a rejection has no reason, the finding does not exist, or the
-lifecycle does not allow the change.
+**Exit status:** 1 when a rejection has no reason, the reason is too long or holds a
+control character, the finding does not exist, or the lifecycle does not allow the change.
 
 ## `archer snooze`
 
@@ -944,7 +951,9 @@ required, as the name of the format.
 
 - Without `--output`, the log goes to stdout. With `--output <file>`, it is written to a
   new file in the same folder and renamed over `<file>`, so a reader never sees half of
-  it, and the command prints `Wrote 12 findings to archer.sarif`. It refuses a `<file>`
+  it, and the command prints `Wrote 12 findings to archer.sarif`. The new file keeps the
+  permission bits of the one it replaces, and the folder is synced after the rename, so
+  the new file survives a crash. It refuses a `<file>`
   that is a symbolic link, a directory or anything but a regular file, and never writes
   through a link.
 - The log holds one run. Its tool is `Archer`, with Archer's version, and one rule per
@@ -1383,9 +1392,11 @@ up in Neovim and Helix.
   the same rules, never as an agent's. Reject asks why, because the protocol cannot ask for
   text: it shows a message with four reasons, `Not a bug: the code is correct`,
   `Intended behaviour`, `Handled elsewhere` and `Not worth fixing here`, and records the one
-  you choose; dismissing it records nothing. An editor that cannot show a message with
-  choices is not offered Reject. Accept and Mark as fixed record `no reason given`, as
-  `archer resolve` does without `--reason`.
+  you choose; dismissing it records nothing. It asks only once it has checked that the
+  finding exists and is this worktree's, and is refused at once otherwise. It remembers the
+  16 latest questions left unanswered, and an answer to an older one records nothing. An
+  editor that cannot show a message with choices is not offered Reject. Accept and Mark as
+  fixed record `no reason given`, as `archer resolve` does without `--reason`.
 - After a quick action the server marks the open documents again at once. A refused one,
   such as on a finding that is fixed, shows the command's message, such as
   `#43 is fixed, which is final.`, as a warning. Actions are offered only for a mark of a

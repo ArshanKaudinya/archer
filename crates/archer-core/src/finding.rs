@@ -17,6 +17,7 @@ use crate::closed_set;
 use crate::closed_set::UnknownValue;
 use crate::escape;
 use crate::git::CommitId;
+use crate::number;
 use crate::queue::{JobId, RepoId};
 use crate::review::evidence_overlaps;
 use crate::store::{Store, StoreError};
@@ -179,6 +180,16 @@ impl Gate {
 /// How far under its minimum a confidence may be and still reach it, so that a confidence
 /// raised by a sum such as 0.7 + 0.1, just under 0.8 in floating point, counts as 0.8.
 const CONFIDENCE_SLACK: f64 = 1e-9;
+
+/// The longest reason a verdict takes, in characters.
+pub const MAX_REASON_CHARS: usize = 2_000;
+
+/// Whether a verdict's reason may hold `c`: any character but a control character other
+/// than newline and tab, so that a reason read back never moves the cursor or rings a bell.
+#[must_use]
+pub fn is_allowed_in_reason(c: char) -> bool {
+    !c.is_control() || c == '\n' || c == '\t'
+}
 
 /// What a finding needs to be pushed into an agent's session rather than only listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1083,7 +1094,9 @@ fn keep_reports(
 ///
 /// # Errors
 ///
-/// [`FindingError::InvalidFinding`] if `reason` is empty, [`FindingError::NotFound`],
+/// [`FindingError::InvalidFinding`] if `reason` is empty, longer than
+/// [`MAX_REASON_CHARS`] or holds a character [`is_allowed_in_reason`] refuses,
+/// [`FindingError::NotFound`],
 /// [`FindingError::IllegalTransition`] or [`FindingError::OnlyUserMayOverride`] if the
 /// change is not allowed, or another error if the database fails.
 pub fn resolve(
@@ -1098,6 +1111,19 @@ pub fn resolve(
     if reason.trim().is_empty() {
         return Err(invalid(&format!(
             "the {verdict} verdict on finding {id} has no reason; say why"
+        )));
+    }
+    if reason.chars().count() > MAX_REASON_CHARS {
+        return Err(invalid(&format!(
+            "the reason for the {verdict} verdict on finding {id} is too long; shorten it to at \
+             most {} characters",
+            number::grouped(MAX_REASON_CHARS as u64)
+        )));
+    }
+    if !reason.chars().all(is_allowed_in_reason) {
+        return Err(invalid(&format!(
+            "the reason for the {verdict} verdict on finding {id} holds a control character \
+             other than newline and tab; take it out"
         )));
     }
     let to = verdict.state();

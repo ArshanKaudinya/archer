@@ -17,7 +17,7 @@ use super::{
     InvalidArguments, NOT_IN_A_REPOSITORY, Outcome, Workspace, Worktree, optional_integer,
 };
 use crate::command::open_existing;
-use crate::output::{self, Failure};
+use crate::output::Failure;
 
 /// The longest query `search_notes` takes, in characters.
 const MAX_QUERY_CHARS: usize = 500;
@@ -165,7 +165,7 @@ pub(super) fn search_notes(arguments: &SearchArguments, workspace: &Workspace) -
     };
     let config = match config(worktree) {
         Ok(config) => config,
-        Err(failure) => return Outcome::Failed(output::one_line(failure.as_ref())),
+        Err(failure) => return Outcome::Failed(escape::error_line(failure.as_ref())),
     };
     let loaded = notes::load(&worktree.root, &config.notes.dir);
     if loaded.notes.is_empty() {
@@ -195,7 +195,7 @@ fn find<'n>(
     database: &Path,
     embedder: impl FnOnce() -> Result<NoteEmbedder, ModelError>,
 ) -> (Vec<&'n Note>, SearchedBy) {
-    let failed = |error: &dyn std::error::Error| NoMeaning::Failed(output::one_line(error));
+    let failed = |error: &dyn std::error::Error| NoMeaning::Failed(escape::error_line(error));
     let by_meaning = match embedder() {
         Err(error) => Err(failed(&error)),
         Ok(NoteEmbedder::Off) => Err(NoMeaning::Off),
@@ -287,7 +287,7 @@ pub(super) fn propose_note(arguments: &ProposeArguments, workspace: &Workspace) 
             escape::for_display(&path),
             escape::for_display(&notes_dir)
         )),
-        Err(failure) => Outcome::Failed(output::one_line(failure.as_ref())),
+        Err(failure) => Outcome::Failed(escape::error_line(failure.as_ref())),
     }
 }
 

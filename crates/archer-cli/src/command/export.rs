@@ -3,7 +3,7 @@
 mod sarif;
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -100,15 +100,16 @@ fn load(selection: StateSelection, now: Timestamp) -> Result<Vec<Finding>, Failu
 }
 
 /// Writes `bytes` to a new file beside `target` and renames it over `target`, so a reader
-/// sees the old file or the new one, never half of one. Refuses a `target` that is a link, a
-/// folder or anything else but a regular file; `rename` replaces a link rather than follow
-/// it, so one put there after the check is replaced too.
+/// sees the old file or the new one, never half of one. The new file keeps the permission
+/// bits of the file it replaces. Refuses a `target` that is a link, a folder or anything
+/// else but a regular file; `rename` replaces a link rather than follow it, so one put there
+/// after the check is replaced too.
 fn write_replacing(target: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let shown = escape::for_display(&target.to_string_lossy()).into_owned();
     let Some(file_name) = target.file_name() else {
         return Err(Box::new(Message(format!("--output needs a file name, not {shown}"))));
     };
-    match fs::symlink_metadata(target) {
+    let replaced = match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_symlink() => {
             return Err(Box::new(Message(format!(
                 "{shown} is a symbolic link; Archer does not write through links. Give --output \
@@ -126,12 +127,12 @@ fn write_replacing(target: &Path, bytes: &[u8]) -> Result<(), Failure> {
                 "{shown} is not a regular file; give --output a file name"
             ))));
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(Box::new(Message(format!("could not check {shown}: {error}"))));
         }
-    }
+    };
 
     let folder = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -139,7 +140,9 @@ fn write_replacing(target: &Path, bytes: &[u8]) -> Result<(), Failure> {
     };
     let (temporary, file) = create_temporary(folder, file_name)
         .map_err(|error| Message(format!("could not create a file beside {shown}: {error}")))?;
-    let written = fill(file, bytes).and_then(|()| fs::rename(&temporary, target));
+    let written = fill(file, bytes, replaced)
+        .and_then(|()| fs::rename(&temporary, target))
+        .and_then(|()| File::open(folder)?.sync_all());
     if let Err(error) = written {
         // The temporary file is ours, made a moment ago, and would only be litter.
         let _ = fs::remove_file(&temporary);
@@ -166,7 +169,10 @@ fn create_temporary(folder: &Path, file_name: &OsStr) -> io::Result<(PathBuf, Fi
     Err(last_error)
 }
 
-fn fill(mut file: File, bytes: &[u8]) -> io::Result<()> {
+fn fill(mut file: File, bytes: &[u8], permissions: Option<Permissions>) -> io::Result<()> {
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
     file.write_all(bytes)?;
     file.sync_all()
 }

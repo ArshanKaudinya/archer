@@ -2,8 +2,10 @@
 //! finding a diagnostic shows. Each records your verdict, never an agent's, by the rules of
 //! `archer snooze` and `archer resolve`.
 
+use archer_core::escape;
 use archer_core::finding::{self, Actor, FindingId, Verdict};
 use archer_core::queue;
+use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use serde_json::{Value, json};
 
@@ -11,7 +13,6 @@ use super::findings::Findings;
 use crate::command::resolve::{self, Refusal};
 use crate::command::snooze::{self, SnoozeLength};
 use crate::command::{no_such_finding, open_existing};
-use crate::output;
 
 /// The code action kind of every quick action.
 pub(super) const QUICKFIX: &str = "quickfix";
@@ -102,35 +103,42 @@ pub(super) fn apply(
     change: Change,
     now: Timestamp,
 ) -> Result<(), String> {
-    let mut store = match open_existing(findings.database()) {
-        Ok(Some(store)) => store,
-        Ok(None) => return Err(no_such_finding(id).to_string()),
-        Err(error) => return Err(output::one_line(&error)),
-    };
-    let found = finding::get(&store, id).map_err(|error| output::one_line(&error))?;
-    let worktree = findings.worktree();
-    let repo =
-        queue::find_repo(&store, &worktree.git_dir).map_err(|error| output::one_line(&error))?;
-    match found {
-        None => return Err(no_such_finding(id).to_string()),
-        Some(found) if found.worktree != worktree.root || Some(found.repo) != repo => {
-            return Err(format!("#{id} is not a finding of this worktree."));
-        }
-        Some(_) => {}
-    }
+    let mut store = open_for(findings, id)?;
     match change {
         Change::Snooze(length) => snooze::record(&mut store, id, length, now)
             .map(drop)
-            .map_err(|failure| output::one_line(failure.as_ref())),
+            .map_err(|failure| escape::error_line(failure.as_ref())),
         Change::Verdict(verdict, reason) => {
             resolve::record(&mut store, id, verdict, reason, Actor::User).map(drop).map_err(
                 |refusal| match refusal {
                     Refusal::NoReason => {
                         resolve::reason_needed(id, "choose one of the reasons offered")
                     }
-                    Refusal::Failed(failure) => output::one_line(failure.as_ref()),
+                    Refusal::Failed(failure) => escape::error_line(failure.as_ref()),
                 },
             )
         }
+    }
+}
+
+/// The database, opened for an action on finding `id`, or why no action can be taken on it:
+/// there is no such finding, or it is not one of the worktree `findings` come from. Without
+/// a database there is no finding, and none is created.
+pub(super) fn open_for(findings: &Findings, id: FindingId) -> Result<Store, String> {
+    let store = match open_existing(findings.database()) {
+        Ok(Some(store)) => store,
+        Ok(None) => return Err(no_such_finding(id).to_string()),
+        Err(error) => return Err(escape::error_line(&error)),
+    };
+    let found = finding::get(&store, id).map_err(|error| escape::error_line(&error))?;
+    let worktree = findings.worktree();
+    let repo =
+        queue::find_repo(&store, &worktree.git_dir).map_err(|error| escape::error_line(&error))?;
+    match found {
+        None => Err(no_such_finding(id).to_string()),
+        Some(found) if found.worktree != worktree.root || Some(found.repo) != repo => {
+            Err(format!("#{id} is not a finding of this worktree."))
+        }
+        Some(_) => Ok(store),
     }
 }

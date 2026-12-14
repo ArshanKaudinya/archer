@@ -20,7 +20,7 @@ use archer_core::time::Timestamp;
 use archer_core::trust::Trust;
 use serde_json::{Value, json};
 
-use super::{current_repo, trust_of, utc_day};
+use super::{current_repo, trust_of};
 use crate::output::{Envelope, Failure, Message, Output};
 
 /// Long enough for a local server to answer, short enough not to keep a person waiting.
@@ -190,7 +190,7 @@ fn to_lines(status: &Status) -> Vec<String> {
 
 fn trust_text(trust: Trust) -> String {
     match trust {
-        Trust::Trusted(since) => format!("trusted since {}", utc_day(since)),
+        Trust::Trusted(since) => format!("trusted since {}", since.utc_date()),
         Trust::NotTrusted => "not trusted · see `archer trust`".to_owned(),
         Trust::DifferentRepository => "not trusted · trusted before, but this is a different \
                                        repository at the same path; run `archer trust` again"

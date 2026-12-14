@@ -138,6 +138,11 @@ The spool is shared by many writers and one reader:
 - Each event taken is reported as accepted or rejected in the engine's output. Empty lines
   are skipped. A line that fails to parse is reported as rejected and skipped. Neither ever
   stops a drain.
+- Only a database failure that may pass, such as a busy database or a full disk, fails an
+  enqueue and stops the drain, reported once as `events_waiting`: it fails every event
+  alike. Git failing on an event's repository in any way, unable to write a temporary index
+  in its git folder or out of time, is about that repository alone, so the event is
+  rejected and the drain goes on to the next.
 
 ### One engine per user
 
@@ -632,7 +637,10 @@ constant in the code, raised when a change to the review pipeline should cause
 already-reviewed commits to be reviewed again. Only jobs of the current version are
 claimed. When the engine starts, it moves every queued or running job of an older version
 to the current one, in one transaction, or cancels it, saying why in `error`, when a job of
-the current version for the same target exists.
+the current version for the same target exists. The commit jobs a moved range joined move
+with it, so a range that fails puts them back in the queue at the current version; one
+whose commit already has a job of the current version leaves the range instead, and stays
+cancelled.
 
 Enqueueing a job that already exists merges into the existing row instead of failing:
 

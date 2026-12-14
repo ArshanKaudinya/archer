@@ -1261,3 +1261,57 @@ fn a_response_to_a_request_the_server_never_sent_is_ignored() {
     assert!(error.is_empty(), "{error:?}");
     assert!(fixture.verdicts(id).is_empty());
 }
+
+#[test]
+fn reject_of_a_missing_finding_or_one_of_another_worktree_is_refused_without_asking() {
+    let fixture = Fixture::new();
+    let feature = fixture.dir.path().join("shop-feature");
+    let elsewhere = fixture.seed_in(&feature, &refund("refund.py", EVIDENCE), Severity::Low);
+    let mut server = fixture.server();
+    initialize_able_to_ask(&mut server);
+
+    let missing = execute(&mut server, "archer.reject", "999".parse().unwrap());
+    let other = execute(&mut server, "archer.reject", elsewhere);
+
+    for (outgoing, message) in [
+        (&missing, "there is no finding #999".to_owned()),
+        (&other, format!("#{elsewhere} is not a finding of this worktree.")),
+    ] {
+        assert!(
+            !outgoing.iter().any(|sent| sent["method"] == "window/showMessageRequest"),
+            "{outgoing:?}"
+        );
+        let warning = outgoing.iter().find(|sent| sent["method"] == "window/showMessage").unwrap();
+        assert_eq!(warning["params"], json!({ "type": 2, "message": message }));
+        assert_eq!(response(outgoing, "run")["result"], Value::Null);
+    }
+}
+
+#[test]
+fn only_the_latest_unanswered_requests_for_a_reason_are_remembered() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize_able_to_ask(&mut server);
+    let asked: Vec<Value> = (0..100)
+        .map(|_| {
+            let outgoing = execute(&mut server, "archer.reject", id);
+            outgoing[0]["id"].clone()
+        })
+        .collect();
+
+    let oldest = exchange(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": asked[0], "result": { "title": "Handled elsewhere" } }),
+    );
+    exchange(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": asked[99], "result": { "title": "Intended behaviour" } }),
+    );
+
+    assert!(oldest.is_empty(), "{oldest:?}");
+    assert_eq!(
+        fixture.verdicts(id),
+        [("rejected".to_owned(), "Intended behaviour".to_owned(), "user".to_owned())]
+    );
+}

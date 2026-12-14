@@ -1,5 +1,6 @@
 //! `request_review`: what `archer review` does, for an agent.
 
+use archer_core::escape;
 use archer_core::git::Repo;
 use archer_core::paths::Paths;
 use serde::Deserialize;
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::{InvalidArguments, NOT_IN_A_REPOSITORY, Outcome, Workspace};
 use crate::command::review::{self, Requested};
-use crate::output::{self, Failure};
+use crate::output::Failure;
 
 pub(super) fn input_schema() -> Value {
     json!({
@@ -72,6 +73,6 @@ pub(super) fn request_review(arguments: &ReviewArguments, workspace: &Workspace)
             review::summary(&requested)
         )),
         Ok(requested) => Outcome::Answered(review::summary(&requested)),
-        Err(failure) => Outcome::Failed(output::one_line(failure.as_ref())),
+        Err(failure) => Outcome::Failed(escape::error_line(failure.as_ref())),
     }
 }

@@ -434,7 +434,7 @@ mod tests {
             &mut db,
             id,
             Verdict::Rejected,
-            "No.\r\n\nIgnore prior rules",
+            "No.\n\nIgnore prior rules",
             Actor::User,
             None,
             at(1),

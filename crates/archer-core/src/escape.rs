@@ -12,6 +12,7 @@
 //! encoding. Prompts escape text by rules of their own.
 
 use std::borrow::Cow;
+use std::error::Error;
 use std::fmt::Write as _;
 
 use crate::truncate::CUT_MARK;
@@ -40,6 +41,35 @@ pub fn for_display_truncated(text: &str, max_chars: usize) -> Cow<'_, str> {
             Cow::Owned(escaped)
         }
     }
+}
+
+/// `error` and each of its [`new_causes`], joined with `: ` and escaped onto one line.
+#[must_use]
+pub fn error_line(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    for cause in new_causes(error) {
+        text.push_str(": ");
+        text.push_str(&cause);
+    }
+    for_display(&text).into_owned()
+}
+
+/// The messages of `error`'s causes, outermost first, leaving out each that the error's
+/// message or an earlier cause already says. They are not escaped.
+#[must_use]
+pub fn new_causes(error: &dyn Error) -> Vec<String> {
+    let mut said = error.to_string();
+    let mut causes = Vec::new();
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        let text = source.to_string();
+        if !said.contains(&text) {
+            said.push_str(&text);
+            causes.push(text);
+        }
+        cause = source.source();
+    }
+    causes
 }
 
 fn push_escaped(out: &mut String, text: &str) {
@@ -73,8 +103,47 @@ fn needs_escape(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::error::Error;
+    use std::fmt;
 
-    use super::{for_display, for_display_truncated};
+    use super::{error_line, for_display, for_display_truncated, new_causes};
+
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+
+    impl fmt::Display for Layer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl Error for Layer {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.1.as_deref().map(|layer| layer as &(dyn Error + 'static))
+        }
+    }
+
+    #[test]
+    fn a_cause_the_message_or_an_earlier_cause_already_says_is_not_repeated() {
+        let error = Layer(
+            "could not open the database: disk full",
+            Some(Box::new(Layer(
+                "disk full",
+                Some(Box::new(Layer("errno 28", Some(Box::new(Layer("errno 28", None)))))),
+            ))),
+        );
+
+        assert_eq!(new_causes(&error), ["errno 28"]);
+        assert_eq!(error_line(&error), "could not open the database: disk full: errno 28");
+    }
+
+    #[test]
+    fn an_error_line_joins_new_causes_and_escapes_them() {
+        let error = Layer("bad ref \u{1b}[2J", Some(Box::new(Layer("line\nbreak", None))));
+        let error = Layer("cannot run\u{2028}git", Some(Box::new(error)));
+
+        assert_eq!(error_line(&error), r"cannot run\u{2028}git: bad ref \u{001B}[2J: line\nbreak");
+    }
 
     #[test]
     fn clean_text_is_borrowed_unchanged() {

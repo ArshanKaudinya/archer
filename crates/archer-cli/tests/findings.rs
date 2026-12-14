@@ -479,6 +479,33 @@ fn rejecting_needs_a_reason_and_repeating_says_already() {
 }
 
 #[test]
+fn a_reason_too_long_or_with_control_characters_is_refused_and_records_nothing() {
+    let sandbox = Sandbox::new("reason-limits");
+    let repo = sandbox.git_repo("shop");
+    let mut store = sandbox.store();
+    let ids = seed(&mut store, &repo, &[refund()]);
+    let too_long = "r".repeat(2_001);
+
+    let long = sandbox.archer(&repo, &["resolve", "1", "rejected", "--reason", &too_long]);
+    let escape = sandbox.archer(&repo, &["resolve", "1", "rejected", "--reason", "ok\u{1b}[2J"]);
+    let agent = sandbox
+        .archer(&repo, &["resolve", "1", "rejected", "--agent", "claude", "--reason", "bell\u{7}"]);
+
+    for refused in [&long, &escape, &agent] {
+        assert_eq!(refused.status.code(), Some(1), "{}", stderr(refused));
+        assert!(stderr(refused).contains("reason"), "{}", stderr(refused));
+        assert!(!stderr(refused).contains(['\u{1b}', '\u{7}']), "{:?}", stderr(refused));
+    }
+    assert!(stderr(&long).contains("at most 2,000 characters"), "{}", stderr(&long));
+    assert!(stderr(&escape).contains("control character"), "{}", stderr(&escape));
+    assert_eq!(state_of(&store, ids[0]), State::Open);
+
+    let longest = format!("{}\n\tok", "r".repeat(1_996));
+    let accepted = sandbox.archer(&repo, &["resolve", "1", "rejected", "--reason", &longest]);
+    assert_eq!(stdout(&accepted), "Rejected #1.\n", "{}", stderr(&accepted));
+}
+
+#[test]
 fn resolve_takes_verbs_and_reports_changes_the_lifecycle_refuses() {
     let sandbox = Sandbox::new("resolve");
     let repo = sandbox.git_repo("shop");

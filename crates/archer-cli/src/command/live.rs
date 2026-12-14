@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use archer_core::actionable::Scope;
 use archer_core::engine::{Activity, Engine, EngineError, Stop};
+use archer_core::escape;
 use archer_core::finding;
 use archer_core::git::Repo;
 use archer_core::paths::Paths;
@@ -37,7 +38,7 @@ use self::view::View;
 use super::ui::screen::Key;
 use super::ui::terminal::{self, Guard, StopSignals, Waited};
 use super::ui::{self, Database, REREAD_EVERY, exit_status_after};
-use crate::output::{self, Failure, Message};
+use crate::output::{Failure, Message};
 
 /// How often the screen is drawn while nothing changes, so the time a review has run ticks.
 const TICK: Duration = Duration::from_secs(1);
@@ -232,7 +233,7 @@ impl Session {
         let now = Timestamp::now();
         match read(&mut self.database, self.since, now) {
             Ok(read) => live.reread(read, now),
-            Err(failure) => live.reread_failed(output::one_line(failure.as_ref())),
+            Err(failure) => live.reread_failed(escape::error_line(failure.as_ref())),
         }
     }
 }

@@ -460,8 +460,8 @@ Findings, the queue and logs stay in local files that only you can read;
 
 M3 is measured on the [eval suite](evals/README.md) ([results](docs/review.md#results));
 its goal, that agents accept at least 40% of the findings delivered to them, needs real
-use to measure. Of the live terminal, `archer ui` is built; a view of what is being
-reviewed, what was sent and what the agent said is not.
+use to measure. The live terminal is built: `archer` shows what is being reviewed, the
+findings to act on and what your agents did, and `archer ui` acts on the findings alone.
 
 Adapters for Cursor and Gemini CLI are not planned for now: Cursor's hook documentation
 has moved to a domain we have not verified, and Gemini CLI has been replaced by

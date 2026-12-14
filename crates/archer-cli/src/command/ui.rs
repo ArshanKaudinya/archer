@@ -18,6 +18,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use archer_core::actionable::{self, Scope};
+use archer_core::escape;
 use archer_core::finding::{Actor, Finding};
 use archer_core::queue;
 use archer_core::store::{DataVersion, Store};
@@ -31,7 +32,7 @@ use self::terminal::Waited;
 use self::view::View;
 use super::resolve::{self, Refusal};
 use super::{current_repo, display_worktree, findings, open_existing_store, snooze};
-use crate::output::{self, Failure, Message, Output};
+use crate::output::{Failure, Message, Output};
 
 /// How often the findings are checked for a change made elsewhere, such as a review that
 /// finished or an agent's verdict.
@@ -136,7 +137,7 @@ fn reread(screen: Screen, database: &mut Database) -> Screen {
     let now = Timestamp::now();
     match database.read(now) {
         Ok(found) => screen.reread(found, now),
-        Err(failure) => screen.reread_failed(output::one_line(failure.as_ref())),
+        Err(failure) => screen.reread_failed(escape::error_line(failure.as_ref())),
     }
 }
 
@@ -148,12 +149,12 @@ pub(crate) fn apply(store: &mut Store, change: Change, now: Timestamp) -> String
             match resolve::record(store, id, verdict, reason.as_deref(), Actor::User) {
                 Ok(resolution) => resolve::summary(id, verdict, resolution),
                 Err(Refusal::NoReason) => resolve::reason_needed(id, HOW_TO_GIVE_A_REASON),
-                Err(Refusal::Failed(failure)) => output::one_line(failure.as_ref()),
+                Err(Refusal::Failed(failure)) => escape::error_line(failure.as_ref()),
             }
         }
         Change::Snooze { id, length } => match snooze::record(store, id, length, now) {
             Ok((resolution, _)) => snooze::summary(id, length, resolution),
-            Err(failure) => output::one_line(failure.as_ref()),
+            Err(failure) => escape::error_line(failure.as_ref()),
         },
     }
 }

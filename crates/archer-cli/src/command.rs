@@ -37,7 +37,7 @@ use archer_core::store::{Store, StoreError};
 use archer_core::time::Timestamp;
 use archer_core::trust::Trust;
 
-use crate::output::{self, Failure, Message};
+use crate::output::{Failure, Message};
 
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
@@ -100,7 +100,7 @@ fn log_failure(paths: &Paths, command: &str, args: &[String], failure: &dyn Erro
         "{} archer {command} {}: {}\n",
         Timestamp::now().as_millis(),
         escape::for_display(&args.join(" ")),
-        output::one_line(failure)
+        escape::error_line(failure)
     );
     let _ = append_to_log(paths, &line);
 }
@@ -184,34 +184,9 @@ fn display_worktree(worktree: &Path) -> String {
     escape::for_display(&shown.to_string_lossy()).into_owned()
 }
 
-/// The day `at` falls on in UTC, as `YYYY-MM-DD`.
-fn utc_day(at: Timestamp) -> String {
-    const MS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
-    let (year, month, day) = civil_date(at.as_millis().div_euclid(MS_PER_DAY));
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// The proleptic Gregorian date `days` days after 1970-01-01, by Howard Hinnant's
-/// `civil_from_days`.
-fn civil_date(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
 #[cfg(test)]
 mod tests {
-    use archer_core::time::Timestamp;
-
-    use super::{parse_id, utc_day};
+    use super::parse_id;
 
     #[test]
     fn an_id_may_be_written_with_or_without_a_hash() {
@@ -223,15 +198,5 @@ mod tests {
         for text in ["", "#", "##43", "43#", "x43", "#-1", "0"] {
             assert!(parse_id(text).is_err(), "{text:?} was accepted");
         }
-    }
-
-    #[test]
-    fn a_day_is_written_in_utc() {
-        let day = |millis: i64| utc_day(Timestamp::from_millis(millis));
-
-        assert_eq!(day(0), "1970-01-01");
-        assert_eq!(day(1_765_583_999_999), "2025-12-12");
-        assert_eq!(day(1_765_584_000_000), "2025-12-13");
-        assert_eq!(day(-1), "1969-12-31");
     }
 }

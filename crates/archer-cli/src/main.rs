@@ -69,29 +69,29 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return usage_error(&error, json_asked()),
+    };
     let protocol_server = match cli.command {
         Some(Command::Mcp(_)) => Some("mcp"),
         Some(Command::Lsp) => Some("lsp"),
         _ => None,
     };
     if let Some(server) = protocol_server.filter(|_| cli.json) {
-        Cli::command()
-            .error(
-                ErrorKind::ArgumentConflict,
-                format!(
-                    "`archer {server}` speaks JSON-RPC on stdout already, so it takes no --json"
-                ),
-            )
-            .exit();
+        let error = Cli::command().error(
+            ErrorKind::ArgumentConflict,
+            format!("`archer {server}` speaks JSON-RPC on stdout already, so it takes no --json"),
+        );
+        // Its stdout belongs to the protocol, so the refusal of --json is not JSON either.
+        return usage_error(&error, false);
     }
     if cli.plain && cli.command.is_some() {
-        Cli::command()
-            .error(
-                ErrorKind::ArgumentConflict,
-                "--plain is for `archer` with no command, whose live screen it replaces with lines",
-            )
-            .exit();
+        let error = Cli::command().error(
+            ErrorKind::ArgumentConflict,
+            "--plain is for `archer` with no command, whose live screen it replaces with lines",
+        );
+        return usage_error(&error, cli.json);
     }
     let mut out = Output::new(cli.json);
     let result = match cli.command {
@@ -130,6 +130,26 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Whether `--json` is among the arguments before any `--`, for a command line clap could not
+/// parse.
+fn json_asked() -> bool {
+    std::env::args_os().skip(1).take_while(|arg| arg != "--").any(|arg| arg == "--json")
+}
+
+/// Prints clap's `error` and returns its exit status: help and the version as clap prints
+/// them, and a usage error with `json` as Archer's JSON error, on its first line.
+fn usage_error(error: &clap::Error, json: bool) -> ExitCode {
+    let status = ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
+    if !json || !error.use_stderr() {
+        let _ = error.print();
+        return status;
+    }
+    let rendered = error.render().to_string();
+    let first = rendered.lines().next().unwrap_or_default();
+    output::report(&output::Message(first.trim_start_matches("error: ").to_owned()), true);
+    status
 }
 
 /// Whether the reader of our output went away, as with `archer findings | head`.

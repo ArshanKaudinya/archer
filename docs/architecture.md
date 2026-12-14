@@ -179,10 +179,13 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
 - **Dependencies for the live terminal:** `ratatui`, which lays out and draws the screen,
   diffing each frame so only what changed is written, and tests it on a backend in memory,
   and `crossterm`, its backend, which switches raw mode and the alternate screen and reads
-  keys. Only `ratatui`'s `crossterm` backend is built, and its `unstable-rendered-line-info`
+  keys. `crossterm` keeps its default features, which `ratatui`'s backend turns on anyway.
+  Only `ratatui`'s `crossterm` backend is built, and its `unstable-rendered-line-info`
   feature counts the rows a wrapped finding takes, so that scrolling stops at its end.
   `signal-hook`, already a dependency of `crossterm`, catches the signals that would kill
-  the screen in raw mode, through its flag API, which needs no `unsafe`.
+  the screen in raw mode, through its flag API, which needs no `unsafe`. `rustix`'s
+  `termios` feature, turned on in `archer-cli` alone, compares the terminal's foreground
+  process group with Archer's, so that a screen never starts in the terminal's background.
 
 Events, the database schema, findings, the install manifest and file locations are
 specified in [data-model.md](data-model.md).

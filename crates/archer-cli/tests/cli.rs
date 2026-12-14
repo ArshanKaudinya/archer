@@ -53,3 +53,40 @@ fn plain_with_a_command_is_a_usage_error() {
     let stderr = String::from_utf8(output.stderr).expect("errors should be UTF-8");
     assert!(stderr.contains("--plain is for `archer` with no command"), "{stderr}");
 }
+
+#[test]
+fn a_usage_error_with_json_is_a_json_error_on_stdout_with_exit_status_2() {
+    let home = TempDir::new().unwrap();
+
+    for args in [
+        &["--json", "--no-such-flag"][..],
+        &["resolve", "43", "--json"],
+        &["status", "--plain", "--json"],
+    ] {
+        let output = archer(&home).args(args).output().expect("archer should run");
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stdout = String::from_utf8(output.stdout).expect("JSON should be UTF-8");
+        let error: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|_| panic!("{args:?} printed no JSON: {stdout:?}"));
+        assert_eq!(error["v"], 1, "{error}");
+        assert_eq!(error["error"]["causes"], serde_json::json!([]), "{error}");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(!message.is_empty() && !message.contains('\n'), "{message:?}");
+        assert!(!message.starts_with("error:"), "{message:?}");
+        assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    }
+}
+
+#[test]
+fn a_usage_error_without_json_stays_text_on_stderr() {
+    let home = TempDir::new().unwrap();
+
+    let output = archer(&home).args(["resolve", "43"]).output().expect("archer should run");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("errors should be UTF-8");
+    assert!(stderr.starts_with("error:"), "{stderr}");
+    assert!(stderr.contains("Usage: archer resolve"), "{stderr}");
+}

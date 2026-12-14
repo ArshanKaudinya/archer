@@ -2,6 +2,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const MS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
+
 /// A point in time, in milliseconds since the Unix epoch (UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
@@ -32,6 +34,13 @@ impl Timestamp {
     pub fn saturating_add(self, duration: Duration) -> Self {
         let millis = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
         Self(self.0.saturating_add(millis))
+    }
+
+    /// The day this time falls on in UTC, as `YYYY-MM-DD`.
+    #[must_use]
+    pub fn utc_date(self) -> String {
+        let (year, month, day) = civil_from_days(self.0.div_euclid(MS_PER_DAY));
+        format!("{year:04}-{month:02}-{day:02}")
     }
 
     /// Parses an RFC 3339 timestamp such as `2026-01-02T03:04:05.678Z` or
@@ -118,6 +127,22 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// The date `days` days after 1970-01-01 in the proleptic Gregorian calendar, as year, month
+/// and day, after Howard Hinnant's `civil_from_days`; the inverse of [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +160,19 @@ mod tests {
             Timestamp::from_millis(i64::MAX - 1).saturating_add(Duration::MAX).as_millis(),
             i64::MAX
         );
+    }
+
+    #[test]
+    fn a_date_is_the_day_in_utc() {
+        let date = |millis: i64| Timestamp::from_millis(millis).utc_date();
+
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(-1), "1969-12-31");
+        assert_eq!(date(1_700_000_000_000), "2023-11-14");
+        assert_eq!(date(951_782_400_000), "2000-02-29");
+        assert_eq!(date(4_107_542_399_000), "2100-02-28");
+        assert_eq!(date(1_765_583_999_999), "2025-12-12");
+        assert_eq!(date(1_765_584_000_000), "2025-12-13");
     }
 
     #[test]

@@ -5,9 +5,7 @@ use archer_core::escape;
 use archer_core::finding::{self, Finding, FindingId, Gate, State};
 use archer_core::time::Timestamp;
 
-use super::{
-    civil_date, display_worktree, location, no_such_finding, open_existing_store, parse_id,
-};
+use super::{display_worktree, location, no_such_finding, open_existing_store, parse_id};
 use crate::output::{Envelope, Failure, Output};
 
 const EVIDENCE_INDENT: &str = "    ";
@@ -89,11 +87,8 @@ fn display_lines(text: &str) -> impl Iterator<Item = String> {
 fn utc(at: Timestamp) -> String {
     const MS_PER_MINUTE: i64 = 60 * 1000;
     const MINUTES_PER_DAY: i64 = 24 * 60;
-    let minutes = at.as_millis().div_euclid(MS_PER_MINUTE);
-    let (days, minute_of_day) =
-        (minutes.div_euclid(MINUTES_PER_DAY), minutes.rem_euclid(MINUTES_PER_DAY));
-    let (year, month, day) = civil_date(days);
-    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", minute_of_day / 60, minute_of_day % 60)
+    let minute_of_day = at.as_millis().div_euclid(MS_PER_MINUTE).rem_euclid(MINUTES_PER_DAY);
+    format!("{} {:02}:{:02} UTC", at.utc_date(), minute_of_day / 60, minute_of_day % 60)
 }
 
 #[cfg(test)]

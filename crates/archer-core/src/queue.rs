@@ -1015,8 +1015,10 @@ pub fn fail(store: &mut Store, id: JobId, error: &str, now: Timestamp) -> Result
 
 /// Moves every queued or running job of an older [`PIPELINE_VERSION`] to the current one,
 /// in one transaction, so the current pipeline reviews it. When a job of the current version
-/// for the same target already exists, the old job is cancelled instead. Run when the engine
-/// starts, before [`requeue_interrupted`].
+/// for the same target already exists, the old job is cancelled instead. The commit jobs an
+/// upgraded range joined move with it, so that a range that fails puts them back in the
+/// queue at the current version; one whose commit has a current job instead leaves the
+/// range, staying cancelled. Run when the engine starts, before [`requeue_interrupted`].
 ///
 /// # Errors
 ///
@@ -1029,34 +1031,69 @@ pub(crate) fn upgrade_old_jobs(store: &mut Store, now: Timestamp) -> Result<(), 
                  WHERE pipeline_version < ?1 AND state IN ('queued', 'running')
                  ORDER BY pipeline_version DESC, id",
             )?
-            .query_map([PIPELINE_VERSION], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get(2)?, row.get(3)?))
-            })?
-            .collect::<rusqlite::Result<Vec<(i64, i64, String, String)>>>()?;
+            .query_map([PIPELINE_VERSION], old_job)?
+            .collect::<rusqlite::Result<Vec<OldJob>>>()?;
         let reason = format!(
             "cancelled because a job of pipeline version {PIPELINE_VERSION} reviews the same target"
         );
-        for (id, repo, kind, target) in old {
-            let has_current: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM jobs WHERE repo_id = ?1 AND target_kind = ?2
-                                                     AND target = ?3 AND pipeline_version = ?4)",
-                params![repo, kind, target, PIPELINE_VERSION],
-                |row| row.get(0),
-            )?;
-            if has_current {
+        let mut joined_by = tx.prepare(
+            "SELECT id, repo_id, target_kind, target FROM jobs
+             WHERE joined_into = ?1 AND pipeline_version < ?2",
+        )?;
+        for job in old {
+            if has_current_job(tx, &job)? {
                 tx.execute(
                     "UPDATE jobs SET state = 'cancelled', error = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![id, reason, now.as_millis()],
+                    params![job.id, reason, now.as_millis()],
                 )?;
-            } else {
-                tx.execute(
-                    "UPDATE jobs SET pipeline_version = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![id, PIPELINE_VERSION, now.as_millis()],
-                )?;
+                continue;
+            }
+            upgrade(tx, job.id, now)?;
+            let joined = joined_by
+                .query_map(params![job.id, PIPELINE_VERSION], old_job)?
+                .collect::<rusqlite::Result<Vec<OldJob>>>()?;
+            for commit in joined {
+                if has_current_job(tx, &commit)? {
+                    tx.execute(
+                        "UPDATE jobs SET joined_into = NULL, error = ?2, updated_at = ?3
+                         WHERE id = ?1",
+                        params![commit.id, reason, now.as_millis()],
+                    )?;
+                } else {
+                    upgrade(tx, commit.id, now)?;
+                }
             }
         }
         Ok(())
     })?)
+}
+
+/// A job of an older pipeline version, as [`upgrade_old_jobs`] reads it.
+struct OldJob {
+    id: i64,
+    repo: i64,
+    kind: String,
+    target: String,
+}
+
+fn old_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<OldJob> {
+    Ok(OldJob { id: row.get(0)?, repo: row.get(1)?, kind: row.get(2)?, target: row.get(3)? })
+}
+
+fn has_current_job(tx: &Connection, job: &OldJob) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE repo_id = ?1 AND target_kind = ?2
+                                             AND target = ?3 AND pipeline_version = ?4)",
+        params![job.repo, job.kind, job.target, PIPELINE_VERSION],
+        |row| row.get(0),
+    )
+}
+
+fn upgrade(tx: &Connection, id: i64, now: Timestamp) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE jobs SET pipeline_version = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, PIPELINE_VERSION, now.as_millis()],
+    )
 }
 
 /// Puts every running job back in the queue. Run when the engine starts, because a job
@@ -2375,6 +2412,49 @@ mod tests {
             joinable_commits(&store, &claimed, T0).unwrap().into_iter().map(|(id, _)| id).collect();
         let again = join_into_range(&mut store, &claimed, &joinable, commit('0'), commit('c'), T0);
         assert_eq!(again.unwrap(), None, "the failed range is not formed again");
+    }
+
+    #[test]
+    fn the_commits_an_upgraded_old_range_joined_go_back_in_the_queue_at_the_current_version() {
+        let (mut store, repo) = setup();
+        let range = joined_abc(&mut store, repo);
+        store
+            .write(|tx| {
+                tx.execute("UPDATE jobs SET pipeline_version = ?1", [PIPELINE_VERSION - 1])?;
+                Ok(())
+            })
+            .unwrap();
+        let c_now =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('c'))), T0).unwrap());
+        let c_before = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT id FROM jobs WHERE target = ?1 AND pipeline_version = ?2",
+                    params![commit('c').as_str(), PIPELINE_VERSION - 1],
+                    |row| row.get(0).map(JobId),
+                )?)
+            })
+            .unwrap();
+
+        upgrade_old_jobs(&mut store, T0).unwrap();
+        fail(&mut store, range.id, "the range no longer exists", at(1)).unwrap();
+
+        for c in ['a', 'b'] {
+            let own = find_review(&store, repo, &Target::Commit(commit(c))).unwrap().unwrap();
+            assert_ne!(own.id, range.id);
+            assert_eq!(own.state, JobState::Queued);
+            assert_eq!(pipeline_version(&store, own.id), PIPELINE_VERSION);
+        }
+        assert_eq!(
+            find_review(&store, repo, &Target::Commit(commit('c'))).unwrap().unwrap().id,
+            c_now
+        );
+        assert_eq!(job_state(&store, c_before), JobState::Cancelled);
+        assert_eq!(counts(&store).unwrap().queued, 3);
+        let claimed: Vec<Target> = std::iter::from_fn(|| claim_next(&mut store, at(1)).unwrap())
+            .map(|j| j.target)
+            .collect();
+        assert_eq!(claimed.len(), 3, "{claimed:?}");
     }
 
     #[test]
