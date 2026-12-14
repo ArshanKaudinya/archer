@@ -11,7 +11,7 @@ use archer_core::store::Store;
 use super::{finding_failure, no_such_finding, open_existing_store, parse_id};
 use crate::output::{Failure, Message, Output};
 
-/// Recorded for an accepted or fixed verdict given without `--reason`.
+/// Recorded for an accepted or fixed verdict given without a reason.
 const NO_REASON: &str = "no reason given";
 
 /// Arguments of `archer resolve`.
@@ -50,51 +50,81 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let Some(mut store) = open_existing_store()? else {
         return Err(no_such_finding(id));
     };
-    let reason = reason.filter(|reason| !reason.trim().is_empty());
-    let resolution = match (reason.as_deref(), verdict) {
-        (None, Verdict::Rejected) => already_rejected(&store, id)?,
-        (reason, _) => finding::resolve(
-            &mut store,
-            id,
-            verdict,
-            reason.unwrap_or(NO_REASON),
-            actor,
-            None,
-            Timestamp::now(),
-        )
-        .map_err(|error| match error {
-            FindingError::OnlyUserMayOverride { id } if agent.is_some() => Box::new(Message(
-                format!("#{id} was rejected, and only the user can accept it again."),
-            )),
-            error => finding_failure(error),
-        })?,
-    };
+    let resolution = record(&mut store, id, verdict, reason.as_deref(), actor).map_err(
+        |refusal| match refusal {
+            Refusal::NoReason => Box::new(Message(reason_needed(id, "add --reason <text>"))),
+            Refusal::Failed(failure) => failure,
+        },
+    )?;
 
-    let state = verdict.state();
-    let changed = resolution == Resolution::Changed;
     if out.is_json() {
-        return Ok(out.json(&Resolved { v: 1, id, state, changed })?);
+        let changed = resolution == Resolution::Changed;
+        return Ok(out.json(&Resolved { v: 1, id, state: verdict.state(), changed })?);
     }
-    let message = match (changed, verdict) {
-        (false, _) => format!("#{id} is already {state}."),
-        (true, Verdict::Accepted) => format!("Accepted #{id}."),
-        (true, Verdict::Rejected) => format!("Rejected #{id}."),
-        (true, Verdict::Fixed) => format!("Marked #{id} as fixed."),
-    };
-    Ok(out.line(message)?)
+    Ok(out.line(summary(id, verdict, resolution))?)
+}
+
+/// Why a verdict was not recorded.
+pub(crate) enum Refusal {
+    /// A rejection without a reason, of a finding that is not rejected already.
+    NoReason,
+    /// Any other refusal or failure, in the user's words.
+    Failed(Failure),
+}
+
+/// Records `verdict` on finding `id` as `actor`'s, by the rules of `archer resolve`: a blank
+/// reason counts as none, and a rejection needs one unless the finding is rejected already.
+pub(crate) fn record(
+    store: &mut Store,
+    id: FindingId,
+    verdict: Verdict,
+    reason: Option<&str>,
+    actor: Actor,
+) -> Result<Resolution, Refusal> {
+    let reason = reason.filter(|reason| !reason.trim().is_empty());
+    if let (None, Verdict::Rejected) = (reason, verdict) {
+        return already_rejected(store, id);
+    }
+    finding::resolve(store, id, verdict, reason.unwrap_or(NO_REASON), actor, None, Timestamp::now())
+        .map_err(|error| {
+            Refusal::Failed(match error {
+                FindingError::OnlyUserMayOverride { id } if matches!(actor, Actor::Agent(_)) => {
+                    Box::new(Message(format!(
+                        "#{id} was rejected, and only the user can accept it again."
+                    )))
+                }
+                error => finding_failure(error),
+            })
+        })
+}
+
+/// What a recorded verdict is reported as: `Rejected #43.`, or `#43 is already rejected.`
+pub(crate) fn summary(id: FindingId, verdict: Verdict, resolution: Resolution) -> String {
+    match (resolution, verdict) {
+        (Resolution::Unchanged, _) => format!("#{id} is already {}.", verdict.state()),
+        (Resolution::Changed, Verdict::Accepted) => format!("Accepted #{id}."),
+        (Resolution::Changed, Verdict::Rejected) => format!("Rejected #{id}."),
+        (Resolution::Changed, Verdict::Fixed) => format!("Marked #{id} as fixed."),
+    }
+}
+
+/// The refusal of a rejection of `id` without a reason, ending with `how_to_give_one`.
+pub(crate) fn reason_needed(id: FindingId, how_to_give_one: &str) -> String {
+    format!(
+        "rejecting #{id} needs a reason, so that the same finding is not raised again; \
+         {how_to_give_one}"
+    )
 }
 
 /// A rejection without a reason changes nothing if the finding is already rejected, and
 /// is refused otherwise: the reason is what keeps the same finding from being raised again.
-fn already_rejected(store: &Store, id: FindingId) -> Result<Resolution, Failure> {
-    let finding = finding::get(store, id)?.ok_or_else(|| no_such_finding(id))?;
-    if finding.state == State::Rejected {
-        return Ok(Resolution::Unchanged);
+fn already_rejected(store: &Store, id: FindingId) -> Result<Resolution, Refusal> {
+    match finding::get(store, id) {
+        Ok(Some(finding)) if finding.state == State::Rejected => Ok(Resolution::Unchanged),
+        Ok(Some(_)) => Err(Refusal::NoReason),
+        Ok(None) => Err(Refusal::Failed(no_such_finding(id))),
+        Err(error) => Err(Refusal::Failed(finding_failure(error))),
     }
-    Err(Box::new(Message(format!(
-        "rejecting #{id} needs a reason, so that the same finding is not raised again; add \
-         --reason <text>"
-    ))))
 }
 
 /// The verb a user may type instead of the verdict's name.

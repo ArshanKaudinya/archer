@@ -43,8 +43,10 @@ and Claude Code as the only agent.
 - `archer review` asks for a review of a commit, a range or your uncommitted changes.
 - `archer mcp` serves this worktree's findings over the Model Context Protocol, so any
   agent that speaks MCP can pull them: `list_findings` lists them as `archer findings`
-  does, and `get_finding` shows one in full. Model text reads as a claim to check, as in
-  the hooks' messages. Archer does not register the server with agents yet.
+  does, and `get_finding` shows one in full. Started with `--agent <name>`, it also offers
+  `resolve_finding`, which records that agent's verdict by the rules of
+  `archer resolve --agent`. Model text reads as a claim to check, as in the hooks'
+  messages. Archer does not register the server with agents yet.
 - The engine says whether each report queued a review, joined an existing one or was
   already reviewed, and `archer review` tells you when a commit or range was already
   reviewed instead of sending it again.

@@ -230,10 +230,11 @@ it into findings worth an agent's time. Against the design above:
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's hooks, the CLI, SARIF export with `archer export`, the MCP
-  server with its read tools, `list_findings` and `get_finding`, and a desktop notification
-  for a review that stores a new critical finding that is delivered: one per review, shown
-  with `osascript` or `notify-send` once its findings are stored, and stopped after 2
-  seconds so that it never holds up the next review. The MCP server's other tools, its
+  server with `list_findings`, `get_finding` and, for the agent named by its `--agent`,
+  `resolve_finding`, and a desktop notification for a review that stores a new critical
+  finding that is delivered: one per review, shown with `osascript` or `notify-send` once
+  its findings are stored, and stopped after 2 seconds so that it never holds up the next
+  review. The MCP server's other tools, its
   registration with each agent, the other agents' hooks, the language server and the live
   terminal are not built.
 - **Learning:** not built.

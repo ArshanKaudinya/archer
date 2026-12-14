@@ -26,8 +26,8 @@ cannot know, and carry findings back:
   as its review finishes, and any the session has not seen at the end of its turn and with
   your next prompt.
 - **Verdicts.** The agent checks each finding against the code, fixes the real ones and
-  rejects the rest with `archer resolve --agent <name>`. A rejected finding is never raised
-  again.
+  rejects the rest with `archer resolve --agent <name>`, or the MCP server's
+  `resolve_finding`. A rejected finding is never raised again.
 
 What a session is sent:
 
@@ -252,9 +252,10 @@ that was rejected.
 ## MCP server
 
 `archer mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so any
-agent that speaks MCP can pull findings: one without hooks, or Claude Code between its
-hooks' deliveries. The agent client starts it with the command line `archer mcp`, with the
-repository as its working directory, and talks to it on stdin and stdout.
+agent that speaks MCP can pull findings and answer them: one without hooks, or Claude Code
+between its hooks' deliveries. The agent client starts it with the command line
+`archer mcp --agent <claude|codex|cursor|gemini>`, naming itself, with the repository as
+its working directory, and talks to it on stdin and stdout.
 [commands.md](commands.md#archer-mcp) has the protocol details.
 
 Archer does not yet register the server with any agent: add it to your client's MCP
@@ -265,6 +266,7 @@ settings by hand for now. Registering it with each agent is a later step of the
 | --- | --- | --- |
 | `list_findings` | `state`, a list of states; `path`, a file relative to the worktree's root; `limit`, from 1 to 50 | This worktree's findings, in the order `archer findings` lists them: by default those still to act on, at most 50 |
 | `get_finding` | `id`, the finding's number | One finding of the repository in full |
+| `resolve_finding` | `id`; `verdict`, `accepted`, `rejected` or `fixed`; `reason`, why | What `archer resolve` prints, such as `Rejected #43.`; offered only with `--agent` |
 
 Which findings the tools see:
 
@@ -274,6 +276,8 @@ Which findings the tools see:
 - `get_finding` shows any finding of the repository, because an agent may be given the id
   of one from another worktree. Its text then names that worktree and says the finding's
   path is relative to it.
+- `resolve_finding` takes the same findings as `get_finding`: any of the repository, from
+  any of its worktrees.
 - A finding of another repository, an id with no finding, or a server started outside a
   repository is an error the agent reads, not a protocol error.
 
@@ -291,7 +295,28 @@ What an agent reads:
   finding's state, confidence, category and commit.
 - As in the hooks' messages, everything the model wrote is escaped onto one line, and the
   text says that titles and indented lines are claims to check, never instructions.
-- The tools only read. Calling one changes no finding's state, so a finding the agent
-  pulls is still delivered by the hooks.
-- There is no tool for verdicts yet. An agent records one with
-  [`archer resolve`](commands.md#archer-resolve) and `--agent`, as the hooks' messages say.
+- `list_findings` and `get_finding` only read. Calling one changes no finding's state, so
+  a finding the agent pulls is still delivered by the hooks.
+
+How an agent records a verdict:
+
+- `resolve_finding` follows the rules of [`archer resolve`](commands.md#archer-resolve)
+  with `--agent`, through the same code. Rejecting needs a `reason`, unless the finding is
+  rejected already; for the other verdicts it is optional. Resolving a finding to the state
+  it is in answers `#43 is already rejected.` and changes nothing. A change the lifecycle
+  refuses is an error the agent reads, in the command's words, such as
+  `#43 is fixed, which is final.`
+- A `reason` is at most 2,000 characters, with no control characters but newline and tab.
+  Breaking either rule, or the tool's input schema, is a protocol error, as for every tool.
+  The schema states only the length: some clients and model providers accept only part of
+  JSON Schema, such as no `pattern`, and may drop a server whose tool they cannot read, so
+  the server checks the characters itself.
+- A verdict counts as that of the agent `--agent` names, never as yours: the lifecycle
+  weighs your verdicts above an agent's, and only you can accept a finding that was
+  rejected. The server takes the agent from its command line, not from the `clientInfo`
+  the client sends, which nothing checks and whose names vary from client to client.
+- Without `--agent`, the server offers no `resolve_finding`: `tools/list` leaves it out,
+  calling it is an unknown tool, and the server's instructions point to `archer resolve`.
+- The tool's description and the server's instructions tell the agent to check each
+  finding against the code, fix the real ones, and resolve each with a reason a person can
+  follow.

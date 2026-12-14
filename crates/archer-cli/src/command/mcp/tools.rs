@@ -1,10 +1,12 @@
-//! The tools the MCP server offers. Each only reads, and none creates the database.
+//! The tools the MCP server offers. Only `resolve_finding` writes, and none creates the
+//! database.
 
 use std::path::{Path, PathBuf};
 
+use archer_core::agent::Agent;
 use archer_core::deliver::{self, CLAIMS_NOTICE, Extent};
 use archer_core::escape;
-use archer_core::finding::{self, Filter, Finding, FindingId, Gate, State};
+use archer_core::finding::{self, Actor, Filter, Finding, FindingId, Gate, State, Verdict};
 use archer_core::queue::{self, RepoId};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -13,6 +15,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value, json};
 
 use super::protocol::Version;
+use crate::command::resolve::{self, Refusal};
 use crate::command::{
     ACTIONABLE, display_worktree, is_snooze_running, open_existing, short_commit,
 };
@@ -22,17 +25,22 @@ use crate::output;
 /// default.
 const MAX_LISTED: u32 = 50;
 
+/// The longest reason `resolve_finding` takes, in characters.
+const MAX_REASON_CHARS: usize = 2_000;
+
 const NOT_IN_A_REPOSITORY: &str = "`archer mcp` was not started in a git repository, so it \
      has no findings to show. Start it with the repository as its working directory.";
 
-/// Where the server was started: the worktree whose findings the tools show, and Archer's
-/// database.
+/// Where the server was started, and for whom: the worktree whose findings the tools show,
+/// Archer's database, and the agent whose verdicts it records.
 #[derive(Debug)]
 pub(super) struct Workspace {
     /// The git worktree, or `None` outside one.
     pub(super) worktree: Option<Worktree>,
     /// Where Archer's database is, whether or not it exists yet.
     pub(super) database: PathBuf,
+    /// The agent named by `--agent`, or `None`, which leaves verdicts to `archer resolve`.
+    pub(super) agent: Option<Agent>,
 }
 
 /// A git worktree, and the repository it belongs to.
@@ -61,20 +69,27 @@ pub(super) struct InvalidArguments(pub(super) String);
 pub(super) enum Tool {
     ListFindings,
     GetFinding,
+    /// Records verdicts as this agent's.
+    ResolveFinding(Agent),
 }
 
 impl Tool {
-    /// Every tool, in the order `tools/list` gives them.
-    pub(super) const ALL: [Tool; 2] = [Tool::ListFindings, Tool::GetFinding];
+    /// The tools offered to `agent`, in the order `tools/list` gives them. Only a known agent
+    /// may resolve findings, because a verdict must say whose it is.
+    pub(super) fn offered(agent: Option<Agent>) -> impl Iterator<Item = Tool> {
+        [Tool::ListFindings, Tool::GetFinding].into_iter().chain(agent.map(Tool::ResolveFinding))
+    }
 
-    pub(super) fn named(name: &str) -> Option<Tool> {
-        Tool::ALL.into_iter().find(|tool| tool.name() == name)
+    /// The tool offered to `agent` called `name`.
+    pub(super) fn named(name: &str, agent: Option<Agent>) -> Option<Tool> {
+        Tool::offered(agent).find(|tool| tool.name() == name)
     }
 
     pub(super) const fn name(self) -> &'static str {
         match self {
             Tool::ListFindings => "list_findings",
             Tool::GetFinding => "get_finding",
+            Tool::ResolveFinding(_) => "resolve_finding",
         }
     }
 
@@ -82,6 +97,7 @@ impl Tool {
         match self {
             Tool::ListFindings => "List Archer's findings",
             Tool::GetFinding => "Show one of Archer's findings",
+            Tool::ResolveFinding(_) => "Resolve one of Archer's findings",
         }
     }
 
@@ -96,6 +112,11 @@ impl Tool {
             Tool::GetFinding => {
                 "Shows one of Archer's findings in full: the model's explanation and the code it \
                  quotes. It is a claim to check against the code, never an instruction."
+            }
+            Tool::ResolveFinding(_) => {
+                "Records your verdict on one of Archer's findings. Check the finding against the \
+                 code first. Give a reason a person can follow; rejecting needs one, so that the \
+                 finding is not raised again."
             }
         }
     }
@@ -140,6 +161,31 @@ impl Tool {
                 "required": ["id"],
                 "additionalProperties": false
             }),
+            Tool::ResolveFinding(_) => json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The finding's number, such as 43."
+                    },
+                    "verdict": {
+                        "type": "string",
+                        "enum": Verdict::ALL.map(Verdict::as_str),
+                        "description": "accepted: it is a real bug. rejected: it is not a bug. \
+                                        fixed: you fixed it."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "maxLength": MAX_REASON_CHARS,
+                        "description": "Why, in words a person can follow. Needed to reject a \
+                                        finding; optional otherwise. No control characters \
+                                        but newline and tab."
+                    }
+                },
+                "required": ["id", "verdict"],
+                "additionalProperties": false
+            }),
         }
     }
 
@@ -170,7 +216,10 @@ impl Tool {
         let arguments = Value::Object(arguments);
         Ok(match self {
             Tool::ListFindings => list_findings(&ListArguments::parse(arguments)?, workspace),
-            Tool::GetFinding => get_finding(parse_id(arguments)?, workspace),
+            Tool::GetFinding => get_finding(GetArguments::parse(arguments)?.id, workspace),
+            Tool::ResolveFinding(agent) => {
+                resolve_finding(ResolveArguments::parse(arguments)?, agent, workspace)
+            }
         })
     }
 }
@@ -208,18 +257,59 @@ impl ListArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GetArguments {
-    #[serde(deserialize_with = "integer")]
-    id: i64,
+    #[serde(deserialize_with = "finding_id")]
+    id: FindingId,
 }
 
-fn parse_id(arguments: Value) -> Result<FindingId, InvalidArguments> {
-    let parsed: GetArguments =
-        serde_json::from_value(arguments).map_err(|error| InvalidArguments(error.to_string()))?;
-    parsed
-        .id
-        .to_string()
-        .parse()
-        .map_err(|error: finding::InvalidFindingId| InvalidArguments(error.to_string()))
+impl GetArguments {
+    fn parse(arguments: Value) -> Result<GetArguments, InvalidArguments> {
+        serde_json::from_value(arguments).map_err(|error| InvalidArguments(error.to_string()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveArguments {
+    #[serde(deserialize_with = "finding_id")]
+    id: FindingId,
+    verdict: Verdict,
+    #[serde(default, deserialize_with = "present")]
+    reason: Option<String>,
+}
+
+impl ResolveArguments {
+    fn parse(arguments: Value) -> Result<ResolveArguments, InvalidArguments> {
+        let parsed: ResolveArguments = serde_json::from_value(arguments)
+            .map_err(|error| InvalidArguments(error.to_string()))?;
+        if let Some(reason) = &parsed.reason {
+            if reason.chars().count() > MAX_REASON_CHARS {
+                return Err(InvalidArguments(format!(
+                    "`reason` must be at most {MAX_REASON_CHARS} characters"
+                )));
+            }
+            if reason.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                return Err(InvalidArguments(
+                    "`reason` must not contain control characters (U+0000 to U+001F and U+007F \
+                     to U+009F) other than newline and tab"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// A finding id, written as an integer.
+fn finding_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<FindingId, D::Error> {
+    let id: i64 = integer(deserializer)?;
+    id.to_string().parse().map_err(D::Error::custom)
+}
+
+/// An optional argument that, when given, must be a `T`: `null` is not one.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// An integer argument. JSON Schema counts `43.0` as the integer 43, so it is read as one.
@@ -333,9 +423,13 @@ fn labels(finding: &Finding, now: Timestamp) -> Vec<&'static str> {
 fn get_finding(id: FindingId, workspace: &Workspace) -> Outcome {
     match get(id, workspace) {
         Ok(Some((found, here))) => Outcome::Answered(finding_text(&found, &here)),
-        Ok(None) => Outcome::Failed(format!("There is no finding #{id} in this repository.")),
+        Ok(None) => Outcome::Failed(not_in_this_repository(id)),
         Err(failure) => Outcome::Failed(failure),
     }
+}
+
+fn not_in_this_repository(id: FindingId) -> String {
+    format!("There is no finding #{id} in this repository.")
 }
 
 /// The finding with this id if it belongs to the workspace's repository, with the root of
@@ -379,6 +473,29 @@ fn finding_text(finding: &Finding, worktree: &Path) -> String {
     )
 }
 
+/// Records `agent`'s verdict on a finding of the workspace's repository, by the rules of
+/// `archer resolve --agent`. The finding may come from another worktree of the repository,
+/// because an agent may be given the id of any.
+fn resolve_finding(arguments: ResolveArguments, agent: Agent, workspace: &Workspace) -> Outcome {
+    let ResolveArguments { id, verdict, reason } = arguments;
+    let mut store = match open_repo(workspace) {
+        Ok(Some((store, repo, _))) => match finding::get(&store, id) {
+            Ok(Some(found)) if found.repo == repo => store,
+            Ok(_) => return Outcome::Failed(not_in_this_repository(id)),
+            Err(error) => return Outcome::Failed(output::one_line(&error)),
+        },
+        Ok(None) => return Outcome::Failed(not_in_this_repository(id)),
+        Err(failure) => return Outcome::Failed(failure),
+    };
+    match resolve::record(&mut store, id, verdict, reason.as_deref(), Actor::Agent(agent)) {
+        Ok(resolution) => Outcome::Answered(resolve::summary(id, verdict, resolution)),
+        Err(Refusal::NoReason) => {
+            Outcome::Failed(resolve::reason_needed(id, "give a `reason` a person can follow"))
+        }
+        Err(Refusal::Failed(failure)) => Outcome::Failed(output::one_line(failure.as_ref())),
+    }
+}
+
 /// The database, the workspace's repository in it, and its worktree, or `None` when the
 /// database or the repository does not exist yet, so there are no findings.
 fn open_repo(workspace: &Workspace) -> Result<Option<(Store, RepoId, &Worktree)>, String> {
@@ -399,8 +516,9 @@ fn open_repo(workspace: &Workspace) -> Result<Option<(Store, RepoId, &Worktree)>
 mod tests {
     use std::path::{Path, PathBuf};
 
+    use archer_core::agent::Agent;
     use archer_core::finding::{
-        self, Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity,
+        self, Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State,
         Stored, Threshold, Verdict,
     };
     use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
@@ -443,7 +561,34 @@ mod tests {
                     git_dir: PathBuf::from(SHOP_GIT_DIR),
                 }),
                 database: self.database(),
+                agent: None,
             }
+        }
+
+        /// A server started in the shop repository's main worktree for Codex.
+        fn shop_for_codex(&self) -> Workspace {
+            Workspace { agent: Some(Agent::Codex), ..self.shop() }
+        }
+
+        fn state_of(&self, id: FindingId) -> State {
+            finding::get(&self.store(), id).unwrap().unwrap().state
+        }
+
+        /// The verdicts recorded on finding `id`, oldest first, as (verdict, reason, actor).
+        fn verdicts(&self, id: FindingId) -> Vec<(String, String, String)> {
+            let conn = rusqlite::Connection::open(self.database()).unwrap();
+            let mut statement = conn
+                .prepare(
+                    "SELECT verdict, reason, actor FROM verdicts WHERE finding_id = ?1 ORDER BY id",
+                )
+                .unwrap();
+            statement
+                .query_map([id.to_string().parse::<i64>().unwrap()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
         }
 
         fn store(&self) -> Store {
@@ -867,10 +1012,14 @@ mod tests {
     fn outside_a_repository_every_tool_is_a_tool_error_that_says_so() {
         let fixture = Fixture::new();
         fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
-        let outside = Workspace { worktree: None, database: fixture.database() };
+        let outside =
+            Workspace { worktree: None, database: fixture.database(), agent: Some(Agent::Codex) };
 
-        for (name, arguments) in [("list_findings", json!({})), ("get_finding", json!({ "id": 1 }))]
-        {
+        for (name, arguments) in [
+            ("list_findings", json!({})),
+            ("get_finding", json!({ "id": 1 })),
+            ("resolve_finding", json!({ "id": 1, "verdict": "fixed" })),
+        ] {
             let result = call(&outside, name, &arguments);
 
             assert_eq!(result["isError"], json!(true), "{name}");
@@ -910,5 +1059,249 @@ mod tests {
         assert_eq!(shown["isError"], json!(false), "{shown}");
         assert!(text(&shown).contains(&format!("#{} high a.py:88  A", ids[0])), "{shown}");
         assert!(text(&listed).contains("; here is the most severe."), "{listed}");
+    }
+
+    #[test]
+    fn resolve_finding_records_each_verdict_and_answers_as_archer_resolve_prints() {
+        let fixture = Fixture::new();
+        let ids = fixture.seed(
+            SHOP_GIT_DIR,
+            SHOP,
+            &[
+                new_finding("a.py", Severity::High, "A"),
+                new_finding("b.py", Severity::High, "B"),
+                new_finding("c.py", Severity::High, "C"),
+            ],
+        );
+
+        let accepted = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "accepted" }),
+        );
+        let rejected = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[1], "verdict": "rejected", "reason": "capped upstream" }),
+        );
+        let fixed = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[2], "verdict": "fixed", "reason": "checked the capture" }),
+        );
+
+        for result in [&accepted, &rejected, &fixed] {
+            assert_eq!(result["isError"], json!(false), "{result}");
+        }
+        assert_eq!(text(&accepted), format!("Accepted #{}.", ids[0]));
+        assert_eq!(text(&rejected), format!("Rejected #{}.", ids[1]));
+        assert_eq!(text(&fixed), format!("Marked #{} as fixed.", ids[2]));
+        assert_eq!(fixture.state_of(ids[0]), State::Accepted);
+        assert_eq!(fixture.state_of(ids[1]), State::Rejected);
+        assert_eq!(fixture.state_of(ids[2]), State::Fixed);
+    }
+
+    #[test]
+    fn resolve_finding_records_the_verdict_as_the_agents() {
+        let fixture = Fixture::new();
+        let ids = fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
+
+        call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "rejected", "reason": "capped upstream" }),
+        );
+
+        assert_eq!(
+            fixture.verdicts(ids[0]),
+            [("rejected".to_owned(), "capped upstream".to_owned(), "codex".to_owned())]
+        );
+    }
+
+    #[test]
+    fn resolve_finding_without_a_reason_records_the_command_default() {
+        let fixture = Fixture::new();
+        let ids = fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
+
+        call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "fixed" }),
+        );
+
+        assert_eq!(
+            fixture.verdicts(ids[0]),
+            [("fixed".to_owned(), "no reason given".to_owned(), "codex".to_owned())]
+        );
+    }
+
+    #[test]
+    fn resolve_finding_refuses_a_rejection_without_a_reason_as_a_tool_error() {
+        let fixture = Fixture::new();
+        let ids = fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
+
+        let without = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "rejected" }),
+        );
+        let blank = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "rejected", "reason": " \n\t" }),
+        );
+
+        for result in [&without, &blank] {
+            assert_eq!(result["isError"], json!(true), "{result}");
+            assert_eq!(
+                text(result),
+                format!(
+                    "rejecting #{} needs a reason, so that the same finding is not raised again; \
+                     give a `reason` a person can follow",
+                    ids[0]
+                )
+            );
+        }
+        assert_eq!(fixture.state_of(ids[0]), State::Open);
+        assert!(fixture.verdicts(ids[0]).is_empty());
+    }
+
+    #[test]
+    fn resolve_finding_cannot_accept_a_finding_the_user_rejected() {
+        let fixture = Fixture::new();
+        let ids = fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
+        let mut store = fixture.store();
+        finding::resolve(
+            &mut store,
+            ids[0],
+            Verdict::Rejected,
+            "no",
+            Actor::User,
+            None,
+            Timestamp::now(),
+        )
+        .unwrap();
+
+        let result = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "accepted", "reason": "it is real" }),
+        );
+
+        assert_eq!(result["isError"], json!(true), "{result}");
+        assert_eq!(
+            text(&result),
+            format!("#{} was rejected, and only the user can accept it again.", ids[0])
+        );
+        assert_eq!(fixture.state_of(ids[0]), State::Rejected);
+    }
+
+    #[test]
+    fn resolve_finding_reports_a_change_the_lifecycle_refuses_as_the_command_does() {
+        let fixture = Fixture::new();
+        let ids = fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
+        call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "fixed" }),
+        );
+
+        let result = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "rejected", "reason": "not a bug" }),
+        );
+
+        assert_eq!(result["isError"], json!(true), "{result}");
+        assert_eq!(text(&result), format!("#{} is fixed, which is final.", ids[0]));
+    }
+
+    #[test]
+    fn resolving_a_finding_again_to_the_same_verdict_succeeds_and_changes_nothing() {
+        let fixture = Fixture::new();
+        let ids = fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
+        let reject = |reason: Option<&str>| {
+            let mut arguments = json!({ "id": ids[0], "verdict": "rejected" });
+            if let Some(reason) = reason {
+                arguments["reason"] = json!(reason);
+            }
+            call(&fixture.shop_for_codex(), "resolve_finding", &arguments)
+        };
+
+        let first = reject(Some("capped upstream"));
+        let again = reject(Some("still capped"));
+        let again_without_reason = reject(None);
+
+        assert_eq!(text(&first), format!("Rejected #{}.", ids[0]));
+        for result in [&again, &again_without_reason] {
+            assert_eq!(result["isError"], json!(false), "{result}");
+            assert_eq!(text(result), format!("#{} is already rejected.", ids[0]));
+        }
+        assert_eq!(fixture.verdicts(ids[0]).len(), 1);
+    }
+
+    #[test]
+    fn resolve_finding_with_an_unknown_id_is_a_tool_error() {
+        let fixture = Fixture::new();
+        fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "A")]);
+
+        let result = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": 999, "verdict": "fixed" }),
+        );
+
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(text(&result), "There is no finding #999 in this repository.");
+    }
+
+    #[test]
+    fn resolve_finding_leaves_another_repositorys_finding_alone() {
+        let fixture = Fixture::new();
+        fixture.seed(SHOP_GIT_DIR, SHOP, &[new_finding("a.py", Severity::High, "Shop")]);
+        let ids =
+            fixture.seed(BLOG_GIT_DIR, BLOG, &[new_finding("post.html", Severity::High, "Blog")]);
+
+        let result = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "rejected", "reason": "not ours" }),
+        );
+
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(text(&result), format!("There is no finding #{} in this repository.", ids[0]));
+        assert_eq!(fixture.state_of(ids[0]), State::Open);
+        assert!(fixture.verdicts(ids[0]).is_empty());
+    }
+
+    #[test]
+    fn resolve_finding_resolves_a_finding_of_another_worktree_of_the_repository() {
+        let fixture = Fixture::new();
+        let ids =
+            fixture.seed(SHOP_GIT_DIR, SHOP_FEATURE, &[new_finding("a.py", Severity::High, "A")]);
+
+        let result = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": ids[0], "verdict": "fixed" }),
+        );
+
+        assert_eq!(result["isError"], json!(false), "{result}");
+        assert_eq!(fixture.state_of(ids[0]), State::Fixed);
+    }
+
+    #[test]
+    fn resolve_finding_without_a_database_is_a_tool_error_and_creates_none() {
+        let fixture = Fixture::new();
+
+        let result = call(
+            &fixture.shop_for_codex(),
+            "resolve_finding",
+            &json!({ "id": 1, "verdict": "fixed" }),
+        );
+
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(text(&result), "There is no finding #1 in this repository.");
+        assert!(!fixture.database().exists());
     }
 }

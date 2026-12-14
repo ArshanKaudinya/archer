@@ -5,8 +5,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use archer_core::finding::{
+    self, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State, Stored,
+    Threshold,
+};
+use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
+use archer_core::store::Store;
+use archer_core::time::Timestamp;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+const COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 
 /// A home, XDG directories and a git repository of its own for one test, removed when
 /// dropped.
@@ -67,6 +76,62 @@ impl Sandbox {
         drop(stdin);
         child.wait_with_output().unwrap()
     }
+
+    fn database(&self) -> PathBuf {
+        self.root.join("data").join("archer").join("archer.db")
+    }
+
+    fn store(&self) -> Store {
+        fs::create_dir_all(self.root.join("data").join("archer")).unwrap();
+        Store::open(&self.database()).unwrap()
+    }
+}
+
+/// Stores one finding as found by a review of the repository at `worktree`, gated on the
+/// default `delivery.min_severity` alone, and returns its id.
+fn seed_finding(store: &mut Store, worktree: &Path) -> FindingId {
+    let now = Timestamp::now();
+    let git_dir = fs::canonicalize(worktree.join(".git")).unwrap();
+    let repo = queue::register_repo(store, &git_dir, now).unwrap();
+    let job = NewJob {
+        repo,
+        worktree: worktree.to_path_buf(),
+        target: Target::Commit(COMMIT.parse().unwrap()),
+        priority: Priority::UserCommit,
+        agent: None,
+        session: None,
+        transcript: None,
+        requested: Request::Event,
+    };
+    let (Enqueued::New(job)
+    | Enqueued::Requeued(job)
+    | Enqueued::Merged(job)
+    | Enqueued::Unchanged(job)
+    | Enqueued::AlreadyDone(job)) = queue::enqueue(store, &job, now).unwrap();
+    let origin = Origin {
+        job,
+        commit: Some(COMMIT.parse().unwrap()),
+        model: "qwen2.5-coder:14b".to_owned(),
+        prompt_version: 1,
+    };
+    let refund = NewFinding {
+        path: "payments/refund.py".to_owned(),
+        line_start: 88,
+        line_end: 88,
+        pass: Pass::Correctness,
+        category: Category::Logic,
+        severity: Severity::High,
+        confidence: 0.82,
+        title: "Refund can exceed the captured amount".to_owned(),
+        body: "`amount` is compared with the order total.".to_owned(),
+        evidence: "if amount <= order.total:".to_owned(),
+    };
+    let min_confidence = MinConfidence::try_from(0.5).unwrap();
+    let threshold = Threshold { min_severity: Severity::Medium, min_confidence };
+    match finding::store(store, &origin, &refund, &[], threshold, now).unwrap() {
+        Stored::Inserted(id) => id,
+        other => panic!("expected a new finding, got {other:?}"),
+    }
 }
 
 #[test]
@@ -117,4 +182,52 @@ fn json_is_a_usage_error_for_the_mcp_server() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("--json"), "{output:?}");
+}
+
+#[test]
+fn a_server_started_for_codex_records_codexs_verdict() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.git_repo();
+    let mut store = sandbox.store();
+    let id = seed_finding(&mut store, &repo);
+    let id_number: i64 = id.to_string().parse().unwrap();
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": { "name": "claude-code", "version": "1.0" } } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "resolve_finding",
+            "arguments": { "id": id_number, "verdict": "rejected",
+                           "reason": "amount is capped upstream" } } }),
+    ];
+    let input: String = messages.iter().map(|message| message.to_string() + "\n").collect();
+
+    let output = sandbox.archer(&repo, &["mcp", "--agent", "codex"], &input);
+
+    assert!(output.status.success(), "{output:?}");
+    let responses: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let names: Vec<&str> = responses[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["list_findings", "get_finding", "resolve_finding"]);
+    let resolved = &responses[2]["result"];
+    assert_eq!(resolved["isError"], json!(false), "{resolved}");
+    assert_eq!(resolved["content"][0]["text"], json!(format!("Rejected #{id}.")));
+    assert_eq!(finding::get(&store, id).unwrap().unwrap().state, State::Rejected);
+    let conn = rusqlite::Connection::open(sandbox.database()).unwrap();
+    let actor: String = conn
+        .query_row("SELECT actor FROM verdicts WHERE finding_id = ?1", [id_number], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(actor, "codex");
 }

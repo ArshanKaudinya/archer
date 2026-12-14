@@ -29,7 +29,7 @@ Every command:
 | [`archer context`](#archer-context) | Shows what a review would read, without reviewing |
 | [`archer trust`](#archer-trust) | Lets Archer run this repository's own tools, which run its code |
 | [`archer uninstall`](#archer-uninstall) | Removes everything `archer init` added |
-| [`archer mcp`](#archer-mcp) | Serves this worktree's findings to coding agents over MCP |
+| [`archer mcp`](#archer-mcp) | Serves this worktree's findings to coding agents over MCP, and takes their verdicts |
 | [`archer notify`, `archer hook`](#plumbing) | Run by the hooks, not by you |
 
 ## Exit status
@@ -845,14 +845,19 @@ used, or a file cannot be removed or moved. Running it again finishes what is le
 ## `archer mcp`
 
 ```text
-archer mcp
+archer mcp [--agent <claude|codex|cursor|gemini>]
 ```
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout,
 which an agent client starts in the worktree whose findings it wants. It offers the tools
-`list_findings`, which lists that worktree's findings, and `get_finding`, which shows one
-in full; [agents.md](agents.md#mcp-server) describes them and what an agent reads.
+`list_findings`, which lists that worktree's findings, `get_finding`, which shows one in
+full, and, with `--agent`, `resolve_finding`, which records that agent's verdict on one;
+[agents.md](agents.md#mcp-server) describes them and what an agent reads.
 
+- `--agent` names the agent the server serves, and its verdicts count as that agent's, as
+  with `archer resolve --agent`. Without it, the server offers no `resolve_finding`. Unlike
+  `resolve`'s flag, it shows in `--help`, because you write it when you register the server
+  with an agent.
 - Messages are JSON-RPC 2.0, one per line. Stdout carries responses and nothing else;
   errors that stop the server go to stderr.
 - It speaks protocol versions `2025-06-18`, `2025-03-26` and `2024-11-05`, and answers a
@@ -868,7 +873,7 @@ in full; [agents.md](agents.md#mcp-server) describes them and what an agent read
   back exactly as sent.
 - Started outside a git repository, it still runs, and each tool call says it has no
   repository.
-- It only reads, and never creates the database.
+- Only `resolve_finding` writes to the database, and the server never creates it.
 
 `--json` is a usage error: the server's output is JSON-RPC already.
 
