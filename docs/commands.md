@@ -9,6 +9,13 @@ Every command:
 
 - runs without asking questions and is safe to run twice;
 - prints results on stdout and errors on stderr, as `archer: <message>`;
+- prints each warning about the config it reads, such as a repository's
+  `.archer/config.toml` setting a key only yours may set, on stderr, so that stdout holds
+  only results: as `warning: <message>`, or with `--json` as
+  `{"v": 1, "kind": "config_warning", "detail": "…"}`, the line the
+  [running engine](#archer) reports a config warning with, without its time. `archer`,
+  `archer status` and `archer context` read your config this way; `archer hook` and
+  `archer mcp` read it too, but print no warnings, because their output belongs to the agent;
 - prints JSON instead of text with `--json`, errors included, as
   `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout.
   Every JSON document carries its version `v` first, and the version changes only when the
@@ -265,8 +272,8 @@ A change with nothing to review is not reviewed, and its line says why instead:
 [triage](data-model.md#triage-json). A broken `.archerignore` still follows after a `;`.
 
 Each line starts with the time in UTC, marked `Z`, because the standard library cannot
-read the local time zone. The warnings of the config read at start are printed first, as
-`warning: …` on stderr.
+read the local time zone. The warnings of the config read at start are printed first, on
+stderr, as every command prints them.
 
 If the engine is already running, it prints `` Archer is already running. See `archer status`. ``
 and exits 0.
@@ -378,8 +385,7 @@ The notification never holds up or fails a review: its program, `osascript` on m
 missing, or on another system, nothing is shown, and the engine says so once a run:
 `notify   desktop notifications cannot be shown: notify-send is not installed, or not on PATH; …`.
 
-A config warning printed at start is `{"v": 1, "kind": "warning", "message": "…"}`, and a
-running engine is `{"v": 1, "kind": "already_running"}`.
+A running engine is `{"v": 1, "kind": "already_running"}`.
 
 **Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
 error it cannot wait out, such as an unusable database.

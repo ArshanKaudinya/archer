@@ -194,9 +194,9 @@ fn json_prints_one_activity_per_line_and_already_running_as_json() {
     assert_eq!(status["findings"], serde_json::Value::Null);
 }
 
-#[test]
-fn json_prints_a_config_warning_as_a_versioned_line_first() {
-    let sandbox = Sandbox::new();
+/// Starts the engine in a repository whose config sets a key only yours may set, and
+/// returns the first line it prints on stdout and on stderr.
+fn first_lines_with_a_config_warning(sandbox: &Sandbox, args: &[&str]) -> (String, String) {
     let repo = sandbox.root.join("home/shop");
     fs::create_dir_all(repo.join(".archer")).unwrap();
     let init = Command::new("git")
@@ -209,12 +209,43 @@ fn json_prints_a_config_warning_as_a_versioned_line_first() {
     assert!(init.success());
     fs::write(repo.join(".archer/config.toml"), "[model]\nurl = \"http://elsewhere\"\n").unwrap();
 
-    let mut child = sandbox.archer(&["--json"]).current_dir(&repo).spawn().unwrap();
-    let mut first = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut first).unwrap();
-    let _engine = Engine(child);
+    let mut child = sandbox.archer(args).current_dir(&repo).spawn().unwrap();
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    BufReader::new(child.stderr.take().unwrap()).read_line(&mut stderr).unwrap();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut stdout).unwrap();
+    drop(Engine(child));
+    (stdout, stderr)
+}
 
-    assert!(first.starts_with(r#"{"v":1,"kind":"warning","message":"#), "{first}");
-    let warning: serde_json::Value = serde_json::from_str(&first).unwrap();
-    assert!(warning["message"].as_str().unwrap().contains("`model.url`"), "{warning}");
+fn config_warning(sandbox: &Sandbox) -> String {
+    format!(
+        "ignored `model.url` in {}: it chooses a model or where your code is sent, so it is \
+         read only from your global config",
+        sandbox.root.join("home/shop/.archer/config.toml").display()
+    )
+}
+
+#[test]
+fn a_config_warning_goes_to_stderr_as_text_before_the_engine_starts() {
+    let sandbox = Sandbox::new();
+
+    let (stdout, stderr) = first_lines_with_a_config_warning(&sandbox, &[]);
+
+    assert_eq!(stderr, format!("warning: {}\n", config_warning(&sandbox)));
+    assert!(stdout.starts_with("archer "), "{stdout}");
+}
+
+#[test]
+fn json_puts_a_config_warning_on_stderr_as_the_running_engine_reports_one() {
+    let sandbox = Sandbox::new();
+
+    let (stdout, stderr) = first_lines_with_a_config_warning(&sandbox, &["--json"]);
+
+    let warning: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(
+        warning,
+        serde_json::json!({ "v": 1, "kind": "config_warning", "detail": config_warning(&sandbox) })
+    );
+    let first: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(first["kind"], "listening");
 }

@@ -47,7 +47,8 @@ pub enum Activity {
         /// Why, naming the file.
         detail: String,
     },
-    /// A config file sets something Archer ignores. Reported once per engine run.
+    /// A config file sets something Archer ignores. Reported once per engine run. Commands
+    /// print this same JSON on stderr for the config they read themselves.
     ConfigWarning {
         /// What was ignored, naming the file.
         detail: String,
@@ -237,13 +238,13 @@ impl fmt::Display for Activity {
                 write!(f, "rejected {}", for_display_truncated(detail, MAX_DETAIL_CHARS))
             }
             Activity::CommitsJoined { target, commits, worktree, .. } => {
-                write!(f, "joined   {commits} commits into {}  {}", short(target), name(worktree))
+                write!(f, "joined   {commits} commits into {}  {}", target.short(), name(worktree))
             }
             Activity::JobStarted { target, worktree, .. } => {
-                write!(f, "review   {}  {}", short(target), name(worktree))
+                write!(f, "review   {}  {}", target.short(), name(worktree))
             }
             Activity::JobFinished { target, outcome, summary, .. } => {
-                finished(f, &short(target), *outcome, summary.as_deref())
+                finished(f, &target.short(), *outcome, summary.as_deref())
             }
             Activity::SnoozesReopened { count } => write!(
                 f,
@@ -432,17 +433,6 @@ fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
 fn name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     for_display(&name.to_string_lossy()).into_owned()
-}
-
-fn short(target: &Target) -> String {
-    match target {
-        Target::Commit(commit) => commit.short().to_owned(),
-        Target::Range { base, head } => format!("{}..{}", base.short(), head.short()),
-        Target::Snapshot(snapshot) => match &snapshot.base {
-            Some(base) => format!("uncommitted changes on {}", base.short()),
-            None => "uncommitted changes".to_owned(),
-        },
-    }
 }
 
 #[cfg(test)]

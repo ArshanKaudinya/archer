@@ -29,10 +29,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How many frames read from stdin may wait for the server before reading pauses.
 const PENDING_FRAMES: usize = 2;
 
-/// Arguments of `archer lsp`.
-#[derive(Debug, Clone, Copy, clap::Args)]
-pub(crate) struct Args {}
-
 /// What the thread that reads stdin hands the server.
 enum Incoming {
     Frame(Frame),
@@ -40,7 +36,7 @@ enum Incoming {
     Failed(io::Error),
 }
 
-pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
+pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
     let started_in = current_repo()?.map(|repo| Worktree::of(&repo));
     let database = Paths::from_env()?.database();
     let incoming = read_stdin_on_a_thread()?;

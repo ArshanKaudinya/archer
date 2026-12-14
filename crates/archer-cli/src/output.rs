@@ -1,4 +1,4 @@
-//! Writing results and errors, as text or as JSON.
+//! Writing results, config warnings and errors, as text or as JSON.
 //!
 //! Every command writes through [`Output`], so `--json` behaves the same everywhere and a
 //! closed pipe (`archer findings | head`) ends the command quietly instead of panicking.
@@ -7,6 +7,8 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, Write};
 
+use archer_core::config::ConfigWarning;
+use archer_core::engine::Activity;
 use archer_core::escape;
 use serde::Serialize;
 
@@ -41,6 +43,17 @@ impl Output {
         self.json_line(document)
     }
 
+    /// Prints each warning about the config this command read on stderr, so that stdout holds
+    /// only results: `warning: …` as text, or with `--json` the line the running engine reports
+    /// a config warning with, without its time. A warning that cannot be written is dropped
+    /// rather than failing the command it only advises on.
+    pub(crate) fn config_warnings(&self, warnings: &[ConfigWarning]) {
+        let mut stderr = io::stderr().lock();
+        for warning in warnings {
+            let _ = config_warning(&mut stderr, warning, self.json);
+        }
+    }
+
     /// Writes `message` as one line of JSON as it is, for a command that answers in another
     /// program's format rather than with a document of Archer's own.
     pub(crate) fn foreign_json(&mut self, message: &impl Serialize) -> io::Result<()> {
@@ -51,6 +64,17 @@ impl Output {
         // `io::Error::from` keeps the kind of a write error, so a closed pipe stays recognisable.
         serde_json::to_writer(&mut self.stdout, value).map_err(io::Error::from)?;
         writeln!(self.stdout)
+    }
+}
+
+fn config_warning(to: &mut impl Write, warning: &ConfigWarning, json: bool) -> io::Result<()> {
+    let detail = warning.to_string();
+    if json {
+        let activity = Activity::ConfigWarning { detail };
+        serde_json::to_writer(&mut *to, &Envelope::new(activity.json_version(), &activity))?;
+        writeln!(to)
+    } else {
+        writeln!(to, "warning: {}", escape::for_display(&detail))
     }
 }
 
@@ -137,6 +161,9 @@ fn new_causes(error: &dyn Error) -> Vec<String> {
 mod tests {
     use std::error::Error;
     use std::fmt;
+    use std::path::PathBuf;
+
+    use archer_core::config::ConfigWarning;
 
     use serde::Serialize;
     use serde_json::json;
@@ -176,6 +203,31 @@ mod tests {
         assert_eq!(
             super::one_line(&error),
             r"cannot run\u{2028}git: bad ref \u{001B}[2J: line\nbreak"
+        );
+    }
+
+    #[test]
+    fn a_config_warning_is_escaped_as_text_and_left_to_json_to_escape() {
+        let warning = ConfigWarning::NotLowered {
+            file: PathBuf::from("/src/\u{1b}[2J/.archer/config.toml"),
+            key: "review.time_budget_secs",
+            value: 900,
+            limit: 240,
+        };
+        let written = |json| {
+            let mut to = Vec::new();
+            super::config_warning(&mut to, &warning, json).unwrap();
+            String::from_utf8(to).unwrap()
+        };
+
+        assert_eq!(
+            written(false),
+            "warning: ignored `review.time_budget_secs = 900` in /src/\\u{001B}[2J/.archer/\
+             config.toml: a repository may only lower it, and yours is 240\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&written(true)).unwrap(),
+            json!({ "v": 1, "kind": "config_warning", "detail": warning.to_string() })
         );
     }
 

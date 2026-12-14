@@ -22,9 +22,6 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    #[command(flatten)]
-    engine: command::engine::Args,
-
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -36,7 +33,7 @@ enum Command {
     /// Show what a review would read, without reviewing.
     Context(command::context::Args),
     /// Show whether Archer is running, what is queued and whether the model answers.
-    Status(command::status::Args),
+    Status,
     /// List findings in this repository.
     Findings(command::findings::Args),
     /// Show one finding in full.
@@ -48,15 +45,15 @@ enum Command {
     /// Write this repository's findings as SARIF, for editors and code scanning.
     Export(command::export::Args),
     /// Set Archer up in this repository.
-    Init(command::init::Args),
+    Init,
     /// Remove everything `archer init` added.
-    Uninstall(command::uninstall::Args),
+    Uninstall,
     /// Let Archer run this repository's own tools, which run its code, or stop it.
     Trust(command::trust::Args),
     /// Serve this worktree's findings to coding agents over MCP, on stdin and stdout.
     Mcp(command::mcp::Args),
     /// Show this worktree's findings in your editor, as a language server on stdin and stdout.
-    Lsp(command::lsp::Args),
+    Lsp,
     /// Record a git event. Run by the git hooks `archer init` installs.
     #[command(hide = true)]
     Notify(command::notify::Args),
@@ -69,7 +66,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let protocol_server = match cli.command {
         Some(Command::Mcp(_)) => Some("mcp"),
-        Some(Command::Lsp(_)) => Some("lsp"),
+        Some(Command::Lsp) => Some("lsp"),
         _ => None,
     };
     if let Some(server) = protocol_server.filter(|_| cli.json) {
@@ -84,20 +81,20 @@ fn main() -> ExitCode {
     }
     let mut out = Output::new(cli.json);
     let result = match cli.command {
-        None => command::engine::run(cli.engine, &mut out),
+        None => command::engine::run(&mut out),
         Some(Command::Review(args)) => command::review::run(args, &mut out),
         Some(Command::Context(args)) => command::context::run(args, &mut out),
-        Some(Command::Status(args)) => command::status::run(args, &mut out),
+        Some(Command::Status) => command::status::run(&mut out),
         Some(Command::Findings(args)) => command::findings::run(args, &mut out),
         Some(Command::Show(args)) => command::show::run(args, &mut out),
         Some(Command::Resolve(args)) => command::resolve::run(args, &mut out),
         Some(Command::Snooze(args)) => command::snooze::run(args, &mut out),
         Some(Command::Export(args)) => command::export::run(args, &mut out),
-        Some(Command::Init(args)) => command::init::run(args, &mut out),
-        Some(Command::Uninstall(args)) => command::uninstall::run(args, &mut out),
+        Some(Command::Init) => command::init::run(&mut out),
+        Some(Command::Uninstall) => command::uninstall::run(&mut out),
         Some(Command::Trust(args)) => command::trust::run(args, &mut out),
         Some(Command::Mcp(args)) => command::mcp::run(args, &mut out),
-        Some(Command::Lsp(args)) => command::lsp::run(args, &mut out),
+        Some(Command::Lsp) => command::lsp::run(&mut out),
         Some(Command::Notify(args)) => command::notify::run(args, &mut out),
         // A hook reports through its exit status and never fails.
         Some(Command::Hook(args)) => return command::hook::run(args, &mut out),

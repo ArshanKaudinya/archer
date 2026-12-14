@@ -64,6 +64,20 @@ pub enum Target {
 }
 
 impl Target {
+    /// The target on one line for people: `9fceb02`, `9fceb02..1b2e1d6`, or
+    /// `uncommitted changes on 9fceb02`, each commit by [`CommitId::short`].
+    #[must_use]
+    pub fn short(&self) -> String {
+        match self {
+            Target::Commit(commit) => commit.short().to_owned(),
+            Target::Range { base, head } => format!("{}..{}", base.short(), head.short()),
+            Target::Snapshot(snapshot) => match &snapshot.base {
+                Some(base) => format!("uncommitted changes on {}", base.short()),
+                None => "uncommitted changes".to_owned(),
+            },
+        }
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             Target::Commit(_) => "commit",
@@ -1352,6 +1366,17 @@ mod tests {
             JobState::ALL.map(JobState::as_str),
             ["queued", "running", "done", "failed", "cancelled"]
         );
+    }
+
+    #[test]
+    fn a_target_shows_short_commit_ids() {
+        assert_eq!(Target::Commit(commit('a')).short(), "aaaaaaa");
+        assert_eq!(
+            Target::Range { base: commit('a'), head: commit('b') }.short(),
+            "aaaaaaa..bbbbbbb"
+        );
+        assert_eq!(snapshot(Some('c'), 'd').short(), "uncommitted changes on ccccccc");
+        assert_eq!(snapshot(None, 'd').short(), "uncommitted changes");
     }
 
     #[test]

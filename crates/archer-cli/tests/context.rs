@@ -498,3 +498,52 @@ fn paths_git_quotes_are_read() {
         .collect();
     assert_eq!(titles, ["src/café.rs", "src/say \"hi\".rs"]);
 }
+
+#[test]
+fn a_config_warning_goes_to_stderr_as_text_before_anything_else() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+    sandbox.write(".archer/config.toml", "[model]\nurl = \"http://elsewhere\"\n");
+
+    let output = sandbox.context(&["HEAD"]);
+
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert_eq!(
+        stderr.lines().next(),
+        Some(
+            format!(
+                "warning: ignored `model.url` in {}: it chooses a model or where your code is \
+                 sent, so it is read only from your global config",
+                sandbox.repo().join(".archer/config.toml").display()
+            )
+            .as_str()
+        )
+    );
+    assert!(stdout(&output).starts_with("Context of "), "{}", stdout(&output));
+}
+
+#[test]
+fn json_puts_a_config_warning_on_stderr_and_keeps_stdout_one_document() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+    sandbox.write(".archer/config.toml", "[model]\nurl = \"http://elsewhere\"\n");
+
+    let output = sandbox.context(&["HEAD", "--json"]);
+
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    let warning: Value = serde_json::from_str(stderr.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        warning,
+        json!({
+            "v": 1,
+            "kind": "config_warning",
+            "detail": format!(
+                "ignored `model.url` in {}: it chooses a model or where your code is sent, so \
+                 it is read only from your global config",
+                sandbox.repo().join(".archer/config.toml").display()
+            ),
+        })
+    );
+    let context: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(context["v"], 2);
+}

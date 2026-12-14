@@ -13,12 +13,8 @@ use archer_core::install::{self, Change, Entry, Notice, Report, WorktreeId};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use super::{open_existing_store, repository_code_analyzers, trust_of};
+use super::{open_existing_store, repository_code_analyzers, required_repo, trust_of};
 use crate::output::{Envelope, Failure, Message, Output};
-
-/// Arguments of `archer init`.
-#[derive(Debug, clap::Args)]
-pub(crate) struct Args {}
 
 /// The files that configure eslint, besides `eslintConfig` in `package.json`.
 const ESLINT_CONFIGS: [&str; 12] = [
@@ -39,13 +35,11 @@ const ESLINT_CONFIGS: [&str; 12] = [
 /// A `package.json` larger than this is not read for its `eslintConfig`.
 const MAX_PACKAGE_JSON_BYTES: u64 = 1 << 20;
 
-pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
+pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
     let archer = std::env::current_exe().map_err(|error| {
         Message(format!("could not find where this `archer` is installed: {error}"))
     })?;
-    let repo = Repo::discover(&cwd)?;
+    let repo = required_repo()?;
     let untrusted_tools = untrusted_tools(&repo)?;
     let mut report = install::init(&repo, &archer)?;
     if !archer_on_path(std::env::var_os("PATH").as_deref()) {

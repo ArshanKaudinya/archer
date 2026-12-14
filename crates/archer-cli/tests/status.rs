@@ -309,3 +309,50 @@ fn a_repository_made_again_at_a_trusted_path_says_to_trust_it_again() {
     );
     assert_eq!(json["trust"], serde_json::json!({ "trusted": false, "since": null }));
 }
+
+#[test]
+fn a_config_warning_goes_to_stderr_as_text_and_leaves_stdout_to_the_status() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.repo().join(".archer/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[model]\nurl = \"http://elsewhere\"\n").unwrap();
+
+    let output = sandbox.status_in(&sandbox.repo(), false);
+
+    assert_eq!(
+        String::from_utf8(output.stderr.clone()).unwrap(),
+        format!(
+            "warning: ignored `model.url` in {}: it chooses a model or where your code is sent, \
+             so it is read only from your global config\n",
+            config.display()
+        )
+    );
+    assert!(stdout(&output).starts_with("engine    not running"), "{}", stdout(&output));
+}
+
+#[test]
+fn json_puts_a_config_warning_on_stderr_as_a_config_warning_line() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.repo().join(".archer/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[model]\nurl = \"http://elsewhere\"\n").unwrap();
+
+    let output = sandbox.status_in(&sandbox.repo(), true);
+
+    let warning: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        warning,
+        serde_json::json!({
+            "v": 1,
+            "kind": "config_warning",
+            "detail": format!(
+                "ignored `model.url` in {}: it chooses a model or where your code is sent, so \
+                 it is read only from your global config",
+                config.display()
+            ),
+        })
+    );
+    let status: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(status["v"], 1);
+    assert_eq!(status["engine"], serde_json::json!({ "running": false }));
+}

@@ -11,8 +11,8 @@ use archer_core::time::Timestamp;
 use archer_core::trust;
 use serde::Serialize;
 
-use super::{open_existing_store, repository_code_analyzers, utc_day};
-use crate::output::{Envelope, Failure, Message, Output};
+use super::{open_existing_store, repository_code_analyzers, required_repo, utc_day};
+use crate::output::{Envelope, Failure, Output};
 
 /// Arguments of `archer trust`.
 #[derive(Debug, Clone, Copy, clap::Args)]
@@ -43,9 +43,7 @@ struct Report<'a> {
 }
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
-    let repo = Repo::discover(&cwd)?;
+    let repo = required_repo()?;
     let outcome = if args.revoke { revoke(&repo)? } else { grant(&repo, Timestamp::now())? };
 
     if out.is_json() {

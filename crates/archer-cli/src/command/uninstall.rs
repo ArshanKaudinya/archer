@@ -1,22 +1,16 @@
 //! `archer uninstall`: removes everything `archer init` added.
 
-use archer_core::git::Repo;
 use archer_core::install::{self, Deleted, Entry, Undone};
 
 use super::init::{exclude_file_shown, settings_shown};
-use crate::output::{Envelope, Failure, Message, Output};
+use super::required_repo;
+use crate::output::{Envelope, Failure, Output};
 
 /// The version of what `--json` prints: the uninstall report.
 const UNINSTALL_REPORT_VERSION: u32 = 1;
 
-/// Arguments of `archer uninstall`.
-#[derive(Debug, clap::Args)]
-pub(crate) struct Args {}
-
-pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
-    let repo = Repo::discover(&cwd)?;
+pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
+    let repo = required_repo()?;
     let report = install::uninstall(&repo)?;
 
     if out.is_json() {

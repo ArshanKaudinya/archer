@@ -9,7 +9,7 @@ use std::time::Duration;
 use archer_core::actionable::{self, Scope};
 use archer_core::config::{Config, ModelConfig};
 use archer_core::escape;
-use archer_core::git::{CommitId, Repo};
+use archer_core::git::Repo;
 use archer_core::ipc::EngineLock;
 use archer_core::model::{ModelError, Ollama};
 use archer_core::paths::Paths;
@@ -27,12 +27,6 @@ const MODEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// An error shown on a status line is cut to this many characters.
 const MAX_ERROR_CHARS: usize = 120;
-
-const SHORT_ID_CHARS: usize = 7;
-
-/// Arguments of `archer status`.
-#[derive(Debug, clap::Args)]
-pub(crate) struct Args {}
 
 /// Everything `archer status` reports.
 struct Status {
@@ -64,10 +58,12 @@ enum Findings {
     ToActOn(usize),
 }
 
-pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
+pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
     let paths = Paths::from_env()?;
     let repo = current_repo()?;
-    let model = Config::load(&paths, repo.as_ref().map(Repo::worktree))?.config.model;
+    let loaded = Config::load(&paths, repo.as_ref().map(Repo::worktree))?;
+    out.config_warnings(&loaded.warnings);
+    let model = loaded.config.model;
     let engine_running = engine_running(&paths)?;
     let model_check = Ollama::connect(&model.url, &model.name, MODEL_TIMEOUT).map(drop);
 
@@ -188,7 +184,7 @@ fn queue_text(queue: Option<&Queue>) -> String {
 }
 
 fn failure_text(failure: &LastFailure) -> String {
-    let target = short(&failure.target);
+    let target = failure.target.short();
     match &failure.error {
         Some(error) => {
             format!("{target}: {}", escape::for_display_truncated(error, MAX_ERROR_CHARS))
@@ -250,20 +246,6 @@ fn to_json(status: &Status) -> Value {
         "findings": findings,
         "trust": trust,
     })
-}
-
-fn short(target: &Target) -> String {
-    let id = |commit: &CommitId| {
-        commit.as_str().get(..SHORT_ID_CHARS).unwrap_or(commit.as_str()).to_owned()
-    };
-    match target {
-        Target::Commit(commit) => id(commit),
-        Target::Range { base, head } => format!("{}..{}", id(base), id(head)),
-        Target::Snapshot(snapshot) => match &snapshot.base {
-            Some(base) => format!("uncommitted changes on {}", id(base)),
-            None => "uncommitted changes".to_owned(),
-        },
-    }
 }
 
 #[cfg(test)]

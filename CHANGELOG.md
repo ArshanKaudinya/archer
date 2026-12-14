@@ -142,6 +142,7 @@ LSP.
 - The reviewer's instructions are split into rules shared by every pass and each pass's own instructions, at the end of the user message, so later passes reuse the model's reading of the change. A pass reports at most 5 findings, `archer context --prompt` shows the shared messages and each pass's task (its JSON is now version 2, with `user_start` in place of `user`), and the `job_finished` JSON counts `passes_not_reviewed`.
 - `archer mcp --help` lists the agents `--agent` takes, and `archer mcp` and `archer resolve` refuse any other with that list. An unknown agent or analyzer is reported like every other unknown value, as `` `aider` is not a valid agent; expected one of claude, codex, cursor, gemini ``.
 - `archer status` says `1 to act on in this repository`, not `1 open`, because it counts delivered findings and ended snoozes too; its JSON key `findings.open` is now `findings.to_act_on`. With none, `archer findings` and `list_findings` say `Nothing to act on`.
+- Config warnings go to stderr in every command that reads your config, `archer status` now included: `warning: …` as text, and with `--json` the engine's `config_warning` line, `{"v": 1, "kind": "config_warning", "detail": "…"}`, which replaces the engine's `warning` line on stdout and the text `archer context --json` printed.
 
 ### Fixed
 

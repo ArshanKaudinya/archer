@@ -5,9 +5,9 @@
 //! review that was cut off runs again.
 
 use std::env;
-use std::io::{self, Write};
+use std::io;
 
-use archer_core::config::{Config, ConfigWarning};
+use archer_core::config::Config;
 use archer_core::engine::{self, Activity, Connect, Setup, Start};
 use archer_core::escape;
 use archer_core::git::Repo;
@@ -23,12 +23,8 @@ use crate::output::{Envelope, Failure, Output};
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 
-/// Arguments of `archer`.
-#[derive(Debug, clap::Args)]
-pub(crate) struct Args {}
-
-/// The version of the lines `--json` prints that are not activities, which carry their own.
-const NOTICE_LINE_VERSION: u32 = 1;
+/// The version of the line `--json` prints when the engine is already running.
+const ALREADY_RUNNING_VERSION: u32 = 1;
 
 /// One activity as a JSON line.
 #[derive(Serialize)]
@@ -38,13 +34,11 @@ struct ActivityLine<'a> {
     at: Timestamp,
 }
 
-pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
+pub(crate) fn run(out: &mut Output) -> Result<(), Failure> {
     let paths = Paths::from_env()?;
     let repo = current_repo()?;
     let loaded = Config::load(&paths, repo.as_ref().map(Repo::worktree))?;
-    for warning in &loaded.warnings {
-        warn(out, warning)?;
-    }
+    out.config_warnings(&loaded.warnings);
     let model = loaded.config.model;
     let name = escape::for_display(&model.name).into_owned();
     let connect: Connect = Box::new(move || {
@@ -64,7 +58,7 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         Start::AlreadyRunning => {
             if out.is_json() {
                 out.json(&Envelope::new(
-                    NOTICE_LINE_VERSION,
+                    ALREADY_RUNNING_VERSION,
                     json!({ "kind": "already_running" }),
                 ))?;
             } else {
@@ -95,15 +89,6 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
     match write_failure {
         Some(error) => Err(error.into()),
         None => Ok(()),
-    }
-}
-
-fn warn(out: &mut Output, warning: &ConfigWarning) -> io::Result<()> {
-    if out.is_json() {
-        let line = json!({ "kind": "warning", "message": warning.to_string() });
-        out.json(&Envelope::new(NOTICE_LINE_VERSION, line))
-    } else {
-        writeln!(io::stderr().lock(), "warning: {}", escape::for_display(&warning.to_string()))
     }
 }
 

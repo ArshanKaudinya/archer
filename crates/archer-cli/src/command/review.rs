@@ -11,7 +11,7 @@ use archer_core::queue::{self, JobState, Target};
 use archer_core::time::Timestamp;
 use serde_json::{Value, json};
 
-use super::open_existing;
+use super::{open_existing, required_repo};
 use crate::output::{Envelope, Failure, Message, Output};
 
 /// How long a person waits to record the request in the spool, which a drain locks for a
@@ -36,9 +36,7 @@ pub(crate) struct Args {
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let paths = Paths::from_env()?;
-    let cwd = std::env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
-    let repo = Repo::discover(&cwd)?;
+    let repo = required_repo()?;
     let Args { target, force } = args;
     let requested = request(&paths, &repo, target.as_deref(), force, None)?;
     if out.is_json() {

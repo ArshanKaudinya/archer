@@ -7,7 +7,6 @@ use archer_core::time::Timestamp;
 
 use super::{
     civil_date, display_worktree, location, no_such_finding, open_existing_store, parse_id,
-    short_commit,
 };
 use crate::output::{Envelope, Failure, Output};
 
@@ -45,7 +44,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 fn describe(finding: &Finding, now: Timestamp) -> Vec<String> {
     let commit = finding.commit.as_ref().map_or_else(
         || "Uncommitted changes".to_owned(),
-        |commit| format!("Commit {}", short_commit(commit.as_str())),
+        |commit| format!("Commit {}", commit.short()),
     );
     let mut lines = vec![
         format!("#{} {}", finding.id, escape::for_display(&finding.title)),

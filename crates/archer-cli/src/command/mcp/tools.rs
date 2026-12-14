@@ -21,7 +21,7 @@ use serde_json::{Map, Number, Value, json};
 
 use super::protocol::Version;
 use crate::command::resolve::{self, Refusal};
-use crate::command::{display_worktree, open_existing, short_commit};
+use crate::command::{display_worktree, open_existing};
 use crate::output;
 
 /// The most findings one call of `list_findings` returns, and how many it returns by
@@ -503,7 +503,7 @@ fn get(id: FindingId, workspace: &Workspace) -> Result<Option<(Finding, PathBuf)
 fn finding_text(finding: &Finding, worktree: &Path) -> String {
     let commit = finding.commit.as_ref().map_or_else(
         || "uncommitted changes".to_owned(),
-        |commit| format!("commit {}", short_commit(commit.as_str())),
+        |commit| format!("commit {}", commit.short()),
     );
     let gate = match finding.gate {
         Gate::Deliver => "",

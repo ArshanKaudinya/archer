@@ -1,4 +1,5 @@
-//! One module per command. Each has an `Args` struct and a `run` function.
+//! One module per command. Each has a `run` function, and an `Args` struct when it takes
+//! arguments.
 
 pub(crate) mod context;
 pub(crate) mod engine;
@@ -38,9 +39,6 @@ use crate::output::{self, Failure, Message};
 
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
-/// Commits are shown by their first 7 characters, as the engine's activity lines show them.
-const SHORT_COMMIT_LEN: usize = 7;
-
 /// Reads a finding id as the user writes it: `43`, or `#43` quoted for the shell.
 fn parse_id(text: &str) -> Result<FindingId, InvalidFindingId> {
     text.strip_prefix('#').unwrap_or(text).parse()
@@ -48,13 +46,21 @@ fn parse_id(text: &str) -> Result<FindingId, InvalidFindingId> {
 
 /// The repository the current directory is in, if it is in one.
 fn current_repo() -> Result<Option<Repo>, Failure> {
-    let cwd = env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
-    match Repo::discover(&cwd) {
+    match Repo::discover(&current_dir()?) {
         Ok(repo) => Ok(Some(repo)),
         Err(GitError::NotARepository { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// The repository the current directory is in, for a command that needs one.
+fn required_repo() -> Result<Repo, Failure> {
+    Ok(Repo::discover(&current_dir()?)?)
+}
+
+fn current_dir() -> Result<PathBuf, Message> {
+    env::current_dir()
+        .map_err(|error| Message(format!("could not read the current directory: {error}")))
 }
 
 /// The database, or `None` if it does not exist yet. A command that only reads or changes
@@ -160,10 +166,6 @@ fn line_suffix(finding: &Finding) -> String {
     } else {
         format!(":{}-{}", finding.line_start, finding.line_end)
     }
-}
-
-fn short_commit(commit: &str) -> &str {
-    commit.get(..SHORT_COMMIT_LEN).unwrap_or(commit)
 }
 
 /// A worktree path for people to read: escaped, with the home directory written as `~`.

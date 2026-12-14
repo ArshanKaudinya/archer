@@ -13,7 +13,6 @@ use archer_core::context::notes::NoteEmbedder;
 use archer_core::context::{self, Context, NumberedItem, RatioSource, Request, Step};
 use archer_core::escape;
 use archer_core::event::ReviewTarget;
-use archer_core::git::Repo;
 use archer_core::model::{Backend, Ollama};
 use archer_core::number::grouped;
 use archer_core::paths::Paths;
@@ -22,8 +21,9 @@ use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use serde_json::json;
 
+use super::required_repo;
 use super::review::{describe, nothing_to_review, resolve};
-use crate::output::{Envelope, Failure, Message, Output};
+use crate::output::{Envelope, Failure, Output};
 
 /// How long a step runs before stderr says what Archer is doing.
 const SLOW: Duration = Duration::from_secs(1);
@@ -49,9 +49,7 @@ const PROMPTS_VERSION: u32 = 2;
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let paths = Paths::from_env()?;
-    let cwd = env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
-    let repo = Repo::discover(&cwd)?;
+    let repo = required_repo()?;
     let shown = match args.target {
         Some(target) => resolve(&repo, &target)?,
         None => ReviewTarget::Worktree,
@@ -75,9 +73,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     };
 
     let loaded = Config::load(&paths, Some(repo.worktree()))?;
-    for warning in &loaded.warnings {
-        warn(&warning.to_string());
-    }
+    out.config_warnings(&loaded.warnings);
     let config = &loaded.config;
     paths.create_data_dir()?;
     let mut store = Store::open(&paths.database())?;
@@ -181,10 +177,6 @@ fn doing(step: Step) -> &'static str {
         Step::NoteSearch => "Searching the notes by meaning…",
         Step::Packing => "Fitting the context into the model's window…",
     }
-}
-
-fn warn(message: &str) {
-    let _ = writeln!(io::stderr().lock(), "warning: {}", escape::for_display(message));
 }
 
 fn print_summary(out: &mut Output, described: &str, context: &Context) -> io::Result<()> {

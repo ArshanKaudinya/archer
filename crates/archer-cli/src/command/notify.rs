@@ -12,7 +12,7 @@ use archer_core::ipc::{self, SEND_DEADLINE};
 use archer_core::paths::Paths;
 use archer_core::time::Timestamp;
 
-use super::log_failure;
+use super::{current_dir, log_failure, required_repo};
 use crate::output::{Failure, Message, Output};
 
 /// Arguments of `archer notify`. Clap takes them as they are and [`parse`] reads them, so
@@ -115,11 +115,9 @@ fn is_complete(words: &[&str]) -> bool {
 fn notify(paths: &Paths, notice: Notice) -> Result<(), Failure> {
     let Notice { event, agent, session } = notice;
     let at = Timestamp::now();
-    let cwd = std::env::current_dir()
-        .map_err(|error| Message(format!("could not read the current directory: {error}")))?;
     match event {
         GitEvent::Commit => {
-            let (repo, head) = Repo::discover_with_head(&cwd)?;
+            let (repo, head) = Repo::discover_with_head(&current_dir()?)?;
             let event = Event::new(repo.worktree().to_owned(), EventKind::Commit(head), at)?;
             ipc::send(paths, &from_source(event, agent, session)?, SEND_DEADLINE)?;
         }
@@ -128,7 +126,7 @@ fn notify(paths: &Paths, notice: Notice) -> Result<(), Failure> {
             if pairs.is_empty() {
                 return Ok(());
             }
-            let repo = Repo::discover(&cwd)?;
+            let repo = required_repo()?;
             // `rewrite_events` copies everything but the kind from this event.
             let base = Event::new(repo.worktree().to_owned(), EventKind::TurnEnd, at)?;
             let events = event::rewrite_events(&from_source(base, agent, session)?, pairs)?;
