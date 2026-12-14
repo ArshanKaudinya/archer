@@ -46,17 +46,14 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
             Requested::NothingToReview => nothing_to_review(),
             Requested::AlreadyReviewed(target) => Envelope::new(
                 REVIEW_REQUEST_VERSION,
-                json!({ "target": target_json(target), "already_reviewed": true }),
+                json!({ "target": target, "already_reviewed": true }),
             ),
             Requested::Sent(target, wake) => {
                 let engine = match wake {
                     Wake::Woken => "woken",
                     Wake::NoAnswer => "no_answer",
                 };
-                Envelope::new(
-                    REVIEW_REQUEST_VERSION,
-                    json!({ "target": target_json(target), "engine": engine }),
-                )
+                Envelope::new(REVIEW_REQUEST_VERSION, json!({ "target": target, "engine": engine }))
             }
         };
         out.json(&document)?;
@@ -177,17 +174,6 @@ pub(super) fn describe(target: &ReviewTarget) -> String {
 
 /// What `--json` prints when there are no uncommitted changes to review.
 pub(super) fn nothing_to_review() -> Envelope<Value> {
-    let target = target_json(&ReviewTarget::Worktree);
-    Envelope::new(NOTHING_TO_REVIEW_VERSION, json!({ "target": target, "nothing_to_review": true }))
-}
-
-/// The target as an event spells it.
-fn target_json(target: &ReviewTarget) -> Value {
-    match target {
-        ReviewTarget::Commit(id) => json!({ "commit": id.as_str() }),
-        ReviewTarget::Range { base, head } => {
-            json!({ "range": { "base": base.as_str(), "head": head.as_str() } })
-        }
-        ReviewTarget::Worktree => json!({ "worktree": null }),
-    }
+    let body = json!({ "target": ReviewTarget::Worktree, "nothing_to_review": true });
+    Envelope::new(NOTHING_TO_REVIEW_VERSION, body)
 }

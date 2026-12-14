@@ -149,7 +149,7 @@ fn stdout(output: &Output) -> String {
 fn spooled_target(sandbox: &Sandbox) -> (ReviewTarget, bool) {
     let events = sandbox.spooled();
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].repo(), sandbox.repo());
+    assert_eq!(events[0].worktree(), sandbox.repo());
     let EventKind::Review { target, force } = events[0].kind() else {
         panic!("not a review: {:?}", events[0]);
     };
@@ -278,6 +278,32 @@ fn json_output_names_the_target_and_where_it_went() {
         nothing,
         serde_json::json!({ "v": 1, "target": { "worktree": null }, "nothing_to_review": true })
     );
+}
+
+#[test]
+fn json_output_spells_the_target_as_the_spooled_event_does() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+    sandbox.commit("Second");
+    fs::write(sandbox.repo().join("file.txt"), "uncommitted").unwrap();
+
+    let printed: Vec<serde_json::Value> =
+        [&["--json", "HEAD"][..], &["--json", "HEAD~1..HEAD"], &["--json"]]
+            .into_iter()
+            .map(|args| serde_json::from_str(&stdout(&sandbox.review(args))).unwrap())
+            .collect();
+
+    let spool = fs::read_to_string(sandbox.root.join("s/archer/spool.jsonl")).unwrap();
+    let spooled: Vec<serde_json::Value> = spool
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(spooled.len(), 3, "{spool}");
+    for (printed, spooled) in printed.iter().zip(&spooled) {
+        assert_eq!(printed["target"], spooled["target"]);
+    }
+    assert_eq!(printed[2]["target"], serde_json::json!({ "worktree": null }));
 }
 
 #[test]

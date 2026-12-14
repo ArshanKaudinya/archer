@@ -22,12 +22,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use self::accept::{AcceptError, Accepted, accept};
-pub use self::activity::{Activity, EventType};
+pub use self::activity::Activity;
 pub use self::job::{JobError, OutOfTime, Outcome, ReviewSummary};
 pub(crate) use self::job::{read_archerignore, skip_reason};
 pub use self::notification::{DesktopNotification, Notifier, NotifyError, desktop_notifier};
 use self::worker::{Backoff, RECONNECT, Worker};
-use crate::event::Event;
+use crate::event::{Event, EventType};
 use crate::finding::{self, FindingError};
 use crate::ipc::{DrainError, Drained, EngineLock, IpcError, Listener, spool_drain};
 use crate::model::{Backend, ModelError};
@@ -373,7 +373,7 @@ fn accepted_activity(event: &Event, accepted: &Accepted) -> Activity {
     };
     Activity::EventAccepted {
         event: EventType::from(event.kind()),
-        repo: event.repo().to_owned(),
+        worktree: event.worktree().to_owned(),
         queued: count(|enqueued| matches!(enqueued, Enqueued::New(_))),
         requeued: count(|enqueued| matches!(enqueued, Enqueued::Requeued(_))),
         merged: count(|enqueued| matches!(enqueued, Enqueued::Merged(_))),
@@ -785,7 +785,7 @@ mod tests {
             [
                 Activity::EventAccepted {
                     event: EventType::Commit,
-                    repo: dir.path().to_owned(),
+                    worktree: dir.path().to_owned(),
                     queued: 1,
                     requeued: 0,
                     merged: 0,
@@ -804,7 +804,7 @@ mod tests {
     fn accepted_commit(dir: &Path, queued: usize, merged: usize, already: usize) -> Activity {
         Activity::EventAccepted {
             event: EventType::Commit,
-            repo: dir.to_owned(),
+            worktree: dir.to_owned(),
             queued,
             requeued: 0,
             merged,
@@ -1214,6 +1214,34 @@ mod tests {
             panic!("the last activity is not a rejection: {seen:?}")
         };
         assert!(detail.contains("not a valid event"), "{detail}");
+        engine.stop();
+    }
+
+    #[test]
+    fn an_older_hooks_version_1_event_is_accepted_and_a_newer_hooks_version_is_rejected() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        paths.create_state_dir().unwrap();
+        let older = serde_json::json!({
+            "v": 1, "kind": "commit", "repo": dir.path(), "target": {"commit": commit.as_str()},
+            "at": 0,
+        });
+        let newer = serde_json::json!({"v": 3, "kind": "commit", "place": dir.path(), "at": 0});
+        fs::write(paths.spool(), format!("{older}\n{newer}\n")).unwrap();
+
+        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+
+        let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
+        assert!(seen.contains(&accepted_commit(dir.path(), 1, 0, 0)), "{seen:?}");
+        let Some(Activity::EventRejected { detail }) = seen.last() else {
+            panic!("the last activity is not a rejection: {seen:?}")
+        };
+        assert_eq!(
+            detail,
+            "event protocol version 3 is not supported; this Archer reads versions 1 and 2, so \
+             upgrade whichever of Archer and the sender is older"
+        );
         engine.stop();
     }
 

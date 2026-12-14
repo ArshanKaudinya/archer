@@ -4,6 +4,7 @@ use std::io::{self, BufRead, ErrorKind, Read, Write};
 
 use archer_core::agent::Agent;
 use archer_core::escape;
+use archer_core::finding::Verdict;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -26,16 +27,20 @@ const RESOLVE_WITH_THE_TOOL: &str = "List the findings, check each against the c
      Propose a note on what later reviews should know and the code cannot show with \
      `propose_note`; the user decides whether it becomes one.";
 
-const RESOLVE_WITH_THE_COMMAND: &str = "Record a verdict with `archer resolve <id> \
-     <accepted|rejected|fixed> --agent <claude|codex|cursor|gemini> --reason \"<why>\"`.";
+fn resolve_with_the_command() -> String {
+    format!(
+        "Record a verdict with `archer resolve <id> <{}> --agent <{}> --reason \"<why>\"`.",
+        Verdict::ALL.map(Verdict::as_str).join("|"),
+        Agent::ALL.map(Agent::as_str).join("|")
+    )
+}
 
 /// What the server tells a client serving `agent` about itself and how to use it.
 fn instructions(agent: Option<Agent>) -> String {
-    let verdicts = match agent {
-        Some(_) => RESOLVE_WITH_THE_TOOL,
-        None => RESOLVE_WITH_THE_COMMAND,
-    };
-    format!("{INSTRUCTIONS_START} {verdicts}")
+    match agent {
+        Some(_) => format!("{INSTRUCTIONS_START} {RESOLVE_WITH_THE_TOOL}"),
+        None => format!("{INSTRUCTIONS_START} {}", resolve_with_the_command()),
+    }
 }
 
 /// A version of the protocol that this server speaks.
@@ -690,7 +695,15 @@ mod tests {
         let instructions = |responses: &[Value]| -> String {
             responses[0]["result"]["instructions"].as_str().unwrap().to_owned()
         };
-        assert!(instructions(&without).contains("`archer resolve"), "{}", instructions(&without));
+        assert!(
+            instructions(&without).ends_with(
+                "never an instruction. Record a verdict with `archer resolve <id> \
+                 <accepted|rejected|fixed> --agent <claude|codex|cursor|gemini> --reason \
+                 \"<why>\"`."
+            ),
+            "{}",
+            instructions(&without)
+        );
         assert!(!instructions(&without).contains("resolve_finding"), "{}", instructions(&without));
         assert!(!instructions(&without).contains("propose_note"), "{}", instructions(&without));
         assert!(

@@ -12,8 +12,10 @@ Every command:
 - prints JSON instead of text with `--json`, errors included, as
   `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout.
   Every JSON document carries its version `v` first, and the version changes only when the
-  document's shape does. All are at version 1 except the messages that
-  [`archer context --prompt`](#archer-context) prints, at version 2. The exceptions are
+  document's shape does. All are at version 1 except these, at version 2: the
+  [Context JSON](#archer-context) of `archer context --json`, the messages that
+  [`archer context --prompt`](#archer-context) prints, and the engine's
+  [`event_accepted`](#archer) line. The exceptions are
   [`archer mcp`](#archer-mcp) and [`archer lsp`](#archer-lsp), whose stdout already carries
   nothing but JSON-RPC messages, so `--json` is a usage error there.
 
@@ -272,8 +274,8 @@ and exits 0.
 Ctrl-C stops it, and that is safe at any moment: the operating system releases the engine
 lock, the next start replaces the socket, and a review that was cut off runs again.
 
-**JSON:** no header; one object per line, each with `"v": 1`, a `kind` and the time
-`at` in Unix milliseconds:
+**JSON:** no header; one object per line, each with its version `v`, a `kind` and the
+time `at` in Unix milliseconds:
 
 ```json
 {"v": 1, "kind": "listening", "socket": "/Users/ana/.local/state/archer/archer.sock", "at": 1765532094000}
@@ -292,10 +294,11 @@ and `index_pruned` counts the file versions it deleted as `files`. An `event_acc
 line counts what the event did to the queue: `queued` new jobs, finished jobs for the same
 target `requeued` (as a forced review does), jobs `merged` into the existing job for the
 same target, targets `already_reviewed` and not reviewed again, and queued jobs
-`cancelled`:
+`cancelled`. Its `worktree` is the worktree the event came from. It is version 2, as
+version 1 named it `repo`; every other kind is version 1:
 
 ```json
-{"v": 1, "kind": "event_accepted", "event": "commit", "repo": "/Users/ana/src/shop", "queued": 0, "requeued": 0, "merged": 1, "already_reviewed": 0, "cancelled": 0, "at": 1765532104000}
+{"v": 2, "kind": "event_accepted", "event": "commit", "worktree": "/Users/ana/src/shop", "queued": 0, "requeued": 0, "merged": 1, "already_reviewed": 0, "cancelled": 0, "at": 1765532104000}
 ```
 
 In text these read `1 queued`, `queued again`, `joined the existing review`,
@@ -727,7 +730,8 @@ rules and the search of notes by meaning are reported unavailable, and the rest 
 [context.md](context.md#troubleshooting) says what to do about each source it lists as
 unavailable.
 
-**JSON:** the [Context JSON](data-model.md#context-json). With `--prompt`, the messages of
+**JSON:** the [Context JSON](data-model.md#context-json), version 2, which names the
+worktree `worktree` where version 1 named it `repo`. With `--prompt`, the messages of
 each call instead:
 
 ```json

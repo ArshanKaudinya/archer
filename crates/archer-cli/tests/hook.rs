@@ -405,7 +405,7 @@ fn stop_reports_the_turn_end_for_the_session() {
     let events = sandbox.spooled();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].kind(), &EventKind::TurnEnd);
-    assert_eq!(events[0].repo(), sandbox.repo());
+    assert_eq!(events[0].worktree(), sandbox.repo());
     assert_eq!(events[0].agent(), Some(Agent::Claude));
     assert_eq!(events[0].session(), Some(SESSION));
     assert_eq!(events[0].transcript(), Some(Path::new(TRANSCRIPT)));

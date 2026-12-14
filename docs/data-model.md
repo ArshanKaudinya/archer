@@ -46,14 +46,14 @@ A hook, an agent adapter or a command reports that something happened by sending
 a single line of JSON, at most 64 KiB.
 
 ```json
-{"v":1,"kind":"commit","repo":"/home/ana/src/shop","target":{"commit":"9fceb02d0ae598e95dc970b74767f19372d61af8"},"agent":"claude","session":"5f1c…","at":1765532400000}
+{"v":2,"kind":"commit","worktree":"/home/ana/src/shop","target":{"commit":"9fceb02d0ae598e95dc970b74767f19372d61af8"},"agent":"claude","session":"5f1c…","at":1765532400000}
 ```
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `v` | integer | Protocol version, currently `1` |
+| `v` | integer | Protocol version, currently `2` |
 | `kind` | `commit` · `rewrite` · `turn_end` · `review` | What happened |
-| `repo` | string | Absolute path of the worktree the event came from: at most 4096 bytes, no control characters |
+| `worktree` | string | Absolute path of the worktree the event came from: at most 4096 bytes, no control characters |
 | `target` | object | What to review; see below. Absent for `rewrite` |
 | `force` | boolean, optional | Only for `review`: review again even if already done |
 | `rewrites` | array of `[old, new]` commit pairs | Only for `rewrite`, from git's `post-rewrite` input. At most 256 pairs; a longer rewrite is sent as several events |
@@ -67,11 +67,18 @@ a single line of JSON, at most 64 KiB.
 - `{"commit": "<sha>"}`: one commit.
 - `{"range": {"base": "<sha>", "head": "<sha>"}}`: the commits after `base`, up to and
   including `head`. `base` and `head` must differ.
-- `{"worktree": null}`: the uncommitted changes in `repo`. The hook snapshots nothing, so
+- `{"worktree": null}`: the uncommitted changes in `worktree`. The hook snapshots nothing, so
   it stays within its budget. The engine takes the snapshot (see [Jobs](#jobs)).
 
 Every commit id in one event has the same length: 40 hex characters (SHA-1) or 64
 (SHA-256). With these limits the largest valid event fits within 64 KiB.
+
+Version 1 named the worktree `repo`, and had no `worktree` field; it is otherwise the same.
+The engine reads both versions, each with its own key only, so events an older Archer
+spooled while the engine was stopped are still reviewed after an upgrade. An engine older
+than its hooks refuses their version 2 events: it reports each as `event_rejected`, saying
+to upgrade whichever of Archer and the sender is older, and the hook, which never reads
+the engine's answer, still exits 0.
 
 ### Getting an event to the engine
 
@@ -1022,8 +1029,8 @@ and validated like a review pass's output:
 
 ```json
 {
-  "v": 1,
-  "repo": "/home/ana/src/shop",
+  "v": 2,
+  "worktree": "/home/ana/src/shop",
   "target": {"commit": "9fceb02d0ae598e95dc970b74767f19372d61af8"},
   "model": "qwen2.5-coder:14b",
   "budget": {"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "ratio": "default"},
@@ -1041,6 +1048,7 @@ and validated like a review pass's output:
 }
 ```
 
+- `worktree` is the root of the worktree the command ran in. Version 1 named it `repo`.
 - `target` has the same shape as in an [event](#events).
 - `budget.ratio` says where `bytes_per_token` came from: `default` until the model's ratio
   is measured, then `measured`. A review job run again plans with the ratio it stored,

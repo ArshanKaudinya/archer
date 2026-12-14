@@ -25,15 +25,13 @@ use std::ops::RangeInclusive;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use crate::closed_set::UnknownValue;
-use crate::escape;
 use crate::git::{Blob, BlobError, BlobId, GitError, Repo, TreeId};
 use crate::paths::repository_cache;
 use crate::process::{self, Failure, Limits};
 use crate::truncate;
+use crate::{closed_set, escape};
 
 /// The most hints kept from one analyzer.
 pub(super) const MAX_HINTS: usize = 50;
@@ -50,47 +48,28 @@ const MAX_CONFIG_BYTES: u64 = 1 << 20;
 /// How many files deep Archer follows configuration that extends other configuration.
 const MAX_EXTEND_DEPTH: usize = 8;
 
-/// An analyzer Archer knows how to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Analyzer {
-    /// The Python linter.
-    Ruff,
-    /// The secret scanner.
-    Gitleaks,
-    /// The pattern scanner, with the repository's own rules.
-    Semgrep,
-    /// The JavaScript and TypeScript linter.
-    Eslint,
-    /// The TypeScript compiler.
-    Tsc,
-    /// The Rust linter.
-    Clippy,
+closed_set! {
+    /// An analyzer Archer knows how to run. Its text form is its name, as the configuration
+    /// and the output spell it. [`Analyzer::ALL`] is the order their results are reported in,
+    /// which is also their order.
+    #[derive(PartialOrd, Ord)]
+    Analyzer as "analyzer" {
+        /// The Python linter.
+        Ruff = "ruff",
+        /// The secret scanner.
+        Gitleaks = "gitleaks",
+        /// The pattern scanner, with the repository's own rules.
+        Semgrep = "semgrep",
+        /// The JavaScript and TypeScript linter.
+        Eslint = "eslint",
+        /// The TypeScript compiler.
+        Tsc = "tsc",
+        /// The Rust linter.
+        Clippy = "clippy",
+    }
 }
 
 impl Analyzer {
-    /// Every analyzer, in the order their results are reported, which is also their order.
-    pub const ALL: [Analyzer; 6] = [
-        Analyzer::Ruff,
-        Analyzer::Gitleaks,
-        Analyzer::Semgrep,
-        Analyzer::Eslint,
-        Analyzer::Tsc,
-        Analyzer::Clippy,
-    ];
-
-    /// The analyzer's name, in snake case, as the configuration and the output spell it.
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Analyzer::Ruff => "ruff",
-            Analyzer::Gitleaks => "gitleaks",
-            Analyzer::Semgrep => "semgrep",
-            Analyzer::Eslint => "eslint",
-            Analyzer::Tsc => "tsc",
-            Analyzer::Clippy => "clippy",
-        }
-    }
-
     /// Whether running it runs code from the repository, so it may run only in a repository
     /// the user trusts: eslint loads its JavaScript configuration, tsc and eslint run from
     /// `node_modules`, and clippy compiles build scripts and macros.
@@ -106,24 +85,6 @@ impl Analyzer {
     /// its warnings are wrong once the worktree no longer matches the code under review.
     fn needs_whole_project(self) -> bool {
         matches!(self, Analyzer::Tsc | Analyzer::Clippy)
-    }
-}
-
-impl fmt::Display for Analyzer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl FromStr for Analyzer {
-    type Err = UnknownValue;
-
-    /// Parses the analyzer's [`name`](Analyzer::name).
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Analyzer::ALL
-            .into_iter()
-            .find(|analyzer| analyzer.name() == s)
-            .ok_or_else(|| UnknownValue::new("analyzer", s, Analyzer::ALL.map(Analyzer::name)))
     }
 }
 
@@ -1041,7 +1002,7 @@ mod tests {
 
     #[test]
     fn analyzer_names_are_snake_case_and_distinct() {
-        let names = Analyzer::ALL.map(Analyzer::name);
+        let names = Analyzer::ALL.map(Analyzer::as_str);
 
         assert_eq!(names, ["ruff", "gitleaks", "semgrep", "eslint", "tsc", "clippy"]);
         assert_eq!(Analyzer::Clippy.to_string(), "clippy");
@@ -1050,7 +1011,7 @@ mod tests {
     #[test]
     fn an_analyzer_parses_from_its_name_only() {
         for analyzer in Analyzer::ALL {
-            assert_eq!(analyzer.name().parse::<Analyzer>(), Ok(analyzer));
+            assert_eq!(analyzer.as_str().parse::<Analyzer>(), Ok(analyzer));
         }
         assert_eq!(
             "Ruff".parse::<Analyzer>().unwrap_err().to_string(),

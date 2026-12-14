@@ -278,15 +278,15 @@ fn json_has_every_field_of_the_documented_shape() {
             "items",
             "left_out",
             "model",
-            "repo",
             "skipped_files",
             "target",
             "unavailable",
-            "v"
+            "v",
+            "worktree"
         ]
     );
-    assert_eq!(json["v"], 1);
-    assert_eq!(json["repo"], json!(sandbox.repo()));
+    assert_eq!(json["v"], 2);
+    assert_eq!(json["worktree"], json!(sandbox.repo()));
     assert_eq!(json["target"], json!({ "commit": head }));
     assert_eq!(json["model"], "qwen2.5-coder:14b");
     assert_eq!(

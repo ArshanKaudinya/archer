@@ -35,6 +35,7 @@ use crate::diff::{
 };
 use crate::engine::{read_archerignore, skip_reason};
 use crate::escape;
+use crate::event::ReviewTarget;
 use crate::git::{BlobId, CommitId, DiffSpec, GitError, Repo, TreeFiles, TreeId};
 use crate::glob::{Glob, GlobList};
 use crate::index;
@@ -128,7 +129,7 @@ pub enum ContextError {
 #[derive(Debug, Serialize)]
 pub struct Context {
     /// The worktree.
-    pub repo: PathBuf,
+    pub worktree: PathBuf,
     /// The change, shaped as an event's target.
     #[serde(serialize_with = "event_target")]
     pub target: Target,
@@ -449,7 +450,7 @@ fn assemble_within(
     let (ratio, source) = ratio_to_plan_with(store, request)?;
     let window = review::window(&Budget { context_tokens }, ratio);
     let mut context = Context {
-        repo: repo.worktree().to_owned(),
+        worktree: repo.worktree().to_owned(),
         target: request.target.clone(),
         model: request.config.model.name.clone(),
         budget: Sizing {
@@ -1741,11 +1742,11 @@ impl Missing {
 /// `target` as an event spells it.
 fn event_target<S: serde::Serializer>(target: &Target, serializer: S) -> Result<S::Ok, S::Error> {
     match target {
-        Target::Commit(id) => json!({ "commit": id.as_str() }),
+        Target::Commit(id) => ReviewTarget::Commit(id.clone()),
         Target::Range { base, head } => {
-            json!({ "range": { "base": base.as_str(), "head": head.as_str() } })
+            ReviewTarget::Range { base: base.clone(), head: head.clone() }
         }
-        Target::Snapshot(_) => json!({ "worktree": null }),
+        Target::Snapshot(_) => ReviewTarget::Worktree,
     }
     .serialize(serializer)
 }

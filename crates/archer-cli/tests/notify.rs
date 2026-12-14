@@ -178,7 +178,7 @@ fn a_commit_is_spooled_as_one_commit_event_for_head() {
 
     let events = sandbox.spooled();
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].repo(), sandbox.repo());
+    assert_eq!(events[0].worktree(), sandbox.repo());
     assert!(matches!(events[0].kind(), EventKind::Commit(id) if id.as_str() == head));
     assert_eq!(sandbox.log(), "");
 }
@@ -192,7 +192,7 @@ fn a_commit_from_a_subdirectory_names_the_top_level() {
 
     sandbox.notify(&nested, &["commit"], "");
 
-    assert_eq!(sandbox.spooled()[0].repo(), sandbox.repo());
+    assert_eq!(sandbox.spooled()[0].worktree(), sandbox.repo());
 }
 
 #[test]

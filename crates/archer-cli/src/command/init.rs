@@ -53,7 +53,7 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
     }
 
     if out.is_json() {
-        let names = untrusted_tools.iter().map(|tool| tool.name()).collect();
+        let names = untrusted_tools.iter().map(|tool| tool.as_str()).collect();
         let init_report = InitReport { install: &report, untrusted_tools: names };
         return Ok(out.json(&Envelope::new(INIT_REPORT_VERSION, init_report))?);
     }
@@ -166,7 +166,7 @@ fn package_json_configures_eslint(worktree: &Path) -> bool {
 
 /// The line that says which of the repository's tools Archer could run once trusted.
 fn trust_hint(tools: &[Analyzer]) -> Option<String> {
-    let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    let names: Vec<&str> = tools.iter().map(|tool| tool.as_str()).collect();
     let (listed, them, they_run) = match names.as_slice() {
         [] => return None,
         [only] => ((*only).to_owned(), "it", "it runs"),

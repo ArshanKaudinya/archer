@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::{ExitCode, ExitStatus};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use rustix::process::{Signal, getpid, kill_process};
 
@@ -61,7 +61,17 @@ fn set_parser() -> impl TypedValueParser<Value = Set> {
 }
 
 fn stage_parser() -> impl TypedValueParser<Value = Stage> {
-    PossibleValuesParser::new(Stage::ALL.map(Stage::as_str)).try_map(|text| text.parse::<Stage>())
+    let values = Stage::ALL.map(|stage| PossibleValue::new(stage.as_str()).help(stage_help(stage)));
+    PossibleValuesParser::new(values).try_map(|text| text.parse::<Stage>())
+}
+
+/// What `--help` says each stage does.
+fn stage_help(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Refutation => {
+            "The second call that tries to refute each finding that could be delivered"
+        }
+    }
 }
 
 /// What the runner starts `archer-evals` itself for.
@@ -142,5 +152,18 @@ mod tests {
         assert_eq!((default.set, default.with), (Set::Dev, Vec::new()));
         assert_eq!((chosen.set, chosen.with), (Set::Heldout, vec![Stage::Refutation]));
         assert!(Cli::try_parse_from(["archer-evals", "--set", "Dev"]).is_err());
+    }
+
+    #[test]
+    fn help_describes_each_stage() {
+        let help = Cli::command().render_long_help().to_string();
+
+        assert!(
+            help.contains(
+                "- refutation: The second call that tries to refute each finding that could be \
+                 delivered"
+            ),
+            "{help}"
+        );
     }
 }

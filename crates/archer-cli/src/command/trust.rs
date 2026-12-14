@@ -62,7 +62,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         Outcome::Granted(_) => format!(
             "Archer will run this repository's own tools ({}) when it builds review context. \
              They run code from the repository. Undo with `archer trust --revoke`.",
-            repository_code_analyzers().map(Analyzer::name).collect::<Vec<_>>().join(", ")
+            repository_code_analyzers().map(Analyzer::as_str).collect::<Vec<_>>().join(", ")
         ),
         Outcome::AlreadyTrusted(since) => {
             format!("This repository is already trusted, since {}.", utc_day(since))

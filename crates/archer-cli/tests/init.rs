@@ -156,7 +156,7 @@ fn init_installs_both_hooks_and_a_commit_is_recorded_through_them() {
     let head = sandbox.git(&["rev-parse", "HEAD"]);
     let events = sandbox.spooled();
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].repo(), sandbox.repo());
+    assert_eq!(events[0].worktree(), sandbox.repo());
     assert!(matches!(events[0].kind(), EventKind::Commit(id) if id.as_str() == head));
 }
 

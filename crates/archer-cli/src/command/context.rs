@@ -42,7 +42,7 @@ pub(crate) struct Args {
 }
 
 /// The version of the Context JSON.
-const CONTEXT_VERSION: u32 = 1;
+const CONTEXT_VERSION: u32 = 2;
 
 /// The version of what `--prompt --json` prints: the messages of each call.
 const PROMPTS_VERSION: u32 = 2;

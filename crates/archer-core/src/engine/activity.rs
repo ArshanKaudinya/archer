@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::job::{OutOfTime, Outcome, ReviewSummary};
 use crate::context::Unavailable;
 use crate::escape::{for_display, for_display_truncated};
-use crate::event::EventKind;
+use crate::event::EventType;
 use crate::finding::FindingId;
 use crate::number::grouped;
 use crate::queue::{JobId, Target};
@@ -57,7 +57,7 @@ pub enum Activity {
         /// What happened.
         event: EventType,
         /// The worktree the event came from.
-        repo: PathBuf,
+        worktree: PathBuf,
         /// New jobs.
         queued: usize,
         /// Ended jobs for the same target, put back in the queue.
@@ -170,18 +170,16 @@ pub enum Activity {
     },
 }
 
-/// What kind of event arrived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventType {
-    /// A commit was made.
-    Commit,
-    /// Commits were amended or rebased.
-    Rewrite,
-    /// An agent finished a turn.
-    TurnEnd,
-    /// You asked for a review.
-    Review,
+impl Activity {
+    /// The version of this activity's JSON shape, for its `"v"`: 2 for
+    /// [`Activity::EventAccepted`], whose worktree version 1 called `repo`, and 1 for the rest.
+    #[must_use]
+    pub fn json_version(&self) -> u32 {
+        match self {
+            Activity::EventAccepted { .. } => 2,
+            _ => 1,
+        }
+    }
 }
 
 impl EventType {
@@ -191,17 +189,6 @@ impl EventType {
             EventType::Rewrite => "rewrite",
             EventType::TurnEnd => "turn end",
             EventType::Review => "review",
-        }
-    }
-}
-
-impl From<&EventKind> for EventType {
-    fn from(kind: &EventKind) -> Self {
-        match kind {
-            EventKind::Commit(_) => EventType::Commit,
-            EventKind::Rewrite(_) => EventType::Rewrite,
-            EventKind::TurnEnd => EventType::TurnEnd,
-            EventKind::Review { .. } => EventType::Review,
         }
     }
 }
@@ -230,7 +217,7 @@ impl fmt::Display for Activity {
             }
             Activity::EventAccepted {
                 event,
-                repo,
+                worktree,
                 queued,
                 requeued,
                 merged,
@@ -239,7 +226,7 @@ impl fmt::Display for Activity {
             } => {
                 let changes =
                     queue_changes(*queued, *requeued, *merged, *already_reviewed, *cancelled);
-                write!(f, "{:<8} {}: {changes}", event.label(), name(repo))
+                write!(f, "{:<8} {}: {changes}", event.label(), name(worktree))
             }
             Activity::EventsWaiting { detail } => write!(
                 f,
@@ -673,7 +660,7 @@ mod tests {
     ) -> String {
         Activity::EventAccepted {
             event: EventType::Commit,
-            repo: PathBuf::from("/src/shop"),
+            worktree: PathBuf::from("/src/shop"),
             queued,
             requeued,
             merged,
@@ -705,7 +692,7 @@ mod tests {
     fn json_of_an_accepted_event_carries_every_count() {
         let merged = Activity::EventAccepted {
             event: EventType::TurnEnd,
-            repo: PathBuf::from("/src/shop"),
+            worktree: PathBuf::from("/src/shop"),
             queued: 0,
             requeued: 0,
             merged: 1,
@@ -715,8 +702,10 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&merged).unwrap(),
-            r#"{"kind":"event_accepted","event":"turn_end","repo":"/src/shop","queued":0,"requeued":0,"merged":1,"already_reviewed":0,"cancelled":0}"#
+            r#"{"kind":"event_accepted","event":"turn_end","worktree":"/src/shop","queued":0,"requeued":0,"merged":1,"already_reviewed":0,"cancelled":0}"#
         );
+        assert_eq!(merged.json_version(), 2);
+        assert_eq!(Activity::SnoozesReopened { count: 1 }.json_version(), 1);
     }
 
     #[test]

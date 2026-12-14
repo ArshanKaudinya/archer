@@ -390,7 +390,7 @@ fn request_review_saves_a_commit_for_the_engine_tagged_with_the_agent() {
     assert_eq!(answer, (saved(&head[..7]), false));
     let events = sandbox.spooled();
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].repo(), repo);
+    assert_eq!(events[0].worktree(), repo);
     assert_eq!(events[0].agent(), Some(Agent::Claude));
     assert!(
         matches!(events[0].kind(), EventKind::Review { target: ReviewTarget::Commit(id), force: false }

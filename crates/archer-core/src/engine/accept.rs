@@ -74,7 +74,7 @@ pub(crate) fn accept(
 }
 
 fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, Failure> {
-    let repo = Repo::discover(event.repo())?;
+    let repo = Repo::discover(event.worktree())?;
     let repo_id = queue::register_repo(store, repo.common_dir(), now)?;
     let job = |target, priority, requested| NewJob {
         repo: repo_id,

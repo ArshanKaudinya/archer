@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::agent::Agent;
-use crate::escape;
 use crate::git::CommitId;
 use crate::time::Timestamp;
+use crate::{closed_set, escape};
 
 /// The most `(old, new)` pairs one rewrite event carries; [`rewrite_events`] splits longer
 /// rewrites.
@@ -16,7 +16,10 @@ pub const MAX_REWRITES: usize = 256;
 /// The longest line, in bytes, that [`Event::from_line`] accepts.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
+/// The version before the worktree's key was `worktree`. It is still read, so that events an
+/// older Archer spooled are reviewed after an upgrade.
+const REPO_KEY_VERSION: u64 = 1;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_SESSION_BYTES: usize = 256;
 const MAX_QUOTED_CHARS: usize = 200;
@@ -27,7 +30,7 @@ const MAX_QUOTED_CHARS: usize = 200;
 /// [`Event::to_line`] always produces a line that decodes back to the same event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
-    repo: PathBuf,
+    worktree: PathBuf,
     agent: Option<Agent>,
     session: Option<String>,
     transcript: Option<PathBuf>,
@@ -53,7 +56,9 @@ pub enum EventKind {
     },
 }
 
-/// What a review event asks to review.
+/// What a review event asks to review. It serializes as an event's `target`:
+/// `{"commit": …}`, `{"range": {"base": …, "head": …}}` or `{"worktree": null}`, with full
+/// commit ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewTarget {
     /// One commit.
@@ -88,9 +93,9 @@ pub enum EventError {
         /// The parser's report, with control characters escaped and long text cut short.
         detail: String,
     },
-    /// The line's `v` is missing or not `1`.
+    /// The line's `v` is missing, or not a version this Archer reads.
     #[error(
-        "event protocol version {} is not supported; this Archer reads only version 1, so upgrade whichever of Archer and the sender is older",
+        "event protocol version {} is not supported; this Archer reads versions {REPO_KEY_VERSION} and {VERSION}, so upgrade whichever of Archer and the sender is older",
         found.as_deref().unwrap_or("(missing)")
     )]
     UnsupportedVersion {
@@ -110,14 +115,14 @@ impl Event {
     ///
     /// # Errors
     ///
-    /// [`EventError::Invalid`] when `repo` is not an absolute UTF-8 path of at most 4096
+    /// [`EventError::Invalid`] when `worktree` is not an absolute UTF-8 path of at most 4096
     /// bytes without control characters, when a rewrite has no pairs or more than
     /// [`MAX_REWRITES`], when a review range is empty, or when the event's commit ids mix
     /// SHA-1 and SHA-256.
-    pub fn new(repo: PathBuf, kind: EventKind, at: Timestamp) -> Result<Self, EventError> {
-        check_path("repo", &repo)?;
+    pub fn new(worktree: PathBuf, kind: EventKind, at: Timestamp) -> Result<Self, EventError> {
+        check_path("worktree", &worktree)?;
         check_kind(&kind)?;
-        Ok(Self { repo, agent: None, session: None, transcript: None, at, kind })
+        Ok(Self { worktree, agent: None, session: None, transcript: None, at, kind })
     }
 
     /// This event, caused by `agent`.
@@ -163,8 +168,8 @@ impl Event {
 
     /// Absolute path of the worktree the event came from.
     #[must_use]
-    pub fn repo(&self) -> &Path {
-        &self.repo
+    pub fn worktree(&self) -> &Path {
+        &self.worktree
     }
 
     /// The agent that caused it, when an adapter knows.
@@ -205,27 +210,38 @@ impl Event {
         serde_json::to_string(&WireEvent::from_event(self)).unwrap_or_default()
     }
 
-    /// Decodes one line produced by [`Event::to_line`] or any other version 1 sender.
+    /// Decodes one line produced by [`Event::to_line`], by any other version 2 sender, or by
+    /// a version 1 sender, which named the worktree `repo`.
     ///
     /// # Errors
     ///
     /// [`EventError::TooLong`] before parsing a line over [`MAX_LINE_BYTES`], then
-    /// [`EventError::UnsupportedVersion`] when `v` is not `1`, [`EventError::Json`] when the
-    /// line does not have the event's shape, and [`EventError::Invalid`] when a value or a
-    /// field breaks the rules for its kind.
+    /// [`EventError::UnsupportedVersion`] when `v` is not `1` or `2`, [`EventError::Json`]
+    /// when the line does not have the event's shape, and [`EventError::Invalid`] when a value
+    /// or a field breaks the rules for its kind.
     pub fn from_line(line: &str) -> Result<Self, EventError> {
         if line.len() > MAX_LINE_BYTES {
             return Err(EventError::TooLong { bytes: line.len() });
         }
         let object: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(line).map_err(json_error)?;
-        match object.get("v") {
-            Some(v) if v.as_u64() == Some(VERSION) => {}
-            found => {
-                return Err(EventError::UnsupportedVersion {
-                    found: found.map(|v| sanitize(&v.to_string())),
-                });
-            }
+        let found = object.get("v");
+        let Some(version) = found
+            .and_then(serde_json::Value::as_u64)
+            .filter(|v| [REPO_KEY_VERSION, VERSION].contains(v))
+        else {
+            return Err(EventError::UnsupportedVersion {
+                found: found.map(|v| sanitize(&v.to_string())),
+            });
+        };
+        // `WireEvent` takes the worktree under either key, so each version refuses the other's.
+        let other_versions_key = if version == REPO_KEY_VERSION { "worktree" } else { "repo" };
+        if object.contains_key(other_versions_key) {
+            return Err(EventError::Json {
+                detail: format!(
+                    "unknown field `{other_versions_key}` in a version {version} event"
+                ),
+            });
         }
         let wire: WireEvent = serde_json::from_str(line).map_err(json_error)?;
         wire.into_event()
@@ -233,7 +249,7 @@ impl Event {
 }
 
 /// Splits a rewrite into events of at most [`MAX_REWRITES`] pairs, each copying `base`'s
-/// repository, agent, session and time. `base`'s kind and transcript are ignored, because a
+/// worktree, agent, session and time. `base`'s kind and transcript are ignored, because a
 /// rewrite carries no transcript. No pairs gives no events.
 ///
 /// # Errors
@@ -250,7 +266,7 @@ pub fn rewrite_events(
         if chunk.is_empty() {
             return Ok(events);
         }
-        let mut event = Event::new(base.repo.clone(), EventKind::Rewrite(chunk), base.at)?;
+        let mut event = Event::new(base.worktree.clone(), EventKind::Rewrite(chunk), base.at)?;
         event.agent = base.agent;
         event.session.clone_from(&base.session);
         events.push(event);
@@ -333,8 +349,9 @@ fn check_session(session: &str) -> Result<(), EventError> {
 #[serde(deny_unknown_fields)]
 struct WireEvent {
     v: u64,
-    kind: WireKind,
-    repo: String,
+    kind: EventType,
+    #[serde(alias = "repo")]
+    worktree: String,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     target: Option<WireTarget>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -350,21 +367,73 @@ struct WireEvent {
     at: i64,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum WireKind {
-    Commit,
-    Rewrite,
-    TurnEnd,
-    Review,
+closed_set! {
+    /// What kind of event arrived: an event's `kind`, which [`EventKind`] carries with its data.
+    EventType as "event kind" {
+        /// A commit was made.
+        Commit = "commit",
+        /// Commits were amended or rebased.
+        Rewrite = "rewrite",
+        /// An agent finished a turn.
+        TurnEnd = "turn_end",
+        /// You asked for a review.
+        Review = "review",
+    }
 }
 
+impl From<&EventKind> for EventType {
+    fn from(kind: &EventKind) -> Self {
+        match kind {
+            EventKind::Commit(_) => EventType::Commit,
+            EventKind::Rewrite(_) => EventType::Rewrite,
+            EventKind::TurnEnd => EventType::TurnEnd,
+            EventKind::Review { .. } => EventType::Review,
+        }
+    }
+}
+
+impl EventType {
+    fn required_fields(self) -> &'static str {
+        match self {
+            EventType::Commit => {
+                "a `commit` event needs a `{\"commit\": <sha>}` target and takes no `rewrites` or `force`"
+            }
+            EventType::Rewrite => {
+                "a `rewrite` event needs `rewrites` and takes no `target` or `force`"
+            }
+            EventType::TurnEnd => {
+                "a `turn_end` event needs a `{\"worktree\": null}` target and takes no `rewrites` or `force`"
+            }
+            EventType::Review => "a `review` event needs a `target` and takes no `rewrites`",
+        }
+    }
+}
+
+/// The one spelling of a target, in an event and wherever else Archer prints one.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum WireTarget {
     Commit(String),
     Range { base: String, head: String },
     Worktree(()),
+}
+
+impl From<&ReviewTarget> for WireTarget {
+    fn from(target: &ReviewTarget) -> Self {
+        match target {
+            ReviewTarget::Commit(id) => WireTarget::Commit(id.to_string()),
+            ReviewTarget::Range { base, head } => {
+                WireTarget::Range { base: base.to_string(), head: head.to_string() }
+            }
+            ReviewTarget::Worktree => WireTarget::Worktree(()),
+        }
+    }
+}
+
+impl Serialize for ReviewTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        WireTarget::from(self).serialize(serializer)
+    }
 }
 
 /// An optional field may be left out but not sent as `null`, so every event has one spelling.
@@ -378,31 +447,22 @@ where
 
 impl WireEvent {
     fn from_event(event: &Event) -> Self {
-        let (kind, target, force, rewrites) = match &event.kind {
-            EventKind::Commit(id) => {
-                (WireKind::Commit, Some(WireTarget::Commit(id.to_string())), None, None)
-            }
+        let (target, force, rewrites) = match &event.kind {
+            EventKind::Commit(id) => (Some(WireTarget::Commit(id.to_string())), None, None),
             EventKind::Rewrite(pairs) => {
                 let pairs = pairs.iter().map(|(old, new)| (old.to_string(), new.to_string()));
-                (WireKind::Rewrite, None, None, Some(pairs.collect()))
+                (None, None, Some(pairs.collect()))
             }
-            EventKind::TurnEnd => (WireKind::TurnEnd, Some(WireTarget::Worktree(())), None, None),
+            EventKind::TurnEnd => (Some(WireTarget::Worktree(())), None, None),
             EventKind::Review { target, force } => {
-                let target = match target {
-                    ReviewTarget::Commit(id) => WireTarget::Commit(id.to_string()),
-                    ReviewTarget::Range { base, head } => {
-                        WireTarget::Range { base: base.to_string(), head: head.to_string() }
-                    }
-                    ReviewTarget::Worktree => WireTarget::Worktree(()),
-                };
-                (WireKind::Review, Some(target), force.then_some(true), None)
+                (Some(WireTarget::from(target)), force.then_some(true), None)
             }
         };
         Self {
             v: VERSION,
-            kind,
+            kind: EventType::from(&event.kind),
             // Lossless: `check_path` admits only UTF-8 paths.
-            repo: event.repo.to_string_lossy().into_owned(),
+            worktree: event.worktree.to_string_lossy().into_owned(),
             target,
             force,
             rewrites,
@@ -415,23 +475,23 @@ impl WireEvent {
 
     fn into_event(self) -> Result<Event, EventError> {
         let kind = match (self.kind, self.target, self.rewrites, self.force) {
-            (WireKind::Commit, Some(WireTarget::Commit(id)), None, None) => {
+            (EventType::Commit, Some(WireTarget::Commit(id)), None, None) => {
                 EventKind::Commit(commit_id(&id)?)
             }
-            (WireKind::Rewrite, None, Some(pairs), None) => EventKind::Rewrite(
+            (EventType::Rewrite, None, Some(pairs), None) => EventKind::Rewrite(
                 pairs
                     .iter()
                     .map(|(old, new)| Ok((commit_id(old)?, commit_id(new)?)))
                     .collect::<Result<_, EventError>>()?,
             ),
-            (WireKind::TurnEnd, Some(WireTarget::Worktree(())), None, None) => EventKind::TurnEnd,
-            (WireKind::Review, Some(target), None, force) => {
+            (EventType::TurnEnd, Some(WireTarget::Worktree(())), None, None) => EventKind::TurnEnd,
+            (EventType::Review, Some(target), None, force) => {
                 EventKind::Review { target: review_target(target)?, force: force.unwrap_or(false) }
             }
             (kind, ..) => return Err(invalid(kind.required_fields().to_owned())),
         };
         let mut event =
-            Event::new(PathBuf::from(self.repo), kind, Timestamp::from_millis(self.at))?;
+            Event::new(PathBuf::from(self.worktree), kind, Timestamp::from_millis(self.at))?;
         if let Some(agent) = self.agent {
             event = event.with_agent(agent);
         }
@@ -442,23 +502,6 @@ impl WireEvent {
             event = event.with_transcript(PathBuf::from(transcript))?;
         }
         Ok(event)
-    }
-}
-
-impl WireKind {
-    fn required_fields(self) -> &'static str {
-        match self {
-            WireKind::Commit => {
-                "a `commit` event needs a `{\"commit\": <sha>}` target and takes no `rewrites` or `force`"
-            }
-            WireKind::Rewrite => {
-                "a `rewrite` event needs `rewrites` and takes no `target` or `force`"
-            }
-            WireKind::TurnEnd => {
-                "a `turn_end` event needs a `{\"worktree\": null}` target and takes no `rewrites` or `force`"
-            }
-            WireKind::Review => "a `review` event needs a `target` and takes no `rewrites`",
-        }
     }
 }
 
@@ -506,8 +549,8 @@ mod tests {
 
     use super::*;
 
-    const SPEC_LINE: &str = r#"{"v":1,"kind":"commit","repo":"/home/ana/src/shop","target":{"commit":"9fceb02d0ae598e95dc970b74767f19372d61af8"},"agent":"claude","session":"5f1c…","at":1765532400000}"#;
-    const REPO: &str = "/home/ana/src/shop";
+    const SPEC_LINE: &str = r#"{"v":2,"kind":"commit","worktree":"/home/ana/src/shop","target":{"commit":"9fceb02d0ae598e95dc970b74767f19372d61af8"},"agent":"claude","session":"5f1c…","at":1765532400000}"#;
+    const WORKTREE: &str = "/home/ana/src/shop";
     const TRANSCRIPT: &str = "/home/ana/.claude/projects/shop/5f1c.jsonl";
     const AT: i64 = 1_765_532_400_000;
     const SHA_A: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
@@ -519,12 +562,16 @@ mod tests {
         text.parse().unwrap()
     }
 
-    fn new(repo: &str, kind: EventKind) -> Result<Event, EventError> {
-        Event::new(PathBuf::from(repo), kind, Timestamp::from_millis(AT))
+    fn new(worktree: &str, kind: EventKind) -> Result<Event, EventError> {
+        Event::new(PathBuf::from(worktree), kind, Timestamp::from_millis(AT))
     }
 
     fn event(kind: EventKind) -> Event {
-        new(REPO, kind).unwrap().with_agent(Agent::Claude).with_session("5f1c…".to_owned()).unwrap()
+        new(WORKTREE, kind)
+            .unwrap()
+            .with_agent(Agent::Claude)
+            .with_session("5f1c…".to_owned())
+            .unwrap()
     }
 
     fn pairs(count: usize) -> Vec<(CommitId, CommitId)> {
@@ -598,7 +645,7 @@ mod tests {
     fn spec_example_decodes_and_reencodes_to_the_same_line() {
         let decoded = Event::from_line(SPEC_LINE).unwrap();
         assert_eq!(decoded, event(EventKind::Commit(id(SHA_A))));
-        assert_eq!(decoded.repo(), Path::new(REPO));
+        assert_eq!(decoded.worktree(), Path::new(WORKTREE));
         assert_eq!(decoded.agent(), Some(Agent::Claude));
         assert_eq!(decoded.session(), Some("5f1c…"));
         assert_eq!(decoded.at(), Timestamp::from_millis(AT));
@@ -609,12 +656,12 @@ mod tests {
 
     #[test]
     fn every_constructed_event_round_trips() {
-        let longest_repo = format!("/{}", "\"".repeat(MAX_PATH_BYTES - 1));
-        let repos: [&str; 8] = [
-            REPO,
+        let longest_worktree = format!("/{}", "\"".repeat(MAX_PATH_BYTES - 1));
+        let worktrees: [&str; 8] = [
+            WORKTREE,
             "/",
             "/a \"quoted\" \\ path/é",
-            &longest_repo,
+            &longest_worktree,
             "relative",
             "/a\0b",
             "/a\nb",
@@ -652,7 +699,7 @@ mod tests {
         ];
         let transcripts: [&str; 5] = [
             TRANSCRIPT,
-            &longest_repo,
+            &longest_worktree,
             "relative.jsonl",
             "/a\nb",
             &format!("/{}", "a".repeat(MAX_PATH_BYTES)),
@@ -667,23 +714,23 @@ mod tests {
             }
             Err(_) => rejected += 1,
         };
-        for repo in repos {
+        for worktree in worktrees {
             for kind in &kinds {
-                check(new(repo, kind.clone()));
+                check(new(worktree, kind.clone()));
             }
         }
         for session in sessions {
             for agent in Agent::ALL {
                 for at in [i64::MIN, -1, 0, i64::MAX] {
                     let base =
-                        Event::new(REPO.into(), EventKind::TurnEnd, Timestamp::from_millis(at));
+                        Event::new(WORKTREE.into(), EventKind::TurnEnd, Timestamp::from_millis(at));
                     check(base.unwrap().with_agent(agent).with_session(session.to_owned()));
                 }
             }
         }
         for transcript in transcripts {
             for kind in &kinds {
-                let base = new(REPO, kind.clone()).map(|event| event.with_agent(Agent::Claude));
+                let base = new(WORKTREE, kind.clone()).map(|event| event.with_agent(Agent::Claude));
                 check(base.and_then(|event| event.with_transcript(transcript.into())));
             }
         }
@@ -699,16 +746,16 @@ mod tests {
         assert_rejected(new(&format!("/{}", "a".repeat(MAX_PATH_BYTES)), EventKind::TurnEnd));
         assert!(new(&format!("/{}", "a".repeat(MAX_PATH_BYTES - 1)), EventKind::TurnEnd).is_ok());
 
-        assert_rejected(new(REPO, EventKind::Rewrite(Vec::new())));
-        assert_rejected(new(REPO, EventKind::Rewrite(pairs(MAX_REWRITES + 1))));
+        assert_rejected(new(WORKTREE, EventKind::Rewrite(Vec::new())));
+        assert_rejected(new(WORKTREE, EventKind::Rewrite(pairs(MAX_REWRITES + 1))));
         let mut mixed = pairs(2);
         mixed.extend(sha256_pairs(1));
-        assert_rejected(new(REPO, EventKind::Rewrite(mixed)));
-        assert_rejected(new(REPO, EventKind::Rewrite(vec![(id(SHA_256_A), id(SHA_A))])));
-        assert_rejected(new(REPO, review(range(SHA_A, SHA_256_A))));
-        assert_rejected(new(REPO, review(range(SHA_A, SHA_A))));
+        assert_rejected(new(WORKTREE, EventKind::Rewrite(mixed)));
+        assert_rejected(new(WORKTREE, EventKind::Rewrite(vec![(id(SHA_256_A), id(SHA_A))])));
+        assert_rejected(new(WORKTREE, review(range(SHA_A, SHA_256_A))));
+        assert_rejected(new(WORKTREE, review(range(SHA_A, SHA_A))));
 
-        let base = new(REPO, EventKind::TurnEnd).unwrap();
+        let base = new(WORKTREE, EventKind::TurnEnd).unwrap();
         assert_rejected(base.clone().with_session("x".repeat(MAX_SESSION_BYTES + 1)));
         assert_rejected(base.clone().with_session("a\nb".to_owned()));
 
@@ -718,20 +765,25 @@ mod tests {
         assert_rejected(claude.clone().with_transcript("5f1c.jsonl".into()));
         assert_rejected(claude.clone().with_transcript("/a\nb".into()));
         assert_rejected(claude.with_transcript(format!("/{}", "a".repeat(MAX_PATH_BYTES)).into()));
-        let rewrite = new(REPO, EventKind::Rewrite(pairs(1))).unwrap().with_agent(Agent::Claude);
+        let rewrite =
+            new(WORKTREE, EventKind::Rewrite(pairs(1))).unwrap().with_agent(Agent::Claude);
         assert_rejected(rewrite.with_transcript(TRANSCRIPT.into()));
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_non_utf8_repo_is_rejected() {
+    fn a_non_utf8_worktree_is_rejected() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        let repo = PathBuf::from(OsStr::from_bytes(b"/home/\xff"));
-        assert_rejected(Event::new(repo.clone(), EventKind::TurnEnd, Timestamp::from_millis(AT)));
+        let worktree = PathBuf::from(OsStr::from_bytes(b"/home/\xff"));
+        assert_rejected(Event::new(
+            worktree.clone(),
+            EventKind::TurnEnd,
+            Timestamp::from_millis(AT),
+        ));
         assert_eq!(
-            event(EventKind::TurnEnd).with_transcript(repo),
+            event(EventKind::TurnEnd).with_transcript(worktree),
             Err(EventError::Invalid {
                 detail:
                     "`transcript` `/home/\u{FFFD}` is not valid UTF-8; Archer needs UTF-8 paths"
@@ -742,10 +794,10 @@ mod tests {
 
     #[test]
     fn encoding_omits_absent_fields_and_a_false_force() {
-        let bare = new(REPO, review(ReviewTarget::Worktree)).unwrap();
+        let bare = new(WORKTREE, review(ReviewTarget::Worktree)).unwrap();
         assert_eq!(
             bare.to_line(),
-            r#"{"v":1,"kind":"review","repo":"/home/ana/src/shop","target":{"worktree":null},"at":1765532400000}"#
+            r#"{"v":2,"kind":"review","worktree":"/home/ana/src/shop","target":{"worktree":null},"at":1765532400000}"#
         );
         let forced =
             event(EventKind::Review { target: ReviewTarget::Commit(id(SHA_A)), force: true });
@@ -761,10 +813,10 @@ mod tests {
     fn a_missing_or_unknown_version_is_unsupported() {
         let cases = [
             (without(commit_json(), "v"), None),
-            (with(commit_json(), "v", json!(2)), Some("2")),
+            (with(commit_json(), "v", json!(3)), Some("3")),
             (with(commit_json(), "v", json!(0)), Some("0")),
-            (with(commit_json(), "v", json!("1")), Some("\"1\"")),
-            (with(commit_json(), "v", json!(1.0)), Some("1.0")),
+            (with(commit_json(), "v", json!("2")), Some("\"2\"")),
+            (with(commit_json(), "v", json!(2.0)), Some("2.0")),
             (with(commit_json(), "v", Value::Null), Some("null")),
         ];
         for (value, found) in cases {
@@ -777,8 +829,69 @@ mod tests {
 
     #[test]
     fn the_version_is_checked_before_any_other_rule() {
-        let future = json!({"v": 2, "kind": "teleport", "repo": "relative", "new_field": [1]});
+        let future = json!({"v": 3, "kind": "teleport", "worktree": "relative", "new_field": [1]});
         assert!(matches!(decode(&future), Err(EventError::UnsupportedVersion { .. })));
+    }
+
+    #[test]
+    fn a_review_target_serializes_as_an_events_target() {
+        let targets = [
+            (ReviewTarget::Commit(id(SHA_A)), json!({"commit": SHA_A})),
+            (range(SHA_A, SHA_B), json!({"range": {"base": SHA_A, "head": SHA_B}})),
+            (ReviewTarget::Worktree, json!({"worktree": null})),
+        ];
+        for (target, expected) in targets {
+            let line: Value =
+                serde_json::from_str(&event(review(target.clone())).to_line()).unwrap();
+
+            assert_eq!(serde_json::to_value(&target).unwrap(), expected);
+            assert_eq!(line["target"], expected);
+        }
+    }
+
+    #[test]
+    fn an_unsupported_version_names_the_versions_this_archer_reads() {
+        let message = decode(&with(commit_json(), "v", json!(3))).unwrap_err().to_string();
+
+        assert_eq!(
+            message,
+            "event protocol version 3 is not supported; this Archer reads versions 1 and 2, so \
+             upgrade whichever of Archer and the sender is older"
+        );
+    }
+
+    #[test]
+    fn a_version_1_line_from_an_older_sender_names_the_worktree_repo_and_decodes() {
+        let line = r#"{"v":1,"kind":"commit","repo":"/home/ana/src/shop","target":{"commit":"9fceb02d0ae598e95dc970b74767f19372d61af8"},"agent":"claude","session":"5f1c…","at":1765532400000}"#;
+
+        let decoded = Event::from_line(line).unwrap();
+
+        assert_eq!(decoded, event(EventKind::Commit(id(SHA_A))));
+        assert_eq!(decoded.to_line(), SPEC_LINE);
+    }
+
+    #[test]
+    fn each_version_names_the_worktree_with_its_own_key_only() {
+        let version_1 =
+            with(with(without(commit_json(), "worktree"), "v", json!(1)), "repo", json!(WORKTREE));
+        assert_eq!(decode(&version_1), Ok(event(EventKind::Commit(id(SHA_A)))));
+        let cases = [
+            (
+                with(version_1, "worktree", json!(WORKTREE)),
+                "unknown field `worktree` in a version 1 event",
+            ),
+            (
+                with(commit_json(), "repo", json!(WORKTREE)),
+                "unknown field `repo` in a version 2 event",
+            ),
+            (
+                with(without(commit_json(), "worktree"), "repo", json!(WORKTREE)),
+                "unknown field `repo` in a version 2 event",
+            ),
+        ];
+        for (value, detail) in cases {
+            assert_eq!(decode(&value), Err(EventError::Json { detail: detail.to_owned() }));
+        }
     }
 
     #[test]
@@ -835,8 +948,8 @@ mod tests {
         assert_json_error(&with(commit_json(), "kind", json!("teleport")));
         assert_json_error(&with(commit_json(), "agent", json!("aider")));
         assert_json_error(&with(commit_json(), "at", json!("yesterday")));
-        assert_json_error(&with(commit_json(), "repo", json!(7)));
-        assert_json_error(&without(commit_json(), "repo"));
+        assert_json_error(&with(commit_json(), "worktree", json!(7)));
+        assert_json_error(&without(commit_json(), "worktree"));
         assert_json_error(&without(commit_json(), "at"));
         for field in ["target", "agent", "session", "transcript", "force", "rewrites"] {
             assert_json_error(&with(commit_json(), field, Value::Null));
@@ -864,14 +977,14 @@ mod tests {
     }
 
     #[test]
-    fn repo_must_be_absolute_short_and_free_of_control_characters() {
-        assert_invalid(&with(commit_json(), "repo", json!("src/shop")));
-        assert_invalid(&with(commit_json(), "repo", json!("")));
-        assert_invalid(&with(commit_json(), "repo", json!("/a\u{0}b")));
-        assert_invalid(&with(commit_json(), "repo", json!("/a\u{1b}[31m")));
+    fn worktree_must_be_absolute_short_and_free_of_control_characters() {
+        assert_invalid(&with(commit_json(), "worktree", json!("src/shop")));
+        assert_invalid(&with(commit_json(), "worktree", json!("")));
+        assert_invalid(&with(commit_json(), "worktree", json!("/a\u{0}b")));
+        assert_invalid(&with(commit_json(), "worktree", json!("/a\u{1b}[31m")));
         assert_invalid(&with(
             commit_json(),
-            "repo",
+            "worktree",
             json!(format!("/{}", "a".repeat(MAX_PATH_BYTES))),
         ));
     }
@@ -932,7 +1045,7 @@ mod tests {
 
     #[test]
     fn a_transcript_round_trips_after_the_session() {
-        let line = r#"{"v":1,"kind":"turn_end","repo":"/home/ana/src/shop","target":{"worktree":null},"agent":"claude","session":"5f1c…","transcript":"/home/ana/.claude/projects/shop/5f1c.jsonl","at":1765532400000}"#;
+        let line = r#"{"v":2,"kind":"turn_end","worktree":"/home/ana/src/shop","target":{"worktree":null},"agent":"claude","session":"5f1c…","transcript":"/home/ana/.claude/projects/shop/5f1c.jsonl","at":1765532400000}"#;
         let expected = event(EventKind::TurnEnd).with_transcript(TRANSCRIPT.into()).unwrap();
 
         let decoded = Event::from_line(line).unwrap();
@@ -994,7 +1107,7 @@ mod tests {
 
     #[test]
     fn a_session_with_a_newline_can_never_split_a_line() {
-        let base = new(REPO, EventKind::TurnEnd).unwrap();
+        let base = new(WORKTREE, EventKind::TurnEnd).unwrap();
         assert_rejected(base.with_session("a\n{\"v\":1}".to_owned()));
         let line = with(commit_json(), "session", json!("a\n{\"v\":1}")).to_string();
         assert!(!line.contains('\n'));
@@ -1067,7 +1180,7 @@ mod tests {
         let errors = [
             decode(&with(commit_json(), hostile, json!(1))),
             decode(&with(commit_json(), "target", json!({"commit": hostile}))),
-            decode(&with(commit_json(), "repo", json!(hostile))),
+            decode(&with(commit_json(), "worktree", json!(hostile))),
             decode(&with(commit_json(), "session", json!(hostile))),
             decode(&with(commit_json(), "transcript", json!(hostile))),
             decode(&with(commit_json(), "v", json!(hostile))),
@@ -1084,7 +1197,7 @@ mod tests {
         let errors = [
             decode(&with(commit_json(), &long, json!(1))),
             decode(&with(commit_json(), "target", json!({"commit": long}))),
-            decode(&with(commit_json(), "repo", json!(&long[..MAX_PATH_BYTES]))),
+            decode(&with(commit_json(), "worktree", json!(&long[..MAX_PATH_BYTES]))),
             decode(&with(commit_json(), "v", json!(long))),
         ];
         for error in errors {
@@ -1113,7 +1226,7 @@ mod tests {
             assert_eq!(events.len(), sizes.len());
             let mut rejoined = Vec::new();
             for (event, size) in events.iter().zip(&sizes) {
-                assert_eq!(event.repo(), base.repo());
+                assert_eq!(event.worktree(), base.worktree());
                 assert_eq!(event.agent(), base.agent());
                 assert_eq!(event.session(), base.session());
                 assert_eq!(event.at(), base.at());
