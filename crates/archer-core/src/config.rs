@@ -484,7 +484,7 @@ fn resolve(
             settings.apply_model(model, &origin);
         }
         if let Some(delivery) = user.delivery {
-            settings.apply_delivery(delivery, &origin);
+            settings.apply_delivery(delivery, &origin)?;
         }
         if let Some(context) = user.context {
             settings.apply_context(context, &origin);
@@ -530,8 +530,12 @@ fn resolve(
             max_rounds,
         }) = repo.delivery
         {
-            settings.max_findings_per_commit.apply(max_findings_per_commit, &origin);
-            settings.wait_secs.apply(wait_secs, &origin);
+            let key = "delivery.max_findings_per_commit";
+            let setting = &mut settings.max_findings_per_commit;
+            warnings.extend(lower_only(key, setting, max_findings_per_commit, file, &origin));
+            let key = "delivery.wait_secs";
+            warnings.extend(lower_only(key, &mut settings.wait_secs, wait_secs, file, &origin));
+            let min_confidence = parse_min_confidence(min_confidence, &origin)?;
             let at_least = |value, limit| LoweredMinimum::Severity { value, limit };
             let setting = &mut settings.min_severity;
             warnings.extend(raise_only(setting, min_severity, file, &origin, at_least));
@@ -670,7 +674,7 @@ struct DeliveryTable {
     max_findings_per_commit: Option<u32>,
     wait_secs: Option<u64>,
     min_severity: Option<Severity>,
-    min_confidence: Option<MinConfidence>,
+    min_confidence: Option<f64>,
     desktop_notifications: Option<bool>,
     max_rounds: Option<u32>,
 }
@@ -801,7 +805,7 @@ impl Settings {
         self.context_tokens.apply(context_tokens, origin);
     }
 
-    fn apply_delivery(&mut self, table: DeliveryTable, origin: &Origin) {
+    fn apply_delivery(&mut self, table: DeliveryTable, origin: &Origin) -> Result<(), ConfigError> {
         let DeliveryTable {
             max_findings_per_commit,
             wait_secs,
@@ -813,9 +817,10 @@ impl Settings {
         self.max_findings_per_commit.apply(max_findings_per_commit, origin);
         self.wait_secs.apply(wait_secs, origin);
         self.min_severity.apply(min_severity, origin);
-        self.min_confidence.apply(min_confidence, origin);
+        self.min_confidence.apply(parse_min_confidence(min_confidence, origin)?, origin);
         self.desktop_notifications.apply(desktop_notifications, origin);
         self.max_rounds.apply(max_rounds, origin);
+        Ok(())
     }
 
     fn apply_context(&mut self, table: ContextTable, origin: &Origin) {
@@ -873,8 +878,8 @@ impl Settings {
         let name = check(
             "model.name",
             model_name,
-            |name| !name.is_empty() && !name.contains(char::is_whitespace),
-            "must be non-empty and contain no whitespace".to_owned(),
+            |name| !name.is_empty() && !has_whitespace_or_control(name),
+            "must be non-empty and contain no whitespace or control characters".to_owned(),
         )?;
         let url = check(
             "model.url",
@@ -889,13 +894,13 @@ impl Settings {
             "model.timeout_secs",
             timeout_secs,
             |secs| TIMEOUT_SECS_RANGE.contains(secs),
-            in_range(&TIMEOUT_SECS_RANGE),
+            range_requirement(&TIMEOUT_SECS_RANGE),
         )?;
         let context_tokens = check(
             "model.context_tokens",
             context_tokens,
             |tokens| CONTEXT_TOKENS_RANGE.contains(tokens),
-            in_range(&CONTEXT_TOKENS_RANGE),
+            range_requirement(&CONTEXT_TOKENS_RANGE),
         )?;
         let notes_dir = check(
             "notes.dir",
@@ -910,8 +915,10 @@ impl Settings {
         let embed_model = check(
             "notes.embed_model",
             embed_model,
-            |name| !name.contains(char::is_whitespace),
-            "must be empty, to turn the search off, or a model name with no whitespace".to_owned(),
+            |name| !has_whitespace_or_control(name),
+            "must be empty, to turn the search off, or a model name with no whitespace or \
+             control characters"
+                .to_owned(),
         )?;
         let extra_instructions = parse_extra_instructions(extra_instructions)?;
         let analyzers =
@@ -956,19 +963,19 @@ fn validate_delivery(
         "delivery.max_findings_per_commit",
         max_findings_per_commit,
         |count| MAX_FINDINGS_PER_COMMIT_RANGE.contains(count),
-        in_range(&MAX_FINDINGS_PER_COMMIT_RANGE),
+        range_requirement(&MAX_FINDINGS_PER_COMMIT_RANGE),
     )?;
     let wait_secs = check(
         "delivery.wait_secs",
         wait_secs,
         |secs| WAIT_SECS_RANGE.contains(secs),
-        in_range(&WAIT_SECS_RANGE),
+        range_requirement(&WAIT_SECS_RANGE),
     )?;
     let max_rounds = check(
         "delivery.max_rounds",
         max_rounds,
         |rounds| MAX_ROUNDS_RANGE.contains(rounds),
-        in_range(&MAX_ROUNDS_RANGE),
+        range_requirement(&MAX_ROUNDS_RANGE),
     )?;
     Ok(DeliveryConfig {
         max_findings_per_commit,
@@ -990,7 +997,7 @@ fn validate_analyzers(
         "analyzers.timeout_secs",
         timeout_secs,
         |secs| ANALYZER_TIMEOUT_SECS_RANGE.contains(secs),
-        in_range(&ANALYZER_TIMEOUT_SECS_RANGE),
+        range_requirement(&ANALYZER_TIMEOUT_SECS_RANGE),
     )?;
     Ok(AnalyzersConfig { disabled, timeout: Duration::from_secs(timeout_secs) })
 }
@@ -1004,9 +1011,27 @@ fn validate_review(
         "review.time_budget_secs",
         time_budget_secs,
         |secs| TIME_BUDGET_SECS_RANGE.contains(secs),
-        in_range(&TIME_BUDGET_SECS_RANGE),
+        range_requirement(&TIME_BUDGET_SECS_RANGE),
     )?;
     Ok(ReviewConfig { cache, refute, time_budget: Duration::from_secs(time_budget_secs) })
+}
+
+/// Parsed here rather than by serde, so that a value out of range is reported as invalid,
+/// naming the key and `origin`, like every other range.
+fn parse_min_confidence(
+    value: Option<f64>,
+    origin: &Origin,
+) -> Result<Option<MinConfidence>, ConfigError> {
+    value
+        .map(|value| {
+            MinConfidence::try_from(value).map_err(|error| ConfigError::Invalid {
+                key: "delivery.min_confidence",
+                value: format!("{value:?}"),
+                origin: origin.clone(),
+                requirement: error.to_string(),
+            })
+        })
+        .transpose()
 }
 
 fn check<T: fmt::Debug>(
@@ -1079,12 +1104,17 @@ fn is_inside_repository(dir: &str) -> bool {
 fn is_http_url_with_host(url: &str) -> bool {
     url.strip_prefix(MODEL_URL_SCHEME).is_some_and(|rest| {
         let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
-        !authority.is_empty()
-            && !rest.contains(|character: char| character.is_whitespace() || character.is_control())
+        !authority.is_empty() && !has_whitespace_or_control(rest)
     })
 }
 
-fn in_range<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
+/// Unicode's whitespace includes the line and paragraph separators, and its control
+/// characters include ESC and the C1 controls, so neither can reach a terminal.
+fn has_whitespace_or_control(text: &str) -> bool {
+    text.contains(|character: char| character.is_whitespace() || character.is_control())
+}
+
+fn range_requirement<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
     format!("must be between {} and {}", range.start(), range.end())
 }
 
@@ -1215,13 +1245,81 @@ mod tests {
     #[test]
     fn repository_file_overrides_the_global_file() {
         let loaded = resolve(
-            Some((Path::new(GLOBAL), "[delivery]\nmax_findings_per_commit = 3\n")),
-            Some((Path::new(REPO), "[delivery]\nmax_findings_per_commit = 9\n")),
+            Some((Path::new(GLOBAL), "[notes]\ndir = \"notes\"\n")),
+            Some((Path::new(REPO), "[notes]\ndir = \"docs/notes\"\n")),
             env(&[]),
         )
         .unwrap();
 
-        assert_eq!(loaded.config.delivery.max_findings_per_commit, 9);
+        assert_eq!(loaded.config.notes.dir, "docs/notes");
+    }
+
+    #[test]
+    fn a_repository_file_may_lower_the_findings_per_commit_but_never_raise_them() {
+        let count = |global: &str, repo: &str| {
+            resolve(
+                Some((
+                    Path::new(GLOBAL),
+                    &format!("[delivery]\nmax_findings_per_commit = {global}"),
+                )),
+                Some((Path::new(REPO), &format!("[delivery]\nmax_findings_per_commit = {repo}"))),
+                env(&[]),
+            )
+            .unwrap()
+        };
+
+        let lowered = count("8", "3");
+        assert_eq!(lowered.config.delivery.max_findings_per_commit, 3);
+        assert_eq!(lowered.warnings, []);
+        let raised = count("3", "50");
+        assert_eq!(raised.config.delivery.max_findings_per_commit, 3);
+        assert_eq!(
+            raised.warnings,
+            [ConfigWarning::NotLowered {
+                file: PathBuf::from(REPO),
+                key: "delivery.max_findings_per_commit",
+                value: 50,
+                limit: 3,
+            }]
+        );
+        let alone = repo_only("[delivery]\nmax_findings_per_commit = 9\n");
+        assert_eq!(alone.config, defaults());
+        assert_eq!(alone.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_repository_file_may_shorten_the_wait_but_never_lengthen_it() {
+        let wait = |global: &str, repo: &str| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[delivery]\nwait_secs = {global}\n"))),
+                Some((Path::new(REPO), &format!("[delivery]\nwait_secs = {repo}\n"))),
+                env(&[]),
+            )
+            .unwrap()
+        };
+
+        let shortened = wait("300", "60");
+        assert_eq!(shortened.config.delivery.wait, Duration::from_secs(60));
+        assert_eq!(shortened.warnings, []);
+        let lengthened = wait("60", "570");
+        assert_eq!(lengthened.config.delivery.wait, Duration::from_secs(60));
+        assert_eq!(
+            lengthened.warnings,
+            [ConfigWarning::NotLowered {
+                file: PathBuf::from(REPO),
+                key: "delivery.wait_secs",
+                value: 570,
+                limit: 60,
+            }]
+        );
+        assert_eq!(
+            lengthened.warnings[0].to_string(),
+            "ignored `delivery.wait_secs = 570` in /src/shop/.archer/config.toml: a repository \
+             may only lower it, and yours is 60"
+        );
+        let alone = repo_only("[delivery]\nwait_secs = 570\n");
+        assert_eq!(alone.config, defaults());
+        assert_eq!(alone.warnings.len(), 1);
     }
 
     #[test]
@@ -1338,12 +1436,29 @@ mod tests {
     }
 
     #[test]
+    fn embed_model_must_not_contain_control_characters() {
+        for name in ["nomic\\u001b[2J", "nomic\\u009b2J", "nomic\\u2028", "nomic\\u2029"] {
+            assert_global_rejects(
+                &format!("[notes]\nembed_model = \"{name}\"\n"),
+                "notes.embed_model",
+            );
+        }
+        assert_global_rejects_with(
+            "[notes]\nembed_model = \"nomic\\u0007\"\n",
+            &format!(
+                "invalid notes.embed_model = \"nomic\\u{{7}}\" from {GLOBAL}: must be empty, to \
+                 turn the search off, or a model name with no whitespace or control characters"
+            ),
+        );
+    }
+
+    #[test]
     fn embed_model_must_not_contain_whitespace() {
         assert_global_rejects_with(
             "[notes]\nembed_model = \"nomic embed\"\n",
             &format!(
                 "invalid notes.embed_model = \"nomic embed\" from {GLOBAL}: must be empty, to \
-                 turn the search off, or a model name with no whitespace"
+                 turn the search off, or a model name with no whitespace or control characters"
             ),
         );
     }
@@ -1642,16 +1757,41 @@ mod tests {
 
     #[test]
     fn a_minimum_confidence_outside_0_5_to_1_is_refused() {
-        for set in ["0.49", "1.01", "-1", "nan", "\"high\""] {
-            let text = format!("[delivery]\nmin_confidence = {set}\n");
-            let error = global_only(&text).unwrap_err();
-            assert!(matches!(error, ConfigError::Parse { .. }), "{set}: {error:?}");
+        for set in ["0.49", "1.01", "-1", "nan"] {
+            assert_global_rejects(
+                &format!("[delivery]\nmin_confidence = {set}\n"),
+                "delivery.min_confidence",
+            );
         }
-        let message = global_only("[delivery]\nmin_confidence = 0.3\n").unwrap_err().to_string();
-        assert!(
-            message.contains("0.3 is not a minimum confidence; it must be between 0.5 and 1"),
-            "{message}"
+        assert_global_rejects_with(
+            "[delivery]\nmin_confidence = 0.3\n",
+            &format!(
+                "invalid delivery.min_confidence = 0.3 from {GLOBAL}: 0.3 is not a minimum \
+                 confidence; it must be between 0.5 and 1"
+            ),
         );
+        let error = global_only("[delivery]\nmin_confidence = \"high\"\n").unwrap_err();
+        assert!(matches!(error, ConfigError::Parse { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_repository_minimum_confidence_outside_0_5_to_1_names_that_file() {
+        for set in ["1.5", "0.3"] {
+            let text = format!("[delivery]\nmin_confidence = {set}\n");
+            let error = resolve(None, Some((Path::new(REPO), &text)), env(&[])).unwrap_err();
+
+            assert!(
+                matches!(
+                    &error,
+                    ConfigError::Invalid {
+                        key: "delivery.min_confidence",
+                        origin: Origin::File(file),
+                        ..
+                    } if file == Path::new(REPO)
+                ),
+                "{set}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -2027,6 +2167,28 @@ mod tests {
     }
 
     #[test]
+    fn model_name_must_not_contain_control_characters() {
+        for name in ["llama3\\u001b[2J", "llama3\\u009b2J", "llama3\\u2028", "llama3\\u2029"] {
+            assert_global_rejects(&format!("[model]\nname = \"{name}\"\n"), "model.name");
+        }
+        assert_global_rejects_with(
+            "[model]\nname = \"llama3\\u001b[2J\"\n",
+            &format!(
+                "invalid model.name = \"llama3\\u{{1b}}[2J\" from {GLOBAL}: must be non-empty and \
+                 contain no whitespace or control characters"
+            ),
+        );
+        let error = resolve(None, None, env(&[("ARCHER_MODEL", "llama3\u{1b}[2J")])).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ConfigError::Invalid { key: "model.name", origin: Origin::Env("ARCHER_MODEL"), .. }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn model_url_must_be_plain_http() {
         assert_global_rejects("[model]\nurl = \"https://127.0.0.1:11434\"\n", "model.url");
         assert_global_rejects("[model]\nurl = \"127.0.0.1:11434\"\n", "model.url");
@@ -2130,16 +2292,16 @@ mod tests {
         let global = dir.path().join("config.toml");
         let worktree = dir.path().join("shop");
         fs::create_dir_all(worktree.join(".archer")).unwrap();
-        fs::write(&global, "[delivery]\nmax_findings_per_commit = 3\n").unwrap();
+        fs::write(&global, "[delivery]\nmax_findings_per_commit = 7\n").unwrap();
         fs::write(
             worktree.join(".archer/config.toml"),
-            "[delivery]\nmax_findings_per_commit = 7\n",
+            "[delivery]\nmax_findings_per_commit = 3\n",
         )
         .unwrap();
 
         let loaded = load_from(&global, Some(&worktree), env(&[])).unwrap();
 
-        assert_eq!(loaded.config.delivery.max_findings_per_commit, 7);
+        assert_eq!(loaded.config.delivery.max_findings_per_commit, 3);
     }
 
     #[test]

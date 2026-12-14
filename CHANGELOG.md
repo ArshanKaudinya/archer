@@ -147,6 +147,13 @@ and Claude Code as the only agent.
 - git is found on `PATH` as the analyzers are, so a `git` committed to a repository never runs through a relative entry such as `.`.
 - git never fetches: in a partial clone, what a review cannot read is left out instead of downloaded.
 - A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`, never raise it.
+- A repository's `.archer/config.toml` can only lower `delivery.wait_secs` and
+  `delivery.max_findings_per_commit`, never raise them, so a clone cannot keep your agent
+  waiting longer or push more findings at it than you allow.
+- A model name, from `model.name`, `ARCHER_MODEL` or `notes.embed_model`, that contains
+  control characters is refused, and the engine's header prints the model name escaped.
+- An out-of-range `delivery.min_confidence` is reported as an invalid value naming the key
+  and where it came from, as every other range is, instead of as a parse error.
 - ruff and gitleaks do not run when their configuration in the repository extends a file outside it.
 - A cloned repository can no longer hold up every review for minutes or fill the disk:
   guessing changed functions and following links between notes take time in proportion

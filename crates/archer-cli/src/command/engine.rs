@@ -44,7 +44,7 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
         warn(out, warning)?;
     }
     let model = loaded.config.model;
-    let name = model.name.clone();
+    let name = escape::for_display(&model.name).into_owned();
     let connect: Connect = Box::new(move || {
         Ollama::connect(&model.url, &model.name, model.timeout)
             .map(|ollama| Box::new(ollama) as Box<dyn Backend>)
