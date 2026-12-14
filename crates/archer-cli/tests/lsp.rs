@@ -332,7 +332,8 @@ fn an_editor_snoozes_a_finding_then_rejects_it_with_a_reason_chosen_from_a_messa
         .filter(|message| message["method"] == "textDocument/publishDiagnostics")
         .map(|message| message["params"]["diagnostics"].as_array().unwrap().len())
         .collect();
-    assert_eq!(diagnostics, [1, 0, 0], "{messages:?}");
+    // Rejecting the finding the snooze already hid changes no mark, so nothing is published.
+    assert_eq!(diagnostics, [1, 0], "{messages:?}");
     let question = messages
         .iter()
         .find(|message| message["method"] == "window/showMessageRequest")

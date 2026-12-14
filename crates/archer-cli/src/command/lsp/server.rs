@@ -296,7 +296,7 @@ impl Running {
     /// document again when they did.
     fn update(&mut self, now: Timestamp, outgoing: &mut Vec<Value>) {
         if self.refresh(now, outgoing) {
-            self.publish_all(now, outgoing);
+            self.publish_all(outgoing);
         }
     }
 
@@ -328,7 +328,7 @@ impl Running {
         let path =
             self.findings.as_ref().and_then(|findings| relative_path(&item.uri, findings.root()));
         let document = OpenDocument { path, version: item.version, text: item.text };
-        self.publish(&item.uri, &document, Timestamp::now(), outgoing);
+        self.publish(&item.uri, &document, outgoing);
         self.documents.insert(item.uri, document);
     }
 
@@ -350,7 +350,7 @@ impl Running {
         document.text = last.text;
         document.version = text_document.version;
         if let Some(document) = self.documents.get(&text_document.uri) {
-            self.publish(&text_document.uri, document, Timestamp::now(), outgoing);
+            self.publish(&text_document.uri, document, outgoing);
         }
     }
 
@@ -376,13 +376,12 @@ impl Running {
         let (Some(findings), Some(path)) = (&self.findings, path) else {
             return json!([]);
         };
-        let now = Timestamp::now();
         let offered = context
             .diagnostics
             .iter()
             .filter_map(|diagnostic| {
                 let id = diagnostics::finding_of(diagnostic)?;
-                findings.on(path, now).any(|finding| finding.id == id).then_some((id, diagnostic))
+                findings.on(path).any(|finding| finding.id == id).then_some((id, diagnostic))
             })
             .flat_map(|(id, diagnostic)| {
                 self.actions.iter().map(move |action| action.code_action(id, diagnostic))
@@ -481,25 +480,19 @@ impl Running {
         self.update(now, outgoing);
     }
 
-    fn publish_all(&self, now: Timestamp, outgoing: &mut Vec<Value>) {
+    fn publish_all(&self, outgoing: &mut Vec<Value>) {
         for (uri, document) in &self.documents {
-            self.publish(uri, document, now, outgoing);
+            self.publish(uri, document, outgoing);
         }
     }
 
     /// Publishes the diagnostics of `document`, unless it is outside the worktree.
-    fn publish(
-        &self,
-        uri: &str,
-        document: &OpenDocument,
-        now: Timestamp,
-        outgoing: &mut Vec<Value>,
-    ) {
+    fn publish(&self, uri: &str, document: &OpenDocument, outgoing: &mut Vec<Value>) {
         let (Some(findings), Some(path)) = (&self.findings, &document.path) else {
             return;
         };
         let diagnostics =
-            Document::new(&document.text).diagnostics(findings.on(path, now), self.encoding);
+            Document::new(&document.text).diagnostics(findings.on(path), self.encoding);
         outgoing.push(jsonrpc::notification(
             "textDocument/publishDiagnostics",
             json!({ "uri": uri, "version": document.version, "diagnostics": diagnostics }),

@@ -7,6 +7,7 @@ mod review;
 
 use std::path::{Path, PathBuf};
 
+use archer_core::actionable::{self, Scope, is_snooze_running};
 use archer_core::agent::Agent;
 use archer_core::deliver::{self, CLAIMS_NOTICE, Extent};
 use archer_core::escape;
@@ -20,9 +21,7 @@ use serde_json::{Map, Number, Value, json};
 
 use super::protocol::Version;
 use crate::command::resolve::{self, Refusal};
-use crate::command::{
-    ACTIONABLE, display_worktree, is_snooze_running, open_existing, short_commit,
-};
+use crate::command::{display_worktree, open_existing, short_commit};
 use crate::output;
 
 /// The most findings one call of `list_findings` returns, and how many it returns by
@@ -407,13 +406,20 @@ fn list(
     let Some((store, repo, worktree)) = open_repo(workspace)? else {
         return Ok((Vec::new(), 0));
     };
-    let states = arguments.state.clone().unwrap_or_else(|| ACTIONABLE.to_vec());
-    let filter = Filter { repo: Some(repo), states, limit: None };
-    let mut found = finding::list(&store, &filter).map_err(|error| output::one_line(&error))?;
-    found.retain(|finding| finding.worktree == worktree.root);
-    if arguments.state.is_none() {
-        found.retain(|finding| !is_snooze_running(finding, now));
+    let mut found = match &arguments.state {
+        None => {
+            let scope = Scope::Worktree { repo, root: &worktree.root };
+            actionable::findings(&store, scope, now)
+        }
+        Some(states) => {
+            let filter = Filter { repo: Some(repo), states: states.clone(), limit: None };
+            finding::list(&store, &filter).map(|mut found| {
+                found.retain(|finding| finding.worktree == worktree.root);
+                found
+            })
+        }
     }
+    .map_err(|error| output::one_line(&error))?;
     if let Some(path) = &arguments.path {
         found.retain(|finding| finding.path == *path);
     }
@@ -433,8 +439,11 @@ fn listing_text(
         |path| format!("`{}`", escape::for_display(path)),
     );
     if found.is_empty() {
-        let open = if arguments.state.is_none() { "open " } else { "" };
-        return format!("No {open}findings in {place}.");
+        return if arguments.state.is_none() {
+            format!("Nothing to act on in {place}.")
+        } else {
+            format!("No findings in {place}.")
+        };
     }
     let count = if total == 1 { "1 finding".to_owned() } else { format!("{total} findings") };
     let shown = match (total > found.len(), found.len()) {
@@ -881,7 +890,7 @@ mod tests {
             "{}",
             text(&result)
         );
-        assert_eq!(text(&elsewhere), "No open findings in `src/none.rs`.");
+        assert_eq!(text(&elsewhere), "Nothing to act on in `src/none.rs`.");
     }
 
     #[test]
@@ -921,7 +930,7 @@ mod tests {
 
         let result = call(&fixture.shop(), "list_findings", &json!({}));
 
-        assert_eq!(text(&result), "No open findings in this worktree.");
+        assert_eq!(text(&result), "Nothing to act on in this worktree.");
     }
 
     #[test]
@@ -946,7 +955,7 @@ mod tests {
         let chosen = call(&fixture.shop(), "list_findings", &json!({ "state": ["fixed"] }));
 
         assert_eq!(default["isError"], json!(false));
-        assert_eq!(text(&default), "No open findings in this worktree.");
+        assert_eq!(text(&default), "Nothing to act on in this worktree.");
         assert_eq!(text(&chosen), "No findings in this worktree.");
         assert!(!fixture.database().exists());
     }

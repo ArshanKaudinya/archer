@@ -391,7 +391,7 @@ Says whether Archer is working and, if not, what to do:
 engine    running
 model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready
 queue     empty
-findings  1 open in this repository
+findings  1 to act on in this repository
 trust     not trusted · see `archer trust`
 ```
 
@@ -401,7 +401,7 @@ trust     not trusted · see `archer trust`
 | `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
 | `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty` |
 | `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
-| `findings` | Findings in this repository that are open, delivered, or snoozed with the snooze ended, as `archer findings` lists them; `none yet` before the first review; or `not in a repository` |
+| `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`; `none yet` before the first review; or `not in a repository` |
 | `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC; `` not trusted · see `archer trust` ``; `` not trusted · trusted before, but this is a different repository at the same path; run `archer trust` again `` when the repository there was made again after you trusted it; or `` not trusted · this folder's `.git` file names the git directory of a trusted repository, but it is not one of that repository's worktrees `` |
 
 It starts nothing, pulls no model, and creates no database or lock file.
@@ -409,13 +409,13 @@ It starts nothing, pulls no model, and creates no database or lock file.
 **JSON:**
 
 ```json
-{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "running": 0, "failed": 0}, "findings": {"open": 1}, "trust": {"trusted": false, "since": null}}
+{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "running": 0, "failed": 0}, "findings": {"to_act_on": 1}, "trust": {"trusted": false, "since": null}}
 ```
 
 - `model.detail` is the error's message when `ready` is `false`.
 - `queue.last_failure` is `{"target": …, "error": …}` when a job has failed, with the
   target as the database stores it.
-- `findings` is `null` outside a repository, and `{"open": 0}` before the first review.
+- `findings` is `null` outside a repository, and `{"to_act_on": 0}` before the first review.
 - `trust` is `null` outside a repository. `since` is when the repository was trusted, in
   Unix milliseconds, or `null` when it is not. A trust that no longer applies, for a
   different repository at the same path or a folder that is not the repository's
@@ -464,7 +464,7 @@ confident, then oldest:
   ```
 
 - `--limit <n>` lists at most `n` findings.
-- With nothing to list it prints `No open findings.`, or `No findings.` when `--state` or
+- With nothing to list it prints `Nothing to act on.`, or `No findings.` when `--state` or
   `--all` is given.
 - It only reads, and never creates the database. Without one, there are no findings.
 

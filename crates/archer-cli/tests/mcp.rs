@@ -237,7 +237,7 @@ fn an_agent_client_initializes_lists_the_tools_and_calls_one_on_stdout_alone() {
     assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 4);
     let listing = &responses[2]["result"];
     assert_eq!(listing["isError"], json!(false), "{listing}");
-    assert_eq!(listing["content"][0]["text"], json!("No open findings in this worktree."));
+    assert_eq!(listing["content"][0]["text"], json!("Nothing to act on in this worktree."));
     assert!(!sandbox.root.join("data").join("archer").join("archer.db").exists());
 }
 

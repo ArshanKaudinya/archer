@@ -1,5 +1,6 @@
 //! `archer findings`: lists findings in this repository.
 
+use archer_core::actionable::{self, Scope, is_snooze_running};
 use archer_core::escape;
 use archer_core::finding::{self, Filter, Finding, FindingError, Gate, Severity, State};
 use archer_core::queue::{self, RepoId};
@@ -8,9 +9,7 @@ use archer_core::time::Timestamp;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use serde::Serialize;
 
-use super::{
-    ACTIONABLE, current_repo, display_worktree, is_snooze_running, line_suffix, open_existing_store,
-};
+use super::{current_repo, display_worktree, line_suffix, open_existing_store};
 use crate::output::{Failure, Message, Output};
 
 /// The widest the location column gets. Longer paths are shortened in the middle.
@@ -76,7 +75,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         return Ok(out.json(&Listing { v: 1, findings: &findings })?);
     }
     if findings.is_empty() {
-        let message = if default_states { "No open findings." } else { "No findings." };
+        let message = if default_states { "Nothing to act on." } else { "No findings." };
         return Ok(out.line(message)?);
     }
     let rows = table(&findings, now);
@@ -140,11 +139,8 @@ pub(super) fn select(
         let states = if all { State::ALL.to_vec() } else { states };
         return finding::list(store, &Filter { repo, states, limit });
     }
-    // A snooze that is still running hides its finding, and the store cannot filter on
-    // that, so the limit is applied after filtering.
-    let filter = Filter { repo, states: ACTIONABLE.to_vec(), limit: None };
-    let mut findings = finding::list(store, &filter)?;
-    findings.retain(|finding| !is_snooze_running(finding, now));
+    let scope = repo.map_or(Scope::AllRepositories, Scope::Repository);
+    let mut findings = actionable::findings(store, scope, now)?;
     if let Some(limit) = limit {
         findings.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     }

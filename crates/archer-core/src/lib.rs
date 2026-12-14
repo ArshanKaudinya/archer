@@ -8,6 +8,7 @@
 //! `docs/architecture.md` describes the design, says which parts of it are built, and lists
 //! these modules.
 
+pub mod actionable;
 pub mod agent;
 pub mod config;
 pub mod context;

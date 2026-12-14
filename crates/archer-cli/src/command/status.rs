@@ -6,9 +6,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use archer_core::actionable::{self, Scope};
 use archer_core::config::{Config, ModelConfig};
 use archer_core::escape;
-use archer_core::finding::{self, Filter};
 use archer_core::git::{CommitId, Repo};
 use archer_core::ipc::EngineLock;
 use archer_core::model::{ModelError, Ollama};
@@ -19,7 +19,7 @@ use archer_core::time::Timestamp;
 use archer_core::trust::Trust;
 use serde_json::{Value, json};
 
-use super::{ACTIONABLE, current_repo, is_snooze_running, trust_of, utc_day};
+use super::{current_repo, trust_of, utc_day};
 use crate::output::{Failure, Message, Output};
 
 /// Long enough for a local server to answer, short enough not to keep a person waiting.
@@ -61,7 +61,7 @@ struct LastFailure {
 enum Findings {
     NotInRepository,
     NoDatabase,
-    Open(usize),
+    ToActOn(usize),
 }
 
 pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
@@ -84,7 +84,7 @@ pub(crate) fn run(_args: Args, out: &mut Output) -> Result<(), Failure> {
     let findings = match (&repo, &store) {
         (None, _) => Findings::NotInRepository,
         (Some(_), None) => Findings::NoDatabase,
-        (Some(repo), Some(store)) => Findings::Open(open_findings(store, repo)?),
+        (Some(repo), Some(store)) => Findings::ToActOn(count_to_act_on(store, repo)?),
     };
     let trust = match (&repo, &store) {
         (None, _) => None,
@@ -119,14 +119,11 @@ fn exists(path: &Path) -> Result<bool, Message> {
 }
 
 /// How many of `repo`'s findings can be acted on now, as `archer findings` lists them.
-fn open_findings(store: &Store, repo: &Repo) -> Result<usize, Failure> {
+fn count_to_act_on(store: &Store, repo: &Repo) -> Result<usize, Failure> {
     let Some(id) = queue::find_repo(store, repo.common_dir())? else {
         return Ok(0);
     };
-    let filter = Filter { repo: Some(id), states: ACTIONABLE.to_vec(), limit: None };
-    let now = Timestamp::now();
-    let found = finding::list(store, &filter)?;
-    Ok(found.iter().filter(|finding| !is_snooze_running(finding, now)).count())
+    Ok(actionable::findings(store, Scope::Repository(id), Timestamp::now())?.len())
 }
 
 fn to_lines(status: &Status) -> Vec<String> {
@@ -200,7 +197,7 @@ fn findings_text(findings: &Findings) -> String {
     match findings {
         Findings::NotInRepository => "not in a repository".to_owned(),
         Findings::NoDatabase => "none yet".to_owned(),
-        Findings::Open(count) => format!("{count} open in this repository"),
+        Findings::ToActOn(count) => format!("{count} to act on in this repository"),
     }
 }
 
@@ -229,8 +226,8 @@ fn to_json(status: &Status) -> Value {
 
     let findings = match status.findings {
         Findings::NotInRepository => Value::Null,
-        Findings::NoDatabase => json!({ "open": 0 }),
-        Findings::Open(count) => json!({ "open": count }),
+        Findings::NoDatabase => json!({ "to_act_on": 0 }),
+        Findings::ToActOn(count) => json!({ "to_act_on": count }),
     };
 
     let trust = status.trust.map_or(
@@ -302,7 +299,7 @@ mod tests {
                 counts: JobCounts { queued: 2, running: 1, failed: 0 },
                 last_failure: None,
             }),
-            findings: Findings::Open(3),
+            findings: Findings::ToActOn(3),
             trust: Some(Trust::Trusted(Timestamp::from_millis(1_765_532_400_000))),
         }
     }
@@ -326,7 +323,7 @@ mod tests {
                 "engine    running",
                 "model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready",
                 "queue     1 running, 2 queued, 0 failed",
-                "findings  3 open in this repository",
+                "findings  3 to act on in this repository",
                 "trust     trusted since 2025-12-12",
             ]
         );
@@ -442,7 +439,7 @@ mod tests {
             json["model"],
             json!({ "name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true })
         );
-        assert_eq!(json["findings"], json!({ "open": 3 }));
+        assert_eq!(json["findings"], json!({ "to_act_on": 3 }));
         assert_eq!(json["trust"], json!({ "trusted": true, "since": 1_765_532_400_000_i64 }));
     }
 

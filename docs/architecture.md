@@ -254,6 +254,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 
 | Module | What it does |
 | --- | --- |
+| `actionable` | Which findings you can act on now, the default selection of every command and server that lists them |
 | `agent` | The coding agents Archer knows: `claude`, `codex`, `cursor` and `gemini` |
 | `config` | Defaults, the global and repository config files, and environment overrides |
 | `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |

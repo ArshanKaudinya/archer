@@ -509,7 +509,7 @@ fn snooze_hides_a_finding_for_the_given_time() {
     let snoozed = stdout(&sandbox.archer(&repo, &["findings", "--state", "snoozed"]));
     let shown = stdout(&sandbox.archer(&repo, &["show", "1"]));
 
-    assert_eq!(stdout(&default), "No open findings.\n");
+    assert_eq!(stdout(&default), "Nothing to act on.\n");
     assert_eq!(all.matches(" (snoozed)\n").count(), 2, "{all}");
     assert_eq!(snoozed.lines().count(), 2, "{snoozed}");
     assert!(shown.contains("\nSnoozed until 20"), "{shown}");
@@ -565,7 +565,7 @@ fn findings_of_other_repositories_show_only_with_all_repos() {
 
     assert!(in_shop.contains("Refund can exceed"), "{in_shop}");
     assert!(!in_shop.contains("rate limit"), "{in_shop}");
-    assert_eq!(in_fresh, "No open findings.\n");
+    assert_eq!(in_fresh, "Nothing to act on.\n");
     assert_eq!(
         everywhere,
         "~/src/shop\n\
@@ -602,7 +602,7 @@ fn a_missing_database_reads_as_empty_and_is_not_created() {
     let sandbox = Sandbox::new("no-database");
     let repo = sandbox.git_repo("shop");
 
-    assert_eq!(stdout(&sandbox.archer(&repo, &["findings"])), "No open findings.\n");
+    assert_eq!(stdout(&sandbox.archer(&repo, &["findings"])), "Nothing to act on.\n");
     assert_eq!(stdout(&sandbox.archer(&repo, &["findings", "--all"])), "No findings.\n");
     assert_eq!(
         json(&sandbox.archer(&repo, &["findings", "--json"])),

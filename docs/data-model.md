@@ -849,6 +849,12 @@ Rules for transitions:
   whose job has the same agent and session. A prompt records `prompted_at` at the `at` of
   its own push, so that push is not counted. The note is due when `noted_at` is null or
   not later than `prompted_at`. The rule is in [agents.md](agents.md#rounds).
+- **To act on.** The findings you can act on now are those nobody has given a verdict on:
+  `open` and `delivered` ones, and `snoozed` ones whose `snoozed_until` is not after now,
+  which the engine's next tick opens again. An `accepted` one is not among them: its
+  verdict is given, and it waits to become `fixed`. `archer findings`, `archer status`,
+  `archer lsp` and `list_findings` show these by default, as `actionable::findings` selects
+  them.
 
 ### Finding JSON for other programs
 

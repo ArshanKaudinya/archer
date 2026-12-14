@@ -5,13 +5,14 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use archer_core::finding::{self, Filter, Finding, FindingId, Gate, Severity, State};
+use archer_core::actionable::{self, Scope};
+use archer_core::finding::{Finding, FindingId, Gate, Severity};
 use archer_core::git::Repo;
 use archer_core::queue;
 use archer_core::store::{DataVersion, Store};
 use archer_core::time::Timestamp;
 
-use crate::command::{ACTIONABLE, is_snooze_running, open_existing};
+use crate::command::open_existing;
 use crate::output::{self, Failure};
 
 /// A git worktree, and the repository it belongs to.
@@ -29,13 +30,14 @@ impl Worktree {
     }
 }
 
-/// The findings `archer findings` lists by default whose review came from one worktree.
+/// The findings to act on whose review came from one worktree, as `archer findings` lists
+/// them by default.
 pub(super) struct Findings {
     worktree: Worktree,
     database: PathBuf,
     connection: Option<Connection>,
     actionable: Vec<Finding>,
-    /// When the first snooze among them that is still running ends.
+    /// When the first snooze still running at the last read ends, so they must be read again.
     next_snooze_end: Option<Timestamp>,
 }
 
@@ -64,8 +66,6 @@ impl FileIdentity {
 #[derive(PartialEq)]
 struct Shown<'a> {
     id: FindingId,
-    state: State,
-    snoozed_until: Option<Timestamp>,
     gate: Gate,
     severity: Severity,
     lines: (u32, u32),
@@ -79,8 +79,6 @@ impl<'a> Shown<'a> {
     fn of(finding: &'a Finding) -> Shown<'a> {
         Shown {
             id: finding.id,
-            state: finding.state,
-            snoozed_until: finding.snoozed_until,
             gate: finding.gate,
             severity: finding.severity,
             lines: (finding.line_start, finding.line_end),
@@ -117,77 +115,61 @@ impl Findings {
         &self.database
     }
 
-    /// Reads the findings again if the database appeared, was replaced or changed since they
-    /// were last read, and says whether diagnostics may show differently at `now`: a finding
-    /// changed in what they show, or a snooze ended. After a failure the findings last read
-    /// stay, and the next call opens the database afresh.
+    /// Reads the findings to act on at `now` again if the database appeared, was replaced or
+    /// changed since they were last read, or a snooze ended, and says whether a diagnostic
+    /// would show them differently. After a failure the findings last read stay, and the
+    /// next call opens the database afresh.
     ///
     /// # Errors
     ///
     /// The failure, on one escaped line, when the database cannot be opened or read.
     pub(super) fn refresh(&mut self, now: Timestamp) -> Result<bool, String> {
-        let changed =
-            self.read_if_changed().map_err(|failure| output::one_line(failure.as_ref()))?;
         let snooze_ended = self.next_snooze_end.is_some_and(|end| end <= now);
-        if changed || snooze_ended {
-            self.next_snooze_end = self
-                .actionable
-                .iter()
-                .filter(|finding| is_snooze_running(finding, now))
-                .filter_map(|finding| finding.snoozed_until)
-                .min();
-        }
-        Ok(changed || snooze_ended)
+        self.read_if_changed(now, snooze_ended)
+            .map_err(|failure| output::one_line(failure.as_ref()))
     }
 
-    fn read_if_changed(&mut self) -> Result<bool, Failure> {
+    fn read_if_changed(&mut self, now: Timestamp, snooze_ended: bool) -> Result<bool, Failure> {
         let (store, file) = match (self.connection.take(), FileIdentity::of(&self.database)) {
             (Some(connection), Some(file)) if connection.file == file => {
-                if connection.store.data_version()? == connection.seen {
+                if !snooze_ended && connection.store.data_version()? == connection.seen {
                     self.connection = Some(connection);
                     return Ok(false);
                 }
                 (connection.store, file)
             }
-            (_, None) => return Ok(self.replace(Vec::new())),
+            (_, None) => return Ok(self.replace(Vec::new(), None)),
             (_, Some(file)) => match open_existing(&self.database)? {
                 Some(store) => (store, file),
-                None => return Ok(self.replace(Vec::new())),
+                None => return Ok(self.replace(Vec::new(), None)),
             },
         };
         let seen = store.data_version()?;
-        let found = actionable(&store, &self.worktree)?;
+        let (found, next_snooze_end) = match queue::find_repo(&store, &self.worktree.git_dir)? {
+            None => (Vec::new(), None),
+            Some(repo) => {
+                let scope = Scope::Worktree { repo, root: &self.worktree.root };
+                (
+                    actionable::findings(&store, scope, now)?,
+                    actionable::next_snooze_end(&store, scope, now)?,
+                )
+            }
+        };
         self.connection = Some(Connection { store, seen, file });
-        Ok(self.replace(found))
+        Ok(self.replace(found, next_snooze_end))
     }
 
     /// Keeps `found` as the findings, and says whether a diagnostic would show them
     /// differently from those it replaces.
-    fn replace(&mut self, found: Vec<Finding>) -> bool {
+    fn replace(&mut self, found: Vec<Finding>, next_snooze_end: Option<Timestamp>) -> bool {
         let changed = !found.iter().map(Shown::of).eq(self.actionable.iter().map(Shown::of));
         self.actionable = found;
+        self.next_snooze_end = next_snooze_end;
         changed
     }
 
-    /// The findings on `path`, relative to the worktree's root, to show at `now`: a snoozed
-    /// one only once its snooze has ended.
-    pub(super) fn on<'a>(
-        &'a self,
-        path: &'a str,
-        now: Timestamp,
-    ) -> impl Iterator<Item = &'a Finding> {
-        self.actionable
-            .iter()
-            .filter(move |finding| finding.path == path && !is_snooze_running(finding, now))
+    /// The findings on `path`, relative to the worktree's root.
+    pub(super) fn on<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Finding> {
+        self.actionable.iter().filter(move |finding| finding.path == path)
     }
-}
-
-fn actionable(store: &Store, worktree: &Worktree) -> Result<Vec<Finding>, Failure> {
-    let Some(repo) = queue::find_repo(store, &worktree.git_dir)? else {
-        return Ok(Vec::new());
-    };
-    let filter = Filter { repo: Some(repo), states: ACTIONABLE.to_vec(), limit: None };
-    let mut found = finding::list(store, &filter)?;
-    found.retain(|finding| finding.worktree == worktree.root);
-    Ok(found)
 }

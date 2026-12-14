@@ -1,0 +1,274 @@
+//! The findings to act on now: those nobody has given a verdict on yet. They are the open
+//! and delivered ones, and the snoozed ones whose snooze has ended, which the engine opens
+//! again on its next tick. An accepted finding is left out: its verdict is given, and the
+//! fix it calls for is tracked by the finding becoming `fixed`.
+//!
+//! `archer findings`, `archer status`, the language server and the MCP server all choose
+//! findings by default here, so that they agree.
+
+use std::path::Path;
+
+use crate::finding::{self, Filter, Finding, FindingError, State};
+use crate::queue::RepoId;
+use crate::store::Store;
+use crate::time::Timestamp;
+
+/// The states a finding to act on can be in. A snoozed one counts only once its snooze has
+/// ended, which the store cannot filter on.
+const STATES: [State; 3] = [State::Open, State::Delivered, State::Snoozed];
+
+/// Whose findings to look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope<'a> {
+    /// Every repository's.
+    AllRepositories,
+    /// One repository's, whichever worktree their review came from.
+    Repository(RepoId),
+    /// One repository's whose review came from the worktree at `root`.
+    Worktree {
+        /// The repository.
+        repo: RepoId,
+        /// The worktree's root, as reviews record it.
+        root: &'a Path,
+    },
+}
+
+/// The findings in `scope` to act on at `now`, as [`finding::list`] orders them: most
+/// severe first, then most confident, then oldest.
+///
+/// # Errors
+///
+/// Fails if the database fails or a finding's row is malformed.
+pub fn findings(
+    store: &Store,
+    scope: Scope<'_>,
+    now: Timestamp,
+) -> Result<Vec<Finding>, FindingError> {
+    let mut found = in_scope(store, scope, &STATES)?;
+    found.retain(|finding| !is_snooze_running(finding, now));
+    Ok(found)
+}
+
+/// When the first snooze in `scope` that is still running at `now` ends, which is when
+/// [`findings`] next changes without a write to the database.
+///
+/// # Errors
+///
+/// Fails if the database fails or a finding's row is malformed.
+pub fn next_snooze_end(
+    store: &Store,
+    scope: Scope<'_>,
+    now: Timestamp,
+) -> Result<Option<Timestamp>, FindingError> {
+    Ok(in_scope(store, scope, &[State::Snoozed])?
+        .iter()
+        .filter(|finding| is_snooze_running(finding, now))
+        .filter_map(|finding| finding.snoozed_until)
+        .min())
+}
+
+/// Whether `finding` is snoozed and its snooze has not ended at `now`.
+#[must_use]
+pub fn is_snooze_running(finding: &Finding, now: Timestamp) -> bool {
+    finding.state == State::Snoozed && finding.snoozed_until.is_some_and(|until| until > now)
+}
+
+fn in_scope(
+    store: &Store,
+    scope: Scope<'_>,
+    states: &[State],
+) -> Result<Vec<Finding>, FindingError> {
+    let repo = match scope {
+        Scope::AllRepositories => None,
+        Scope::Repository(repo) | Scope::Worktree { repo, .. } => Some(repo),
+    };
+    let mut found = finding::list(store, &Filter { repo, states: states.to_vec(), limit: None })?;
+    if let Scope::Worktree { root, .. } = scope {
+        found.retain(|finding| finding.worktree == root);
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use rusqlite::params;
+
+    use super::*;
+    use crate::finding::{
+        Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, Stored, Threshold,
+    };
+    use crate::git::CommitId;
+    use crate::queue::{self, Enqueued, Job, NewJob, Priority, Request, Target};
+
+    const T0: Timestamp = Timestamp::from_millis(1_765_532_461_000);
+    const SHOP: &str = "/home/ana/src/shop";
+    const SHOP_FEATURE: &str = "/home/ana/src/shop-feature";
+    const BLOG: &str = "/home/ana/src/blog";
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::from_millis(T0.as_millis() + seconds * 1000)
+    }
+
+    fn register(store: &mut Store, worktree: &str) -> RepoId {
+        queue::register_repo(store, &Path::new(worktree).join(".git"), T0).unwrap()
+    }
+
+    fn job(store: &mut Store, repo: RepoId, worktree: &str, target: char) -> Job {
+        let new = NewJob {
+            repo,
+            worktree: PathBuf::from(worktree),
+            target: Target::Commit(target.to_string().repeat(40).parse::<CommitId>().unwrap()),
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            transcript: None,
+            requested: Request::Event,
+        };
+        let (Enqueued::New(id)
+        | Enqueued::Requeued(id)
+        | Enqueued::Merged(id)
+        | Enqueued::Unchanged(id)
+        | Enqueued::AlreadyDone(id)) = queue::enqueue(store, &new, T0).unwrap();
+        queue::get(store, id).unwrap().unwrap()
+    }
+
+    fn add(store: &mut Store, job: &Job, title: &str) -> FindingId {
+        let origin =
+            Origin { job: job.id, commit: None, model: "model".to_owned(), prompt_version: 1 };
+        let new = NewFinding {
+            path: "src/lib.rs".to_owned(),
+            line_start: 1,
+            line_end: 1,
+            pass: Pass::Correctness,
+            category: Category::Logic,
+            severity: Severity::High,
+            confidence: 0.9,
+            title: title.to_owned(),
+            body: format!("Why {title}."),
+            evidence: format!("evidence of {title}"),
+        };
+        let threshold = Threshold {
+            min_severity: Severity::Low,
+            min_confidence: MinConfidence::try_from(0.5).unwrap(),
+        };
+        match finding::store(store, &origin, &new, &[], threshold, T0).unwrap() {
+            Stored::Inserted(id) => id,
+            other => panic!("expected a new finding, got {other:?}"),
+        }
+    }
+
+    /// Puts finding `id` in `state` directly, as no single transition reaches every state.
+    fn set_state(store: &mut Store, id: FindingId, state: State, snoozed_until: Option<Timestamp>) {
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE findings SET state = ?2, snoozed_until = ?3 WHERE id = ?1",
+                    params![id.0, state.as_str(), snoozed_until.map(Timestamp::as_millis)],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn titles(findings: &[Finding]) -> Vec<&str> {
+        findings.iter().map(|found| found.title.as_str()).collect()
+    }
+
+    #[test]
+    fn open_and_delivered_findings_are_to_act_on_and_verdicts_are_not() {
+        let mut store = Store::open_in_memory().unwrap();
+        let repo = register(&mut store, SHOP);
+        let job = job(&mut store, repo, SHOP, 'a');
+        for state in State::ALL {
+            let id = add(&mut store, &job, state.as_str());
+            set_state(&mut store, id, state, None);
+        }
+
+        let found = findings(&store, Scope::Repository(repo), at(0)).unwrap();
+
+        // A snooze with no end is not running, so it counts as ended.
+        assert_eq!(titles(&found), ["open", "delivered", "snoozed"]);
+    }
+
+    #[test]
+    fn a_snoozed_finding_is_to_act_on_from_the_moment_its_snooze_ends() {
+        let mut store = Store::open_in_memory().unwrap();
+        let repo = register(&mut store, SHOP);
+        let job = job(&mut store, repo, SHOP, 'a');
+        let id = add(&mut store, &job, "snoozed");
+        set_state(&mut store, id, State::Snoozed, Some(at(60)));
+
+        let before = findings(&store, Scope::Repository(repo), at(59)).unwrap();
+        let when = findings(&store, Scope::Repository(repo), at(60)).unwrap();
+        let after = findings(&store, Scope::Repository(repo), at(61)).unwrap();
+
+        assert_eq!(titles(&before), Vec::<&str>::new());
+        assert_eq!(titles(&when), ["snoozed"]);
+        assert_eq!(titles(&after), ["snoozed"]);
+    }
+
+    #[test]
+    fn open_delivered_and_resolved_findings_do_not_change_when_a_snooze_ends() {
+        let mut store = Store::open_in_memory().unwrap();
+        let repo = register(&mut store, SHOP);
+        let job = job(&mut store, repo, SHOP, 'a');
+        for state in [State::Open, State::Delivered, State::Accepted, State::Rejected] {
+            let id = add(&mut store, &job, state.as_str());
+            set_state(&mut store, id, state, None);
+        }
+        let snoozed = add(&mut store, &job, "snoozed");
+        set_state(&mut store, snoozed, State::Snoozed, Some(at(60)));
+
+        let before = findings(&store, Scope::Repository(repo), at(0)).unwrap();
+        let after = findings(&store, Scope::Repository(repo), at(120)).unwrap();
+
+        assert_eq!(titles(&before), ["open", "delivered"]);
+        assert_eq!(titles(&after), ["open", "delivered", "snoozed"]);
+    }
+
+    #[test]
+    fn a_worktree_sees_only_its_own_reviews_and_a_repository_sees_every_worktree() {
+        let mut store = Store::open_in_memory().unwrap();
+        let shop = register(&mut store, SHOP);
+        let blog = register(&mut store, BLOG);
+        let main = job(&mut store, shop, SHOP, 'a');
+        let feature = job(&mut store, shop, SHOP_FEATURE, 'b');
+        let elsewhere = job(&mut store, blog, BLOG, 'c');
+        add(&mut store, &main, "main");
+        add(&mut store, &feature, "feature");
+        add(&mut store, &elsewhere, "blog");
+
+        let worktree = Scope::Worktree { repo: shop, root: Path::new(SHOP_FEATURE) };
+        let in_worktree = findings(&store, worktree, at(0)).unwrap();
+        let in_repository = findings(&store, Scope::Repository(shop), at(0)).unwrap();
+        let everywhere = findings(&store, Scope::AllRepositories, at(0)).unwrap();
+
+        assert_eq!(titles(&in_worktree), ["feature"]);
+        assert_eq!(titles(&in_repository), ["main", "feature"]);
+        assert_eq!(titles(&everywhere), ["main", "feature", "blog"]);
+    }
+
+    #[test]
+    fn the_next_snooze_end_is_the_earliest_running_one_in_scope() {
+        let mut store = Store::open_in_memory().unwrap();
+        let repo = register(&mut store, SHOP);
+        let main = job(&mut store, repo, SHOP, 'a');
+        let feature = job(&mut store, repo, SHOP_FEATURE, 'b');
+        let ended = add(&mut store, &main, "ended");
+        set_state(&mut store, ended, State::Snoozed, Some(at(10)));
+        let later = add(&mut store, &main, "later");
+        set_state(&mut store, later, State::Snoozed, Some(at(300)));
+        let sooner = add(&mut store, &main, "sooner");
+        set_state(&mut store, sooner, State::Snoozed, Some(at(120)));
+        let other_worktree = add(&mut store, &feature, "other worktree");
+        set_state(&mut store, other_worktree, State::Snoozed, Some(at(60)));
+
+        let worktree = Scope::Worktree { repo, root: Path::new(SHOP) };
+
+        assert_eq!(next_snooze_end(&store, worktree, at(30)).unwrap(), Some(at(120)));
+        assert_eq!(next_snooze_end(&store, Scope::Repository(repo), at(30)).unwrap(), Some(at(60)));
+        assert_eq!(next_snooze_end(&store, worktree, at(300)).unwrap(), None);
+    }
+}

@@ -209,7 +209,7 @@ fn with_nothing_set_up_json_parses_and_says_the_same() {
     assert_eq!(json["model"]["ready"], false);
     assert!(json["model"]["detail"].as_str().unwrap().contains("cannot connect"), "{json}");
     assert_eq!(json["queue"], serde_json::json!({ "queued": 0, "running": 0, "failed": 0 }));
-    assert_eq!(json["findings"], serde_json::json!({ "open": 0 }));
+    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 0 }));
     assert_eq!(json["trust"], serde_json::json!({ "trusted": false, "since": null }));
 }
 
@@ -224,7 +224,7 @@ fn it_counts_jobs_and_findings_and_shows_the_last_failure_on_one_line() {
     assert_eq!(lines[0], "engine        not running · start it with `archer`");
     assert_eq!(lines[2], "queue         0 running, 0 queued, 1 failed");
     assert_eq!(lines[3], r"last failure  9fceb02: git failed:\nfatal: \u{001B}[31mbad object");
-    assert_eq!(lines[4], "findings      1 open in this repository");
+    assert_eq!(lines[4], "findings      1 to act on in this repository");
     assert_eq!(lines[5], "trust         not trusted · see `archer trust`");
     assert_eq!(lines.len(), 6, "{text}");
 }
@@ -245,7 +245,7 @@ fn json_with_a_database_carries_counts_the_last_failure_and_findings() {
             "last_failure": { "target": SHA_A, "error": "gone" },
         })
     );
-    assert_eq!(json["findings"], serde_json::json!({ "open": 1 }));
+    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 1 }));
 }
 
 #[test]

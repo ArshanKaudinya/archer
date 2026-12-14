@@ -41,10 +41,6 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 /// Commits are shown by their first 7 characters, as the engine's activity lines show them.
 const SHORT_COMMIT_LEN: usize = 7;
 
-/// The states a finding can still be acted on in. A snoozed one counts only once its
-/// snooze has ended.
-const ACTIONABLE: [State; 3] = [State::Open, State::Delivered, State::Snoozed];
-
 /// Reads a finding id as the user writes it: `43`, or `#43` quoted for the shell.
 fn parse_id(text: &str) -> Result<FindingId, InvalidFindingId> {
     text.strip_prefix('#').unwrap_or(text).parse()
@@ -59,11 +55,6 @@ fn current_repo() -> Result<Option<Repo>, Failure> {
         Err(GitError::NotARepository { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
-}
-
-/// Whether `finding` is snoozed and its snooze has not ended at `now`.
-fn is_snooze_running(finding: &Finding, now: Timestamp) -> bool {
-    finding.state == State::Snoozed && finding.snoozed_until.is_some_and(|until| until > now)
 }
 
 /// The database, or `None` if it does not exist yet. A command that only reads or changes
