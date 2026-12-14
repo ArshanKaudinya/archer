@@ -26,6 +26,11 @@ impl Output {
         self.json
     }
 
+    /// Standard output itself, for a command that speaks a protocol of its own on it.
+    pub(crate) fn protocol_stream(&mut self) -> &mut impl Write {
+        &mut self.stdout
+    }
+
     /// Writes one line of text. Callers escape text from outside Archer first.
     pub(crate) fn line(&mut self, text: impl fmt::Display) -> io::Result<()> {
         writeln!(self.stdout, "{text}")

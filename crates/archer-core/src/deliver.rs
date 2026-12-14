@@ -11,7 +11,9 @@ use crate::queue::{Job, RepoId};
 use crate::store::Store;
 use crate::time::Timestamp;
 
-pub use message::{Batch, Encoding, message, select};
+pub use message::{
+    Batch, CLAIMS_NOTICE, Encoding, Extent, finding_text, headline, message, select,
+};
 pub use shell::runs_git_commit;
 
 /// The open findings of `repo` whose review came from `worktree` and whose gate delivers

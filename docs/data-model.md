@@ -818,7 +818,8 @@ Rules for transitions:
 
 ### Finding JSON for other programs
 
-`--json` output, the MCP server and the agent adapters all use the same object:
+`--json` output and the agent adapters use the same object. The MCP server gives agents
+text instead, for the reason in [agents.md](agents.md#mcp-server):
 
 ```json
 {

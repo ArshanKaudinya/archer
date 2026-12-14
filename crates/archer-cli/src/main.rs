@@ -6,7 +6,8 @@ mod output;
 use std::io;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::output::Output;
 
@@ -51,6 +52,8 @@ enum Command {
     Uninstall(command::uninstall::Args),
     /// Let Archer run this repository's own tools, which run its code, or stop it.
     Trust(command::trust::Args),
+    /// Serve this worktree's findings to coding agents over MCP, on stdin and stdout.
+    Mcp(command::mcp::Args),
     /// Record a git event. Run by the git hooks `archer init` installs.
     #[command(hide = true)]
     Notify(command::notify::Args),
@@ -61,6 +64,14 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.json && matches!(cli.command, Some(Command::Mcp(_))) {
+        Cli::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                "`archer mcp` speaks JSON-RPC on stdout already, so it takes no --json",
+            )
+            .exit();
+    }
     let mut out = Output::new(cli.json);
     let result = match cli.command {
         None => command::engine::run(cli.engine, &mut out),
@@ -75,6 +86,7 @@ fn main() -> ExitCode {
         Some(Command::Init(args)) => command::init::run(args, &mut out),
         Some(Command::Uninstall(args)) => command::uninstall::run(args, &mut out),
         Some(Command::Trust(args)) => command::trust::run(args, &mut out),
+        Some(Command::Mcp(args)) => command::mcp::run(args, &mut out),
         Some(Command::Notify(args)) => command::notify::run(args, &mut out),
         // A hook reports through its exit status and never fails.
         Some(Command::Hook(args)) => return command::hook::run(args, &mut out),

@@ -11,7 +11,9 @@ Every command:
 - prints results on stdout and errors on stderr, as `archer: <message>`;
 - prints JSON instead of text with `--json`, errors included, as
   `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout.
-  Every JSON document carries `"v": 1`.
+  Every JSON document carries `"v": 1`. The one exception is
+  [`archer mcp`](#archer-mcp), whose stdout already carries nothing but JSON-RPC messages,
+  so `--json` is a usage error there.
 
 | Command | What it does |
 | --- | --- |
@@ -27,6 +29,7 @@ Every command:
 | [`archer context`](#archer-context) | Shows what a review would read, without reviewing |
 | [`archer trust`](#archer-trust) | Lets Archer run this repository's own tools, which run its code |
 | [`archer uninstall`](#archer-uninstall) | Removes everything `archer init` added |
+| [`archer mcp`](#archer-mcp) | Serves this worktree's findings to coding agents over MCP |
 | [`archer notify`, `archer hook`](#plumbing) | Run by the hooks, not by you |
 
 ## Exit status
@@ -815,6 +818,40 @@ is wrong with it.
 
 **Exit status:** 1 when the directory is not in a git worktree, the manifest cannot be
 used, or a file cannot be removed or moved. Running it again finishes what is left.
+
+## `archer mcp`
+
+```text
+archer mcp
+```
+
+A [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout,
+which an agent client starts in the worktree whose findings it wants. It offers the tools
+`list_findings`, which lists that worktree's findings, and `get_finding`, which shows one
+in full; [agents.md](agents.md#mcp-server) describes them and what an agent reads.
+
+- Messages are JSON-RPC 2.0, one per line. Stdout carries responses and nothing else;
+  errors that stop the server go to stderr.
+- It speaks protocol versions `2025-06-18`, `2025-03-26` and `2024-11-05`, and answers a
+  client that asks for another with the newest. What differs between them: tools have a
+  `title` only in `2025-06-18`, and a JSON-RPC batch, an array of messages, is answered
+  with an array of responses in the two older versions, which require batches, and refused
+  in `2025-06-18`, which dropped them, and before `initialize`.
+- Results are text alone, with no `structuredContent` and no `outputSchema`, in every
+  version.
+- A malformed message gets a JSON-RPC error and the server goes on. A line over 1 MiB,
+  not counting its line ending, is answered with an error without being read into memory.
+  A request id must be a string or a whole number that fits in 64 bits, so that it comes
+  back exactly as sent.
+- Started outside a git repository, it still runs, and each tool call says it has no
+  repository.
+- It only reads, and never creates the database.
+
+`--json` is a usage error: the server's output is JSON-RPC already.
+
+**Exit status:** 0 when stdin closes, or when the client stops reading stdout. 1 when it
+cannot start, because git cannot be run or Archer's directories cannot be found, or when
+stdin cannot be read. 2 with `--json`.
 
 ## Plumbing
 

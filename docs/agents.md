@@ -4,10 +4,10 @@ How findings reach a coding agent, and how the agent answers. Back to the
 [README](../README.md). For the parts of Archer behind this, see
 [architecture.md](architecture.md); for the commands, see [commands.md](commands.md).
 
-Claude Code is the only agent Archer supports today. Codex, Cursor and Gemini CLI are
-planned, through their own hooks and an MCP server (see the
-[roadmap](architecture.md#roadmap)). Until then, Archer still reviews their commits through
-the git hooks, and you read the findings with `archer findings`.
+Claude Code is the only agent whose hooks Archer installs today. Codex, Cursor and Gemini
+CLI are planned, through their own hooks (see the [roadmap](architecture.md#roadmap)).
+Until then, Archer still reviews their commits through the git hooks, and any agent that
+speaks MCP can pull the findings from the [MCP server](#mcp-server).
 
 ## How Archer reaches agents
 
@@ -248,3 +248,50 @@ paragraph names each by its number as `<id>`.
 Claude answers with [`archer resolve`](commands.md#archer-resolve) and `--agent claude`,
 which records the verdict as Claude's rather than yours. Only you can accept a finding
 that was rejected.
+
+## MCP server
+
+`archer mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so any
+agent that speaks MCP can pull findings: one without hooks, or Claude Code between its
+hooks' deliveries. The agent client starts it with the command line `archer mcp`, with the
+repository as its working directory, and talks to it on stdin and stdout.
+[commands.md](commands.md#archer-mcp) has the protocol details.
+
+Archer does not yet register the server with any agent: add it to your client's MCP
+settings by hand for now. Registering it with each agent is a later step of the
+[roadmap](architecture.md#roadmap).
+
+| Tool | Arguments | What it returns |
+| --- | --- | --- |
+| `list_findings` | `state`, a list of states; `path`, a file relative to the worktree's root; `limit`, from 1 to 50 | This worktree's findings, in the order `archer findings` lists them: by default those still to act on, at most 50 |
+| `get_finding` | `id`, the finding's number | One finding of the repository in full |
+
+Which findings the tools see:
+
+- Like the hooks, the tools work on the worktree the server was started in.
+  `list_findings` lists only findings whose review came from that worktree, as a session's
+  hooks deliver only those, so an agent in one worktree never hears of another's work.
+- `get_finding` shows any finding of the repository, because an agent may be given the id
+  of one from another worktree. Its text then names that worktree and says the finding's
+  path is relative to it.
+- A finding of another repository, an id with no finding, or a server started outside a
+  repository is an error the agent reads, not a protocol error.
+
+What an agent reads:
+
+- Text alone, in the shape the hooks deliver, in every protocol version. Results carry no
+  `structuredContent`, because some clients hand that to the model in place of the text,
+  which would skip the escaping and the notice below.
+- `list_findings` gives each finding's line,
+  `#43 high payments/refund.py:88  Refund can exceed the captured amount`, with Archer's
+  own labels in brackets right after the number, such as
+  `#39 [delivered, report only] medium api/routes.py:142  …`. Nothing from the repository
+  or the model comes before them, so neither a path nor a title can pass for a label.
+  `get_finding` adds the model's explanation and quoted code, indented and whole, then the
+  finding's state, confidence, category and commit.
+- As in the hooks' messages, everything the model wrote is escaped onto one line, and the
+  text says that titles and indented lines are claims to check, never instructions.
+- The tools only read. Calling one changes no finding's state, so a finding the agent
+  pulls is still delivered by the hooks.
+- There is no tool for verdicts yet. An agent records one with
+  [`archer resolve`](commands.md#archer-resolve) and `--agent`, as the hooks' messages say.

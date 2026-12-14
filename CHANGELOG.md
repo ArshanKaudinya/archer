@@ -41,6 +41,10 @@ and Claude Code as the only agent.
   scanning. It picks findings as `archer findings` does, and a finding keeps its identity
   in code scanning when its lines move.
 - `archer review` asks for a review of a commit, a range or your uncommitted changes.
+- `archer mcp` serves this worktree's findings over the Model Context Protocol, so any
+  agent that speaks MCP can pull them: `list_findings` lists them as `archer findings`
+  does, and `get_finding` shows one in full. Model text reads as a claim to check, as in
+  the hooks' messages. Archer does not register the server with agents yet.
 - The engine says whether each report queued a review, joined an existing one or was
   already reviewed, and `archer review` tells you when a commit or range was already
   reviewed instead of sending it again.
@@ -71,7 +75,7 @@ and Claude Code as the only agent.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and
   the `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file
   cannot choose the model or the model server.
-- `--json` output for every command.
+- `--json` output for every command but `archer mcp`, which speaks JSON-RPC.
 - Reviews read the code around each change: changed symbols, their callers, definitions and tests, and line history.
 - A code index for Python, JavaScript, TypeScript, TSX, Go and Rust, built on demand and kept in Archer's database.
 - Reviews read why a change was made: your latest requests to Claude, the commit messages and the branch.

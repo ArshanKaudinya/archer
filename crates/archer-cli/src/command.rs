@@ -6,6 +6,7 @@ pub(crate) mod export;
 pub(crate) mod findings;
 pub(crate) mod hook;
 pub(crate) mod init;
+pub(crate) mod mcp;
 pub(crate) mod notify;
 pub(crate) mod resolve;
 pub(crate) mod review;
@@ -28,7 +29,7 @@ use archer_core::finding::{Finding, FindingError, FindingId, InvalidFindingId, S
 use archer_core::git::{GitError, Repo};
 use archer_core::paths::Paths;
 use archer_core::queue;
-use archer_core::store::Store;
+use archer_core::store::{Store, StoreError};
 use archer_core::time::Timestamp;
 use archer_core::trust::Trust;
 
@@ -67,12 +68,16 @@ fn is_snooze_running(finding: &Finding, now: Timestamp) -> bool {
 /// The database, or `None` if it does not exist yet. A command that only reads or changes
 /// findings has nothing to do without one, so it must not create it.
 fn open_existing_store() -> Result<Option<Store>, Failure> {
-    let database = Paths::from_env()?.database();
+    Ok(open_existing(&Paths::from_env()?.database())?)
+}
+
+/// The database at `database`, or `None` if it does not exist yet.
+fn open_existing(database: &Path) -> Result<Option<Store>, StoreError> {
     // When existence cannot be checked, opening reports why.
     if let Ok(false) = database.try_exists() {
         return Ok(None);
     }
-    Ok(Some(Store::open(&database)?))
+    Store::open(database).map(Some)
 }
 
 /// Whether `repo`'s worktree may run its repository's own tools.
