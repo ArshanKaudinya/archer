@@ -159,6 +159,17 @@ pub fn message(shown: &[Finding], total: usize, batch: Batch<'_>, agent: Agent) 
     Some(text)
 }
 
+/// The one line that tells you a session has had `rounds` rounds of findings since your last
+/// prompt, so Archer holds back the rest until your next one.
+#[must_use]
+pub fn rounds_note(rounds: u32) -> String {
+    let rounds = count(usize::try_from(rounds).unwrap_or(usize::MAX), "round");
+    format!(
+        "This session has had {rounds} of Archer's findings since your last prompt, so Archer \
+         holds back the rest until your next one; `archer findings` lists them."
+    )
+}
+
 fn count(n: usize, noun: &str) -> String {
     if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
 }
@@ -522,5 +533,15 @@ mod tests {
         let json_units = serde_json::to_string(&json_text).unwrap().encode_utf16().count();
         assert!(json_units <= MAX_OUTPUT_UNITS, "{json_units}");
         assert!(json_text.contains(&format!("here are the {} most severe", json.len())));
+    }
+
+    #[test]
+    fn the_rounds_note_is_one_line_that_counts_the_rounds() {
+        assert_eq!(
+            rounds_note(2),
+            "This session has had 2 rounds of Archer's findings since your last prompt, so \
+             Archer holds back the rest until your next one; `archer findings` lists them."
+        );
+        assert!(rounds_note(1).starts_with("This session has had 1 round of"));
     }
 }

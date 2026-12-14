@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use rusqlite::types::{FromSql, Value};
 use rusqlite::vtab::array::Array;
-use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::agent::Agent;
@@ -1149,26 +1149,37 @@ pub fn mark_delivered(
     session: Option<&str>,
     now: Timestamp,
 ) -> Result<bool, FindingError> {
-    let delivered = store.write(|tx| {
-        if current_state(tx, id)?.is_none() {
-            return Ok(None);
-        }
-        let recorded = tx.execute(
-            "INSERT INTO deliveries (finding_id, agent, session, at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (finding_id, agent, session) DO NOTHING",
-            params![id.0, agent.as_str(), session.unwrap_or(""), now.as_millis()],
-        )?;
-        if recorded == 0 {
-            return Ok(Some(false));
-        }
-        tx.execute(
-            "UPDATE findings SET state = 'delivered', updated_at = ?2
-             WHERE id = ?1 AND state = 'open'",
-            params![id.0, now.as_millis()],
-        )?;
-        Ok(Some(true))
-    })?;
-    delivered.ok_or(FindingError::NotFound(id))
+    store
+        .write(|tx| record_delivery(tx, id, agent, session, now))?
+        .ok_or(FindingError::NotFound(id))
+}
+
+/// [`mark_delivered`] within `tx`: `None` if there is no finding `id`, else whether the
+/// session did not have it yet.
+pub(crate) fn record_delivery(
+    tx: &Transaction<'_>,
+    id: FindingId,
+    agent: Agent,
+    session: Option<&str>,
+    at: Timestamp,
+) -> Result<Option<bool>, StoreError> {
+    if current_state(tx, id)?.is_none() {
+        return Ok(None);
+    }
+    let recorded = tx.execute(
+        "INSERT INTO deliveries (finding_id, agent, session, at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (finding_id, agent, session) DO NOTHING",
+        params![id.0, agent.as_str(), session.unwrap_or(""), at.as_millis()],
+    )?;
+    if recorded == 0 {
+        return Ok(Some(false));
+    }
+    tx.execute(
+        "UPDATE findings SET state = 'delivered', updated_at = ?2
+         WHERE id = ?1 AND state = 'open'",
+        params![id.0, at.as_millis()],
+    )?;
+    Ok(Some(true))
 }
 
 /// The finding with this id, if there is one.

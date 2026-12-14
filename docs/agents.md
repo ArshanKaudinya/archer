@@ -39,6 +39,8 @@ What a session is sent:
   report-only: `archer findings` lists them, marked
   `report only`, but no session is sent them, so the agent may hear of no finding where
   `archer findings` shows some. A commit's findings and a range's are filtered alike.
+- At most `delivery.max_rounds` rounds of findings, 2 by default, between two of your
+  prompts (see [Rounds](#rounds)).
 - A finding is sent once. It then becomes `delivered`, so no session is sent it again.
   Each finding is claimed for the session before it is printed, so two hooks running at
   once never both send it. A hook killed between the claim and the print loses that
@@ -58,6 +60,39 @@ A hook never gets in the agent's way. It exits 0 with no output when there is no
 do, including when the agent works outside a git repository. A real failure also writes
 one line to `archer.log` in the state directory.
 
+### Rounds
+
+An agent fixes a finding and commits, the fix is reviewed, the review finds something, and
+the agent is pushed again. Each agent's own limit on continuing still applies, but Archer
+is never what keeps an agent busy without end: it pushes at most `delivery.max_rounds`
+rounds, 2 by default, into a session between two of your prompts.
+
+- **A round** is one push of findings into a session, by any hook but your prompt's, that
+  carries a finding from a review of a change the session made: a commit it made, or its
+  uncommitted changes at the end of a turn. A push of only other findings, such as those
+  of your own commits, is not a round. Rounds are counted for each agent and session. A
+  session without an id cannot be told apart from another, so it is never limited.
+- **Your prompt starts the count over,** because you are back in the loop, and the findings
+  it brings are not a round. It does so even while Claude works outside a repository where
+  Archer is installed, since rounds count across repositories. A session that starts or resumes is not a prompt: Archer
+  cannot tell your resume from an automatic one, such as after the context is compacted.
+- **After the last round,** the session's hooks push nothing more into it. Its findings
+  stay open, `archer findings` and the MCP tools show them, and your next prompt brings
+  them. The next hook that would have pushed findings tells you so once, as Claude Code's
+  `systemMessage`, a line shown to you, because only your prompt lifts the limit:
+  `` This session has had 2 rounds of Archer's findings since your last prompt, so Archer
+  holds back the rest until your next one; `archer findings` lists them. ``
+  - A commit's review no longer wakes Claude, and says nothing: whatever an `asyncRewake`
+    hook says wakes Claude, which is the push the limit stops. The note waits for the next
+    hook that can show it.
+  - The `Stop` hook lets Claude stop and shows you the note. It cannot carry the note as
+    its `reason`, which only comes with keeping Claude working.
+  - The `SessionStart` hook shows you the note instead of the findings.
+- **A push is counted when its findings are claimed,** in the same transaction, so two hooks
+  running at once never both push the last round. A hook killed between the claim and the
+  print loses that push, which still counts: a session may get one round fewer than the
+  limit, never one more.
+
 ## Claude Code
 
 `archer init` adds five hooks to Claude Code's settings, so there is nothing to edit by
@@ -65,11 +100,11 @@ hand. Each runs `archer hook claude <event>`:
 
 | Hook | What it does |
 | --- | --- |
-| `PostToolUse`, for `Bash` | After a command that runs `git commit`, tags the new commit as Claude's. If the engine is running, it waits in the background for the commit's review, at most `delivery.wait_secs`, then wakes Claude with what it found |
+| `PostToolUse`, for `Bash` | After a command that runs `git commit`, tags the new commit as Claude's. If the engine is running, it waits in the background for the commit's review, at most `delivery.wait_secs`, then wakes Claude with what it found, unless the session has had its [rounds](#rounds) |
 | `PostToolUseFailure`, for `Bash` | The same, for a command that failed after its commit, such as `git commit -m x && cargo test` with a failing test |
-| `Stop` | Reports the end of the turn, so uncommitted changes are reviewed. If there are findings Claude has not seen, Claude keeps working on them instead of stopping |
-| `UserPromptSubmit` | Adds findings Claude has not seen to your prompt |
-| `SessionStart` | Adds findings Claude has not seen to the start of the session |
+| `Stop` | Reports the end of the turn, so uncommitted changes are reviewed. If there are findings Claude has not seen, Claude keeps working on them instead of stopping, unless the session has had its rounds |
+| `UserPromptSubmit` | Starts the session's rounds over, and adds findings Claude has not seen to your prompt |
+| `SessionStart` | Adds findings Claude has not seen to the start of the session, unless it has had its rounds |
 
 ```json
 {

@@ -528,6 +528,32 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   call without its job or finding fails instead. Only `call_cache` is pruned, and nothing
   references it.
 
+### Schema version 4
+
+Adds what limiting a session's [rounds](agents.md#rounds) needs.
+
+```sql
+CREATE TABLE agent_sessions (
+    agent       TEXT    NOT NULL,
+    session     TEXT    NOT NULL CHECK (session <> ''),
+    prompted_at INTEGER,                 -- your last prompt in the session; null before the first
+    noted_at    INTEGER,                 -- when Archer last said it held findings back; null before
+    PRIMARY KEY (agent, session)
+);
+CREATE INDEX deliveries_by_session ON deliveries (agent, session, at);
+-- A session delivered to before this version counts as just prompted, so it starts at 0 rounds.
+INSERT INTO agent_sessions (agent, session, prompted_at)
+    SELECT agent, session, max(at) FROM deliveries WHERE session <> '' GROUP BY agent, session;
+```
+
+- **Rounds are counted, not stored.** A session's rounds are read from `deliveries` (see
+  [Lifecycle](#lifecycle)), so `agent_sessions` keeps only what no other table records:
+  your prompt, which may bring no findings and so leave no delivery, and the note that
+  Archer held findings back, which delivers none.
+- A row is added the first time a session with an id gets either. Migration 4 adds one for
+  each session with an id that had deliveries, with `prompted_at` at its latest, so a
+  session that was running when you upgraded is not limited at once.
+
 ## Repositories
 
 A repository is identified by its git common directory, so every worktree of one clone
@@ -815,6 +841,13 @@ Rules for transitions:
   nothing and adds no verdict.
 - **Delivery.** A finding is delivered to an agent session at most once, which the
   `deliveries` primary key enforces. Viewing a finding yourself does not change its state.
+- **Rounds.** One push into a session records its deliveries in one transaction, at one
+  `at` that no other push, prompt or note of the session shares: the time, or 1 ms after
+  the session's latest if the clock has not passed it. A session's rounds are then the
+  distinct `at` of its `deliveries` later than its `prompted_at`, among those of findings
+  whose job has the same agent and session. A prompt records `prompted_at` at the `at` of
+  its own push, so that push is not counted. The note is due when `noted_at` is null or
+  not later than `prompted_at`. The rule is in [agents.md](agents.md#rounds).
 
 ### Finding JSON for other programs
 

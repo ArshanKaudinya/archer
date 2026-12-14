@@ -18,6 +18,7 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("store/migrations/0003_review.sql"),
         backfill: Some(finding::recompute_fingerprints),
     },
+    Migration { sql: include_str!("store/migrations/0004_rounds.sql"), backfill: None },
 ];
 
 struct Migration {
@@ -493,15 +494,25 @@ mod tests {
     }
 
     #[test]
+    fn the_fourth_migration_is_the_schema_in_the_data_model_doc() {
+        assert_eq!(
+            doc_schema("### Schema version 4"),
+            MIGRATIONS[3].sql,
+            "update docs/data-model.md and 0004_rounds.sql together"
+        );
+    }
+
+    #[test]
     fn a_fresh_database_reaches_the_current_schema() {
         let (_dir, path) = temp_db();
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
         assert_eq!(
             names(&store, "table"),
             BTreeSet::from(
                 [
+                    "agent_sessions",
                     "call_cache",
                     "definitions",
                     "deliveries",
@@ -531,6 +542,7 @@ mod tests {
                     "call_cache_by_use",
                     "definitions_by_blob",
                     "definitions_by_name",
+                    "deliveries_by_session",
                     "discarded_by_job",
                     "finding_fingerprints_by_fingerprint",
                     "finding_reports_by_job",
@@ -555,7 +567,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
         assert_eq!(count_repos(&store), 1);
     }
 
@@ -580,7 +592,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         migration.commit().unwrap();
 
-        assert_eq!(opener.join().unwrap().unwrap(), 3);
+        assert_eq!(opener.join().unwrap().unwrap(), 4);
     }
 
     #[test]
@@ -593,7 +605,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::SchemaTooNew { path: p, found: 99, supported: 3 } if *p == path
+                StoreError::SchemaTooNew { path: p, found: 99, supported: 4 } if *p == path
             ),
             "{error:?}"
         );
@@ -863,7 +875,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
         for (table, old) in tables.into_iter().zip(expected) {
             assert_eq!(old.len(), 1, "{table}");
             let kept: Vec<_> = rows(&store.conn, table)
@@ -895,6 +907,58 @@ mod tests {
     }
 
     #[test]
+    fn version_4_counts_every_session_delivered_to_before_it_as_just_prompted() {
+        let (_dir, path) = temp_db();
+        let conn = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..3] {
+            conn.execute_batch(step.sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        let repo = insert_repo(&conn, "/src/shop/.git");
+        let job = insert_job(&conn, repo, "abc", "done").unwrap();
+        let first = insert_finding(&conn, repo, job, "f1", "high", "delivered").unwrap();
+        let second = insert_finding(&conn, repo, job, "f2", "high", "delivered").unwrap();
+        for (finding, agent, session, at) in [
+            (first, "claude", "s1", 100),
+            (second, "claude", "s1", 200),
+            (first, "codex", "s1", 150),
+            (second, "claude", "", 300),
+        ] {
+            conn.execute(
+                "INSERT INTO deliveries (finding_id, agent, session, at) VALUES (?1, ?2, ?3, ?4)",
+                params![finding, agent, session, at],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+
+        let sessions = store
+            .read(|conn| {
+                Ok(conn
+                    .prepare("SELECT * FROM agent_sessions ORDER BY agent, session")?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(
+            sessions,
+            [
+                ("claude".to_owned(), "s1".to_owned(), Some(200), None),
+                ("codex".to_owned(), "s1".to_owned(), Some(150), None),
+            ]
+        );
+    }
+
+    #[test]
     fn migrating_a_migrated_database_again_changes_nothing() {
         let (_dir, path) = temp_db();
         drop(version_1_database(&path));
@@ -904,7 +968,7 @@ mod tests {
 
         migrate(&mut store.conn, &path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
         assert_eq!(schema(&store.conn), schema_before);
         assert_eq!(
             ["repos", "jobs", "findings"].map(|table| rows(&store.conn, table)),

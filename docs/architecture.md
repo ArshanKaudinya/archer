@@ -246,7 +246,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `agent` | The coding agents Archer knows: `claude`, `codex`, `cursor` and `gemini` |
 | `config` | Defaults, the global and repository config files, and environment overrides |
 | `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |
-| `deliver` | Which findings an agent session sees next, the message it reads, and recognising a shell command that commits |
+| `deliver` | Which findings an agent session sees next, how many rounds of them it may be pushed between two of your prompts, the message it reads, and recognising a shell command that commits |
 | `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers |
 | `engine` | Taking events, running one job at a time on a worker thread, notifying you of new critical findings, and reporting what it does |
 | `escape` | Making text from outside Archer safe to print on one line |

@@ -27,6 +27,7 @@ wait_secs = 540
 min_severity = "medium"
 min_confidence = 0.9
 desktop_notifications = true
+max_rounds = 2
 
 [context]
 github_issues = false
@@ -76,6 +77,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `delivery.min_severity` | `"medium"` | `"low"`, `"medium"`, `"high"` or `"critical"` | The least severe finding pushed into an agent's session. Less severe findings are kept as report-only: `archer findings` lists them, but no agent is sent them (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
 | `delivery.min_confidence` | `0.9` | 0.5 to 1 | The least confident finding pushed into an agent's session, by the confidence the model gave it. Less confident findings are kept as report-only, as less severe ones are (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
 | `delivery.desktop_notifications` | `true` | `true` or `false` | Show a desktop notification when a review stores a new critical finding that is delivered, one per review: it names the most confident and counts the others. It uses `osascript` on macOS and `notify-send` on Linux, found in the absolute folders of `PATH`, and shows nothing when the program is missing (see [`archer`](commands.md#archer)) | Only to turn it off: a repository's `false` applies and its `true` changes nothing, so a repository can make Archer quieter, never louder |
+| `delivery.max_rounds` | `2` | 1 to 10 | The most rounds of findings pushed into one agent session between two of your prompts. A round is a push of findings on a change the session made; after the last, the session's hooks push nothing more into it until your next prompt (see [agents.md](agents.md#rounds)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep your agent busy longer than you allow |
 | `context.github_issues` | `false` | `true` or `false` | Fetch the issue a commit links to with `gh` | No: it turns on the network |
 | `notes.dir` | `".archer/notes"` | A non-empty path relative to the repository, with no leading `/` and no `..` component | Where notes live in the repository | Yes: the notes belong to the repository |
 | `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed | No: it chooses a model |
@@ -129,11 +131,11 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
     your agent.
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
   It can only adjust the `[delivery]` settings, `notes.dir` and `instructions.extra`,
-  lower the analyzers' time limit and the review's time budget, and turn analyzers off. It
-  cannot raise either time limit above yours or the default, or lower
-  `delivery.min_severity` or `delivery.min_confidence` below it, which is ignored with a
-  warning, turn desktop notifications back on, turn back on an analyzer your global file
-  turns off, or trust its own repository.
+  lower the analyzers' time limit, the review's time budget and `delivery.max_rounds`, and
+  turn analyzers off. It cannot raise either time limit or `delivery.max_rounds` above yours
+  or the default, or lower `delivery.min_severity` or `delivery.min_confidence` below it,
+  which is ignored with a warning, turn desktop notifications back on, turn back on an
+  analyzer your global file turns off, or trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   ignores the file instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your

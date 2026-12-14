@@ -24,6 +24,7 @@ const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
 const DEFAULT_WAIT_SECS: u64 = 540;
 const DEFAULT_MIN_SEVERITY: Severity = Severity::Medium;
 const DEFAULT_DESKTOP_NOTIFICATIONS: bool = true;
+const DEFAULT_MAX_ROUNDS: u32 = 2;
 const DEFAULT_GITHUB_ISSUES: bool = false;
 const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
@@ -39,6 +40,7 @@ const MAX_FINDINGS_PER_COMMIT_RANGE: RangeInclusive<u32> = 1..=50;
 /// The installed commit hook has a `timeout` of 600 s; the wait ends 30 s before Claude Code
 /// would stop it.
 const WAIT_SECS_RANGE: RangeInclusive<u64> = 10..=570;
+const MAX_ROUNDS_RANGE: RangeInclusive<u32> = 1..=10;
 const MAX_EXTRA_INSTRUCTIONS: usize = 32;
 const ANALYZER_TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 5..=600;
 /// Under 30 s a review would rarely finish even one call of a 14B model.
@@ -93,6 +95,9 @@ pub struct DeliveryConfig {
     pub threshold: Threshold,
     /// Whether a review that finds a new critical finding shows a desktop notification.
     pub desktop_notifications: bool,
+    /// The most rounds of findings pushed into one agent session between two of your
+    /// prompts.
+    pub max_rounds: u32,
 }
 
 /// The `[context]` table.
@@ -155,7 +160,7 @@ pub enum ConfigWarning {
         /// Why a repository may not set it.
         reason: UserOnlyReason,
     },
-    /// A repository file set a time limit above yours, which a repository may only lower.
+    /// A repository file set a limit above yours, which a repository may only lower.
     #[error(
         "ignored `{key} = {value}` in {}: a repository may only lower it, and yours is {limit}",
         file.display()
@@ -522,6 +527,7 @@ fn resolve(
             min_severity,
             min_confidence,
             desktop_notifications,
+            max_rounds,
         }) = repo.delivery
         {
             settings.max_findings_per_commit.apply(max_findings_per_commit, &origin);
@@ -534,6 +540,8 @@ fn resolve(
             warnings.extend(raise_only(setting, min_confidence, file, &origin, at_least));
             // A clone may make Archer quieter, never louder.
             settings.desktop_notifications.apply(desktop_notifications.filter(|on| !on), &origin);
+            let key = "delivery.max_rounds";
+            warnings.extend(lower_only(key, &mut settings.max_rounds, max_rounds, file, &origin));
         }
         if let Some(RepoNotesTable { dir, embed_model }) = repo.notes {
             if embed_model.is_some() {
@@ -569,20 +577,21 @@ fn resolve(
     Ok(Loaded { config: settings.validate()?, warnings })
 }
 
-/// Applies the time limit `value` that the repository `file` sets for `key` to `setting`,
-/// unless it is above it, so that a clone holds up your reviews no longer than you allow;
-/// then returns the warning that says it was ignored.
-fn lower_only(
+/// Applies the limit `value` that the repository `file` sets for `key` to `setting`, unless
+/// it is above it, so that a clone gets no more out of Archer than you allow; then returns
+/// the warning that says it was ignored.
+fn lower_only<T: Copy + Ord + Into<u64>>(
     key: &'static str,
-    setting: &mut Setting<u64>,
-    value: Option<u64>,
+    setting: &mut Setting<T>,
+    value: Option<T>,
     file: &Path,
     origin: &Origin,
 ) -> Option<ConfigWarning> {
     let value = value?;
     if value > setting.value {
         let file = file.to_path_buf();
-        return Some(ConfigWarning::NotLowered { file, key, value, limit: setting.value });
+        let (value, limit) = (value.into(), setting.value.into());
+        return Some(ConfigWarning::NotLowered { file, key, value, limit });
     }
     setting.apply(Some(value), origin);
     None
@@ -663,6 +672,7 @@ struct DeliveryTable {
     min_severity: Option<Severity>,
     min_confidence: Option<MinConfidence>,
     desktop_notifications: Option<bool>,
+    max_rounds: Option<u32>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -741,6 +751,7 @@ struct Settings {
     min_severity: Setting<Severity>,
     min_confidence: Setting<MinConfidence>,
     desktop_notifications: Setting<bool>,
+    max_rounds: Setting<u32>,
     github_issues: Setting<bool>,
     notes_dir: Setting<String>,
     embed_model: Setting<String>,
@@ -766,6 +777,7 @@ impl Default for Settings {
             min_severity: Setting::built_in(DEFAULT_MIN_SEVERITY),
             min_confidence: Setting::built_in(MinConfidence::DEFAULT),
             desktop_notifications: Setting::built_in(DEFAULT_DESKTOP_NOTIFICATIONS),
+            max_rounds: Setting::built_in(DEFAULT_MAX_ROUNDS),
             github_issues: Setting::built_in(DEFAULT_GITHUB_ISSUES),
             notes_dir: Setting::built_in(DEFAULT_NOTES_DIR.to_owned()),
             embed_model: Setting::built_in(DEFAULT_EMBED_MODEL.to_owned()),
@@ -796,12 +808,14 @@ impl Settings {
             min_severity,
             min_confidence,
             desktop_notifications,
+            max_rounds,
         } = table;
         self.max_findings_per_commit.apply(max_findings_per_commit, origin);
         self.wait_secs.apply(wait_secs, origin);
         self.min_severity.apply(min_severity, origin);
         self.min_confidence.apply(min_confidence, origin);
         self.desktop_notifications.apply(desktop_notifications, origin);
+        self.max_rounds.apply(max_rounds, origin);
     }
 
     fn apply_context(&mut self, table: ContextTable, origin: &Origin) {
@@ -844,6 +858,7 @@ impl Settings {
             min_severity,
             min_confidence,
             desktop_notifications,
+            max_rounds,
             github_issues,
             notes_dir,
             embed_model,
@@ -915,6 +930,7 @@ impl Settings {
                     min_confidence: min_confidence.value,
                 },
                 desktop_notifications.value,
+                max_rounds,
             )?,
             context: ContextConfig { github_issues: github_issues.value },
             notes: NotesConfig {
@@ -933,6 +949,7 @@ fn validate_delivery(
     wait_secs: Setting<u64>,
     threshold: Threshold,
     desktop_notifications: bool,
+    max_rounds: Setting<u32>,
 ) -> Result<DeliveryConfig, ConfigError> {
     let max_findings_per_commit = check(
         "delivery.max_findings_per_commit",
@@ -946,11 +963,18 @@ fn validate_delivery(
         |secs| WAIT_SECS_RANGE.contains(secs),
         in_range(&WAIT_SECS_RANGE),
     )?;
+    let max_rounds = check(
+        "delivery.max_rounds",
+        max_rounds,
+        |rounds| MAX_ROUNDS_RANGE.contains(rounds),
+        in_range(&MAX_ROUNDS_RANGE),
+    )?;
     Ok(DeliveryConfig {
         max_findings_per_commit,
         wait: Duration::from_secs(wait_secs),
         threshold,
         desktop_notifications,
+        max_rounds,
     })
 }
 
@@ -1100,6 +1124,7 @@ mod tests {
                     min_confidence: MinConfidence::DEFAULT,
                 },
                 desktop_notifications: true,
+                max_rounds: 2,
             },
             context: ContextConfig { github_issues: false },
             notes: NotesConfig {
@@ -1733,6 +1758,52 @@ mod tests {
                 .iter()
                 .any(|warning| warning.to_string().contains("desktop_notifications"))
         );
+    }
+
+    #[test]
+    fn max_rounds_is_two_unless_your_global_file_sets_it() {
+        assert_eq!(defaults().delivery.max_rounds, 2);
+        let loaded = global_only("[delivery]\nmax_rounds = 5\n").unwrap();
+        assert_eq!(loaded.config.delivery.max_rounds, 5);
+    }
+
+    #[test]
+    fn max_rounds_must_be_within_bounds() {
+        let key = "delivery.max_rounds";
+        assert_global_rejects("[delivery]\nmax_rounds = 0\n", key);
+        assert_global_accepts("[delivery]\nmax_rounds = 1\n");
+        assert_global_accepts("[delivery]\nmax_rounds = 10\n");
+        assert_global_rejects("[delivery]\nmax_rounds = 11\n", key);
+    }
+
+    #[test]
+    fn a_repository_file_may_lower_max_rounds_but_never_raise_it() {
+        let rounds = |global: &str, repo: &str| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[delivery]\nmax_rounds = {global}\n"))),
+                Some((Path::new(REPO), &format!("[delivery]\nmax_rounds = {repo}\n"))),
+                env(&[]),
+            )
+            .unwrap()
+        };
+
+        let lowered = rounds("4", "1");
+        assert_eq!(lowered.config.delivery.max_rounds, 1);
+        assert_eq!(lowered.warnings, []);
+        let raised = rounds("4", "9");
+        assert_eq!(raised.config.delivery.max_rounds, 4);
+        assert_eq!(
+            raised.warnings,
+            [ConfigWarning::NotLowered {
+                file: PathBuf::from(REPO),
+                key: "delivery.max_rounds",
+                value: 9,
+                limit: 4,
+            }]
+        );
+        let alone = repo_only("[delivery]\nmax_rounds = 3\n");
+        assert_eq!(alone.config.delivery.max_rounds, 2);
+        assert_eq!(alone.warnings.len(), 1);
     }
 
     #[test]

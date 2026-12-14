@@ -190,6 +190,28 @@ fn seed(
     done: bool,
     findings: &[NewFinding],
 ) -> Vec<FindingId> {
+    seed_job(store, sandbox, commit, None, done, findings)
+}
+
+/// Like [`seed`], for a finished review of `commit` that Claude made in `session`.
+fn seed_from_session(
+    store: &mut Store,
+    sandbox: &Sandbox,
+    commit: &str,
+    session: &str,
+    findings: &[NewFinding],
+) -> Vec<FindingId> {
+    seed_job(store, sandbox, commit, Some(session), true, findings)
+}
+
+fn seed_job(
+    store: &mut Store,
+    sandbox: &Sandbox,
+    commit: &str,
+    session: Option<&str>,
+    done: bool,
+    findings: &[NewFinding],
+) -> Vec<FindingId> {
     let now = Timestamp::now();
     let worktree = sandbox.repo();
     let repo = queue::register_repo(store, &worktree.join(".git"), now).unwrap();
@@ -197,9 +219,9 @@ fn seed(
         repo,
         worktree,
         target: Target::Commit(commit.parse().unwrap()),
-        priority: Priority::UserCommit,
-        agent: None,
-        session: None,
+        priority: if session.is_some() { Priority::AgentCommit } else { Priority::UserCommit },
+        agent: session.map(|_| Agent::Claude),
+        session: session.map(str::to_owned),
         transcript: None,
         requested: Request::Event,
     };
@@ -807,4 +829,186 @@ fn in_a_repository_without_archer_every_hook_is_silent_and_sends_nothing() {
     assert_eq!(sandbox.log(), "");
     assert!(!sandbox.repo().join(".git/archer").exists());
     assert_eq!(state_of(&sandbox.store(), ids[0]), State::Open);
+}
+
+/// A commit id of its own for each `n`, for a review whose commit git never needs to read.
+fn fake_commit(n: u8) -> String {
+    format!("{n:040x}")
+}
+
+/// A finding with a title of its own, so each round's can be told apart.
+fn titled(title: &str) -> NewFinding {
+    NewFinding { title: title.to_owned(), evidence: format!("evidence of {title}"), ..refund() }
+}
+
+/// Seeds a finding on a commit Claude made in `session`, then runs the Stop hook.
+fn round_at_stop(
+    sandbox: &Sandbox,
+    store: &mut Store,
+    n: u8,
+    session: &str,
+) -> (Output, FindingId) {
+    let ids = seed_from_session(
+        store,
+        sandbox,
+        &fake_commit(n),
+        session,
+        &[titled(&format!("round {n}"))],
+    );
+    (sandbox.hook("stop", &stop_input_for(sandbox, session)), ids[0])
+}
+
+fn stop_input_for(sandbox: &Sandbox, session: &str) -> String {
+    let mut input: Value = serde_json::from_str(&stop_input(sandbox, false)).unwrap();
+    input["session_id"] = json!(session);
+    input.to_string()
+}
+
+fn block_reason(output: &Output) -> String {
+    let decision: Value = serde_json::from_str(&stdout(output)).unwrap();
+    assert_eq!(decision["decision"], "block", "{decision}");
+    decision["reason"].as_str().unwrap().to_owned()
+}
+
+fn system_message(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(output));
+    assert_eq!(stderr(output), "");
+    serde_json::from_str(&stdout(output)).unwrap()
+}
+
+const ROUNDS_NOTE: &str = "This session has had 2 rounds of Archer's findings since your last \
+                           prompt, so Archer holds back the rest until your next one; `archer \
+                           findings` lists them.";
+
+#[test]
+fn stop_pushes_two_rounds_then_lets_claude_stop_and_tells_you_once() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+
+    let (first, _) = round_at_stop(&sandbox, &mut store, 1, SESSION);
+    let (second, _) = round_at_stop(&sandbox, &mut store, 2, SESSION);
+    let (third, held) = round_at_stop(&sandbox, &mut store, 3, SESSION);
+    let (fourth, also_held) = round_at_stop(&sandbox, &mut store, 4, SESSION);
+
+    assert!(block_reason(&first).contains("round 1"));
+    assert!(block_reason(&second).contains("round 2"));
+    assert_eq!(
+        system_message(&third),
+        json!({ "systemMessage": ROUNDS_NOTE }),
+        "no decision, so Claude stops"
+    );
+    assert_silent_success(&fourth);
+    assert_eq!(state_of(&store, held), State::Open);
+    assert_eq!(state_of(&store, also_held), State::Open);
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_session_start_after_the_rounds_tells_you_instead_of_the_stop_hook() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    round_at_stop(&sandbox, &mut store, 1, SESSION);
+    round_at_stop(&sandbox, &mut store, 2, SESSION);
+    seed_from_session(&mut store, &sandbox, &fake_commit(3), SESSION, &[titled("held")]);
+    let resume = with(common(&sandbox, "SessionStart"), json!({ "source": "resume" }));
+
+    let start = sandbox.hook("session-start", &resume);
+    let stop = sandbox.hook("stop", &stop_input(&sandbox, false));
+
+    assert_eq!(system_message(&start), json!({ "systemMessage": ROUNDS_NOTE }));
+    assert_silent_success(&stop);
+}
+
+#[test]
+fn your_prompt_starts_the_rounds_over_and_brings_what_was_held_back() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    round_at_stop(&sandbox, &mut store, 1, SESSION);
+    round_at_stop(&sandbox, &mut store, 2, SESSION);
+    let (_, held) = round_at_stop(&sandbox, &mut store, 3, SESSION);
+    let prompt = with(common(&sandbox, "UserPromptSubmit"), json!({ "prompt": "Carry on" }));
+
+    let prompted = sandbox.hook("user-prompt-submit", &prompt);
+    let (first, _) = round_at_stop(&sandbox, &mut store, 4, SESSION);
+    let (second, _) = round_at_stop(&sandbox, &mut store, 5, SESSION);
+    let (third, _) = round_at_stop(&sandbox, &mut store, 6, SESSION);
+
+    let output: Value = serde_json::from_str(&stdout(&prompted)).unwrap();
+    let context = output["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(context.contains("round 3"), "{context}");
+    assert_eq!(state_of(&store, held), State::Delivered);
+    assert!(block_reason(&first).contains("round 4"));
+    assert!(block_reason(&second).contains("round 5"));
+    assert_eq!(system_message(&third), json!({ "systemMessage": ROUNDS_NOTE }));
+}
+
+#[test]
+fn after_its_rounds_a_reviewed_commit_does_not_wake_claude() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    round_at_stop(&sandbox, &mut store, 1, SESSION);
+    round_at_stop(&sandbox, &mut store, 2, SESSION);
+    let started = Instant::now();
+    let head = sandbox.commit("Fix the refund again");
+    let ids = seed_from_session(&mut store, &sandbox, &head, SESSION, &[refund()]);
+    let _engine = sandbox.engine_socket();
+
+    let woken = sandbox.hook("post-tool-use", &bash_input(&sandbox, "git commit -m x", started));
+    let stop = sandbox.hook("stop", &stop_input(&sandbox, false));
+
+    assert_silent_success(&woken);
+    assert_eq!(state_of(&store, ids[0]), State::Open);
+    assert_eq!(system_message(&stop), json!({ "systemMessage": ROUNDS_NOTE }));
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn two_sessions_get_their_rounds_apart() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    round_at_stop(&sandbox, &mut store, 1, SESSION);
+    round_at_stop(&sandbox, &mut store, 2, SESSION);
+
+    let (other, _) = round_at_stop(&sandbox, &mut store, 3, "another-session");
+
+    assert!(block_reason(&other).contains("round 3"));
+}
+
+#[test]
+fn a_repository_may_lower_the_rounds_but_never_raise_them() {
+    for (repo_rounds, pushed) in [(1, 1), (5, 2)] {
+        let sandbox = Sandbox::new();
+        fs::create_dir_all(sandbox.repo().join(".archer")).unwrap();
+        fs::write(
+            sandbox.repo().join(".archer/config.toml"),
+            format!("[delivery]\nmax_rounds = {repo_rounds}\n"),
+        )
+        .unwrap();
+        let mut store = sandbox.store();
+
+        let blocked = (1..=4)
+            .map(|n| round_at_stop(&sandbox, &mut store, n, SESSION).0)
+            .take_while(|output| stdout(output).contains("\"decision\""))
+            .count();
+
+        assert_eq!(blocked, pushed, "the repository sets {repo_rounds}");
+    }
+}
+
+#[test]
+fn your_prompt_starts_the_rounds_over_even_while_claude_works_outside_the_repository() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    round_at_stop(&sandbox, &mut store, 1, SESSION);
+    round_at_stop(&sandbox, &mut store, 2, SESSION);
+    let mut prompt = common(&sandbox, "UserPromptSubmit");
+    prompt["cwd"] = json!(sandbox.root.join("home"));
+    prompt["prompt"] = json!("Now look at the other project");
+
+    let prompted = sandbox.hook("user-prompt-submit", &prompt.to_string());
+    let (stop, _) = round_at_stop(&sandbox, &mut store, 3, SESSION);
+
+    assert_silent_success(&prompted);
+    assert!(block_reason(&stop).contains("round 3"));
+    assert_eq!(sandbox.log(), "");
 }

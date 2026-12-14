@@ -2,8 +2,9 @@
 //!
 //! A hook must never disrupt the agent. A real failure is written to the log, and the hook
 //! exits 0 without output; so does anything that is normal for a session, such as working
-//! outside a git repository. Only a delivery prints, and only a commit's delivery exits 2,
-//! which wakes Claude Code through an `asyncRewake` hook. See docs/agents.md.
+//! outside a git repository. Only a delivery, or the note that a session has had its rounds,
+//! prints, and only a commit's delivery exits 2, which wakes Claude Code through an
+//! `asyncRewake` hook. See docs/agents.md.
 //!
 //! A hook acts only in a repository where Archer is installed, so that a session that
 //! moves into another repository does not enrol it.
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use archer_core::agent::Agent;
 use archer_core::config::Config;
-use archer_core::deliver::{self, Batch, Encoding};
+use archer_core::deliver::{self, Batch, Claim, Encoding, Push};
 use archer_core::event::{Event, EventKind};
 use archer_core::git::{CommitId, GitError, NotARepositoryReason, Repo};
 use archer_core::install::{self, ClaudeEvent};
@@ -162,15 +163,23 @@ fn handle(hook: &Hook<'_>, event: ClaudeEvent, out: &mut Output) -> Result<Outco
         ClaudeEvent::UserPromptSubmit | ClaudeEvent::SessionStart => {
             let session: Session = serde_json::from_slice(&input)?;
             let Some(repo) = worktree_of(&session.cwd)? else {
+                if event == ClaudeEvent::UserPromptSubmit {
+                    start_rounds_over(&session.id)?;
+                }
                 return Ok(Outcome::Done);
             };
-            deliver_unseen(hook.paths, &repo, &session.id, |text| {
-                out.json(&json!({
+            let push = if event == ClaudeEvent::UserPromptSubmit {
+                Push::Prompt
+            } else {
+                Push::Unprompted
+            };
+            deliver_unseen(hook.paths, &repo, &session.id, push, out, |text| {
+                json!({
                     "hookSpecificOutput": {
                         "hookEventName": event.hook_event_name(),
                         "additionalContext": text,
                     }
-                }))
+                })
             })?;
             Ok(Outcome::Done)
         }
@@ -222,8 +231,18 @@ fn tool_use(hook: &Hook<'_>, input: &ToolUse) -> Result<Outcome, Failure> {
         Agent::Claude,
         Encoding::Plain,
     );
-    let claimed =
-        deliver::claim(&mut store, selected, Agent::Claude, Some(&session.id), Timestamp::now())?;
+    let claimed = deliver::claim(
+        &mut store,
+        selected,
+        Agent::Claude,
+        Some(&session.id),
+        Push::Wake,
+        delivery.max_rounds,
+        Timestamp::now(),
+    )?;
+    let Claim::Findings(claimed) = claimed else {
+        return Ok(Outcome::Done);
+    };
     let Some(text) = deliver::message(&claimed, findings.len(), batch, Agent::Claude) else {
         return Ok(Outcome::Done);
     };
@@ -335,9 +354,14 @@ fn stop(hook: &Hook<'_>, input: &Stop, out: &mut Output) -> Result<Outcome, Fail
         hook.log(failure.as_ref());
     }
     if !input.stop_hook_active {
-        deliver_unseen(hook.paths, &repo, &session.id, |text| {
-            out.json(&json!({ "decision": "block", "reason": text }))
-        })?;
+        deliver_unseen(
+            hook.paths,
+            &repo,
+            &session.id,
+            Push::Unprompted,
+            out,
+            |text| json!({ "decision": "block", "reason": text }),
+        )?;
     }
     Ok(Outcome::Done)
 }
@@ -365,28 +389,66 @@ fn claude_event(hook: &Hook<'_>, event: Event, session: &Session) -> Result<Even
     }
 }
 
-/// Claims the findings of `repo`'s worktree that the session has not seen, and sends them
-/// through `print` as a JSON string. Without a database there are none.
+/// Starts the rounds of Claude's session over for your prompt, wherever Claude works, because
+/// a session's rounds count across repositories. Without a database there are none.
+fn start_rounds_over(session_id: &str) -> Result<(), Failure> {
+    if let Some(mut store) = open_existing_store()? {
+        deliver::start_rounds_over(&mut store, Agent::Claude, Some(session_id), Timestamp::now())?;
+    }
+    Ok(())
+}
+
+/// Claims the findings of `repo`'s worktree that the session has not seen, and prints the
+/// output that `findings_output` makes of their message. Once the session has had its
+/// rounds, prints instead, once, a note to you as Claude Code's `systemMessage`, which lets
+/// Claude stop or start without findings. Without a database there are none.
 fn deliver_unseen(
     paths: &Paths,
     repo: &Repo,
     session_id: &str,
-    print: impl FnOnce(&str) -> io::Result<()>,
+    push: Push,
+    out: &mut Output,
+    findings_output: impl FnOnce(&str) -> Value,
 ) -> Result<(), Failure> {
     let Some(mut store) = open_existing_store()? else {
         return Ok(());
     };
     let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
+        if push == Push::Prompt {
+            deliver::start_rounds_over(
+                &mut store,
+                Agent::Claude,
+                Some(session_id),
+                Timestamp::now(),
+            )?;
+        }
         return Ok(());
     };
-    let limit = Config::load(paths, Some(repo.worktree()))?.config.delivery.max_findings_per_commit;
     let findings = deliver::pending(&store, repo_id, repo.worktree())?;
+    let delivery = Config::load(paths, Some(repo.worktree()))?.config.delivery;
+    let limit = delivery.max_findings_per_commit;
     let selected =
         deliver::select(&findings, limit, Batch::Unseen, Agent::Claude, Encoding::JsonString);
-    let claimed =
-        deliver::claim(&mut store, selected, Agent::Claude, Some(session_id), Timestamp::now())?;
-    if let Some(text) = deliver::message(&claimed, findings.len(), Batch::Unseen, Agent::Claude) {
-        print(&text)?;
+    let claimed = deliver::claim(
+        &mut store,
+        selected,
+        Agent::Claude,
+        Some(session_id),
+        push,
+        delivery.max_rounds,
+        Timestamp::now(),
+    )?;
+    match claimed {
+        Claim::Findings(claimed) => {
+            let message = deliver::message(&claimed, findings.len(), Batch::Unseen, Agent::Claude);
+            if let Some(text) = message {
+                out.json(&findings_output(&text))?;
+            }
+        }
+        Claim::Limited { rounds } => {
+            out.json(&json!({ "systemMessage": deliver::rounds_note(rounds) }))?;
+        }
+        Claim::Withheld => {}
     }
     Ok(())
 }
