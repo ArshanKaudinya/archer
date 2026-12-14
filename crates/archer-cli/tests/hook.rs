@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use archer_core::agent::Agent;
 use archer_core::event::{Event, EventKind};
 use archer_core::finding::{
-    self, Category, FindingId, NewFinding, Origin, Pass, Severity, State, Stored,
+    self, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State, Stored,
+    Threshold,
 };
 use archer_core::queue::{self, Enqueued, JobId, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
@@ -171,7 +172,8 @@ impl Drop for Sandbox {
 }
 
 /// Adds a job for `commit` from the sandbox's repository, finished as `done` when `done`,
-/// and stores `findings` as its review's.
+/// and stores `findings` as its review's, gated on the default `delivery.min_severity`
+/// alone.
 fn seed(
     store: &mut Store,
     sandbox: &Sandbox,
@@ -206,10 +208,12 @@ fn seed(
         model: "qwen2.5-coder:14b@sha256:abc".to_owned(),
         prompt_version: 1,
     };
+    let min_confidence = MinConfidence::try_from(0.5).unwrap();
+    let threshold = Threshold { min_severity: Severity::Medium, min_confidence };
     findings
         .iter()
         .map(|finding| {
-            match finding::store(store, &origin, finding, &[], Severity::Medium, now).unwrap() {
+            match finding::store(store, &origin, finding, &[], threshold, now).unwrap() {
                 Stored::Inserted(id) => id,
                 other => panic!("expected a new finding, got {other:?}"),
             }

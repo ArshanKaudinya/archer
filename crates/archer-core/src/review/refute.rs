@@ -17,7 +17,7 @@ use super::{
 use crate::context::item::{Item, Source};
 use crate::context::token_ratio::TokenRatio;
 use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
-use crate::finding::{Gate, NewFinding, Severity, normalize_evidence};
+use crate::finding::{Gate, NewFinding, Severity, Threshold, normalize_evidence};
 use crate::git::{Blob, Repo};
 use crate::model::Backend;
 
@@ -103,7 +103,7 @@ const COMMENT_STARTS: [&str; 5] = ["#", "//", "/*", "*", "--"];
 /// Shorter lines, such as a lone `}`, are in most code.
 const MIN_ACCUSED_CHARS: usize = 4;
 
-/// Refutes the findings of `review` of `diff` that would be delivered at `min_severity` and
+/// Refutes the findings of `review` of `diff` that would be delivered at its `threshold` and
 /// are not `suppressed`, as `refutable` says: of those that a call of [`Review::sent`]
 /// showed and whose refutation fits its window, at most [`MAX_REFUTED`], the most severe
 /// first, then the most confident. Each reuses the prompt of that call up to its task, and
@@ -142,8 +142,8 @@ pub(crate) fn refute(
 
 /// Which findings of a review may be refuted.
 pub(crate) struct Refutable<'a> {
-    /// The severity from which a finding is delivered.
-    pub(crate) min_severity: Severity,
+    /// What a finding needs to be delivered.
+    pub(crate) threshold: Threshold,
     /// Whether a finding is suppressed when it is stored, as one rejected before, so that it
     /// is never delivered.
     pub(crate) suppressed: &'a dyn Fn(&Found) -> bool,
@@ -251,7 +251,8 @@ fn refute_sent(
 /// the most confident.
 fn candidates(findings: &[Found], refutable: &Refutable<'_>) -> Vec<usize> {
     let delivered = |found: &Found| {
-        Gate::for_severity(found.finding.severity, refutable.min_severity) == Gate::Deliver
+        let finding = &found.finding;
+        Gate::decide(finding.severity, finding.confidence, refutable.threshold) == Gate::Deliver
             && !(refutable.suppressed)(found)
     };
     let mut candidates: Vec<usize> =
@@ -664,7 +665,7 @@ mod tests {
     use super::*;
     use crate::context::budget::Window;
     use crate::diff::{FileDiff, parse};
-    use crate::finding::{Category, Pass, Report};
+    use crate::finding::{Category, MinConfidence, Pass, Report};
     use crate::model::{AnsweredBy, ChatRequest, ChatResponse, ModelError, StopReason};
     use crate::review::CallOutcome;
 
@@ -994,8 +995,15 @@ mod tests {
 
     const CONTEXT_TOKENS: u32 = 8192;
 
+    /// A threshold that gates on severity alone: every confidence these tests give but those
+    /// under 0.5 reaches its minimum confidence.
+    fn severity_gate(min_severity: Severity) -> Threshold {
+        Threshold { min_severity, min_confidence: MinConfidence::try_from(0.5).unwrap() }
+    }
+
     /// Refutes `findings` in a review of [`DIFF`] with one call that also read `kept`, on
-    /// `backend`, the cart file read as `file` gives it.
+    /// `backend`, the cart file read as `file` gives it, delivering from `min_severity` at
+    /// any confidence.
     fn refute_with(
         backend: &Scripted,
         findings: Vec<Found>,
@@ -1023,8 +1031,10 @@ mod tests {
             assert_eq!(path, "shop/cart.py");
             file.map(|file| file.as_bytes().to_vec())
         };
-        let refutable =
-            Refutable { min_severity, suppressed: &|found| found.finding.title.ends_with(" at 0") };
+        let refutable = Refutable {
+            threshold: severity_gate(min_severity),
+            suppressed: &|found| found.finding.title.ends_with(" at 0"),
+        };
         let refuted = refute(
             backend,
             &Deadline::never(),
@@ -1177,7 +1187,8 @@ mod tests {
         let sent = vec![sent_call(diff.clone(), &[])];
         let mut review = Review { findings, sent, ..Review::default() };
         let read = |_: &str| Some(cart_file().into_bytes());
-        let refutable = Refutable { min_severity: Severity::Medium, suppressed: &|_| false };
+        let refutable =
+            Refutable { threshold: severity_gate(Severity::Medium), suppressed: &|_| false };
         let (base, reads) = (Instant::now(), Mutex::new(0));
         let clock = || {
             let mut reads = reads.lock().unwrap();
@@ -1196,6 +1207,31 @@ mod tests {
         let refuted: Vec<bool> =
             review.findings.iter().map(|found| found.refutation.is_some()).collect();
         assert_eq!(refuted, [true, false, false]);
+    }
+
+    #[test]
+    fn a_finding_below_the_minimum_confidence_is_not_refuted_at_any_severity() {
+        let findings = vec![
+            finding(Severity::Critical, 0.85),
+            finding(Severity::Medium, 0.9),
+            finding(Severity::High, 0.89),
+        ];
+        let backend = Scripted::new(&[answer("cart.items = []", "", "real")]);
+        let diff = parse(DIFF).unwrap();
+        let sent = vec![sent_call(diff.clone(), &[])];
+        let mut review = Review { findings, sent, ..Review::default() };
+        let read = |_: &str| Some(cart_file().into_bytes());
+        let threshold =
+            Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT };
+        let refutable = Refutable { threshold, suppressed: &|_| false };
+
+        refute(&backend, &Deadline::never(), CONTEXT_TOKENS, &diff, &read, &refutable, &mut review)
+            .unwrap();
+
+        assert_eq!(backend.users().len(), 1);
+        let refuted: Vec<bool> =
+            review.findings.iter().map(|found| found.refutation.is_some()).collect();
+        assert_eq!(refuted, [false, true, false]);
     }
 
     #[test]
@@ -1359,7 +1395,8 @@ mod tests {
         let diff = parse(diff).unwrap();
         let sent = vec![sent_call(diff.clone(), kept)];
         let mut review = Review { findings: vec![found], sent, ..Review::default() };
-        let refutable = Refutable { min_severity: Severity::Medium, suppressed: &|_| false };
+        let refutable =
+            Refutable { threshold: severity_gate(Severity::Medium), suppressed: &|_| false };
         let read = |_: &str| file.map(|file| file.as_bytes().to_vec());
         refute(&backend, &Deadline::never(), CONTEXT_TOKENS, &diff, &read, &refutable, &mut review)
             .unwrap();
@@ -1488,7 +1525,12 @@ mod tests {
 
         let [found] = review.findings.as_slice() else { panic!("{review:?}") };
         assert_eq!(found.finding.severity, Severity::Low);
-        assert_eq!(Gate::for_severity(found.finding.severity, Severity::Medium), Gate::Report);
+        let gate = Gate::decide(
+            found.finding.severity,
+            found.finding.confidence,
+            severity_gate(Severity::Medium),
+        );
+        assert_eq!(gate, Gate::Report);
         assert_eq!(
             [Severity::Critical, Severity::High, Severity::Medium, Severity::Low].map(lowered),
             [Severity::High, Severity::Medium, Severity::Low, Severity::Low]
@@ -1608,7 +1650,8 @@ mod tests {
     ) -> Review {
         let diff: Vec<FileDiff> = sent.iter().flat_map(|call| call.files.clone()).collect();
         let mut review = Review { findings, sent, ..Review::default() };
-        let refutable = Refutable { min_severity: Severity::Medium, suppressed: &|_| false };
+        let refutable =
+            Refutable { threshold: severity_gate(Severity::Medium), suppressed: &|_| false };
         let read = |_: &str| Some(cart_file().into_bytes());
         refute(backend, &Deadline::never(), context_tokens, &diff, &read, &refutable, &mut review)
             .unwrap();

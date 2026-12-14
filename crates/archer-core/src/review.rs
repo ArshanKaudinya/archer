@@ -29,7 +29,7 @@ use crate::context::token_ratio::TokenRatio;
 use crate::context::{Context, LeftOut, Unavailable};
 use crate::diff::{FileDiff, render};
 use crate::escape;
-use crate::finding::{Category, NewFinding, Pass, Report, Severity};
+use crate::finding::{Category, NewFinding, Pass, Report, Severity, Threshold};
 use crate::model::{AnsweredBy, Backend, ChatRequest, ModelError, Sampling, StopReason};
 use grounding::{Grounded, Location};
 pub(crate) use merge::evidence_overlaps;
@@ -266,8 +266,12 @@ impl Found {
 /// Merges `reports` into findings as `context`'s review merges the reports of its passes. A
 /// review's finding made of some of its reports, because the others are dropped, may fall
 /// apart into several.
-pub(crate) fn merge_reports(reports: Vec<Report>, context: &Context) -> Vec<Found> {
-    merge::merge(reports.into_iter().map(Found::reported).collect(), &context.warnings)
+pub(crate) fn merge_reports(
+    reports: Vec<Report>,
+    context: &Context,
+    threshold: Threshold,
+) -> Vec<Found> {
+    merge::merge(reports.into_iter().map(Found::reported).collect(), &context.warnings, threshold)
 }
 
 /// A pass one call did not run.
@@ -478,7 +482,8 @@ pub struct Unfinished {
 /// model server may have cut is reported as [`Dropped::Truncated`] and asked again smaller,
 /// once, with every pass. A risky or cross-file change then gets the whole-change pass,
 /// whose lookups `lookups` answers. Then the findings of every call and pass about the same
-/// defect are merged into one, and each finding gathers the context's analyzer warnings on
+/// defect are merged into one, each taking one claim's severity and confidence as the gate
+/// at `threshold` weighs them, and each finding gathers the context's analyzer warnings on
 /// its lines.
 ///
 /// No model call outlives `deadline`. A pass not asked, or cut, because the time ran out is
@@ -495,6 +500,7 @@ pub(crate) fn review(
     context: &Context,
     lookups: &dyn Fn(&lookup::Lookup) -> Item,
     deadline: &Deadline<'_>,
+    threshold: Threshold,
 ) -> Result<Review, Unfinished> {
     let mut review = Review { context: ContextSummary::of(context), ..Review::default() };
     let budget = Budget { context_tokens: context.budget.context_tokens };
@@ -538,7 +544,8 @@ pub(crate) fn review(
             return Err(Unfinished { error, calls: review.calls });
         }
     }
-    review.findings = merge::merge(std::mem::take(&mut review.findings), &context.warnings);
+    let findings = std::mem::take(&mut review.findings);
+    review.findings = merge::merge(findings, &context.warnings, threshold);
     Ok(review)
 }
 
@@ -2047,14 +2054,18 @@ index 1111111..2222222 100644
         let model = Passes::new(|task| if task.starts_with("security") { INSECURE } else { FOUND });
         let review = review_on(&model, &files, &[], &PASSES).unwrap();
 
-        let [merged] = merge::merge(review.findings, &[]).try_into().unwrap();
+        let min_confidence = crate::finding::MinConfidence::try_from(0.5).unwrap();
+        let every = Threshold { min_severity: Severity::Low, min_confidence };
+
+        let [merged] = merge::merge(review.findings, &[], every).try_into().unwrap();
 
         let finding = &merged.finding;
         assert_eq!((finding.line_start, finding.line_end), (43, 43), "grounded lines");
         assert_eq!((finding.category, finding.severity), (Category::Security, Severity::Critical));
         assert_eq!(
             (finding.title.as_str(), finding.confidence),
-            ("Refunds bypass the captured check", 0.9)
+            ("Refunds bypass the captured check", 0.8),
+            "the strongest claim"
         );
         let reports: Vec<(Pass, Category, u32)> = merged
             .reports

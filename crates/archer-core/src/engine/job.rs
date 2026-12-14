@@ -2,7 +2,7 @@
 //! the queue.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -19,8 +19,8 @@ use crate::context::{self, Context, ContextError, Request};
 use crate::diff::{self, DiffError, FileDiff, SkipReason};
 use crate::escape;
 use crate::finding::{
-    self, FindingError, FindingId, Fingerprint, Gate, Origin, Pass, Report, Reported, Severity,
-    Stored,
+    self, Claim, FindingError, FindingId, Fingerprint, Gate, Origin, Pass, Report, Reported,
+    Stored, Taken, Threshold,
 };
 use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
@@ -106,8 +106,8 @@ pub struct ReviewSummary {
     /// its other reports.
     pub suppressed: usize,
     /// Findings stored, new or updated, with `gate = 'report'`: their severity is below
-    /// `delivery.min_severity`, or a refutation found code to prevent them, so this review
-    /// sends none of them to an agent.
+    /// `delivery.min_severity`, their confidence below `delivery.min_confidence`, or a
+    /// refutation found code to prevent them, so this review sends none of them to an agent.
     pub report_only: usize,
     /// Findings merged into another one of the review about the same lines, from another pass
     /// or another call, or stored on the finding of another that quotes the same code.
@@ -398,8 +398,8 @@ fn review_and_store(
         triage: context.triage.clone(),
         ..ReviewSummary::default()
     };
-    let min_severity = reviewer.config.delivery.min_severity;
-    let storing = Storing { job, model: backend.model_id(), context: &context, min_severity, now };
+    let threshold = reviewer.config.delivery.threshold;
+    let storing = Storing { job, model: backend.model_id(), context: &context, threshold, now };
     let stored = store_run(store, &storing, &review)?;
     tally(&mut summary, &stored.parts);
     summary.report_only = stored.report_only;
@@ -424,16 +424,24 @@ fn store_run(
     for found in &review.findings {
         finding::validate_reported(&found.finding, &found.reports)?;
     }
-    let Storing { job, now, .. } = *storing;
+    let Storing { job, context, threshold, now, .. } = *storing;
+    let input = folded(
+        &context.items.iter().map(|numbered| numbered.item.text()).collect::<Vec<_>>().join("\n"),
+    );
+    let report_only = |found: &Found| is_refuted(found) || is_dictated(found, &input);
+    let claim_of = |found: &Found| {
+        let finding = &found.finding;
+        Claim::weigh(finding.severity, finding.confidence, report_only(found), threshold)
+    };
     Ok(store.write_unless_refused(|tx| {
         forget_earlier_run(tx, job.id)?;
         keep_calls(tx, job.id, &review.calls, now)?;
         keep_discarded(tx, job.id, &review.dropped, now)?;
-        let parts = match keep_findings(tx, storing, &review.findings)? {
+        let parts = match keep_findings(tx, storing, &report_only, &review.findings)? {
             Ok(parts) => parts,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        keep_refutations(tx, job.id, &parts)?;
+        keep_refutations(tx, job.id, &parts, &claim_of)?;
         let report_only = count_report_only(tx, &parts)?;
         Ok(Ok(StoredRun { parts, report_only }))
     })??)
@@ -489,10 +497,13 @@ fn folded(text: &str) -> String {
         .to_owned()
 }
 
-/// The finding of the review whose severity, and so gate, each stored row took: the one it
-/// was inserted or updated as, or a later one folded into it with a higher severity, as
-/// [`finding::store_in`] decides.
-fn setters(stored: &[StoredParts]) -> HashMap<FindingId, &Found> {
+/// The finding of the review whose severity and confidence each stored row took, each
+/// weighed as `claim_of` says: the one it was inserted or updated as, or a later one folded
+/// into it that outranks it, as [`finding::store_in`] decides.
+fn setters<'a>(
+    stored: &'a [StoredParts],
+    claim_of: &dyn Fn(&Found) -> Claim,
+) -> HashMap<FindingId, &'a Found> {
     let mut setters: HashMap<FindingId, &Found> = HashMap::new();
     for (outcome, found) in stored.iter().flatten() {
         match *outcome {
@@ -501,7 +512,7 @@ fn setters(stored: &[StoredParts]) -> HashMap<FindingId, &Found> {
             }
             Stored::Folded(id) => {
                 let holder = setters.entry(id).or_insert(found);
-                if found.finding.severity > holder.finding.severity {
+                if claim_of(found).outranks(&claim_of(holder)) {
                     *holder = found;
                 }
             }
@@ -539,7 +550,7 @@ struct Storing<'a> {
     job: &'a Job,
     model: &'a str,
     context: &'a Context,
-    min_severity: Severity,
+    threshold: Threshold,
     now: Timestamp,
 }
 
@@ -551,9 +562,10 @@ struct Storing<'a> {
 fn keep_findings(
     tx: &Connection,
     storing: &Storing<'_>,
+    report_only: &dyn Fn(&Found) -> bool,
     findings: &[Found],
 ) -> rusqlite::Result<Result<Vec<StoredParts>, FindingError>> {
-    let Storing { job, model, context, min_severity, now } = *storing;
+    let Storing { job, model, context, threshold, now } = *storing;
     let prints: Vec<Fingerprint> =
         findings.iter().flat_map(|found| found.reports.iter().map(report_print)).collect();
     let rejected = finding::rejected_among(tx, job.repo, &prints)?;
@@ -561,10 +573,7 @@ fn keep_findings(
         Target::Commit(id) | Target::Range { head: id, .. } => Some(id.clone()),
         Target::Snapshot(_) => None,
     };
-    let input = folded(
-        &context.items.iter().map(|numbered| numbered.item.text()).collect::<Vec<_>>().join("\n"),
-    );
-    let mut taken = HashSet::new();
+    let mut taken = Taken::new();
     let mut stored = Vec::with_capacity(findings.len());
     for found in findings {
         let (refused, kept): (Vec<Report>, Vec<Report>) = found
@@ -575,8 +584,8 @@ fn keep_findings(
         let parts = if refused.is_empty() {
             vec![found.clone()]
         } else {
-            let mut parts = review::merge_reports(refused, context);
-            parts.extend(review::merge_reports(kept, context));
+            let mut parts = review::merge_reports(refused, context, threshold);
+            parts.extend(review::merge_reports(kept, context, threshold));
             parts
         };
         let mut outcomes = Vec::with_capacity(parts.len());
@@ -591,8 +600,8 @@ fn keep_findings(
                 origin: &origin,
                 finding: &part.finding,
                 reports: &part.reports,
-                min_severity,
-                report_only: is_refuted(&part) || is_dictated(&part, &input),
+                threshold,
+                report_only: report_only(&part),
                 now,
             };
             match finding::store_in(tx, &reported, &mut taken)? {
@@ -760,13 +769,18 @@ fn keep_discarded(
 
 /// Keeps, for each row a run of job `id` stored, the refutation of the finding whose severity
 /// it took, so that the refutation explains the row's severity and gate.
-fn keep_refutations(tx: &Connection, id: JobId, stored: &[StoredParts]) -> rusqlite::Result<()> {
+fn keep_refutations(
+    tx: &Connection,
+    id: JobId,
+    stored: &[StoredParts],
+    claim_of: &dyn Fn(&Found) -> Claim,
+) -> rusqlite::Result<()> {
     let mut keep = tx.prepare_cached(
         "INSERT INTO refutations (finding_id, job_id, verdict, failing_input, trace,
                                   preventing_code, reason)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    for (finding, found) in setters(stored) {
+    for (finding, found) in setters(stored, claim_of) {
         let Some(refutation) = &found.refutation else { continue };
         let Refutation { verdict, failing_input, trace, preventing_code, reason } = refutation;
         keep.execute(params![
@@ -807,11 +821,12 @@ fn run_review(
     if !config.review.cache {
         let store = RefCell::new(store);
         let lookups = |lookup: &Lookup| sources.run(&mut store.borrow_mut(), lookup);
-        return Ok((review::review(reviewer.backend, context, &lookups, deadline)?, 0));
+        let threshold = config.delivery.threshold;
+        return Ok((review::review(reviewer.backend, context, &lookups, deadline, threshold)?, 0));
     }
     let cached = Cached::new(reviewer.backend, store, now);
     let lookups = |lookup: &Lookup| cached.with_store(|store| sources.run(store, lookup));
-    let review = review::review(&cached, context, &lookups, deadline)?;
+    let review = review::review(&cached, context, &lookups, deadline, config.delivery.threshold)?;
     Ok((review, cached.errors()))
 }
 
@@ -849,7 +864,7 @@ fn run_refutation(
     let suppressed =
         |found: &Found| found.reports.iter().any(|report| rejected.contains(&report_print(report)));
     let refutable = refute::Refutable {
-        min_severity: reviewer.config.delivery.min_severity,
+        threshold: reviewer.config.delivery.threshold,
         suppressed: &suppressed,
     };
     if !reviewer.config.review.cache {
@@ -1072,7 +1087,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::finding::{Actor, Category, Filter, Finding, NewFinding, Pass, Verdict};
+    use crate::finding::{
+        Actor, Category, Filter, Finding, MinConfidence, NewFinding, Pass, Severity, Verdict,
+    };
     use crate::git::CommitId;
     use crate::model::with_default_tag;
     use crate::model::{
@@ -1098,7 +1115,7 @@ mod tests {
     }
 
     impl Setting {
-        /// A setting that does not refute findings, which most replays do not answer.
+        /// A setting with Archer's defaults, which do not refute findings.
         fn new() -> Setting {
             let home = TempDir::new().unwrap();
             let paths = Paths::from_vars(|name| {
@@ -1108,7 +1125,6 @@ mod tests {
             let mut config = Config::load(&paths, None).unwrap().config;
             config.notes.embed_model = None;
             config.model.context_tokens = 8192;
-            config.review.refute = false;
             Setting {
                 config,
                 bin: TempDir::new().unwrap(),
@@ -1680,7 +1696,7 @@ mod tests {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
         let mut setting = Setting::new();
-        setting.config.delivery.min_severity = finding::Severity::Critical;
+        setting.config.delivery.threshold.min_severity = finding::Severity::Critical;
         let target = Target::Commit(second);
         let context = setting.context(&mut store, dir.path(), &target);
         let job = claim(&mut store, repo, dir.path(), target);
@@ -1779,7 +1795,7 @@ mod tests {
     #[test]
     fn a_finding_the_refutation_cannot_settle_is_lowered_gated_again_and_keeps_its_refutation() {
         let mut setting = refuting();
-        setting.config.delivery.min_severity = finding::Severity::High;
+        setting.config.delivery.threshold.min_severity = finding::Severity::High;
 
         let refuted = refuted_with(&setting, refutation("unsure", ""));
 
@@ -1860,7 +1876,16 @@ mod tests {
             vec![(Stored::Folded(id), refuted(finding::Severity::High, RefutationVerdict::Unsure))],
         ];
 
-        let setters = setters(&stored);
+        let at_medium = Threshold {
+            min_severity: finding::Severity::Medium,
+            min_confidence: MinConfidence::try_from(0.5).unwrap(),
+        };
+        let claim_of = |found: &Found| {
+            let finding = &found.finding;
+            Claim::weigh(finding.severity, finding.confidence, is_refuted(found), at_medium)
+        };
+
+        let setters = setters(&stored, &claim_of);
 
         let reasons: Vec<&str> = setters
             .values()
@@ -1870,13 +1895,46 @@ mod tests {
     }
 
     #[test]
-    fn with_refutation_off_no_refutation_is_asked() {
+    fn refutation_is_off_by_default_so_no_refutation_is_asked() {
         let refuted = refuted_with(&Setting::new(), refutation("not_real", "def total(items):"));
 
         assert_eq!(refuted.asked, 0);
         assert_eq!((refuted.summary.calls, refuted.summary.inserted), (2, 1));
         assert_eq!(findings(&refuted.store)[0].severity, finding::Severity::High);
         assert!(refutation_rows(&refuted.store, refuted.job).is_empty());
+    }
+
+    #[test]
+    fn a_finding_below_the_minimum_confidence_is_stored_report_only_and_never_refuted() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = refuting();
+        let target = Target::Commit(second);
+        let context = setting.context(&mut store, dir.path(), &target);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let unsure = json!({"reasoning": "", "findings": [{
+            "path": "calc.py",
+            "evidence": EVIDENCE,
+            "line_start": 2,
+            "line_end": 2,
+            "title": "The total leaves out the last item",
+            "body": "Subtracting one changes the sum, not the number of items.",
+            "category": "logic",
+            "severity": "critical",
+            "confidence": 0.85,
+        }]})
+        .to_string();
+        let answers = answering(&context, |_| unsure.clone());
+        let backend = Refuting::new(answers, refutation("real", ""));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(backend.refutations.load(Ordering::SeqCst), 0);
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.report_only), (1, 1));
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.severity, stored.gate), (finding::Severity::Critical, Gate::Report));
+        assert!(refutation_rows(&store, job.id).is_empty());
     }
 
     #[test]
@@ -2752,12 +2810,12 @@ mod tests {
         let [stored] = findings(&store).try_into().unwrap();
         assert_eq!(
             (stored.category, stored.severity, stored.confidence),
-            (Category::Security, finding::Severity::High, 0.95)
+            (Category::Security, finding::Severity::High, 0.9)
         );
         assert_eq!(
             (stored.pass, stored.prompt_version, stored.title.as_str(), stored.evidence.as_str()),
             (Pass::Correctness, 3, "The total leaves out the last item", EVIDENCE),
-            "the wording of the more severe correctness finding"
+            "the severity, confidence and wording of the more severe correctness finding"
         );
     }
 
@@ -2766,7 +2824,7 @@ mod tests {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
         let mut setting = Setting::new();
-        setting.config.delivery.min_severity = finding::Severity::High;
+        setting.config.delivery.threshold.min_severity = finding::Severity::High;
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
         let report = |category: &str, severity: &str| {
             json!({"reasoning": "", "findings": [{
@@ -2778,7 +2836,7 @@ mod tests {
                 "body": "b",
                 "category": category,
                 "severity": severity,
-                "confidence": 0.8,
+                "confidence": 0.9,
             }]})
             .to_string()
         };
@@ -2795,6 +2853,65 @@ mod tests {
         assert_eq!((summary.inserted, summary.merged, summary.report_only), (1, 1, 0));
         let [stored] = findings(&store).try_into().unwrap();
         assert_eq!((stored.severity, stored.gate), (finding::Severity::High, Gate::Deliver));
+    }
+
+    /// Reviews [`repo_with_bug`]'s second commit in `setting`, the security pass reporting
+    /// `security` and every other pass `logic` about the same line, each a severity and a
+    /// confidence, and returns the summary and the one finding stored.
+    fn merged_from(
+        setting: &Setting,
+        security: (&str, f64),
+        logic: (&str, f64),
+    ) -> (ReviewSummary, Finding) {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
+        let report = |category: &str, (severity, confidence): (&str, f64)| {
+            json!({"reasoning": "", "findings": [{
+                "path": "calc.py",
+                "evidence": EVIDENCE,
+                "line_start": 2,
+                "line_end": 2,
+                "title": format!("A {severity} {category} finding"),
+                "body": "b",
+                "category": category,
+                "severity": severity,
+                "confidence": confidence,
+            }]})
+            .to_string()
+        };
+        let backend = answering_passes(&context, |pass, _| match pass {
+            Pass::Security => report("security", security),
+            _ => report("logic", logic),
+        });
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        let [stored] = findings(&store).try_into().unwrap();
+        (ran.review.unwrap(), stored)
+    }
+
+    #[test]
+    fn a_merged_finding_none_of_whose_claims_passes_the_gate_alone_is_report_only_unrefuted() {
+        let (summary, stored) = merged_from(&refuting(), ("high", 0.85), ("low", 0.95));
+
+        assert_eq!((summary.inserted, summary.merged, summary.report_only), (1, 1, 1));
+        assert_eq!((summary.calls, summary.refuted), (2, 0), "no refutation was asked");
+        assert_eq!((stored.severity, stored.gate), (finding::Severity::High, Gate::Report));
+        assert!((stored.confidence - 0.85).abs() < 1e-9, "{}", stored.confidence);
+        assert_eq!(stored.title, "A high security finding");
+    }
+
+    #[test]
+    fn a_merged_finding_with_a_claim_that_passes_the_gate_alone_is_delivered_as_that_claim() {
+        let (summary, stored) = merged_from(&Setting::new(), ("high", 0.85), ("medium", 0.9));
+
+        assert_eq!((summary.inserted, summary.merged, summary.report_only), (1, 1, 0));
+        assert_eq!((stored.severity, stored.gate), (finding::Severity::Medium, Gate::Deliver));
+        assert!((stored.confidence - 0.9).abs() < 1e-9, "{}", stored.confidence);
+        assert_eq!(stored.title, "A medium logic finding");
     }
 
     #[test]
@@ -3194,7 +3311,7 @@ mod tests {
             job: &job,
             model: MODEL,
             context: &context,
-            min_severity: Severity::Low,
+            threshold: setting.config.delivery.threshold,
             now: FINISHED,
         };
 
@@ -3269,7 +3386,7 @@ mod tests {
             job: &job,
             model: MODEL,
             context: &context,
-            min_severity: Severity::Medium,
+            threshold: setting.config.delivery.threshold,
             now: FINISHED,
         };
 
@@ -3297,7 +3414,7 @@ mod tests {
                 pass: Pass::Correctness,
                 category: Category::Logic,
                 severity,
-                confidence: 0.8,
+                confidence: 0.9,
                 title: "Title".to_owned(),
                 body: "The body.".to_owned(),
                 evidence: EVIDENCE.to_owned(),
@@ -3323,14 +3440,14 @@ mod tests {
             job: &job,
             model: MODEL,
             context: &context,
-            min_severity: Severity::Medium,
+            threshold: setting.config.delivery.threshold,
             now: FINISHED,
         };
 
         let stored = store_run(&mut store, &storing, &review).unwrap();
 
         let [row] = findings(&store).try_into().unwrap();
-        assert_eq!((row.severity, row.gate), (Severity::High, Gate::Deliver));
+        assert_eq!((row.severity, row.gate), (Severity::Medium, Gate::Deliver));
         assert_eq!(stored.report_only, 0);
     }
 

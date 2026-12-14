@@ -26,7 +26,7 @@ measures the code it was built from.
 | `--case <name>` | every case | Runs only this case; repeat it for several |
 | `--runs <n>` | `3` | Reviews of each case. Results vary slightly even at temperature 0 |
 | `--model <name>` | Archer's default | The model to review with |
-| `--without refutation` | | Reviews without [refutation](../docs/review.md#refutation), by writing `review.refute = false` into Archer's config, to measure what it adds. The report's first line ends `· without refutation`, and its JSON lists it under `without` |
+| `--with refutation` | | Reviews with [refutation](../docs/review.md#refutation), which Archer leaves off by default, by writing `review.refute = true` into Archer's config, to measure what it adds. The report's first line ends `· with refutation`, and its JSON lists it under `with`. Without it the suite measures Archer's defaults |
 | `--work <dir>` | `target/evals/<unix time>` | A new or empty folder for the repositories and Archer's home |
 | `--json` | | One JSON object with every run's raw result and the totals |
 
@@ -99,9 +99,9 @@ budget     1 of 24 finished jobs ran out of time, and skipped what was left
 - A review that fails or passes its 10-minute limit counts as missed, and is listed. The
   engine finishes a timed-out job before the next, so the next review's time includes it.
 
-A finding counts as delivered when its `gate` is `deliver`, as the default
-`delivery.min_severity` of `medium` decides; a report-only finding neither finds a defect
-nor counts as false. `--json` keeps every
+A finding counts as delivered when its `gate` is `deliver`, as the defaults
+`delivery.min_severity` of `medium` and `delivery.min_confidence` of 0.9 decide; a
+report-only finding neither finds a defect nor counts as false. `--json` keeps every
 finding, whether it was delivered and which expected defects it finds, so two runs can be
 compared exactly.
 

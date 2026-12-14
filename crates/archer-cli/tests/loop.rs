@@ -710,7 +710,8 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
     let sandbox = Sandbox::new(&model.url);
     let config = sandbox.root.join("c/archer/config.toml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, format!("[model]\ncontext_tokens = {CONTEXT_TOKENS}\n")).unwrap();
+    let text = format!("[model]\ncontext_tokens = {CONTEXT_TOKENS}\n\n[review]\nrefute = true\n");
+    fs::write(&config, text).unwrap();
     sandbox.install();
     fs::write(sandbox.repo().join("stats.py"), long_functions(40)).unwrap();
     sandbox.git(&["add", "stats.py"]);

@@ -360,7 +360,7 @@ mod tests {
     use super::*;
     use crate::context::token_ratio::TokenRatio;
     use crate::diff::parse;
-    use crate::finding::{NewFinding, Severity};
+    use crate::finding::{MinConfidence, NewFinding, Severity, Threshold};
     use crate::model::{
         AnsweredBy, Cached, ChatRequest, ChatResponse, ModelError, StopReason, Timings,
     };
@@ -632,7 +632,11 @@ mod tests {
         };
 
         run(&model, &change(&[CHARGE], Vec::new()), &mut review);
-        let merged = merge::merge(review.findings, &[]);
+        let every = Threshold {
+            min_severity: Severity::Low,
+            min_confidence: MinConfidence::try_from(0.5).unwrap(),
+        };
+        let merged = merge::merge(review.findings, &[], every);
 
         let plan_user = &model.users()[0];
         assert!(

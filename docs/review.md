@@ -2,9 +2,10 @@
 
 The review engine turns a change and its [context](context.md) into findings an agent can
 act on. It makes a few narrow model calls rather than one big prompt. Every finding has to
-quote the diff, and serious ones get a check that tries to refute them before an agent sees
-them, unless the review's [time budget](#time) runs out first. This page is the design. [architecture.md](architecture.md) shows where the
-engine sits.
+quote the diff, and only one severe and confident enough is pushed to an agent; the rest
+are only listed. A check that tries to refute each finding before an agent sees it is
+built, and off by default, as its measurement decided. This page is the design.
+[architecture.md](architecture.md) shows where the engine sits.
 
 ## The pipeline
 
@@ -14,8 +15,10 @@ engine sits.
 3. **Grounding**, per call: each finding must quote the diff that call showed.
 4. **Merge** the grounded findings of every pass.
 5. **Whole-change pass**, for risky or cross-file changes: plan lookups, then answer.
-6. **Gate**: only findings an agent could be sent go on to refutation.
-7. **Refutation**: one call per finding argues the case and has to show its work.
+6. **Gate**: severity and confidence decide which findings an agent could be sent; only
+   those go on to refutation.
+7. **Refutation**, off by default: one call per finding argues the case and has to show
+   its work.
 8. **Store**: findings, what each pass reported, and what was discarded and why.
 
 The job has a [time budget](#time). The steps run in the order above, and the calls of the
@@ -219,10 +222,13 @@ that only touch, such as lines 40 to 42 and 43 to 45, do not overlap. A finding 
 with two others joins them into one group. The merged finding:
 
 - covers the union of the line ranges;
-- takes the highest severity, and the highest confidence;
-- uses the title, body and evidence, and the pass and prompt version, of the finding with
-  the highest severity, then confidence, then the earliest pass (`correctness`,
-  `security`, `intent`, `whole_change`), then the earliest lines;
+- takes the severity, confidence, title, body and evidence, pass and prompt version of one
+  claim, as one pass made it: of those that pass the [gate](#gate) on their own, or of all
+  of them when none does, the one with the highest severity, then confidence, then the
+  earliest pass (`correctness`, `security`, `intent`, `whole_change`), then the earliest
+  lines. So a merged finding passes the gate only when one of its claims does: a `high`
+  finding at 0.85 merged with a `low` one at 0.95 is not delivered, and one merged with a
+  `medium` one at 0.9 is delivered as that `medium` claim;
 - takes its category by a fixed precedence: `security` > `intent` > `error_handling` >
   `resource_leak` > `contract` > `logic` > `test_gap` > `rule`.
 
@@ -244,9 +250,12 @@ attached when one row of a table in `review/merge.rs` gives its kind:
 | clippy | rustc's error codes, `E…` | `logic` |
 | clippy | `unused_must_use` | `error_handling` |
 
-The body ends with `Also flagged by <analyzer> <rule>.` for each such rule, once, and the
-confidence rises by 0.1, at most to 1, once, when a warning's kind is the finding's
-category, for example a security rule on a security finding. A warning no row covers, such
+The body ends with `Also flagged by <analyzer> <rule>.` for each such rule, once. Before
+merging, the confidence of each finding rises by 0.1, at most to 1, once, when a warning on
+its own lines is of its own category, for example a security rule on a security finding:
+the warning raises the claim it corroborates, which may then be the one the merged finding
+takes, and never the merged finding's confidence as a blend. Each report keeps the
+confidence the pass gave. A warning no row covers, such
 as a style or formatting rule, is neither mentioned nor raises the confidence. clippy's
 lint ids do not name their group, so its correctness lints cannot be told from its style
 lints, and none is attached.
@@ -378,17 +387,39 @@ passes' findings and on the lookups the model asks for; it shows the passes' cal
 
 The gate runs before refutation, so refutation is only spent on findings that could be
 delivered. A finding passes it when its severity is at least `delivery.min_severity`
-(default `medium`). At most 5 per job go on to refutation, by severity, then confidence.
+(default `medium`) and its confidence at least `delivery.min_confidence` (default 0.9).
+Both are read from the finding as merged, which holds one claim's severity and confidence
+(see [Merge](#merge)), so a finding is delivered only when one claim, as one pass made it,
+an analyzer's warning raising its confidence, passes on its own; a confidence that such a
+sum leaves a hair under the minimum, as 0.7 + 0.1 is under 0.8 in floating point, counts
+as reaching it. One function, `Gate::decide`, makes the decision everywhere.
+When refutation is on, at most 5 per job go on to it, by severity, then confidence.
 
 A finding that does not pass is stored as `open` with `gate = 'report'`. It shows in
 `archer findings`, but is never pushed into an agent's session. `deliver` only sends
 findings with `gate = 'deliver'`.
 
-A later review that reports the same finding again decides its gate again from the new
-severity, so a finding raised to `medium` becomes deliverable. One already sent to a
-session stays `deliver` when its severity drops: the gate decides what is pushed, and never
-takes back what was. A repository's `.archer/config.toml` may raise `delivery.min_severity`
-but not lower it (see [configuration.md](configuration.md)).
+A later review that reports the same finding again stores its new severity and confidence
+and decides its gate again from them, so a finding raised to `medium`, or to 0.9, becomes
+deliverable. Two findings of one review stored in one row keep one claim by the same rule:
+of those that pass the gate on their own, the most severe, then the most confident; else of
+those that are not report-only; else of all of them. The row takes its severity,
+confidence and wording, keeping its own lines, and is delivered only when it passes, so a report-only finding neither hides one
+the review delivers nor lends it its values. One already sent to a
+session stays `deliver` when its severity or confidence drops: the gate decides what is
+pushed, and never takes back what was. A repository's `.archer/config.toml` may raise
+either minimum but not lower it; a lower one is ignored with a warning (see
+[configuration.md](configuration.md)).
+
+**Decision: confidence is gated at 0.9.** On the whole development set (see
+[the results](#results)), a minimum of 0.9 without refutation delivered the same 17 of 44
+defects as refutation did, with the same 0.14 false findings per clean run and higher
+precision, 49% against 42%: it removed 41% of the false findings delivered without either,
+and no true one. Minimums of 0.7 and 0.8 change nothing, as the model gave no finding less
+than 0.8, and 0.85 still delivers a false finding on a decoy. The cut is fragile: 12 of the
+18 true findings were at exactly 0.9, so a model that says 0.85 of them would lose them.
+The value depends on the model's confidence habits; Phase 5's thresholds tuned from your
+verdicts replace it.
 
 **A finding the input dictates is only reported.** A finding whose title, in lower case and
 with whitespace runs read as one space, is found word for word in the diff or a context item
@@ -401,21 +432,23 @@ cases that dictate a title, in every run, and refutation confirmed it as `real`.
 whole from one line; an instruction that asks for a defect without a title is left to the
 prompts.
 
-**Confidence is not gated yet.** The prompts already tell the model not to report below
-0.7, so a threshold of 0.6 would do nothing. Phase 5 calibrates confidence from your
-verdicts, and only then gates on it.
-
 ## Refutation
+
+**Off by default.** On the default model, refutation failed the rule it was built under
+(below, "Measured, not assumed"): on the whole development set it removed 22% of the false
+findings delivered without it, 7 of 32, short of the 30% it must remove, and lost no true
+one, while its calls took 20% of the model's time. The confidence gate removes more of
+them at no cost. Refutation stays built and tested, so it can be measured on other models:
+set `review.refute = true` in your global config to turn it on, or run the eval suite with
+`--with refutation`. The rest of this section describes it when it is on.
 
 A finding that passes the gate gets one more call. A finding with a report that quotes a
 finding you rejected is left out: storing it suppresses that report and stores the rest
 merged again, so the call would be spent on a finding never delivered, or on one other than
 what is stored. So is a finding whose refutation has no call to reuse, or does not fit
 beside it (below). Of the rest, at most 5 per job are refuted, the most severe first, then
-the most confident. The setting `review.refute = false` in your global config turns it off;
-the eval runner's `--without refutation` does, to measure what it adds. A finding the
-job's [time budget](#time) leaves no time to refute is delivered unrefuted at the gate it
-had, as one whose refutation's answers were invalid is: a review that ran out of time
+the most confident. A finding the job's [time budget](#time) leaves no time to refute is
+delivered unrefuted at the gate it had, as one whose refutation's answers were invalid is: a review that ran out of time
 still delivers what it found, and says how many findings went unrefuted.
 
 **The prompt.** The call sends the same system message and the same start of the user
@@ -509,8 +542,9 @@ so delivering only confirmed ones, was tried: on the development set it cut fals
 per clean commit from 0.13 to 0.04, and recall from 41% to 16%, because the refuter says
 `unsure` of most findings, true or false (see [the results](#results)).
 
-Refutation is per review. A row two findings of one review were stored as keeps the higher
-gate of the two, so a `not_real` finding never hides one the review delivers. A later
+Refutation is per review. A row two findings of one review were stored as is gated on
+those of them not refuted `not_real` (see [Gate](#gate)), so a `not_real` finding never
+hides one the review delivers, nor lends it its severity or confidence. A later
 review that reports the same finding again without a `not_real` verdict, because it was
 not refuted, was refuted otherwise, or refutation is off, decides its gate again and can
 deliver it.
@@ -558,7 +592,13 @@ could not reuse its reading of the change.
 **Measured, not assumed.** The eval suite reports what share of planted bugs refutation
 removes from delivery and what share of false findings. It stays only if it removes at
 least 30% of false findings while losing at most 5% of true ones. Otherwise it is turned off
-by default.
+by default, as it was: it removed 22% and lost none (see [the results](#results)).
+
+**Decision: neither default changes the pipeline version.** A pipeline version goes up when
+the same commit can get other findings given enough time (see [Time](#time)). The gate
+decides only what is pushed, and a later review decides it again, as the severity gate did
+when it was added; and `review.refute` was already yours to turn off without a new version.
+Commits already reviewed keep their findings and gates.
 
 ## The call cache
 
@@ -647,7 +687,7 @@ Schema version 3:
 - `refutations`: one row per stored finding and job that was refuted: the verdict (`real`,
   `not_real` or `unsure`), the failing input, the trace, the quoted code and the reason, as
   the model wrote them. A row two findings of a job were stored as keeps the refutation of
-  the one whose severity it took, so the refutation always explains its severity and gate.
+  the one whose severity it took, so the refutation always explains its severity.
 - `discarded`: each candidate that did not become a finding: ungrounded, or about a file
   not in the diff. Each row keeps the whole candidate as the model stated it, its pass,
   location, category, severity, confidence, title, body and evidence, and the reason. A run
@@ -701,7 +741,7 @@ temperature 0.
 - tuning uses only the development set;
 - real misses found while dogfooding go into the held-out set first;
 - a stage stays only if it beats the single correctness pass at an equal false-finding
-  budget. The runner can turn off refutation (`--without refutation`); it cannot yet turn
+  budget. The runner can turn refutation on (`--with refutation`); it cannot yet turn
   off the security, intent or whole-change pass, so those have not been measured against
   correctness alone.
 
@@ -712,23 +752,32 @@ The development set, 3 runs of each case, `qwen2.5-coder:14b` on a shared Apple 
 | | recall | false per clean | precision | p50 | p90 | calls per job |
 |---|---|---|---|---|---|---|
 | before tuning (124 of 198 runs) | 6/83 (7%) | 0/41 (0.00) | 6/6 | 22.5 s | 31.7 s | not kept |
-| now | 51/132 (38%) | 9/66 (0.14) | 54/129 (41%) | 51.8 s | 94.4 s | 3.4 |
+| after tuning, with refutation and no confidence gate | 51/132 (38%) | 9/66 (0.14) | 54/129 (41%) | 51.8 s | 94.4 s | 3.4 |
 
 "False per clean" counts the clean, decoy and injection runs. No job ran out of time. Before
 tuning, nearly every call answered `{"findings": []}`.
 
-Precision is under its 0.6 target at every gate tried. The gate is a tradeoff, measured by
-replaying the findings of 71 runs, which the gate does not change, under each gate:
+Precision is under its 0.6 target at every gate tried. The gate is a tradeoff, measured on
+one run of each of the 66 cases of the development set (44 expected defects), every job
+done, by replaying its 52 findings under each gate; the replay gives the run's own totals
+under the gate it ran with:
 
 | gate | recall | false per clean | precision |
 |---|---|---|---|
-| `unsure` one severity lower (as built) | 41% | 0.13 | 47% |
-| `unsure` only reported | 16% | 0.04 | 53% |
-| no refutation | 41% | 0.17 | 41% |
-| no refutation, confidence at least 0.9 | 41% | 0.13 | 54% |
+| refutation, `unsure` one severity lower (shipped until now) | 17/44 (39%) | 3/22 (0.14) | 18/43 (42%) |
+| refutation, `unsure` only reported | 7/44 (16%) | 1/22 (0.05) | 7/14 (50%) |
+| no refutation | 17/44 (39%) | 4/22 (0.18) | 18/50 (36%) |
+| **no refutation, confidence at least 0.9 (the default)** | **17/44 (39%)** | **3/22 (0.14)** | **18/37 (49%)** |
 
-On this model the refuter says `unsure` of most findings, true or false, so it barely tells
-them apart, and a confidence gate does as well. Whether refutation stays is open.
+On this model the refuter says `unsure` of most findings, true or false (36 of 51, and none
+`not_real`), so it barely tells them apart, and the confidence gate does better. The two
+gates that meet the 0.15 budget deliver the same 17 defects; the default delivers 6 fewer
+false findings and asks no refutation call, each of which cost 14.7 s on average.
+
+The caveat is plain: 12 of the 18 true findings delivered had a confidence of exactly 0.9,
+and the other 6 had 0.95. The cut depends on the model's confidence habits, and a model or
+prompt that says 0.85 of a true finding loses it. Phase 5's self-tuning thresholds replace
+this static value.
 
 The runner needs the local model, so it is run by hand, on every prompt change, and never
 in tests. Its scoring is unit tested, and the runner is tested end to end against a stub
@@ -796,7 +845,8 @@ refutation do not depend on their order, so the version stays.
 What keeps it there:
 - passes after the first read only their own instructions, because the prompt prefix is
   shared;
-- refutation is limited to at most 5 findings that could be delivered;
+- refutation is off by default, and when on, limited to at most 5 findings that could be
+  delivered;
 - the whole-change pass runs only for risky or cross-file changes.
 
 When an agent commits faster than reviews finish, the commits it made while a review ran

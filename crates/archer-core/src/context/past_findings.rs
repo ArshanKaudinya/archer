@@ -125,7 +125,8 @@ mod tests {
 
     use super::*;
     use crate::finding::{
-        Actor, Category, FindingId, NewFinding, Origin, Pass, Severity, Stored, Verdict, resolve,
+        Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, Stored,
+        Threshold, Verdict, resolve,
     };
     use crate::queue::{self, Enqueued, NewJob, Priority, Request, Target};
     use crate::time::Timestamp;
@@ -186,8 +187,11 @@ mod tests {
     }
 
     fn add(db: &mut Store, origin: &Origin, finding: &NewFinding, now: Timestamp) -> FindingId {
-        let Stored::Inserted(id) =
-            finding::store(db, origin, finding, &[], Severity::Low, now).unwrap()
+        let every = Threshold {
+            min_severity: Severity::Low,
+            min_confidence: MinConfidence::try_from(0.5).unwrap(),
+        };
+        let Stored::Inserted(id) = finding::store(db, origin, finding, &[], every, now).unwrap()
         else {
             panic!("expected a new finding");
         };

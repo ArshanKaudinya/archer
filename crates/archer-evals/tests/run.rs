@@ -249,13 +249,24 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
 
     let output = archer_evals(
         &root,
-        &["--case", "total", "--runs", "2", "--json", "--work", work.to_str().unwrap()],
+        &[
+            "--case",
+            "total",
+            "--runs",
+            "2",
+            "--with",
+            "refutation",
+            "--json",
+            "--work",
+            work.to_str().unwrap(),
+        ],
         &model.url,
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["with"], json!(["refutation"]), "{report}");
     let totals = &report["totals"];
     assert_eq!(
         (totals["found"].as_u64(), totals["expected"].as_u64()),

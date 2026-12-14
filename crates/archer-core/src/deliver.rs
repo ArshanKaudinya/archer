@@ -76,7 +76,10 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::finding::{Actor, Category, NewFinding, Origin, Pass, Severity, Stored, Verdict};
+    use crate::finding::{
+        Actor, Category, MinConfidence, NewFinding, Origin, Pass, Severity, Stored, Threshold,
+        Verdict,
+    };
     use crate::git::CommitId;
     use crate::queue::{self, Enqueued, NewJob, Priority, Request, Target};
 
@@ -146,7 +149,9 @@ mod tests {
             body: format!("Why {title}."),
             evidence: format!("evidence of {title}"),
         };
-        match finding::store(store, &origin, &new, &[], min_severity, T0).unwrap() {
+        let threshold =
+            Threshold { min_severity, min_confidence: MinConfidence::try_from(0.5).unwrap() };
+        match finding::store(store, &origin, &new, &[], threshold, T0).unwrap() {
             Stored::Inserted(id) => id,
             other => panic!("expected a new finding, got {other:?}"),
         }

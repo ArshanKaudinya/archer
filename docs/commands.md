@@ -231,7 +231,8 @@ archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 ```
 
 A finished review says what it stored, how many of the findings it stored are only listed
-because they are below `delivery.min_severity` (`2 new (1 report only)`; see
+because they are below `delivery.min_severity` or `delivery.min_confidence`
+(`2 new (1 report only)`; see
 [review.md](review.md#gate)), how many model calls it made, how many of them the
 call cache answered (`2 calls, 2 cached`) and how many reads or writes of that cache failed
 (`1 cache error`), how many context items it read, the diff included, and how many it left
@@ -310,8 +311,9 @@ changed `files` reviewed and `skipped`, the model `calls`, of which the
 that failed as `cache_errors` (the review goes on without it), the findings `inserted`,
 `updated`, `suppressed` as rejected before (a merged finding some of whose passes quote a
 rejected one counts here once, and is stored from its other passes), `report_only` of those
-stored with `gate = 'report'`, because their severity is below `delivery.min_severity` or
-a refutation found code that prevents them, so no agent is sent them, `merged` into
+stored with `gate = 'report'`, because their severity is below `delivery.min_severity`,
+their confidence below `delivery.min_confidence`, or a refutation found code that prevents
+them, so no agent is sent them, `merged` into
 another of the review about the same lines or quoting the same code (see
 [review.md](review.md#merge)), `dropped` because their evidence was not in the diff of their
 call, and `refuted` because a second call quoted the code that prevents them, which are
@@ -413,8 +415,8 @@ confident, then oldest:
 - Severity is shown as `crit`, `high`, `med` or `low`.
 - A finding's state is added at the end unless it is `open`. A snoozed finding whose snooze
   has ended is marked `(snooze ended)`: the engine has not reopened it yet.
-- A finding kept as report-only, because its severity is below `delivery.min_severity`, is
-  marked `report only`, after its state if both are shown. It is listed like any other, but
+- A finding kept as report-only, because its severity is below `delivery.min_severity` or its
+  confidence below `delivery.min_confidence`, is marked `report only`, after its state if both are shown. It is listed like any other, but
   never pushed into an agent's session (see [review.md](review.md#gate)).
 - A location longer than 40 characters is shortened in the middle with `…`, keeping the file
   name whole when it fits.

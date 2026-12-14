@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::context::analyzers::Analyzer;
 use crate::escape;
-use crate::finding::Severity;
+use crate::finding::{MinConfidence, Severity, Threshold};
 use crate::glob::Glob;
 use crate::paths::{Paths, repo_config};
 
@@ -28,7 +28,7 @@ const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_REVIEW_CACHE: bool = true;
-const DEFAULT_REVIEW_REFUTE: bool = true;
+const DEFAULT_REVIEW_REFUTE: bool = false;
 const DEFAULT_TIME_BUDGET_SECS: u64 = 240;
 
 const MODEL_URL_SCHEME: &str = "http://";
@@ -87,9 +87,9 @@ pub struct DeliveryConfig {
     pub max_findings_per_commit: u32,
     /// How long an agent's commit hook waits for the commit's review.
     pub wait: Duration,
-    /// The least severity pushed into an agent's session; less severe findings are only
-    /// listed.
-    pub min_severity: Severity,
+    /// The least severity and confidence pushed into an agent's session; a finding with less
+    /// of either is only listed.
+    pub threshold: Threshold,
 }
 
 /// The `[context]` table.
@@ -167,6 +167,20 @@ pub enum ConfigWarning {
         /// The value in effect, yours or the default.
         limit: u64,
     },
+    /// A repository file set a minimum below yours, which a repository may only raise.
+    #[error(
+        "ignored `{} = {}` in {}: a repository may only raise it, and yours is {}",
+        minimum.key(),
+        minimum.value(),
+        file.display(),
+        minimum.limit()
+    )]
+    NotRaised {
+        /// The repository config file.
+        file: PathBuf,
+        /// The minimum it set, and yours.
+        minimum: LoweredMinimum,
+    },
     /// A repository's config file cannot be read or is invalid, so only the global config
     /// applies. A clone controls that file, so it may never stop Archer.
     #[error("`.archer/config.toml` in {} is invalid and is ignored: {detail}", worktree.display())]
@@ -176,6 +190,50 @@ pub enum ConfigWarning {
         /// Why, as the error would have said.
         detail: String,
     },
+}
+
+/// A minimum of `[delivery]` that a repository file set below the value in effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoweredMinimum {
+    /// `delivery.min_severity`.
+    Severity {
+        /// The value the file set.
+        value: Severity,
+        /// The value in effect, yours or the default.
+        limit: Severity,
+    },
+    /// `delivery.min_confidence`.
+    Confidence {
+        /// The value the file set.
+        value: MinConfidence,
+        /// The value in effect, yours or the default.
+        limit: MinConfidence,
+    },
+}
+
+impl LoweredMinimum {
+    fn key(&self) -> &'static str {
+        match self {
+            Self::Severity { .. } => "delivery.min_severity",
+            Self::Confidence { .. } => "delivery.min_confidence",
+        }
+    }
+
+    /// The value the file set, as TOML writes it.
+    fn value(&self) -> String {
+        match self {
+            Self::Severity { value, .. } => format!("\"{value}\""),
+            Self::Confidence { value, .. } => value.to_string(),
+        }
+    }
+
+    /// The value in effect, as TOML writes it.
+    fn limit(&self) -> String {
+        match self {
+            Self::Severity { limit, .. } => format!("\"{limit}\""),
+            Self::Confidence { limit, .. } => limit.to_string(),
+        }
+    }
 }
 
 /// Why a key is read only from the user's own config, never from a repository's.
@@ -455,14 +513,21 @@ fn resolve(
                     .map(|(key, _)| ignored(&format!("{table}.{key}"), reason)),
             );
         }
-        if let Some(DeliveryTable { max_findings_per_commit, wait_secs, min_severity }) =
-            repo.delivery
+        if let Some(DeliveryTable {
+            max_findings_per_commit,
+            wait_secs,
+            min_severity,
+            min_confidence,
+        }) = repo.delivery
         {
             settings.max_findings_per_commit.apply(max_findings_per_commit, &origin);
             settings.wait_secs.apply(wait_secs, &origin);
-            // A clone may push fewer findings at you than you allow, never more.
-            let raised = min_severity.filter(|&severity| severity > settings.min_severity.value);
-            settings.min_severity.apply(raised, &origin);
+            let at_least = |value, limit| LoweredMinimum::Severity { value, limit };
+            let setting = &mut settings.min_severity;
+            warnings.extend(raise_only(setting, min_severity, file, &origin, at_least));
+            let at_least = |value, limit| LoweredMinimum::Confidence { value, limit };
+            let setting = &mut settings.min_confidence;
+            warnings.extend(raise_only(setting, min_confidence, file, &origin, at_least));
         }
         if let Some(RepoNotesTable { dir, embed_model }) = repo.notes {
             if embed_model.is_some() {
@@ -512,6 +577,25 @@ fn lower_only(
     if value > setting.value {
         let file = file.to_path_buf();
         return Some(ConfigWarning::NotLowered { file, key, value, limit: setting.value });
+    }
+    setting.apply(Some(value), origin);
+    None
+}
+
+/// Applies the minimum `value` that the repository `file` sets to `setting`, unless it is
+/// below it, so that a clone pushes no more findings at you than you allow; then returns the
+/// warning that says it was ignored, `lowered` naming the minimum.
+fn raise_only<T: Copy + PartialOrd>(
+    setting: &mut Setting<T>,
+    value: Option<T>,
+    file: &Path,
+    origin: &Origin,
+    lowered: impl Fn(T, T) -> LoweredMinimum,
+) -> Option<ConfigWarning> {
+    let value = value?;
+    if value < setting.value {
+        let minimum = lowered(value, setting.value);
+        return Some(ConfigWarning::NotRaised { file: file.to_path_buf(), minimum });
     }
     setting.apply(Some(value), origin);
     None
@@ -571,6 +655,7 @@ struct DeliveryTable {
     max_findings_per_commit: Option<u32>,
     wait_secs: Option<u64>,
     min_severity: Option<Severity>,
+    min_confidence: Option<MinConfidence>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -647,6 +732,7 @@ struct Settings {
     max_findings_per_commit: Setting<u32>,
     wait_secs: Setting<u64>,
     min_severity: Setting<Severity>,
+    min_confidence: Setting<MinConfidence>,
     github_issues: Setting<bool>,
     notes_dir: Setting<String>,
     embed_model: Setting<String>,
@@ -670,6 +756,7 @@ impl Default for Settings {
             max_findings_per_commit: Setting::built_in(DEFAULT_MAX_FINDINGS_PER_COMMIT),
             wait_secs: Setting::built_in(DEFAULT_WAIT_SECS),
             min_severity: Setting::built_in(DEFAULT_MIN_SEVERITY),
+            min_confidence: Setting::built_in(MinConfidence::DEFAULT),
             github_issues: Setting::built_in(DEFAULT_GITHUB_ISSUES),
             notes_dir: Setting::built_in(DEFAULT_NOTES_DIR.to_owned()),
             embed_model: Setting::built_in(DEFAULT_EMBED_MODEL.to_owned()),
@@ -694,10 +781,12 @@ impl Settings {
     }
 
     fn apply_delivery(&mut self, table: DeliveryTable, origin: &Origin) {
-        let DeliveryTable { max_findings_per_commit, wait_secs, min_severity } = table;
+        let DeliveryTable { max_findings_per_commit, wait_secs, min_severity, min_confidence } =
+            table;
         self.max_findings_per_commit.apply(max_findings_per_commit, origin);
         self.wait_secs.apply(wait_secs, origin);
         self.min_severity.apply(min_severity, origin);
+        self.min_confidence.apply(min_confidence, origin);
     }
 
     fn apply_context(&mut self, table: ContextTable, origin: &Origin) {
@@ -738,6 +827,7 @@ impl Settings {
             max_findings_per_commit,
             wait_secs,
             min_severity,
+            min_confidence,
             github_issues,
             notes_dir,
             embed_model,
@@ -776,18 +866,6 @@ impl Settings {
             |tokens| CONTEXT_TOKENS_RANGE.contains(tokens),
             in_range(&CONTEXT_TOKENS_RANGE),
         )?;
-        let max_findings_per_commit = check(
-            "delivery.max_findings_per_commit",
-            max_findings_per_commit,
-            |count| MAX_FINDINGS_PER_COMMIT_RANGE.contains(count),
-            in_range(&MAX_FINDINGS_PER_COMMIT_RANGE),
-        )?;
-        let wait_secs = check(
-            "delivery.wait_secs",
-            wait_secs,
-            |secs| WAIT_SECS_RANGE.contains(secs),
-            in_range(&WAIT_SECS_RANGE),
-        )?;
         let notes_dir = check(
             "notes.dir",
             notes_dir,
@@ -813,11 +891,14 @@ impl Settings {
                 timeout: Duration::from_secs(timeout_secs),
                 context_tokens,
             },
-            delivery: DeliveryConfig {
+            delivery: validate_delivery(
                 max_findings_per_commit,
-                wait: Duration::from_secs(wait_secs),
-                min_severity: min_severity.value,
-            },
+                wait_secs,
+                Threshold {
+                    min_severity: min_severity.value,
+                    min_confidence: min_confidence.value,
+                },
+            )?,
             context: ContextConfig { github_issues: github_issues.value },
             notes: NotesConfig {
                 dir: notes_dir,
@@ -828,6 +909,26 @@ impl Settings {
             review: validate_review(review_cache.value, review_refute.value, time_budget_secs)?,
         })
     }
+}
+
+fn validate_delivery(
+    max_findings_per_commit: Setting<u32>,
+    wait_secs: Setting<u64>,
+    threshold: Threshold,
+) -> Result<DeliveryConfig, ConfigError> {
+    let max_findings_per_commit = check(
+        "delivery.max_findings_per_commit",
+        max_findings_per_commit,
+        |count| MAX_FINDINGS_PER_COMMIT_RANGE.contains(count),
+        in_range(&MAX_FINDINGS_PER_COMMIT_RANGE),
+    )?;
+    let wait_secs = check(
+        "delivery.wait_secs",
+        wait_secs,
+        |secs| WAIT_SECS_RANGE.contains(secs),
+        in_range(&WAIT_SECS_RANGE),
+    )?;
+    Ok(DeliveryConfig { max_findings_per_commit, wait: Duration::from_secs(wait_secs), threshold })
 }
 
 fn validate_analyzers(
@@ -939,11 +1040,11 @@ fn in_range<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
 mod tests {
     use super::{
         AnalyzersConfig, Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig,
-        InstructionsConfig, Loaded, ModelConfig, NotesConfig, Origin, ReviewConfig, UserOnlyReason,
-        load_from, resolve,
+        InstructionsConfig, Loaded, LoweredMinimum, ModelConfig, NotesConfig, Origin, ReviewConfig,
+        UserOnlyReason, load_from, resolve,
     };
     use crate::context::analyzers::Analyzer;
-    use crate::finding::Severity;
+    use crate::finding::{MinConfidence, Severity, Threshold};
     use crate::glob::Glob;
     use std::collections::{BTreeSet, HashMap};
     use std::fs;
@@ -971,7 +1072,10 @@ mod tests {
             delivery: DeliveryConfig {
                 max_findings_per_commit: 5,
                 wait: Duration::from_secs(540),
-                min_severity: Severity::Medium,
+                threshold: Threshold {
+                    min_severity: Severity::Medium,
+                    min_confidence: MinConfidence::DEFAULT,
+                },
             },
             context: ContextConfig { github_issues: false },
             notes: NotesConfig {
@@ -985,7 +1089,7 @@ mod tests {
             },
             review: ReviewConfig {
                 cache: true,
-                refute: true,
+                refute: false,
                 time_budget: Duration::from_secs(240),
             },
         }
@@ -1417,7 +1521,7 @@ mod tests {
     fn global_file_sets_the_minimum_severity_delivered() {
         let config = global_only("[delivery]\nmin_severity = \"low\"\n").unwrap().config;
 
-        assert_eq!(config.delivery.min_severity, Severity::Low);
+        assert_eq!(config.delivery.threshold.min_severity, Severity::Low);
     }
 
     #[test]
@@ -1439,6 +1543,7 @@ mod tests {
             .unwrap()
             .config
             .delivery
+            .threshold
             .min_severity
         };
 
@@ -1446,12 +1551,130 @@ mod tests {
         assert_eq!(min_severity("high", "medium"), Severity::High);
         assert_eq!(min_severity("low", "critical"), Severity::Critical);
         assert_eq!(
-            repo_only("[delivery]\nmin_severity = \"low\"\n").config.delivery.min_severity,
+            repo_only("[delivery]\nmin_severity = \"low\"\n")
+                .config
+                .delivery
+                .threshold
+                .min_severity,
             Severity::Medium
         );
         assert_eq!(
-            repo_only("[delivery]\nmin_severity = \"high\"\n").config.delivery.min_severity,
+            repo_only("[delivery]\nmin_severity = \"high\"\n")
+                .config
+                .delivery
+                .threshold
+                .min_severity,
             Severity::High
+        );
+    }
+
+    fn confidence(value: f64) -> MinConfidence {
+        MinConfidence::try_from(value).unwrap()
+    }
+
+    #[test]
+    fn the_minimum_confidence_is_0_9_unless_your_global_file_sets_it() {
+        assert_eq!(defaults().delivery.threshold.min_confidence, confidence(0.9));
+        for (set, expected) in [("0.5", 0.5), ("0.75", 0.75), ("1.0", 1.0), ("1", 1.0)] {
+            let text = format!("[delivery]\nmin_confidence = {set}\n");
+            let config = global_only(&text).unwrap().config;
+            assert_eq!(config.delivery.threshold.min_confidence, confidence(expected), "{set}");
+        }
+    }
+
+    #[test]
+    fn a_minimum_confidence_outside_0_5_to_1_is_refused() {
+        for set in ["0.49", "1.01", "-1", "nan", "\"high\""] {
+            let text = format!("[delivery]\nmin_confidence = {set}\n");
+            let error = global_only(&text).unwrap_err();
+            assert!(matches!(error, ConfigError::Parse { .. }), "{set}: {error:?}");
+        }
+        let message = global_only("[delivery]\nmin_confidence = 0.3\n").unwrap_err().to_string();
+        assert!(
+            message.contains("0.3 is not a minimum confidence; it must be between 0.5 and 1"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_repository_file_may_only_raise_the_minimum_confidence_and_says_when_it_tried_to_lower_it()
+    {
+        let layered = |global: &str, repo: &str| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[delivery]\nmin_confidence = {global}\n"))),
+                Some((Path::new(REPO), &format!("[delivery]\nmin_confidence = {repo}\n"))),
+                env(&[]),
+            )
+            .unwrap()
+        };
+
+        let raised = layered("0.8", "0.95");
+        assert_eq!(raised.config.delivery.threshold.min_confidence, confidence(0.95));
+        assert_eq!(raised.warnings, []);
+        let same = layered("0.8", "0.8");
+        assert_eq!(same.config.delivery.threshold.min_confidence, confidence(0.8));
+        assert_eq!(same.warnings, []);
+        let lowered = layered("0.8", "0.6");
+        assert_eq!(lowered.config.delivery.threshold.min_confidence, confidence(0.8));
+        assert_eq!(
+            lowered.warnings,
+            [ConfigWarning::NotRaised {
+                file: PathBuf::from(REPO),
+                minimum: LoweredMinimum::Confidence {
+                    value: confidence(0.6),
+                    limit: confidence(0.8),
+                },
+            }]
+        );
+        assert_eq!(
+            lowered.warnings[0].to_string(),
+            "ignored `delivery.min_confidence = 0.6` in /src/shop/.archer/config.toml: a \
+             repository may only raise it, and yours is 0.8"
+        );
+        let alone = repo_only("[delivery]\nmin_confidence = 0.7\n");
+        assert_eq!(alone.config, defaults());
+        assert_eq!(alone.warnings.len(), 1, "{:?}", alone.warnings);
+        assert_eq!(
+            repo_only("[delivery]\nmin_confidence = 1\n").config.delivery.threshold.min_confidence,
+            confidence(1.0)
+        );
+    }
+
+    #[test]
+    fn a_repository_file_that_tries_to_lower_the_minimum_severity_is_warned_about() {
+        let layered = |global: &str, repo: &str| {
+            resolve(
+                Some((Path::new(GLOBAL), &format!("[delivery]\nmin_severity = \"{global}\"\n"))),
+                Some((Path::new(REPO), &format!("[delivery]\nmin_severity = \"{repo}\"\n"))),
+                env(&[]),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(layered("medium", "high").warnings, []);
+        assert_eq!(layered("medium", "medium").warnings, []);
+        let lowered = layered("high", "low");
+        assert_eq!(lowered.config.delivery.threshold.min_severity, Severity::High);
+        assert_eq!(
+            lowered.warnings,
+            [ConfigWarning::NotRaised {
+                file: PathBuf::from(REPO),
+                minimum: LoweredMinimum::Severity { value: Severity::Low, limit: Severity::High },
+            }]
+        );
+        assert_eq!(
+            lowered.warnings[0].to_string(),
+            "ignored `delivery.min_severity = \"low\"` in /src/shop/.archer/config.toml: a \
+             repository may only raise it, and yours is \"high\""
+        );
+        let alone = repo_only("[delivery]\nmin_severity = \"low\"\n");
+        assert_eq!(alone.config, defaults());
+        assert_eq!(
+            alone.warnings,
+            [ConfigWarning::NotRaised {
+                file: PathBuf::from(REPO),
+                minimum: LoweredMinimum::Severity { value: Severity::Low, limit: Severity::Medium },
+            }]
         );
     }
 
@@ -1504,17 +1727,17 @@ mod tests {
     }
 
     #[test]
-    fn the_global_file_turns_refutation_off() {
-        let loaded = global_only("[review]\nrefute = false\n").unwrap();
+    fn refutation_is_off_unless_the_global_file_turns_it_on() {
+        let loaded = global_only("[review]\nrefute = true\n").unwrap();
 
         assert_eq!(loaded.warnings, []);
-        assert!(!loaded.config.review.refute);
-        assert!(defaults().review.refute);
+        assert!(loaded.config.review.refute);
+        assert!(!defaults().review.refute);
     }
 
     #[test]
     fn the_refutation_setting_in_a_repository_file_is_ignored_with_a_warning() {
-        let loaded = repo_only("[review]\nrefute = false\n");
+        let loaded = repo_only("[review]\nrefute = true\n");
 
         assert_eq!(loaded.config, defaults());
         assert_eq!(loaded.warnings, [ignored("review.refute", UserOnlyReason::ChecksFindings)]);

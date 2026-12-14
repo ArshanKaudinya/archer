@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use archer_core::finding::{self, Category, NewFinding, Origin, Pass, Severity, Stored};
+use archer_core::finding::{
+    self, Category, MinConfidence, NewFinding, Origin, Pass, Severity, Stored, Threshold,
+};
 use archer_core::git::Repo;
 use archer_core::queue::{self, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
@@ -135,10 +137,12 @@ impl Sandbox {
             body: "The loop skips the last item.".to_owned(),
             evidence: "for i in 0..len - 1".to_owned(),
         };
-        finding::store(&mut store, &origin, &new, &[], Severity::Low, now).unwrap();
+        let min_confidence = MinConfidence::try_from(0.5).unwrap();
+        let every = Threshold { min_severity: Severity::Low, min_confidence };
+        finding::store(&mut store, &origin, &new, &[], every, now).unwrap();
         let hidden = NewFinding { evidence: "let last = items[len]".to_owned(), ..new };
         let Stored::Inserted(hidden) =
-            finding::store(&mut store, &origin, &hidden, &[], Severity::Low, now).unwrap()
+            finding::store(&mut store, &origin, &hidden, &[], every, now).unwrap()
         else {
             panic!("the second finding was not inserted");
         };

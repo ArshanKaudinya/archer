@@ -1760,7 +1760,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::finding::{self, Category, NewFinding, Origin, Pass, Severity};
+    use crate::finding::{
+        self, Category, MinConfidence, NewFinding, Origin, Pass, Severity, Threshold,
+    };
     use crate::model::{
         AnsweredBy, ChatRequest, ChatResponse, Embedder, Embeddings, Replay, Sampling, StopReason,
         Timings, request_key,
@@ -1954,7 +1956,11 @@ mod tests {
             body: "Explained.".to_owned(),
             evidence: "amount".to_owned(),
         };
-        finding::store(store, &origin, &found, &[], Severity::Low, T0).unwrap();
+        let every = Threshold {
+            min_severity: Severity::Low,
+            min_confidence: MinConfidence::try_from(0.5).unwrap(),
+        };
+        finding::store(store, &origin, &found, &[], every, T0).unwrap();
     }
 
     /// A replayed model that extracts one rule from `CLAUDE.md`, as `instructions` asks it.

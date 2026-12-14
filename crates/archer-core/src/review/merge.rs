@@ -8,7 +8,7 @@ use super::Found;
 use super::grounding::MIN_EVIDENCE_CHARS;
 use crate::context::analyzers::{Analyzer, Hint};
 use crate::escape;
-use crate::finding::{Category, NewFinding, Pass, normalize_evidence};
+use crate::finding::{Category, Gate, NewFinding, Pass, Threshold, normalize_evidence};
 
 /// How much a warning of the finding's own kind on its lines raises its confidence.
 const CORROBORATION: f64 = 0.1;
@@ -59,16 +59,26 @@ fn kind(hint: &Hint) -> Option<Category> {
         .map(|&(_, _, category)| category)
 }
 
-/// Merges the findings about the same defect into one, and attaches to each finding the
+/// Merges the findings about the same defect into one, and mentions in each finding the
 /// `warnings` on its lines that point at a kind of defect. The result does not depend on the
 /// order of `findings`.
 ///
-/// Two findings are about the same defect when they are in the same file, their lines
-/// overlap, and they have the same category or overlapping evidence; a finding joins every
-/// group it is about the same defect as. A merged finding takes the union of the lines, the
-/// highest severity and confidence, the category earliest in [`Category::PRECEDENCE`], every
-/// report, and the wording, pass and prompt version of the finding ranked first by [`rank`].
-pub(super) fn merge(mut findings: Vec<Found>, warnings: &[Hint]) -> Vec<Found> {
+/// A warning of a finding's own kind on its own lines first raises that finding's confidence,
+/// not the merged one's. Two findings are about the same defect when they are in the same
+/// file, their lines overlap, and they have the same category or overlapping evidence; a
+/// finding joins every group it is about the same defect as. A merged finding takes the union
+/// of the lines, the category earliest in [`Category::PRECEDENCE`] and every report, and the
+/// severity, confidence, wording, pass and prompt version of one claim, so that it passes
+/// the gate at `threshold` only when one claim passes it alone: the first by [`rank`] of
+/// those that pass it, or of all of them when none does.
+pub(super) fn merge(
+    mut findings: Vec<Found>,
+    warnings: &[Hint],
+    threshold: Threshold,
+) -> Vec<Found> {
+    for found in &mut findings {
+        corroborate(&mut found.finding, warnings);
+    }
     findings.sort_by(|a, b| {
         a.finding.path.cmp(&b.finding.path).then_with(|| rank(&a.finding, &b.finding))
     });
@@ -87,14 +97,21 @@ pub(super) fn merge(mut findings: Vec<Found>, warnings: &[Hint]) -> Vec<Found> {
     }
     let mut merged: Vec<Found> = groups
         .into_values()
-        .filter_map(|group| {
+        .filter_map(|mut group| {
+            let passes = |found: &Found| {
+                let finding = &found.finding;
+                Gate::decide(finding.severity, finding.confidence, threshold) == Gate::Deliver
+            };
+            group.sort_by(|a, b| {
+                passes(b).cmp(&passes(a)).then_with(|| rank(&a.finding, &b.finding))
+            });
             let mut members = group.into_iter();
             let first = members.next()?;
             Some(members.fold(first, absorb))
         })
         .collect();
     for found in &mut merged {
-        attach(&mut found.finding, warnings);
+        mention(&mut found.finding, warnings);
     }
     merged.sort_by(|a, b| {
         let (a, b) = (&a.finding, &b.finding);
@@ -159,13 +176,11 @@ pub(crate) fn evidence_overlaps(a: &str, b: &str) -> bool {
     meaningful_lines(a).iter().any(|line| lines_of_b.contains(line))
 }
 
-/// `merged`, which ranks before `other`, with `other` merged into it.
+/// `merged`, the claim the merge keeps, with `other` merged into it.
 fn absorb(mut merged: Found, other: Found) -> Found {
     let (finding, other_finding) = (&mut merged.finding, &other.finding);
     finding.line_start = finding.line_start.min(other_finding.line_start);
     finding.line_end = finding.line_end.max(other_finding.line_end);
-    finding.severity = finding.severity.max(other_finding.severity);
-    finding.confidence = finding.confidence.max(other_finding.confidence);
     if precedence(other_finding.category) < precedence(finding.category) {
         finding.category = other_finding.category;
     }
@@ -173,17 +188,27 @@ fn absorb(mut merged: Found, other: Found) -> Found {
     merged
 }
 
+/// The warnings on the lines of `finding`.
+fn on_lines<'a>(finding: &NewFinding, warnings: &'a [Hint]) -> impl Iterator<Item = &'a Hint> {
+    let (path, lines) = (finding.path.clone(), finding.line_start..=finding.line_end);
+    warnings.iter().filter(move |hint| hint.path == path && lines.contains(&hint.line))
+}
+
+/// Raises the confidence of `finding` once if a warning on its lines is of its kind.
+fn corroborate(finding: &mut NewFinding, warnings: &[Hint]) {
+    if on_lines(finding, warnings).any(|hint| kind(hint) == Some(finding.category)) {
+        finding.confidence = (finding.confidence + CORROBORATION).min(1.0);
+    }
+}
+
 /// Mentions at the end of the body each analyzer and rule that warned on the finding's lines
-/// about a kind of defect, once, and raises the confidence once if one of them is its kind.
-fn attach(finding: &mut NewFinding, warnings: &[Hint]) {
+/// about a kind of defect, once.
+fn mention(finding: &mut NewFinding, warnings: &[Hint]) {
     let mut flagged: Vec<(Analyzer, &str)> = Vec::new();
-    let mut corroborated = false;
-    let lines = finding.line_start..=finding.line_end;
-    for hint in
-        warnings.iter().filter(|hint| hint.path == finding.path && lines.contains(&hint.line))
-    {
-        let Some(kind) = kind(hint) else { continue };
-        corroborated |= kind == finding.category;
+    for hint in on_lines(finding, warnings) {
+        if kind(hint).is_none() {
+            continue;
+        }
         if !flagged.contains(&(hint.analyzer, hint.rule.as_str())) {
             flagged.push((hint.analyzer, &hint.rule));
         }
@@ -199,15 +224,12 @@ fn attach(finding: &mut NewFinding, warnings: &[Hint]) {
         .collect();
     finding.body.push_str("\n\n");
     finding.body.push_str(&mentions.join(" "));
-    if corroborated {
-        finding.confidence = (finding.confidence + CORROBORATION).min(1.0);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::finding::{Report, Severity};
+    use crate::finding::{MinConfidence, Report, Severity};
 
     const PATH: &str = "payments/refund.py";
 
@@ -270,8 +292,27 @@ mod tests {
         }
     }
 
+    /// A threshold every finding these tests give passes, so the strongest claim leads.
+    fn every() -> Threshold {
+        Threshold {
+            min_severity: Severity::Low,
+            min_confidence: MinConfidence::try_from(0.5).unwrap(),
+        }
+    }
+
+    /// The threshold Archer ships with: `medium`, and a confidence of 0.9.
+    fn default_gate() -> Threshold {
+        Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT }
+    }
+
     fn merged(reported: &[Reported]) -> Vec<Found> {
-        merge(reported.iter().map(found).collect(), &[])
+        merge(reported.iter().map(found).collect(), &[], every())
+    }
+
+    fn merged_at(reported: &[Reported], warnings: &[Hint], threshold: Threshold) -> Found {
+        let [merged] =
+            merge(reported.iter().map(found).collect(), warnings, threshold).try_into().unwrap();
+        merged
     }
 
     fn hint(analyzer: Analyzer, line: u32, rule: &str) -> Hint {
@@ -285,7 +326,7 @@ mod tests {
     }
 
     fn with_warnings(reported: &Reported, warnings: &[Hint]) -> NewFinding {
-        let [found] = merge(vec![found(reported)], warnings).try_into().unwrap();
+        let [found] = merge(vec![found(reported)], warnings, every()).try_into().unwrap();
         found.finding
     }
 
@@ -373,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_finding_takes_the_highest_severity_and_confidence_and_the_strongest_wording() {
+    fn a_merged_finding_takes_the_severity_confidence_and_wording_of_its_strongest_claim() {
         let logic = Reported { confidence: 0.95, ..correctness((43, 43), "amount <= order.total") };
         let leak = Reported {
             category: Category::ResourceLeak,
@@ -387,7 +428,7 @@ mod tests {
         let [merged] = merged(&[logic, leak, vulnerability]).try_into().unwrap();
 
         let finding = &merged.finding;
-        assert_eq!((finding.severity, finding.confidence), (Severity::Critical, 0.95));
+        assert_eq!((finding.severity, finding.confidence), (Severity::Critical, 0.75));
         assert_eq!(finding.category, Category::Security);
         assert_eq!(
             (finding.title.as_str(), finding.pass, merged.prompt_version),
@@ -412,6 +453,68 @@ mod tests {
             ],
             "each report keeps its own values"
         );
+    }
+
+    #[test]
+    fn a_merged_finding_none_of_whose_claims_passes_the_gate_alone_takes_the_strongest_claim() {
+        let unsure =
+            Reported { confidence: 0.85, ..correctness((43, 43), "amount <= order.total") };
+        let minor = Reported {
+            severity: Severity::Low,
+            confidence: 0.95,
+            title: "A minor wording",
+            ..correctness((43, 44), "if amount <= order.total:")
+        };
+
+        let merged = merged_at(&[unsure, minor], &[], default_gate());
+
+        let finding = &merged.finding;
+        assert_eq!((finding.severity, finding.confidence), (Severity::High, 0.85));
+        assert_eq!(finding.title, "Refund can exceed the captured amount");
+        assert_eq!(merged.reports.len(), 2);
+    }
+
+    #[test]
+    fn a_merged_finding_takes_the_strongest_claim_that_passes_the_gate_alone() {
+        let unsure =
+            Reported { confidence: 0.85, ..correctness((43, 43), "amount <= order.total") };
+        let sure = Reported {
+            pass: Pass::Security,
+            severity: Severity::Medium,
+            confidence: 0.9,
+            title: "A sure wording",
+            ..correctness((43, 44), "if amount <= order.total:")
+        };
+
+        let merged = merged_at(&[unsure, sure], &[], default_gate());
+
+        let finding = &merged.finding;
+        assert_eq!((finding.severity, finding.confidence), (Severity::Medium, 0.9));
+        assert_eq!(
+            (finding.title.as_str(), finding.pass, merged.prompt_version),
+            ("A sure wording", Pass::Security, 1)
+        );
+        assert_eq!((finding.line_start, finding.line_end), (43, 44));
+        assert_eq!(merged.reports.len(), 2);
+    }
+
+    #[test]
+    fn a_warning_raises_only_the_claim_of_its_kind_which_then_may_lead() {
+        let logic =
+            Reported { confidence: 0.85, ..correctness((43, 43), "if amount <= order.total:") };
+        let vulnerability = security((43, 44), "if amount <= order.total:");
+        let warnings = [hint(Analyzer::Ruff, 43, "B018")];
+
+        let merged = merged_at(&[logic, vulnerability], &warnings, default_gate());
+
+        let finding = &merged.finding;
+        assert_eq!(finding.category, Category::Security);
+        assert_eq!(finding.severity, Severity::High);
+        assert!((finding.confidence - 0.95).abs() < 1e-9, "{}", finding.confidence);
+        assert_eq!(finding.title, "Refund can exceed the captured amount");
+        assert!(finding.body.ends_with("\n\nAlso flagged by ruff B018."), "{}", finding.body);
+        let raw: Vec<f64> = merged.reports.iter().map(|report| report.finding.confidence).collect();
+        assert_eq!(raw, [0.85, 0.75], "each report keeps its raw confidence");
     }
 
     #[test]
@@ -453,8 +556,8 @@ mod tests {
             let forward: Vec<Found> = order.iter().map(|&index| found(&findings[index])).collect();
             let mut backward = forward.clone();
             backward.reverse();
-            assert_eq!(merge(forward, &[]), expected, "rotation {rotation}");
-            assert_eq!(merge(backward, &[]), expected, "rotation {rotation}, reversed");
+            assert_eq!(merge(forward, &[], every()), expected, "rotation {rotation}");
+            assert_eq!(merge(backward, &[], every()), expected, "rotation {rotation}, reversed");
         }
     }
 

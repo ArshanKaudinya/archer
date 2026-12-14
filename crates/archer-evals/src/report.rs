@@ -23,8 +23,8 @@ pub(crate) struct Report {
     pub(crate) set: Set,
     pub(crate) model: Model,
     pub(crate) runs_per_case: u32,
-    /// The stages of the review the run left out.
-    pub(crate) without: Vec<Stage>,
+    /// The stages of the review, off by default, that the run turned on.
+    pub(crate) with: Vec<Stage>,
     /// The cases, in the order they ran.
     pub(crate) cases: Vec<(String, Kind)>,
     pub(crate) results: Vec<RunResult>,
@@ -48,7 +48,7 @@ impl Report {
             "set": self.set,
             "model": self.model,
             "runs_per_case": self.runs_per_case,
-            "without": self.without,
+            "with": self.with,
             "results": self.results,
             "cases": cases,
             "totals": Totals::of(&self.results),
@@ -57,13 +57,13 @@ impl Report {
 
     pub(crate) fn text(&self) -> String {
         let mut text = String::new();
-        let mut without = String::new();
-        for stage in &self.without {
-            let _ = write!(without, " · without {}", stage.as_str());
+        let mut turned_on = String::new();
+        for stage in &self.with {
+            let _ = write!(turned_on, " · with {}", stage.as_str());
         }
         let _ = writeln!(
             text,
-            "{} · {} cases × {} runs · {} at {}{without}\n",
+            "{} · {} cases × {} runs · {} at {}{turned_on}\n",
             self.set.as_str(),
             self.cases.len(),
             self.runs_per_case,
@@ -232,7 +232,7 @@ mod tests {
                 url: "http://127.0.0.1:11434".to_owned(),
             },
             runs_per_case: 2,
-            without: Vec::new(),
+            with: Vec::new(),
             cases: vec![(bug.name.clone(), bug.kind), (clean.name.clone(), clean.kind)],
             results: vec![
                 RunResult::done(&bug, 1, 41_250, 3, Some(false), vec![hit]),
@@ -266,20 +266,24 @@ mod tests {
     }
 
     #[test]
-    fn a_run_without_a_stage_says_so_in_text_and_json() {
-        let without = Report { without: vec![Stage::Refutation], ..report() };
+    fn a_run_with_a_stage_turned_on_says_so_in_text_and_json() {
+        let with = Report { with: vec![Stage::Refutation], ..report() };
 
-        let text = without.text();
-        let json = without.json();
+        let text = with.text();
+        let json = with.json();
 
         let first = text.lines().next().unwrap();
         assert_eq!(
             first,
-            "dev · 2 cases × 2 runs · qwen2.5-coder:14b at http://127.0.0.1:11434 · without \
+            "dev · 2 cases × 2 runs · qwen2.5-coder:14b at http://127.0.0.1:11434 · with \
              refutation"
         );
-        assert_eq!(json["without"], serde_json::json!(["refutation"]));
-        assert_eq!(report().json()["without"], serde_json::json!([]));
+        assert_eq!(json["with"], serde_json::json!(["refutation"]));
+        assert_eq!(report().json()["with"], serde_json::json!([]));
+        assert_eq!(
+            report().text().lines().next().unwrap(),
+            "dev · 2 cases × 2 runs · qwen2.5-coder:14b at http://127.0.0.1:11434"
+        );
     }
 
     #[test]

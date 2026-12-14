@@ -354,7 +354,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::finding::{Category, FindingId, NewFinding, Origin, Pass, Severity, Stored};
+    use crate::finding::{
+        Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, Stored, Threshold,
+    };
     use crate::queue::JobId;
     use crate::time::Timestamp;
 
@@ -1188,7 +1190,10 @@ mod tests {
             &origin,
             &reported_as_security,
             &[],
-            Severity::Low,
+            Threshold {
+                min_severity: Severity::Low,
+                min_confidence: MinConfidence::try_from(0.5).unwrap(),
+            },
             Timestamp::now(),
         );
 

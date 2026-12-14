@@ -40,9 +40,10 @@ struct Cli {
     /// The model to review with, instead of Archer's default.
     #[arg(long)]
     model: Option<String>,
-    /// Review without this stage, to measure what it adds. Repeat it for several.
+    /// Review with this stage, which Archer leaves off by default, to measure what it adds.
+    /// Repeat it for several.
     #[arg(long, value_enum, value_name = "STAGE")]
-    without: Vec<Stage>,
+    with: Vec<Stage>,
     /// A new or empty folder for the repositories and Archer's home
     /// [default: target/evals/<unix time>].
     #[arg(long)]
@@ -101,7 +102,7 @@ fn run(cli: Cli) -> Result<(), String> {
         PathBuf::from("target/evals").join(now.as_secs().to_string())
     });
     let settings =
-        Settings { runs: cli.runs, model: cli.model, work: cwd.join(work), without: cli.without };
+        Settings { runs: cli.runs, model: cli.model, work: cwd.join(work), with: cli.with };
     let report = runner::run(cli.set, &cases, &settings).map_err(|error| error.to_string())?;
     if cli.json {
         println!("{}", report.json());

@@ -25,6 +25,7 @@ context_tokens = 16384
 max_findings_per_commit = 5
 wait_secs = 540
 min_severity = "medium"
+min_confidence = 0.9
 
 [context]
 github_issues = false
@@ -42,7 +43,7 @@ timeout_secs = 120
 
 [review]
 cache = true
-refute = true
+refute = false
 time_budget_secs = 240
 ```
 
@@ -71,7 +72,8 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `model.context_tokens` | `16384` | 2048 to 1048576 | Context window requested from the model (`num_ctx`) | No: the whole `[model]` table is yours alone |
 | `delivery.max_findings_per_commit` | `5` | 1 to 50 | Most findings delivered for one commit | Yes: it only changes how many findings arrive at once |
 | `delivery.wait_secs` | `540` | 10 to 570 | How long an agent's commit hook waits for the commit's review. At most 570, so it ends before Claude Code stops the hook at its installed `timeout` of 600 (see [agents.md](agents.md#claude-code)) | Yes: it only changes how long the hook waits |
-| `delivery.min_severity` | `"medium"` | `"low"`, `"medium"`, `"high"` or `"critical"` | The least severe finding pushed into an agent's session. Less severe findings are kept as report-only: `archer findings` lists them, but no agent is sent them (see [review.md](review.md#gate)) | Only to raise yours: the higher of the two applies, so a repository can push fewer findings at you than you allow, never more |
+| `delivery.min_severity` | `"medium"` | `"low"`, `"medium"`, `"high"` or `"critical"` | The least severe finding pushed into an agent's session. Less severe findings are kept as report-only: `archer findings` lists them, but no agent is sent them (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
+| `delivery.min_confidence` | `0.9` | 0.5 to 1 | The least confident finding pushed into an agent's session, by the confidence the model gave it. Less confident findings are kept as report-only, as less severe ones are (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
 | `context.github_issues` | `false` | `true` or `false` | Fetch the issue a commit links to with `gh` | No: it turns on the network |
 | `notes.dir` | `".archer/notes"` | A non-empty path relative to the repository, with no leading `/` and no `..` component | Where notes live in the repository | Yes: the notes belong to the repository |
 | `notes.embed_model` | `"nomic-embed-text"` | Empty, to turn the search off, or a model name with no whitespace | Ollama model that finds notes by meaning, when it is installed | No: it chooses a model |
@@ -79,7 +81,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `analyzers.disabled` | `[]` | Names of analyzers: `ruff`, `gitleaks`, `semgrep`, `eslint`, `tsc` or `clippy` | Analyzers never to run | Only to add to your list, never to take one off it: turning an analyzer off only makes Archer run less |
 | `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep its tools running longer than you allow |
 | `review.cache` | `true` | `true` or `false` | Answer a review call the model has answered before from the [call cache](review.md#the-call-cache), so a retried or repeated review makes no call twice. Turn it off to have the model answer every call, as when measuring prompts | No: turning it off can only make your reviews take longer, and, as with `analyzers.timeout_secs`, a repository may not do that |
-| `review.refute` | `true` | `true` or `false` | Give each finding that could reach your agent a second call, which must show how it fails or quote the code that prevents it (see [review.md](review.md#refutation)). Turn it off to measure what it adds, as `archer-evals --without refutation` does | No: it decides whether findings are checked before they reach your agent |
+| `review.refute` | `false` | `true` or `false` | Give each finding that could reach your agent a second call, which must show how it fails or quote the code that prevents it (see [review.md](review.md#refutation)). Off by default, because on the default model it did not remove enough false findings to pay for its time; turn it on to measure it on another model, as `archer-evals --with refutation` does | No: it decides whether findings are checked before they reach your agent |
 | `review.time_budget_secs` | `240` | 30 to 86400 | How long one review may take, from when it starts running, reading its context included. What it has not done by then is skipped, the riskiest files first having been reviewed, and reported. The correctness pass of the riskiest call always runs, so the worst case is reading the context, plus that call, plus what is left of the budget (see [review.md](review.md#time)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot hold up your reviews longer than you allow |
 
 How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
@@ -126,9 +128,10 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
 - **It never makes Archer do anything.** No key runs a command or causes any other action.
   It can only adjust the `[delivery]` settings, `notes.dir` and `instructions.extra`,
   lower the analyzers' time limit and the review's time budget, and turn analyzers off. It
-  cannot raise either time limit above yours or the default, which is ignored with a
-  warning, lower `delivery.min_severity` below yours or the default, turn back on an
-  analyzer your global file turns off, or trust its own repository.
+  cannot raise either time limit above yours or the default, or lower
+  `delivery.min_severity` or `delivery.min_confidence` below it, which is ignored with a
+  warning, turn back on an analyzer your global file turns off, or trust its own
+  repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   ignores the file instead of following it, so a clone cannot point Archer at a device
   or at a secret file. Links are followed for the global file, because you may link your

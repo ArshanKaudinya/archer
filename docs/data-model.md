@@ -512,7 +512,7 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   distinct candidate once, since two seeds or two overlapping calls may drop the same one;
   the `dropped` count of the job's summary counts every one, so it may exceed the rows.
 - `refutations` holds, for each finding a job stored, the refutation of the finding of its
-  review whose severity, and so gate, the row took: the one it was stored as, or one folded
+  review whose severity the row took: the one it was stored as, or one folded
   into it with a higher severity. Its text is as the model wrote it; `preventing_code` is
   empty when it quoted none. A `not_real` finding is stored with `gate = 'report'`.
 - `jobs.token_ratio` is the bytes per token the job planned with, kept the first time it is
@@ -751,9 +751,10 @@ A fingerprint has at most one *live* row: one whose state is anything but `fixed
 - **No live row:** insert a new row as `open`. If earlier rows exist, they are all `fixed`
   or `stale`. This is a regression, and the new row keeps the old ones as history.
 - **Live row that is open, delivered, accepted or snoozed:** keep it. Update its location,
-  `job_id` and `severity` to the latest review, and decide its `gate` again from the new
-  severity, except that a finding already sent to a session stays `deliver`: the
-  [gate](review.md#gate) decides what is pushed, and never takes back what was.
+  `job_id`, `severity` and `confidence` to the latest review, and decide its `gate` again
+  from the new severity and confidence, except that a finding already sent to a session
+  stays `deliver`: the [gate](review.md#gate) decides what is pushed, and never takes back
+  what was.
 - **Live row that is rejected:** drop the new finding. A rejected finding never comes back.
 
 A finding is matched under the fingerprint of its own evidence and of each of its reports'
@@ -770,11 +771,14 @@ a finding worded by another pass than last time is still the same.
 - **Two findings of one review:** a row one finding of the review was stored as is not
   matched again by another; that one takes the remaining matches, or a new row. When it
   quotes the same code as the row, at another place, its fingerprint is that row's, which
-  can have only one live row: the row keeps its lines, takes the higher severity and
-  confidence of the two, keeps the higher gate of the two, so a report-only finding, such
-  as one refuted `not_real`, never hides one the review delivers, and keeps the other's
-  reports. The other's gate is `report` when it is report-only, and otherwise comes from
-  its own severity.
+  can have only one live row: the row keeps its lines, which locate it, keeps the other's
+  reports, and keeps one of the two claims, so that it reads as that one claim: its
+  severity, confidence, pass, category, title, body and prompt version. It keeps one the
+  [gate](review.md#gate) delivers on its own before one it does not, then one that is not
+  report-only, such as one refuted `not_real`, then the more severe, then the more
+  confident. The row is delivered only when the claim it keeps is, and never goes from
+  `deliver` to `report`, so a report-only finding never hides one the review delivers, nor
+  lends it its severity or confidence.
 
 ### Lifecycle
 
@@ -837,8 +841,8 @@ Rules for transitions:
 ```
 
 `gate` is `deliver` when the finding is pushed into agents' sessions, and `report` when
-it is only listed, because its severity is below `delivery.min_severity`
-(see [review.md](review.md#gate)).
+it is only listed, because its severity is below `delivery.min_severity` or its confidence
+below `delivery.min_confidence` (see [review.md](review.md#gate)).
 
 A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
 object lets later versions add fields without breaking readers. `archer show --json` prints

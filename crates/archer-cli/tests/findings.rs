@@ -9,7 +9,8 @@ use std::process::{Command, Output, Stdio};
 
 use archer_core::agent::Agent;
 use archer_core::finding::{
-    self, Actor, Category, FindingId, NewFinding, Origin, Pass, Severity, State, Stored, Verdict,
+    self, Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State,
+    Stored, Threshold, Verdict,
 };
 use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
@@ -87,8 +88,8 @@ impl Sandbox {
     }
 }
 
-/// Stores `findings` as found by one review of `worktree`, with the default
-/// `delivery.min_severity`, and returns their ids.
+/// Stores `findings` as found by one review of `worktree`, gated on the default
+/// `delivery.min_severity` alone, and returns their ids.
 fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<FindingId> {
     let now = Timestamp::now();
     let git_dir = fs::canonicalize(worktree.join(".git")).unwrap();
@@ -114,10 +115,12 @@ fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<Find
         model: MODEL.to_owned(),
         prompt_version: 1,
     };
+    let min_confidence = MinConfidence::try_from(0.5).unwrap();
+    let threshold = Threshold { min_severity: Severity::Medium, min_confidence };
     findings
         .iter()
         .map(|finding| {
-            match finding::store(store, &origin, finding, &[], Severity::Medium, now).unwrap() {
+            match finding::store(store, &origin, finding, &[], threshold, now).unwrap() {
                 Stored::Inserted(id) => id,
                 other => panic!("expected a new finding, got {other:?}"),
             }

@@ -51,11 +51,11 @@ pub(crate) struct Settings {
     /// `None` for Archer's own default.
     pub(crate) model: Option<String>,
     pub(crate) work: PathBuf,
-    /// The stages of the review turned off, to measure what each adds.
-    pub(crate) without: Vec<Stage>,
+    /// The stages of the review, off by default, turned on to measure what each adds.
+    pub(crate) with: Vec<Stage>,
 }
 
-/// A stage of the review the suite can run without.
+/// A stage of the review that Archer leaves off by default and the suite can turn on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Stage {
@@ -124,7 +124,7 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> RunE
 /// review follows one of the same commit and gains from the model server's prompt cache.
 pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Report, RunError> {
     let work = Work::create(&settings.work, archer_binary()?)?;
-    work.write_config(settings.model.as_deref(), &settings.without)?;
+    work.write_config(settings.model.as_deref(), &settings.with)?;
     let model = work.model()?;
     let mut engine = Engine::start(&work)?;
     let mut results = Vec::new();
@@ -146,7 +146,7 @@ pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Repor
         set,
         model,
         runs_per_case: settings.runs,
-        without: settings.without.clone(),
+        with: settings.with.clone(),
         cases: cases.iter().map(|case| (case.name.clone(), case.kind)).collect(),
         results,
     })
@@ -259,9 +259,9 @@ impl Work {
     }
 
     /// Writes the global config: the model when one is named, the call cache off, so that
-    /// every run asks the model rather than replaying the run before it, the stages
-    /// `without` names turned off, and the agent's commit hook waiting as little as it may.
-    fn write_config(&self, model: Option<&str>, without: &[Stage]) -> Result<(), RunError> {
+    /// every run asks the model rather than replaying the run before it, the stages `with`
+    /// names turned on, and the agent's commit hook waiting as little as it may.
+    fn write_config(&self, model: Option<&str>, with: &[Stage]) -> Result<(), RunError> {
         let mut config = toml::Table::new();
         if let Some(model) = model {
             let mut table = toml::Table::new();
@@ -270,8 +270,8 @@ impl Work {
         }
         let mut review = toml::Table::new();
         review.insert("cache".to_owned(), toml::Value::Boolean(false));
-        if without.contains(&Stage::Refutation) {
-            review.insert("refute".to_owned(), toml::Value::Boolean(false));
+        if with.contains(&Stage::Refutation) {
+            review.insert("refute".to_owned(), toml::Value::Boolean(true));
         }
         config.insert("review".to_owned(), toml::Value::Table(review));
         let mut delivery = toml::Table::new();
@@ -837,24 +837,21 @@ mod tests {
 
     use super::{Stage, Work, fs, reported_out_of_time, shell_quoted};
 
-    fn written_config(without: &[Stage]) -> toml::Table {
+    fn written_config(with: &[Stage]) -> toml::Table {
         let dir = TempDir::new().unwrap();
         let work = Work::create(dir.path(), PathBuf::from("archer")).unwrap();
 
-        work.write_config(None, without).unwrap();
+        work.write_config(None, with).unwrap();
 
         let text = fs::read_to_string(work.root.join("config/archer/config.toml")).unwrap();
         text.parse().unwrap()
     }
 
     #[test]
-    fn without_refutation_turns_it_off_in_archers_config() {
+    fn with_refutation_turns_it_on_in_archers_config_and_otherwise_archers_default_holds() {
         let review = |config: &toml::Table| config["review"].as_table().unwrap().clone();
 
-        assert_eq!(
-            review(&written_config(&[Stage::Refutation])).get("refute"),
-            Some(&false.into())
-        );
+        assert_eq!(review(&written_config(&[Stage::Refutation])).get("refute"), Some(&true.into()));
         assert_eq!(review(&written_config(&[])).get("refute"), None);
         assert_eq!(review(&written_config(&[])).get("cache"), Some(&false.into()));
     }

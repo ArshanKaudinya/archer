@@ -18,8 +18,9 @@ reviewing, what it found, and what the agent said in reply.
    Nothing ever blocks a commit.
 2. **Local by default.** The only network traffic is to the local model server, unless the
    user opts into something else.
-3. **Signal over volume.** A finding must quote the code it is about and survive an attempt
-   to refute it. A cap limits how many findings are delivered per commit.
+3. **Signal over volume.** A finding must quote the code it is about, and be severe and
+   confident enough, to be delivered. A cap limits how many findings are delivered per
+   commit.
 4. **Agent-agnostic.** Git is the universal trigger and MCP is the universal channel. Each
    agent gets a thin adapter on top.
 5. **Reviewed code is untrusted input.** The reviewer can only produce findings. Agents
@@ -98,10 +99,10 @@ embedding search is used only for prose.
 4. **Merge.** Findings of different passes about the same lines become one.
 5. **Whole-change pass.** For risky or cross-file changes: the model plans up to 4 lookups,
    then answers, unless it planned none and one call already read the whole diff.
-6. **Gate.** Per-repository thresholds decide what is delivered and what only goes in the
-   report.
-7. **Refutation.** A second call must show a failing input, or quote the code that prevents
-   the defect, before a deliverable finding is kept or dropped.
+6. **Gate.** Per-repository minimums of severity and confidence decide what is delivered
+   and what only goes in the report.
+7. **Refutation**, off by default. A second call must show a failing input, or quote the
+   code that prevents the defect, before a deliverable finding is kept or dropped.
 
 A job has a time budget, 4 minutes by default. The calls of the plan are asked riskiest
 first, and no model call outlives the budget but the riskiest call's correctness pass, which
@@ -208,13 +209,16 @@ it into findings worth an agent's time. Against the design above:
   mentions the analyzers' warnings on its lines. A job records every model call it made,
   even when it fails, each pass's own report of each finding it stored, and the candidates
   it discarded, and plans a run of it again with the bytes per token it planned with first.
-  The gate stores each finding as `deliver` or `report` by
-  `delivery.min_severity`, after merging, so by its merged severity, and only `deliver`
-  findings reach an agent; a finding whose title the diff or a context item already holds
-  word for word, as a planted instruction would dictate, is only reported. Then each finding that would be delivered, at most 5 per job,
-  gets one more call that must show how it fails or quote the code after the change that
-  prevents it: a refuted finding is stored but only reported, with the quote, and one the
-  model cannot settle is kept one severity lower and gated again. The `review.refute` setting turns this off.
+  The gate stores each finding as `deliver` or `report` by `delivery.min_severity` and
+  `delivery.min_confidence` (0.9), after merging, and a merged finding holds the severity
+  and confidence of one pass's claim, so it is delivered only when one claim passes alone;
+  only `deliver` findings reach an agent; a finding whose title the diff or a context
+  item already holds word for word, as a planted instruction would dictate, is only
+  reported. With `review.refute` on, which it is not by default, each finding that would be
+  delivered, at most 5 per job, then gets one more call that must show how it fails or
+  quote the code after the change that prevents it: a refuted finding is stored but only
+  reported, with the quote, and one the model cannot settle is kept one severity lower and
+  gated again.
   The job's time budget, `review.time_budget_secs`, counts from when it starts, on a
   monotonic clock: the calls are asked riskiest file first, then most changed lines, and
   recorded in the plan's order. The riskiest call's correctness pass always runs; every

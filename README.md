@@ -38,8 +38,7 @@ Today:
 
 Planned:
 
-- **More passes and less noise:** specialist passes (security, contracts, tests) and a
-  second pass that tries to refute each finding before anyone sees it.
+- **More passes:** specialist passes for contracts and tests.
 - **More agents:** an MCP server, and adapters for Codex, Cursor and Gemini CLI.
 - **A live terminal screen** that shows what is being reviewed, what was sent, and what the
   agent said.
