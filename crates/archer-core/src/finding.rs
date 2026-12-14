@@ -650,7 +650,14 @@ pub enum FindingError {
 }
 
 /// Stores a finding from a review, with what each pass that found it reported, as one
-/// transaction. [`store_in`] says how.
+/// transaction.
+///
+/// A finding is the same as a live finding of the repository that holds the fingerprint of
+/// its evidence, or of a report's, so a finding worded by another pass than last time is
+/// still the same. If that finding was rejected, nothing is written. Otherwise it moves to
+/// this review's location, job, commit, severity and confidence; with no such finding, the
+/// finding is added as open. Its gate is `deliver` when its severity and confidence reach
+/// the `threshold`, and stays `deliver` once it has been delivered to a session.
 ///
 /// # Errors
 ///

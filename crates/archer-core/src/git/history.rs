@@ -224,7 +224,7 @@ fn names_a_fix(subject: &str) -> bool {
         .any(|word| FIX_WORDS.iter().any(|fix| word.eq_ignore_ascii_case(fix)))
 }
 
-/// Like [`output`](super::output), but kills git and returns
+/// Like [`output`], but kills git and returns
 /// [`LineHistoryError::TimedOut`] once it has run for `limit`.
 fn output_within(command: &mut Command, limit: Duration) -> Result<Output, LineHistoryError> {
     // `--max-count` bounds what git prints, so none of it needs to be cut.

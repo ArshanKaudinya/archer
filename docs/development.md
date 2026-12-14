@@ -24,13 +24,15 @@ cargo run -p archer-cli -- --help                        # run the CLI
 cargo test --workspace                                   # all tests
 cargo fmt --all                                          # format
 cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --document-private-items
 cargo build --release                                    # optimized binary in target/release/
 cargo install --locked --path crates/archer-cli          # put `archer` on your PATH
 ```
 
-CI (`.github/workflows/ci.yml`) runs on every pull request and fails on any warning: format
-and lint on Linux, tests on Linux and macOS, and `cargo check` with the minimum supported
-Rust.
+CI (`.github/workflows/ci.yml`) runs on every pull request and fails on any warning: format,
+lint and API docs on Linux, tests on Linux and macOS, and `cargo check` with the minimum
+supported Rust.
 
 When you run `archer` by hand while developing, give it a home of its own, so it never
 touches your real config, database or repositories. Set `HOME` and every `XDG_*_HOME`

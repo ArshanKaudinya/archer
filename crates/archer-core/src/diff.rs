@@ -218,8 +218,9 @@ pub fn skip_reason(file: &FileDiff, is_generated: impl Fn(&str) -> bool) -> Opti
 /// - the number is the new-side line number, right-aligned to the widest number in the
 ///   file, or blank for a removed line; in a deleted file it is the old-side number;
 /// - the marker is `+` for an added line, `-` for a removed one and a space for context;
-/// - the text and the section pass through [`escape_for_prompt`], so file content can
-///   never start a line of its own.
+/// - in the text and the section, one trailing carriage return is dropped, and control
+///   characters other than tab, and the Unicode line and paragraph separators, are escaped
+///   as `\r`, `\n` or `\u{…}`, so file content can never start a line of its own.
 ///
 /// For example, with `⇥` standing for the tab:
 ///

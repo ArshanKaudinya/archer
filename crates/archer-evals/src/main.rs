@@ -44,8 +44,8 @@ struct Cli {
     /// Repeat it for several.
     #[arg(long, value_enum, value_name = "STAGE")]
     with: Vec<Stage>,
-    /// A new or empty folder for the repositories and Archer's home
-    /// [default: target/evals/<unix time>].
+    /// A new or empty folder for the repositories and Archer's home, by default
+    /// `target/evals/<unix time>`.
     #[arg(long)]
     work: Option<PathBuf>,
     /// Print one JSON object with every run and the totals.
