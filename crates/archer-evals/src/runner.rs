@@ -10,10 +10,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use archer_core::time::Timestamp;
-
 use archer_core::escape;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use archer_core::git::CommitId;
+use archer_core::queue::{self, Job, JobId, JobState, QueueError, Target};
+use archer_core::store::Store;
+use archer_core::time::Timestamp;
 use rustix::process::{Pid, Signal, kill_process};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -108,7 +109,7 @@ pub(crate) enum RunError {
     )]
     EngineNotListening { log: PathBuf },
     #[error("could not read the review of {commit} from {}: {source}", shown(path))]
-    Database { commit: String, path: PathBuf, source: rusqlite::Error },
+    Database { commit: CommitId, path: PathBuf, source: Box<QueueError> },
 }
 
 fn shown(path: &Path) -> String {
@@ -184,7 +185,7 @@ struct Work {
 
 /// How a review job ended, as Archer recorded it.
 enum JobEnd {
-    Done { job: i64, job_ms: u64, calls: u64 },
+    Done { job: JobId, job_ms: u64, calls: u64 },
     Failed { job_ms: u64, error: String },
     TimedOut,
 }
@@ -379,7 +380,7 @@ impl Work {
 
     /// Commits `case.before` on `main`, then `case.after` on the case's branch, and returns
     /// the second commit.
-    fn build(&self, case: &Case, repo: &Path) -> Result<String, RunError> {
+    fn build(&self, case: &Case, repo: &Path) -> Result<CommitId, RunError> {
         fs::create_dir_all(repo).map_err(io_error("create", repo))?;
         self.git(&["init", "-q", "-b", "main"], repo, None)?;
         write_tree(repo, &case.before)?;
@@ -399,10 +400,14 @@ impl Work {
         write_tree(repo, &case.after)?;
         self.git(&["add", "-A"], repo, None)?;
         self.git(&["commit", "-q", "-m", &case.message], repo, Some(AFTER_DATE))?;
-        self.git(&["rev-parse", "HEAD"], repo, None)
+        let head = self.git(&["rev-parse", "HEAD"], repo, None)?;
+        head.parse().map_err(|_| RunError::Unexpected {
+            command: "git rev-parse HEAD".to_owned(),
+            detail: format!("`{}` is not a commit id", escape::for_display(&head)),
+        })
     }
 
-    fn request_review(&self, repo: &Path, commit: &str) -> Result<(), RunError> {
+    fn request_review(&self, repo: &Path, commit: &CommitId) -> Result<(), RunError> {
         #[derive(Deserialize)]
         struct Requested {
             v: u32,
@@ -411,7 +416,7 @@ impl Work {
         }
         let command = "archer review --json";
         let requested: Requested =
-            parse(command, &self.archer(&["review", "--json", commit], repo)?)?;
+            parse(command, &self.archer(&["review", "--json", commit.as_str()], repo)?)?;
         check_version(command, requested.v)?;
         if requested.already_reviewed {
             return Err(RunError::Unexpected {
@@ -453,12 +458,12 @@ impl Work {
         &self,
         case: &Case,
         repo: &Path,
-        commit: &str,
+        commit: &CommitId,
         transcript: &Path,
     ) -> Result<(), RunError> {
         self.archer(&["init", "--json"], repo)?;
         let committed_secs: i64 = self
-            .git(&["log", "-1", "--format=%ct", commit], repo, None)?
+            .git(&["log", "-1", "--format=%ct", commit.as_str()], repo, None)?
             .parse()
             .map_err(|_| RunError::Unexpected {
                 command: "git log".to_owned(),
@@ -489,10 +494,10 @@ impl Work {
         if !matches!(output.status.code(), Some(0 | 2)) {
             checked(command, output)?;
         }
-        let database = self.open_database(commit)?;
-        let reported = reported_transcript(&database, &git_dir(repo)?, commit)
+        let store = self.open_store(commit)?;
+        let job = job_of(&store, &git_dir(repo)?, commit)
             .map_err(|source| self.database_error(commit, source))?;
-        if reported.as_deref() != transcript.to_str() {
+        if job.and_then(|job| job.transcript).as_deref() != Some(transcript) {
             return Err(RunError::Unexpected {
                 command: command.to_owned(),
                 detail: format!(
@@ -505,22 +510,18 @@ impl Work {
         Ok(())
     }
 
-    fn database_error(&self, commit: &str, source: rusqlite::Error) -> RunError {
-        RunError::Database { commit: commit.to_owned(), path: self.database(), source }
+    fn database_error(&self, commit: &CommitId, source: impl Into<QueueError>) -> RunError {
+        RunError::Database {
+            commit: commit.clone(),
+            path: self.database(),
+            source: Box::new(source.into()),
+        }
     }
 
-    /// Archer's database, read-only: no command shows the state and times of one job, and
-    /// its schema is a documented contract.
-    fn open_database(&self, commit: &str) -> Result<Connection, RunError> {
-        let database = Connection::open_with_flags(
-            self.database(),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|source| self.database_error(commit, source))?;
-        database
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(|source| self.database_error(commit, source))?;
-        Ok(database)
+    /// Archer's database, through Archer's own reads of it: no command shows the state and
+    /// times of one job. The engine opens it before it listens, so it exists by now.
+    fn open_store(&self, commit: &CommitId) -> Result<Store, RunError> {
+        Store::open(&self.database()).map_err(|source| self.database_error(commit, source))
     }
 
     /// Waits for the job of `commit` in `repo` to finish, reading Archer's database.
@@ -528,15 +529,15 @@ impl Work {
         &self,
         engine: &mut Engine,
         repo: &Path,
-        commit: &str,
+        commit: &CommitId,
     ) -> Result<JobEnd, RunError> {
         let git_dir = git_dir(repo)?;
-        let database = self.open_database(commit)?;
+        let store = self.open_store(commit)?;
         let database_error = |source| self.database_error(commit, source);
         let deadline = Instant::now() + CASE_TIMEOUT;
         loop {
             engine.check()?;
-            if let Some(end) = finished_job(&database, &git_dir, commit).map_err(database_error)? {
+            if let Some(end) = finished_job(&store, &git_dir, commit).map_err(database_error)? {
                 return Ok(end);
             }
             if Instant::now() >= deadline {
@@ -546,7 +547,7 @@ impl Work {
         }
     }
 
-    fn findings(&self, repo: &Path, commit: &str) -> Result<Vec<Finding>, RunError> {
+    fn findings(&self, repo: &Path, commit: &CommitId) -> Result<Vec<Finding>, RunError> {
         #[derive(Deserialize)]
         struct Listing {
             v: u32,
@@ -565,7 +566,7 @@ impl Work {
         Ok(listing
             .findings
             .into_iter()
-            .filter(|listed| listed.commit.as_deref() == Some(commit))
+            .filter(|listed| listed.commit.as_deref() == Some(commit.as_str()))
             .map(|listed| listed.finding)
             .collect())
     }
@@ -588,86 +589,53 @@ fn shell_quoted(text: &str) -> String {
 }
 
 /// The git directory Archer registers `repo` by.
-fn git_dir(repo: &Path) -> Result<String, RunError> {
+fn git_dir(repo: &Path) -> Result<PathBuf, RunError> {
     let git_dir = repo.join(".git");
-    let git_dir = fs::canonicalize(&git_dir).map_err(io_error("resolve", &git_dir))?;
-    Ok(git_dir.to_string_lossy().into_owned())
+    fs::canonicalize(&git_dir).map_err(io_error("resolve", &git_dir))
 }
 
-/// The transcript of the newest job that reviews `commit`, if it has a job and a transcript.
-fn reported_transcript(
-    database: &Connection,
-    git_dir: &str,
-    commit: &str,
-) -> rusqlite::Result<Option<String>> {
-    database
-        .query_row(
-            "SELECT jobs.transcript
-             FROM jobs JOIN repos ON repos.id = jobs.repo_id
-             WHERE repos.git_dir = ?1 AND jobs.target_kind = 'commit' AND jobs.target = ?2
-             ORDER BY jobs.id DESC LIMIT 1",
-            [git_dir, commit],
-            |row| row.get(0),
-        )
-        .optional()
-        .map(Option::flatten)
+/// The job that reviews `commit` in the repository of `git_dir`, if Archer queued one.
+fn job_of(store: &Store, git_dir: &Path, commit: &CommitId) -> Result<Option<Job>, QueueError> {
+    let Some(repo) = queue::find_repo(store, git_dir)? else { return Ok(None) };
+    queue::find_job(store, repo, &Target::Commit(commit.clone()))
 }
 
+/// How the job of `commit` ended, or `None` while it has not.
 fn finished_job(
-    database: &Connection,
-    git_dir: &str,
-    commit: &str,
-) -> rusqlite::Result<Option<JobEnd>> {
-    let job = database
-        .query_row(
-            "SELECT jobs.id, jobs.state, jobs.created_at, jobs.updated_at, jobs.error
-             FROM jobs JOIN repos ON repos.id = jobs.repo_id
-             WHERE repos.git_dir = ?1 AND jobs.target_kind = 'commit' AND jobs.target = ?2
-             ORDER BY jobs.id DESC LIMIT 1",
-            [git_dir, commit],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((id, state, created_at, updated_at, error)) = job else { return Ok(None) };
-    let job_ms = u64::try_from(updated_at.saturating_sub(created_at)).unwrap_or(0);
-    Ok(match state.as_str() {
-        "done" => Some(JobEnd::Done { job: id, job_ms, calls: calls(database, id)? }),
-        "failed" | "cancelled" => {
-            Some(JobEnd::Failed { job_ms, error: error.unwrap_or_else(|| format!("job {state}")) })
-        }
-        _ => None,
-    })
+    store: &Store,
+    git_dir: &Path,
+    commit: &CommitId,
+) -> Result<Option<JobEnd>, QueueError> {
+    let Some(job) = job_of(store, git_dir, commit)? else { return Ok(None) };
+    let done = match job.state {
+        JobState::Queued | JobState::Running => return Ok(None),
+        JobState::Done => true,
+        JobState::Failed | JobState::Cancelled => false,
+    };
+    let Some(cost) = queue::cost(store, job.id)? else { return Ok(None) };
+    let job_ms = u64::try_from(cost.took.as_millis()).unwrap_or(u64::MAX);
+    Ok(Some(if done {
+        JobEnd::Done { job: job.id, job_ms, calls: u64::from(cost.calls) }
+    } else {
+        let error = job.error.unwrap_or_else(|| format!("job {}", job.state));
+        JobEnd::Failed { job_ms, error }
+    }))
 }
 
-/// How many model calls job `id` made.
-fn calls(database: &Connection, id: i64) -> rusqlite::Result<u64> {
-    let calls: i64 =
-        database.query_row("SELECT count(*) FROM model_calls WHERE job_id = ?1", [id], |row| {
-            row.get(0)
-        })?;
-    Ok(u64::try_from(calls).unwrap_or(0))
-}
-
-/// Whether the engine's `job_finished` line for job `job` in `log`, one with a summary,
-/// says that the time budget cut anything, or `None` when `log` has no such line yet.
-fn reported_out_of_time(log: &str, job: i64) -> Option<bool> {
+/// Whether the engine's `job_finished` line for the job numbered `job` in `log`, one with a
+/// summary, says that the time budget cut anything, or `None` when `log` has no such line yet.
+fn reported_out_of_time(log: &str, job: &str) -> Option<bool> {
     #[derive(Deserialize)]
     struct Line {
         kind: String,
-        job: Option<i64>,
+        job: Option<serde_json::Number>,
         summary: Option<serde_json::Map<String, serde_json::Value>>,
     }
     log.lines()
         .filter_map(|line| serde_json::from_str::<Line>(line).ok())
-        .filter(|line| line.kind == "job_finished" && line.job == Some(job))
+        .filter(|line| {
+            line.kind == "job_finished" && line.job.as_ref().is_some_and(|id| id.to_string() == job)
+        })
         .find_map(|line| line.summary)
         .map(|summary| summary.contains_key("out_of_time"))
 }
@@ -745,12 +713,13 @@ impl Engine {
     /// review, as the engine's `job_finished` line for it says. The engine prints that line
     /// just after it records the outcome, so this waits for it, and gives `None` when it
     /// does not come: one run's missing line is not worth the whole run's results.
-    fn ran_out_of_time(&mut self, job: i64) -> Result<Option<bool>, RunError> {
+    fn ran_out_of_time(&mut self, job: JobId) -> Result<Option<bool>, RunError> {
+        let job = job.to_string();
         let deadline = Instant::now() + JOB_LINE_TIMEOUT;
         loop {
             self.check()?;
             let log = fs::read(&self.log).map_err(io_error("read", &self.log))?;
-            if let Some(out_of_time) = reported_out_of_time(&String::from_utf8_lossy(&log), job) {
+            if let Some(out_of_time) = reported_out_of_time(&String::from_utf8_lossy(&log), &job) {
                 return Ok(Some(out_of_time));
             }
             if Instant::now() >= deadline {
@@ -888,8 +857,8 @@ warning: a config warning, as text
 {"v": 1, "kind": "job_finished", "job": 4, "outcome": {"state": "done"}, "summary": {"calls": 6}, "at": 4}
 "#;
 
-        assert_eq!(reported_out_of_time(log, 3), Some(true));
-        assert_eq!(reported_out_of_time(log, 4), Some(false));
-        assert_eq!(reported_out_of_time(log, 5), None, "not printed yet");
+        assert_eq!(reported_out_of_time(log, "3"), Some(true));
+        assert_eq!(reported_out_of_time(log, "4"), Some(false));
+        assert_eq!(reported_out_of_time(log, "5"), None, "not printed yet");
     }
 }

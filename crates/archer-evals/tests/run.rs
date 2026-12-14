@@ -290,6 +290,16 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
     assert_eq!(report["model"], json!({ "name": MODEL, "url": model.url }));
     let first = &report["results"][0];
     assert_eq!(first["state"], "done", "{report}");
+    let mut keys: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["calls", "case", "findings", "found", "job_ms", "kind", "out_of_time", "run", "state"],
+        "{report}"
+    );
+    assert!(first["job_ms"].is_u64(), "{report}");
+    assert_eq!(first["calls"], json!(4), "{report}");
+    assert_eq!(first["out_of_time"], json!(false), "{report}");
     assert_eq!(first["found"], json!([true]));
     assert_eq!(first["findings"][0]["path"], FILE);
     assert_eq!(first["findings"][0]["finds"], json!([0]));

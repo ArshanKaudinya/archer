@@ -297,6 +297,15 @@ pub enum Enqueued {
     AlreadyDone(JobId),
 }
 
+/// What a job cost, as [`cost`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobCost {
+    /// From the job's creation to its last change: for a job that has ended, to its end.
+    pub took: Duration,
+    /// The model calls its latest run made, retries and cached answers included.
+    pub calls: u32,
+}
+
 /// How many jobs are in each state that needs attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobCounts {
@@ -1139,6 +1148,28 @@ pub fn find_review(
         Ok(conn.query_row(&sql, args, read_job).optional()?)
     })?;
     found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
+}
+
+/// What job `id` cost, as recorded, if there is such a job. Changes nothing.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn cost(store: &Store, id: JobId) -> Result<Option<JobCost>, QueueError> {
+    Ok(store.read(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT updated_at - created_at,
+                        (SELECT count(*) FROM model_calls WHERE job_id = jobs.id)
+                 FROM jobs WHERE id = ?1",
+                [id.0],
+                |row| {
+                    let took_ms = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+                    Ok(JobCost { took: Duration::from_millis(took_ms), calls: row.get(1)? })
+                },
+            )
+            .optional()?)
+    })?)
 }
 
 /// How many jobs are queued, running and failed, across all repositories.
@@ -2445,5 +2476,32 @@ mod tests {
             id
         );
         assert_eq!(find_review(&store, repo, &Target::Commit(commit('b'))).unwrap(), None);
+    }
+
+    #[test]
+    fn a_jobs_cost_is_its_time_from_creation_to_end_and_the_calls_of_its_latest_run() {
+        let (mut store, repo) = setup();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        claim_next(&mut store, at(10)).unwrap();
+        store
+            .write(|tx| {
+                for seed in [1, 2] {
+                    tx.execute(
+                        "INSERT INTO model_calls (job_id, stage, chunk, seed, cached, outcome, at)
+                         VALUES (?1, 'correctness', 1, ?2, 0, 'answered', ?3)",
+                        params![id.0, seed, at(100).as_millis()],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        complete(&mut store, id, at(250)).unwrap();
+
+        assert_eq!(
+            cost(&store, id).unwrap(),
+            Some(JobCost { took: Duration::from_millis(250), calls: 2 })
+        );
+        assert_eq!(cost(&store, JobId(id.0 + 1)).unwrap(), None);
     }
 }
