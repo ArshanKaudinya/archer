@@ -2028,6 +2028,8 @@ mod tests {
                     .replace("STATE", &fixture.root().join("claude-state").display().to_string()),
                 0o755,
             );
+            warm_up(&fixture.root().join("claude-bin/claude"));
+            fs::remove_file(fixture.root().join("claude.log")).unwrap();
             let log = fixture.root().join("archer.log");
             write_script(
                 &fixture.archer(),
@@ -2202,6 +2204,12 @@ esac
     fn write_script(path: &Path, content: &str, mode: u32) {
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Runs `program` once, with no arguments.
+    fn warm_up(program: &Path) {
+        // macOS can hold a new program's first run for seconds, past Archer's time limit.
+        Command::new(program).output().unwrap();
     }
 
     fn mode(path: &Path) -> u32 {
@@ -3582,6 +3590,7 @@ esac
         fs::create_dir(&failing).unwrap();
         let script = "#!/bin/sh\n[ \"$2\" = get ] && exit 1\nprintf '\\033[31mconfig is broken\\n' >&2\nexit 2\n";
         write_script(&failing.join("claude"), script, 0o755);
+        warm_up(&failing.join("claude"));
 
         let report = init(
             &fixture.repo(),
@@ -3879,6 +3888,7 @@ esac
         fixture.init();
         let broken =
             claude_in(&fixture, "broken-bin", "#!/bin/sh\necho 'config unreadable' >&2\nexit 1\n");
+        warm_up(&broken.join("claude"));
 
         let report = uninstall(&fixture.repo(), Some(&with_system_tools(&broken))).unwrap();
 
@@ -4140,6 +4150,8 @@ esac
             "recording-bin",
             &format!("#!/bin/sh\nprintf %s \"$PATH\" > '{}'\nexit 1\n", seen.display()),
         );
+        warm_up(&recorder.join("claude"));
+        fs::remove_file(&seen).unwrap();
         let search_path = std::env::join_paths([in_repo.as_path(), recorder.as_path()]).unwrap();
 
         init(&fixture.repo(), &fixture.archer(), Some(&search_path), Instructions::Decline)

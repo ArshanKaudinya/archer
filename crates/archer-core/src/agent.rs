@@ -3,8 +3,8 @@
 use crate::closed_set;
 
 closed_set! {
-    /// A coding agent with an Archer adapter. Its text form is the name used in events, the
-    /// database and on the command line.
+    /// A coding agent Archer can name, as the actor of a verdict and the source of a job. Its
+    /// text form is the name used in events, the database and on the command line.
     Agent as "agent" {
         /// Claude Code.
         Claude = "claude",

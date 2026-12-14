@@ -69,20 +69,26 @@ impl Sandbox {
         }
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_archer"), root.join("bin/archer")).unwrap();
         let sandbox = Self { root: fs::canonicalize(root).unwrap() };
-        let claude = sandbox.root.join("bin/claude");
-        fs::write(&claude, FAKE_CLAUDE.replace("ROOT", &sandbox.root.display().to_string()))
-            .unwrap();
-        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+        sandbox.write_fake_agent("claude", FAKE_CLAUDE);
         sandbox.git(&["init", "-q", "-b", "main"]);
         sandbox
     }
 
     /// Puts a fake `codex` in the sandbox's `bin` folder.
     fn with_codex(self) -> Self {
-        let codex = self.root.join("bin/codex");
-        fs::write(&codex, FAKE_CODEX.replace("ROOT", &self.root.display().to_string())).unwrap();
-        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        self.write_fake_agent("codex", FAKE_CODEX);
         self
+    }
+
+    /// Writes `script` as the program `name` in the sandbox's `bin` folder, runs it once, and
+    /// clears the log of that run.
+    fn write_fake_agent(&self, name: &str, script: &str) {
+        let program = self.root.join("bin").join(name);
+        fs::write(&program, script.replace("ROOT", &self.root.display().to_string())).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        // macOS can hold a new program's first run for seconds, past Archer's time limit.
+        Command::new(&program).current_dir(&self.root).output().unwrap();
+        fs::remove_file(self.root.join(format!("{name}.log"))).unwrap();
     }
 
     /// Codex's folder, as `CODEX_HOME` names it to everything the sandbox runs.

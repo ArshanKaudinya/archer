@@ -530,6 +530,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -575,6 +576,8 @@ esac
                 &fixture.root().join("codex-bin/codex"),
                 &FAKE_CODEX.replace("LOG", &fixture.root().join("codex.log").display().to_string()),
             );
+            warm_up(&fixture.root().join("codex-bin/codex"));
+            fs::remove_file(fixture.root().join("codex.log")).unwrap();
             fixture
         }
 
@@ -667,6 +670,12 @@ esac
     fn write_script(path: &Path, content: &str) {
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Runs `program` once, with no arguments.
+    fn warm_up(program: &Path) {
+        // macOS can hold a new program's first run for seconds, past Archer's time limit.
+        Command::new(program).output().unwrap();
     }
 
     fn with_system_tools(folder: &Path) -> OsString {
@@ -990,6 +999,7 @@ esac
         let failing = fixture.root().join("failing-bin");
         fs::create_dir(&failing).unwrap();
         write_script(&failing.join("codex"), "#!/bin/sh\necho 'config is read-only' >&2\nexit 1\n");
+        warm_up(&failing.join("codex"));
         let search_path = with_system_tools(&failing);
 
         let report =

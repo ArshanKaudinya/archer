@@ -21,7 +21,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -68,9 +68,7 @@ impl Sandbox {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let root = fs::canonicalize(root).unwrap();
-        let claude = root.join("b/claude");
-        fs::write(&claude, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+        write_fake_agent(&root.join("b/claude"), "#!/bin/sh\nexit 1\n");
         let socket = root.join("s/archer/archer.sock");
         assert!(socket.as_os_str().len() < 104, "socket path too long: {}", socket.display());
         let sandbox = Self { root, model_url: model_url.to_owned() };
@@ -158,7 +156,6 @@ impl Sandbox {
     /// registers an MCP server in `$CODEX_HOME/config.toml` for `mcp add`, as the real one
     /// does.
     fn install_for_codex(&self) {
-        let codex = self.root.join("b/codex");
         let script = r#"#!/bin/sh
 [ "$1 $2" = "mcp add" ] || exit 1
 name=$3
@@ -171,8 +168,7 @@ mkdir -p "$CODEX_HOME"
 printf '[mcp_servers.%s]\ncommand = "%s"\nargs = [%s]\n' "$name" "$command" "$args" \
     >> "$CODEX_HOME/config.toml"
 "#;
-        fs::write(&codex, script).unwrap();
-        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        write_fake_agent(&self.root.join("b/codex"), script);
         self.install_with(&["init", "--codex", "--no-instructions"]);
     }
 
@@ -350,6 +346,14 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Writes `script` as the executable program at `path` and runs it once.
+fn write_fake_agent(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS can hold a new program's first run for seconds, past Archer's time limit.
+    Command::new(path).output().unwrap();
 }
 
 /// A running engine, killed and reaped when dropped so that no test leaves one behind.
