@@ -129,10 +129,10 @@ pub enum ContextError {
 #[derive(Debug, Serialize)]
 pub struct Context {
     /// The worktree.
-    pub worktree: PathBuf,
+    worktree: PathBuf,
     /// The change, shaped as an event's target.
     #[serde(serialize_with = "event_target")]
-    pub target: Target,
+    pub(crate) target: Target,
     /// The model, as configured.
     pub model: String,
     /// The size of each call.
@@ -155,7 +155,7 @@ pub struct Context {
     /// or broke the connection. A review waits for the server rather than review without them. `unavailable`
     /// says the same to a reader.
     #[serde(skip)]
-    pub model_outage: Option<ModelError>,
+    pub(crate) model_outage: Option<ModelError>,
     /// The top-level definitions of each changed file, where a call planned again is best cut.
     #[serde(skip)]
     pub(crate) top_level: TopLevel,
@@ -202,7 +202,7 @@ pub struct Sizing {
     /// How many bytes of prompt make a token, exactly as planned with. Shown as
     /// [`Sizing::shown_bytes_per_token`].
     #[serde(rename = "bytes_per_token", serialize_with = "shown_bytes_per_token")]
-    pub ratio: TokenRatio,
+    pub(crate) ratio: TokenRatio,
     /// Where that ratio came from.
     #[serde(rename = "ratio")]
     pub ratio_source: RatioSource,
@@ -306,7 +306,7 @@ pub struct DroppedItem {
     /// Its id.
     pub item: usize,
     /// Why.
-    pub reason: DropReason,
+    reason: DropReason,
 }
 
 /// A changed file that is never reviewed.
@@ -315,7 +315,7 @@ pub struct SkippedFile {
     /// Its path: from the repository, so escape it to print it.
     pub path: String,
     /// Why.
-    pub reason: SkipReason,
+    reason: SkipReason,
 }
 
 impl Serialize for SkippedFile {

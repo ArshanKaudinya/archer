@@ -11,8 +11,8 @@ mod replay_embedder;
 use std::time::Duration;
 
 pub(crate) use cached::Cached;
-pub(crate) use ollama::with_default_tag;
-pub use ollama::{Ollama, OllamaEmbedder};
+pub use ollama::Ollama;
+pub(crate) use ollama::{OllamaEmbedder, with_default_tag};
 #[cfg(test)]
 pub(crate) use replay::Replay;
 #[cfg(any(test, feature = "test-support"))]
@@ -22,50 +22,50 @@ pub use replay_embedder::ReplayEmbedder;
 #[derive(Debug, Clone, Copy)]
 pub struct ChatRequest<'a> {
     /// The system message.
-    pub system: &'a str,
+    pub(crate) system: &'a str,
     /// The user message.
-    pub user: &'a str,
+    pub(crate) user: &'a str,
     /// The JSON schema the model's answer is constrained to.
-    pub schema: &'a serde_json::Value,
+    pub(crate) schema: &'a serde_json::Value,
     /// How the model samples its answer.
-    pub sampling: Sampling,
+    pub(crate) sampling: Sampling,
     /// The most time the call may take, when that is less than the backend's own time limit;
     /// `None` for the backend's own. It is not part of the request's identity.
-    pub time_limit: Option<Duration>,
+    pub(crate) time_limit: Option<Duration>,
 }
 
 /// Sampling settings for one request.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Sampling {
+pub(crate) struct Sampling {
     /// Sampling temperature; 0.0 is the most deterministic.
-    pub temperature: f32,
+    pub(crate) temperature: f32,
     /// Random seed, so that equal requests give equal answers.
-    pub seed: u64,
+    pub(crate) seed: u64,
     /// Size of the context window in tokens.
-    pub context_tokens: u32,
+    pub(crate) context_tokens: u32,
     /// The most tokens the answer may take. The model is stopped there, so an answer stuck
     /// in a loop ends quickly.
-    pub answer_tokens: u32,
+    pub(crate) answer_tokens: u32,
 }
 
 /// A model's answer and what it cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatResponse {
     /// The answer text, which should be JSON matching the request's schema.
-    pub content: String,
+    pub(crate) content: String,
     /// Tokens the model read.
-    pub prompt_tokens: u32,
+    pub(crate) prompt_tokens: u32,
     /// Tokens the model wrote.
-    pub output_tokens: u32,
+    pub(crate) output_tokens: u32,
     /// Why the model stopped writing.
-    pub stop: StopReason,
+    pub(crate) stop: StopReason,
     /// Whether the model wrote the answer now, or the call cache kept it from earlier.
-    pub answered_by: AnsweredBy,
+    pub(crate) answered_by: AnsweredBy,
 }
 
 /// What gave an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnsweredBy {
+pub(crate) enum AnsweredBy {
     /// The model, in the time the server reported.
     Model(Timings),
     /// The call cache, which kept the model's earlier answer to the same request. Its token
@@ -75,7 +75,7 @@ pub enum AnsweredBy {
 
 /// Why a model stopped writing its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopReason {
+pub(crate) enum StopReason {
     /// The model ended the answer itself.
     Finished,
     /// The answer reached [`Sampling::answer_tokens`] or filled the context window, so it is
@@ -86,13 +86,13 @@ pub enum StopReason {
 /// How long the model server spent on one answer. A time it did not report is `None`, never
 /// zero, so the default reports nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Timings {
+pub(crate) struct Timings {
     /// Loading the model into memory.
-    pub load: Option<Duration>,
+    pub(crate) load: Option<Duration>,
     /// Reading the prompt.
-    pub prompt: Option<Duration>,
+    pub(crate) prompt: Option<Duration>,
     /// Writing the answer.
-    pub output: Option<Duration>,
+    pub(crate) output: Option<Duration>,
 }
 
 /// Something that answers a prompt with structured JSON.
@@ -162,7 +162,7 @@ impl Embeddings {
 
     /// The vectors, in the order of the texts.
     #[must_use]
-    pub fn into_vectors(self) -> Vec<Vec<f32>> {
+    pub(crate) fn into_vectors(self) -> Vec<Vec<f32>> {
         self.0
     }
 }
@@ -262,7 +262,7 @@ impl ModelError {
 /// The call cache stores answers under this key, so any change to the encoding below
 /// invalidates every cached answer. Bump the domain tag when changing it.
 #[must_use]
-pub fn request_key(request: &ChatRequest<'_>) -> String {
+pub(crate) fn request_key(request: &ChatRequest<'_>) -> String {
     let schema = canonical_json(request.schema).to_string();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"archer.request_key.v2\0");

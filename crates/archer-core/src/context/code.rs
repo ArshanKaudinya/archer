@@ -52,7 +52,7 @@ pub(super) const MAX_NAMES_PER_FILE: usize = 30;
 const GREP_TIME_LIMIT: Duration = Duration::from_secs(5);
 const EVERY_LINE: std::ops::RangeInclusive<u32> = 1..=u32::MAX;
 
-/// How long the slow steps of [`gather`] may take.
+/// How long the slow steps of [`gather_within`] may take.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TimeLimits {
     /// Parsing and querying one file for the code index of the tree before the change.
@@ -66,30 +66,30 @@ pub(super) const TIME_LIMITS: TimeLimits =
 
 /// The change to read about.
 #[derive(Debug, Clone, Copy)]
-pub struct Request<'a> {
+pub(crate) struct Request<'a> {
     /// The repository.
-    pub repo: &'a Repo,
+    pub(crate) repo: &'a Repo,
     /// A revision naming the tree before the change, or `None` when the change starts from
     /// nothing, as a root commit does.
-    pub base: Option<&'a str>,
+    pub(crate) base: Option<&'a str>,
     /// A revision naming the tree after the change.
-    pub head: &'a str,
+    pub(crate) head: &'a str,
     /// The tree after the change, indexed.
-    pub head_index: &'a IndexedTree,
+    pub(crate) head_index: &'a IndexedTree,
     /// The change, as `Repo::diff` makes it: hunks that show whole functions.
-    pub files: &'a [FileDiff],
+    pub(crate) files: &'a [FileDiff],
     /// When the index is used, to record its use.
-    pub now: Timestamp,
+    pub(crate) now: Timestamp,
 }
 
 /// The items of the three sources, and what could not be built.
 #[derive(Debug)]
-pub struct CodeContext {
+pub(crate) struct CodeContext {
     /// `changed_symbols` items, then `callers`, then `definitions`; within each, in the
     /// order of the changed files.
-    pub items: Vec<Item>,
+    pub(crate) items: Vec<Item>,
     /// What was left out, in the order it was found.
-    pub left_out: Vec<LeftOut>,
+    pub(crate) left_out: Vec<LeftOut>,
     names_outside_tests: HashMap<String, Vec<String>>,
     pub(crate) touched: Vec<TouchedSymbol>,
 }
@@ -110,14 +110,14 @@ impl CodeContext {
     /// `path`, all of them but those in test code, in the order of the file; empty for a
     /// file the index does not read.
     #[must_use]
-    pub fn names_outside_tests(&self, path: &str) -> &[String] {
+    pub(crate) fn names_outside_tests(&self, path: &str) -> &[String] {
         self.names_outside_tests.get(path).map_or(&[], Vec::as_slice)
     }
 }
 
 /// Something about the change that no item covers.
 #[derive(Debug)]
-pub enum LeftOut {
+pub(crate) enum LeftOut {
     /// Changed files past the first 50, about which nothing was built.
     Files {
         /// How many.
@@ -207,7 +207,7 @@ pub enum LeftOut {
 impl LeftOut {
     /// The most important source it leaves something out of.
     #[must_use]
-    pub fn source(&self) -> Source {
+    pub(crate) fn source(&self) -> Source {
         match self {
             LeftOut::Files { .. }
             | LeftOut::Base(_)
@@ -339,7 +339,7 @@ fn source_name(source: Source) -> &'static str {
 
 /// Why the code sources could not be built at all.
 #[derive(Debug, thiserror::Error)]
-pub enum CodeError {
+pub(crate) enum CodeError {
     /// The code index could not be updated or queried.
     #[error(transparent)]
     Index(#[from] IndexError),
@@ -369,12 +369,9 @@ pub enum CodeError {
 ///
 /// Failures that leave out part of the context, such as one file that cannot be read, are
 /// reported in [`CodeContext::left_out`].
-pub fn gather(store: &mut Store, request: &Request<'_>) -> CodeContext {
-    gather_within(store, request, TIME_LIMITS, &mut index::Budget::for_review())
-}
-
-/// [`gather`], with the slow steps limited to `limits`, indexing the tree before the change
-/// with what is left of the review's `budget`.
+///
+/// The slow steps are limited to `limits`, and the tree before the change is indexed with
+/// what is left of the review's `budget`.
 pub(super) fn gather_within(
     store: &mut Store,
     request: &Request<'_>,

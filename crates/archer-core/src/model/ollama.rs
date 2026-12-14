@@ -26,7 +26,7 @@ impl Ollama {
     /// Connects to the Ollama server at `base_url` and resolves `model` to its exact digest.
     ///
     /// `timeout` bounds each request from connecting to reading the last byte, and a chat
-    /// request's own [`ChatRequest::time_limit`] can only shorten it.
+    /// request's own time limit can only shorten it.
     ///
     /// # Errors
     ///
@@ -87,7 +87,7 @@ impl Backend for Ollama {
 
 /// An embedding model served by a local Ollama server.
 #[derive(Debug)]
-pub struct OllamaEmbedder {
+pub(crate) struct OllamaEmbedder {
     server: Server,
     model: String,
     model_id: String,
@@ -103,7 +103,7 @@ impl OllamaEmbedder {
     /// # Errors
     ///
     /// Fails if the URL is not `http://` or the server cannot be reached or read.
-    pub fn connect(
+    pub(crate) fn connect(
         base_url: &str,
         model: &str,
         lookup_timeout: Duration,

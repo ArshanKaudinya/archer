@@ -17,7 +17,7 @@ use crate::glob::Glob;
 use crate::paths::PROPOSALS_DIR;
 
 /// The most text a proposed note may hold, in bytes of UTF-8.
-pub const MAX_TEXT_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 8 * 1024;
 
 /// The most patterns its scope may hold.
 pub const MAX_SCOPE_PATTERNS: usize = 32;
@@ -99,7 +99,7 @@ pub enum ProposeError {
     },
 }
 
-/// Writes `note` as a new file in [`PROPOSALS_DIR`] of `worktree`, and returns its
+/// Writes `note` as a new file in `.archer/proposed-notes` of `worktree`, and returns its
 /// repository-relative path. `notes_dir` is the vault, `notes.dir`, whose note names it
 /// avoids.
 ///

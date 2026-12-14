@@ -18,7 +18,7 @@ const MAX_LINE_BYTES: usize = 300;
 /// so a review of an unchanged target sends the same prompts as the one before it, and the
 /// call cache answers them all.
 #[derive(Debug, Clone, Copy)]
-pub enum Own<'a> {
+pub(crate) enum Own<'a> {
     /// Findings in any of these commits: the reviewed commit, or every commit of a range.
     Commits(&'a [CommitId]),
     /// Findings last reported by the review of the same uncommitted changes, `None` when
@@ -46,7 +46,7 @@ impl Own<'_> {
 /// # Errors
 ///
 /// Fails if the database fails or a finding's row is malformed.
-pub fn gather(
+pub(crate) fn gather(
     store: &Store,
     repo: RepoId,
     changed: &[&str],

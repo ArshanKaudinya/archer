@@ -35,26 +35,26 @@ const RECORD_RETRY: Backoff =
 /// Growing waits between attempts: the first, doubling up to the longest.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Backoff {
-    pub first: Duration,
-    pub max: Duration,
+    pub(crate) first: Duration,
+    pub(crate) max: Duration,
 }
 
 pub(super) const RECONNECT: Backoff =
     Backoff { first: Duration::from_secs(5), max: Duration::from_secs(60) };
 
 pub(super) struct Worker {
-    pub store: Store,
-    pub paths: Paths,
-    pub setup: Setup,
-    pub reconnect: Backoff,
-    pub stop: Stop,
+    pub(crate) store: Store,
+    pub(crate) paths: Paths,
+    pub(crate) setup: Setup,
+    pub(crate) reconnect: Backoff,
+    pub(crate) stop: Stop,
     /// A message means a job may have been queued; disconnection means stop.
-    pub wake: Receiver<()>,
-    pub activity: Sender<Activity>,
+    pub(crate) wake: Receiver<()>,
+    pub(crate) activity: Sender<Activity>,
     /// The config warnings reported in this run, each reported once.
-    pub warned: HashSet<String>,
+    pub(crate) warned: HashSet<String>,
     /// Whether this run said that desktop notifications cannot be shown here.
-    pub notifications_unavailable_reported: bool,
+    pub(crate) notifications_unavailable_reported: bool,
 }
 
 enum Waited {
@@ -71,7 +71,7 @@ impl Worker {
     ///
     /// It prunes the code index and the call cache when it starts and then once a day, always
     /// between jobs.
-    pub fn run(mut self) -> Result<(), EngineError> {
+    pub(crate) fn run(mut self) -> Result<(), EngineError> {
         let mut backend = None;
         let mut delay = self.reconnect.first;
         let mut outage_reported = false;

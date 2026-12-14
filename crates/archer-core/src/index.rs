@@ -78,7 +78,7 @@ pub(crate) const PRUNED_AFTER_UNUSED_MS: i64 = 30 * DAY_MS;
 
 /// What a definition is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum DefinitionKind {
+pub(crate) enum DefinitionKind {
     /// A free function.
     Function,
     /// A function that belongs to a type or trait.
@@ -100,7 +100,7 @@ pub enum DefinitionKind {
 impl DefinitionKind {
     /// As stored in the database.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             DefinitionKind::Function => "function",
             DefinitionKind::Method => "method",
@@ -130,7 +130,7 @@ impl DefinitionKind {
 
 /// How a name is used. Ordered by preference, when one line uses a name in several ways.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ReferenceKind {
+pub(crate) enum ReferenceKind {
     /// Called, as a function, method or macro.
     Call,
     /// Used as a type.
@@ -142,7 +142,7 @@ pub enum ReferenceKind {
 impl ReferenceKind {
     /// As stored in the database.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             ReferenceKind::Call => "call",
             ReferenceKind::Type => "type",
@@ -163,15 +163,15 @@ impl ReferenceKind {
 /// A symbol a file defines. The name and signature come from the repository: escape them
 /// before printing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Definition {
+pub(crate) struct Definition {
     /// At most 256 bytes.
-    pub name: String,
+    pub(crate) name: String,
     /// What it is.
-    pub kind: DefinitionKind,
+    pub(crate) kind: DefinitionKind,
     /// The whole definition, 1-based and inclusive.
-    pub lines: RangeInclusive<u32>,
+    pub(crate) lines: RangeInclusive<u32>,
     /// The declaration up to its body, with whitespace collapsed, at most 512 bytes.
-    pub signature: String,
+    pub(crate) signature: String,
 }
 
 impl Definition {
@@ -188,76 +188,76 @@ impl Definition {
 
 /// A use of a name. The name comes from the repository: escape it before printing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Reference {
+pub(crate) struct Reference {
     /// 1-based.
-    pub line: u32,
+    pub(crate) line: u32,
     /// At most 256 bytes.
-    pub name: String,
+    pub(crate) name: String,
     /// How it is used.
-    pub kind: ReferenceKind,
+    pub(crate) kind: ReferenceKind,
 }
 
 /// A module a file imports, as written. It comes from the repository: escape it before
 /// printing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Import {
+pub(crate) struct Import {
     /// As written, such as `crate::store::Store`; at most 256 bytes.
-    pub module: String,
+    pub(crate) module: String,
     /// 1-based.
-    pub line: u32,
+    pub(crate) line: u32,
 }
 
 /// Something found in the file at `path`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Located<T> {
+pub(crate) struct Located<T> {
     /// Relative to the root of the tree.
-    pub path: String,
+    pub(crate) path: String,
     /// What was found there.
-    pub item: T,
+    pub(crate) item: T,
 }
 
-/// What [`update`] found and did. Counts other than `files` and `supported` are of distinct
+/// What [`update_within`] found and did. Counts other than `files` and `supported` are of distinct
 /// blobs, because files with equal content share one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexSummary {
+pub(crate) struct IndexSummary {
     /// Regular files in the tree whose path is valid UTF-8.
-    pub files: usize,
+    files: usize,
     /// Of those, the files in a language the index parses.
-    pub supported: usize,
+    supported: usize,
     /// Blobs indexed by this call.
-    pub parsed: usize,
+    parsed: usize,
     /// Blobs already indexed by an earlier call or another process.
-    pub reused: usize,
+    reused: usize,
     /// Blobs recorded as too large to parse, over 1 MiB or with too many symbols.
-    pub too_large: usize,
+    pub(crate) too_large: usize,
     /// Blobs recorded as too slow to parse: each passed the time limit in two updates.
-    pub too_slow: usize,
+    pub(crate) too_slow: usize,
     /// Blobs whose parsing passed the time limit in this update, about a second each. One
     /// that had not passed it before is tried again by the next update; one that had is
     /// recorded as too slow.
-    pub timed_out: usize,
+    pub(crate) timed_out: usize,
     /// The supported files whose blob the repository does not have, as in a partial clone,
     /// by path, in the order of the tree. They are left out.
-    pub missing: Vec<String>,
+    pub(crate) missing: Vec<String>,
     /// Whether the update stopped at a limit before parsing every blob it needed to.
-    pub unfinished: Option<Unfinished>,
+    pub(crate) unfinished: Option<Unfinished>,
     /// How long the update took.
-    pub elapsed: Duration,
+    elapsed: Duration,
 }
 
 /// An update that stopped before parsing every blob it needed to. The next update goes on
 /// from there, because it reuses the blobs this one indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unfinished {
+pub(crate) struct Unfinished {
     /// The limit it stopped at.
-    pub limit: UpdateLimit,
+    limit: UpdateLimit,
     /// The blobs it left unparsed.
-    pub left: usize,
+    pub(crate) left: usize,
 }
 
-/// A limit an [`update`] stopped at.
+/// A limit [`update_within`] stopped at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateLimit {
+enum UpdateLimit {
     /// The time one review may parse for.
     Time,
     /// The rows one review may store.
@@ -315,6 +315,7 @@ pub(crate) struct Budget {
 
 impl Budget {
     /// What one review may spend: 30 seconds and 2 million rows.
+    #[cfg(test)]
     pub(crate) fn for_review() -> Budget {
         Budget::lasting(REVIEW_TIME)
     }
@@ -338,7 +339,7 @@ impl Budget {
 
 /// One tree, indexed: answers questions about the code in it.
 #[derive(Debug)]
-pub struct IndexedTree {
+pub(crate) struct IndexedTree {
     summary: IndexSummary,
     blob_of_path: HashMap<String, i64>,
     paths_of_blob: HashMap<i64, Vec<String>>,
@@ -349,7 +350,7 @@ pub struct IndexedTree {
 /// Why the code index could not be updated or queried.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum IndexError {
+pub(crate) enum IndexError {
     /// Git failed to list the tree or read a file.
     #[error(transparent)]
     Git(#[from] GitError),
@@ -433,18 +434,9 @@ struct Stored {
     outcome: Outcome,
 }
 
-/// Makes sure every supported file in `tree` is indexed, and returns the tree's index.
-/// `tree` is any revision that names a tree, such as a commit id or a tree id.
-///
-/// Only blobs not indexed yet, or indexed by older rules, are read and parsed, within the
-/// time and rows of one review, and only while the whole index has room. Another process
-/// may index the same tree at the same time; both succeed and each blob is stored once.
-///
-/// # Errors
-///
-/// [`IndexError::Git`] when the tree cannot be listed or its files read,
-/// [`IndexError::Store`] when the database fails, or another [`IndexError`] on a bug.
-pub fn update(
+/// [`update_within`] with the time and rows of one review.
+#[cfg(test)]
+pub(crate) fn update(
     store: &mut Store,
     repo: &Repo,
     tree: &str,
@@ -453,8 +445,18 @@ pub fn update(
     update_within(store, repo, tree, now, TIME_LIMIT, &mut Budget::for_review())
 }
 
-/// [`update`], giving up on a file once parsing and querying it has taken `time_limit`, and
-/// spending from `budget`.
+/// Makes sure every supported file in `tree` is indexed, and returns the tree's index.
+/// `tree` is any revision that names a tree, such as a commit id or a tree id.
+///
+/// Only blobs not indexed yet, or indexed by older rules, are read and parsed, giving up on a
+/// file once parsing and querying it has taken `time_limit`, spending from `budget`, and only
+/// while the whole index has room. Another process
+/// may index the same tree at the same time; both succeed and each blob is stored once.
+///
+/// # Errors
+///
+/// [`IndexError::Git`] when the tree cannot be listed or its files read,
+/// [`IndexError::Store`] when the database fails, or another [`IndexError`] on a bug.
 pub(crate) fn update_within(
     store: &mut Store,
     repo: &Repo,
@@ -571,7 +573,7 @@ fn update_limited(
 /// # Errors
 ///
 /// [`IndexError::Store`] when the database fails.
-pub fn prune(store: &mut Store, now: Timestamp) -> Result<usize, IndexError> {
+pub(crate) fn prune(store: &mut Store, now: Timestamp) -> Result<usize, IndexError> {
     let unused_since = now.as_millis().saturating_sub(PRUNED_AFTER_UNUSED_MS);
     Ok(store.write(|tx| {
         Ok(tx.execute("DELETE FROM indexed_blobs WHERE used_at < ?1", [unused_since])?)

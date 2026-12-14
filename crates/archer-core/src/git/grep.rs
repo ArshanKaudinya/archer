@@ -19,33 +19,33 @@ const UNKNOWN_TREE_COMPLAINTS: [&str; 2] = ["unable to resolve revision", "unabl
 
 /// A line of a file in the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TreeLine {
+pub(crate) struct TreeLine {
     /// Relative to the root of the tree, with `/` between folders. It comes from the
     /// repository: escape it before printing.
-    pub path: String,
+    pub(crate) path: String,
     /// 1-based.
-    pub line: u32,
+    pub(crate) line: u32,
 }
 
 /// Where one word was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WordMatches<'w> {
+pub(crate) struct WordMatches<'w> {
     /// The word, one of those searched for.
-    pub word: &'w str,
+    pub(crate) word: &'w str,
     /// The lines that hold it, in git's order: by path, then line.
-    pub lines: Vec<TreeLine>,
+    pub(crate) lines: Vec<TreeLine>,
     /// Whether there may be more lines than `lines`: the word passed its share, or git was
     /// stopped at the time limit.
-    pub cut: bool,
+    pub(crate) cut: bool,
 }
 
 /// What [`Repo::grep_words`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WordSearch<'w> {
+pub(crate) struct WordSearch<'w> {
     /// One entry per word searched for, in the order given.
-    pub words: Vec<WordMatches<'w>>,
+    pub(crate) words: Vec<WordMatches<'w>>,
     /// Whether git was stopped at the time limit, so that every word may have more lines.
-    pub stopped: bool,
+    pub(crate) stopped: bool,
 }
 
 impl Repo {
@@ -60,7 +60,7 @@ impl Repo {
     /// # Errors
     ///
     /// A [`GitError`], such as [`GitError::UnknownRevision`] when `tree` names no tree.
-    pub fn grep_words<'w>(
+    pub(crate) fn grep_words<'w>(
         &self,
         tree: &str,
         words: &[&'w str],

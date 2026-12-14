@@ -10,8 +10,8 @@ pub(crate) mod triage;
 mod whole_change;
 
 pub(crate) use chunking::TopLevel;
-pub use refute::{Refutation, RefutationVerdict};
-pub use triage::{NothingToReview, Risk, Tag, Triage};
+pub(crate) use refute::{Refutation, RefutationVerdict};
+pub(crate) use triage::{NothingToReview, Risk, Tag, Triage};
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -52,38 +52,38 @@ const DEADLINE_SLACK: Duration = Duration::from_secs(1);
 
 /// How much the model may read and write per call.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Budget {
+pub(crate) struct Budget {
     /// The model's context window in tokens, shared by the prompt and the answer.
-    pub context_tokens: u32,
+    pub(crate) context_tokens: u32,
 }
 
 /// What a review found, what it read and what it cost.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Review {
+pub(crate) struct Review {
     /// Findings whose evidence was found in the diff the model was shown, those about the
     /// same defect merged into one.
-    pub findings: Vec<Found>,
+    pub(crate) findings: Vec<Found>,
     /// Findings left out, and why.
-    pub dropped: Vec<Dropped>,
+    pub(crate) dropped: Vec<Dropped>,
     /// The passes a call did not run, because the sources they require that applied to it were
     /// left out of it, or because the job's time ran out.
-    pub skipped: Vec<Skipped>,
+    pub(crate) skipped: Vec<Skipped>,
     /// Findings planned to be refuted that were not, because the job's time ran out. Each
     /// keeps its gate, as when its refutation's answers are invalid.
-    pub not_refuted_in_time: usize,
+    pub(crate) not_refuted_in_time: usize,
     /// What the review read besides the diff, in brief.
-    pub context: ContextSummary,
+    pub(crate) context: ContextSummary,
     /// Every model call, in the order made, retries and those the call cache answered
     /// included.
-    pub calls: Vec<ModelCall>,
+    pub(crate) calls: Vec<ModelCall>,
     /// Bytes of the system and user messages of the calls the model answered now and whose
     /// prompt it read whole: the text `whole_prompt_tokens` counted, without the chat template
     /// around it.
-    pub whole_prompt_bytes: u64,
+    pub(crate) whole_prompt_bytes: u64,
     /// Tokens the model read in those calls. A prompt it may have cut is left out of both,
     /// because its count is not that of its bytes, and so is a cached answer, which was
     /// measured when the model gave it.
-    pub whole_prompt_tokens: u64,
+    pub(crate) whole_prompt_tokens: u64,
     /// The calls of the plan whose prompt the model read whole, in the order asked: a call
     /// planned again smaller, because its prompt was cut, is here as the calls that replaced
     /// it.
@@ -110,18 +110,18 @@ pub(crate) struct SentCall {
 
 /// One model call of a review, made now or answered by the call cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelCall {
+pub(crate) struct ModelCall {
     /// What it was for.
-    pub stage: Stage,
+    pub(crate) stage: Stage,
     /// The seed it was asked with.
-    pub seed: u64,
+    pub(crate) seed: u64,
     /// The answer, or why there was none.
-    pub reply: Result<Reply, NoReply>,
+    pub(crate) reply: Result<Reply, NoReply>,
 }
 
 /// Why a model call has no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoReply {
+pub(crate) enum NoReply {
     /// The model backend failed, as it said; escape it before printing it.
     Failed(String),
     /// The job's time budget ran out before the model answered, `after` the call started.
@@ -133,7 +133,7 @@ pub enum NoReply {
 
 /// What a model call was for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
+pub(crate) enum Stage {
     /// A pass reviewing one call of the plan.
     Pass {
         /// The pass.
@@ -184,20 +184,20 @@ impl Stage {
 
 /// An answer to a model call, and what the review made of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reply {
+pub(crate) struct Reply {
     /// Tokens the model read.
-    pub prompt_tokens: u32,
+    pub(crate) prompt_tokens: u32,
     /// Tokens the model wrote.
-    pub output_tokens: u32,
+    pub(crate) output_tokens: u32,
     /// The model, with the time its server reported, or the call cache.
-    pub answered_by: AnsweredBy,
+    pub(crate) answered_by: AnsweredBy,
     /// What the review made of it.
-    pub outcome: CallOutcome,
+    pub(crate) outcome: CallOutcome,
 }
 
 /// What a review made of an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CallOutcome {
+pub(crate) enum CallOutcome {
     /// It followed the pass's schema, and its findings were used.
     Answered,
     /// It broke the pass's schema.
@@ -241,16 +241,16 @@ fn capped(answer_tokens: u32) -> String {
 
 /// A finding a review kept.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Found {
+pub(crate) struct Found {
     /// The finding.
-    pub finding: NewFinding,
+    pub(crate) finding: NewFinding,
     /// The prompt version of the pass whose wording it uses.
-    pub prompt_version: u32,
+    pub(crate) prompt_version: u32,
     /// What each pass and call that found it reported, the one whose wording it uses first.
-    pub reports: Vec<Report>,
+    pub(crate) reports: Vec<Report>,
     /// What refuting it concluded, when it was refuted and kept. Its severity is then the one
     /// after refutation.
-    pub refutation: Option<Refutation>,
+    pub(crate) refutation: Option<Refutation>,
 }
 
 impl Found {
@@ -278,18 +278,18 @@ pub(crate) fn merge_reports(
 
 /// A pass one call did not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Skipped {
+pub(crate) struct Skipped {
     /// The pass.
-    pub pass: Pass,
+    pub(crate) pass: Pass,
     /// The files of the call's diff, with control characters escaped.
-    pub paths: Vec<String>,
+    paths: Vec<String>,
     /// Why.
-    pub cause: SkipCause,
+    pub(crate) cause: SkipCause,
 }
 
 /// Why a call did not run a pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkipCause {
+pub(crate) enum SkipCause {
     /// A source it requires applied to the call but was left out of it for room; the diff
     /// for a whole-change pass whose window has no room for any of it.
     LeftOut(Source),
@@ -362,15 +362,15 @@ impl<'a> Deadline<'a> {
 
 /// What a review read, as counts and the context's own lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct ContextSummary {
+pub(crate) struct ContextSummary {
     /// Items read by at least one call, its diff included, each counted once.
-    pub items: usize,
+    pub(crate) items: usize,
     /// Items left out, for lack of room, of every call they apply to.
-    pub dropped: usize,
+    pub(crate) dropped: usize,
     /// What the sources could not build, as the context lists it.
-    pub unavailable: Vec<Unavailable>,
+    pub(crate) unavailable: Vec<Unavailable>,
     /// What the sources left out to stay within their limits, as the context lists it.
-    pub left_out: Vec<LeftOut>,
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 impl ContextSummary {
@@ -395,7 +395,7 @@ impl ContextSummary {
 /// A finding, or a call's findings, a review left out. Text in a candidate is as the model
 /// wrote it; other text has control characters escaped.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Dropped {
+pub(crate) enum Dropped {
     /// A candidate whose evidence is not in the lines it pointed at, in the diff of its call.
     /// Its lines are those the model claimed.
     Ungrounded(NewFinding),
@@ -438,7 +438,7 @@ pub enum Dropped {
 
 /// What a review did with a call whose prompt the model server may have cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recovery {
+pub(crate) enum Recovery {
     /// Planned it again, at the bytes per token its own prompt showed, and asked again in
     /// calls that fit.
     RetriedSmaller,
@@ -449,7 +449,7 @@ pub enum Recovery {
 
 /// Why a review could not be completed.
 #[derive(Debug, thiserror::Error)]
-pub enum ReviewError {
+pub(crate) enum ReviewError {
     /// The model could not be asked.
     #[error(transparent)]
     Model(#[from] ModelError),
@@ -469,11 +469,11 @@ pub enum ReviewError {
 
 /// A review that stopped before it was complete, and the calls it made until then.
 #[derive(Debug)]
-pub struct Unfinished {
+pub(crate) struct Unfinished {
     /// Why it stopped.
-    pub error: ReviewError,
+    pub(crate) error: ReviewError,
     /// The model calls it made, as [`Review::calls`] lists them.
-    pub calls: Vec<ModelCall>,
+    pub(crate) calls: Vec<ModelCall>,
 }
 
 /// Reviews the change in `context`: for each of its calls, one model call per pass that

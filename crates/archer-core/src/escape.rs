@@ -9,7 +9,7 @@
 //!   U+2028 and U+2029, and the bidirectional controls as `\u{XXXX}`.
 //!
 //! Everything else, backslashes included, is kept. This is for reading, not a reversible
-//! encoding. Prompts use their own rules, in [`crate::diff`].
+//! encoding. Prompts escape text by rules of their own.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;

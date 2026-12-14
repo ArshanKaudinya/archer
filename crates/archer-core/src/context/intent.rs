@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::issue;
-pub use super::issue::IssueError;
+pub(crate) use super::issue::IssueError;
 use super::item::{Item as ContextItem, Source};
 use crate::diff::escape_for_prompt;
 use crate::escape;
@@ -52,7 +52,7 @@ const SCAFFOLDING_TAGS: [&str; 11] = [
 
 /// Why a transcript could not be read.
 #[derive(Debug, thiserror::Error)]
-pub enum IntentError {
+pub(crate) enum IntentError {
     /// Nothing exists at the transcript's path.
     #[error(
         "the agent's transcript {} does not exist; the session may have been deleted, so its \
@@ -101,7 +101,7 @@ pub enum IntentError {
 ///
 /// [`IntentError::NotFound`] when nothing is at `path`, [`IntentError::NotAFile`] when it is
 /// not a regular file, and [`IntentError::Read`] when it cannot be read.
-pub fn requests(path: &Path, before_ms: i64, limit: usize) -> Result<Vec<String>, IntentError> {
+fn requests(path: &Path, before_ms: i64, limit: usize) -> Result<Vec<String>, IntentError> {
     let tail = read_tail(path)?;
     let mut latest = VecDeque::new();
     for line in tail.split(|&byte| byte == b'\n') {
@@ -259,7 +259,7 @@ pub(super) fn cut(mut text: String, max_bytes: usize) -> String {
 
 /// What was reviewed.
 #[derive(Debug, Clone, Copy)]
-pub enum Reviewed<'a> {
+pub(crate) enum Reviewed<'a> {
     /// Commits, oldest first.
     Commits(&'a [CommitId]),
     /// Uncommitted changes, made on `base`: `HEAD` when they were taken, or `None` while it
@@ -272,38 +272,38 @@ pub enum Reviewed<'a> {
 
 /// What the intent item is built from.
 #[derive(Debug, Clone, Copy)]
-pub struct Request<'a> {
+pub(crate) struct Request<'a> {
     /// The repository.
-    pub repo: &'a Repo,
+    pub(crate) repo: &'a Repo,
     /// The commits, or the uncommitted changes, under review.
-    pub reviewed: Reviewed<'a>,
+    pub(crate) reviewed: Reviewed<'a>,
     /// The session transcript of the agent that made the change, if one is known.
-    pub transcript: Option<&'a Path>,
+    pub(crate) transcript: Option<&'a Path>,
     /// Whether the user turned on `context.github_issues`, letting `gh` fetch the linked
     /// issue over the network.
-    pub github_issues: bool,
+    pub(crate) github_issues: bool,
     /// Where to look for `gh`, in the form of `PATH`. Relative folders, and folders inside
     /// the repository, are skipped.
-    pub search_path: &'a OsStr,
+    pub(crate) search_path: &'a OsStr,
     /// Now, which bounds the requests read for uncommitted changes.
-    pub now: Timestamp,
+    pub(crate) now: Timestamp,
 }
 
 /// The intent item, and what was left out of it.
 #[derive(Debug)]
-pub struct IntentContext {
+pub(crate) struct IntentContext {
     /// The one `intent` item. It is never empty.
-    pub item: ContextItem,
+    pub(crate) item: ContextItem,
     /// Whether the item holds a request: one the user sent the agent, or the linked issue.
     /// Commit messages and the branch alone are not one.
-    pub has_request: bool,
+    pub(crate) has_request: bool,
     /// What the item lacks, in the order it was found.
-    pub left_out: Vec<LeftOut>,
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 /// Something about the change's intent that the item lacks.
 #[derive(Debug)]
-pub enum LeftOut {
+pub(crate) enum LeftOut {
     /// The transcript could not be read, so the agent's requests are missing.
     Requests(IntentError),
     /// The linked issue could not be fetched.
@@ -371,6 +371,12 @@ const MESSAGES_LABEL: &str = "Commit messages, oldest first:";
 const NOTHING_SAID: &str =
     "No commit message, and no request to a coding agent, says what this change is for.";
 
+/// [`item_within`] at the item's full size, with `gh`'s usual time limit.
+#[cfg(test)]
+fn item(request: &Request<'_>) -> Result<IntentContext, GitError> {
+    item_within(request, MAX_ITEM_BYTES, issue::TIME_LIMIT)
+}
+
 /// Builds the `intent` item: what the change was meant to do. Each part is a labelled
 /// block, escaped for the prompt, in this order:
 ///
@@ -385,18 +391,13 @@ const NOTHING_SAID: &str =
 ///   names, fetched with `gh`, its body cut to 4 KiB; or one line saying why it could not be.
 ///
 /// With no commit and no request found, one line says so, so the item is never empty. Past
-/// 12 KiB, the oldest requests and then the oldest messages are dropped, keeping the newest
-/// of each, and then the end is cut.
+/// `max_bytes`, and never past [`MAX_ITEM_BYTES`], the oldest requests and then the oldest
+/// messages are dropped, keeping the newest of each, and then the end is cut. `gh` is
+/// stopped once it has run for `issue_time_limit`.
 ///
 /// # Errors
 ///
 /// A [`GitError`] when a reviewed commit, or the branch holding it, cannot be read.
-pub fn item(request: &Request<'_>) -> Result<IntentContext, GitError> {
-    item_within(request, MAX_ITEM_BYTES, issue::TIME_LIMIT)
-}
-
-/// [`item`], at most `max_bytes` and at most [`MAX_ITEM_BYTES`], with `gh` stopped once it
-/// has run for `issue_time_limit`.
 pub(super) fn item_within(
     request: &Request<'_>,
     max_bytes: usize,

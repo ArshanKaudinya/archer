@@ -16,9 +16,9 @@ const MAX_COMMITS_PER_RANGE: usize = 10;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Joined {
     /// The range's job, running.
-    pub range: Job,
+    pub(crate) range: Job,
     /// How many commit jobs it replaced, the claimed one included.
-    pub commits: usize,
+    pub(crate) commits: usize,
 }
 
 /// When `claimed` is a running commit job and other commits of its worktree, agent and

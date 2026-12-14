@@ -20,9 +20,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-pub use files::{Blob, BlobError, BlobId, BlobReader, TreeFile, TreeFiles};
-pub use grep::{TreeLine, WordMatches, WordSearch};
-pub use history::{LineHistoryError, PastCommit};
+pub(crate) use files::{Blob, BlobError, BlobId, BlobReader, TreeFile, TreeFiles};
+#[cfg(test)]
+pub(crate) use grep::TreeLine;
+pub(crate) use grep::{WordMatches, WordSearch};
+pub(crate) use history::{LineHistoryError, PastCommit};
 
 use crate::process;
 use crate::truncate::{self, CUT_MARK};
@@ -237,12 +239,12 @@ impl fmt::Display for CommitId {
 
 /// The full id of a tree: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TreeId(ObjectId);
+pub(crate) struct TreeId(ObjectId);
 
 impl TreeId {
     /// The id as lowercase hex.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0.0
     }
 }
@@ -265,25 +267,25 @@ impl fmt::Display for TreeId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitInfo {
     /// The commit itself.
-    pub id: CommitId,
+    id: CommitId,
     /// Parent commits, first parent first. Empty for a root commit.
-    pub parents: Vec<CommitId>,
+    pub(crate) parents: Vec<CommitId>,
     /// The author's name as recorded in the commit.
-    pub author_name: String,
+    author_name: String,
     /// When the commit was authored, in Unix milliseconds.
-    pub author_time_ms: i64,
+    author_time_ms: i64,
     /// When the commit was made, in Unix milliseconds. Unlike the author time, an amend or
     /// a rebase moves it.
     pub committer_time_ms: i64,
     /// The first paragraph of the message, joined onto one line.
-    pub subject: String,
+    pub(crate) subject: String,
     /// The rest of the message, without trailing whitespace.
-    pub body: String,
+    pub(crate) body: String,
 }
 
 /// Which change to diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DiffSpec {
+pub(crate) enum DiffSpec {
     /// One commit against its first parent, or against nothing for a root commit.
     Commit(CommitId),
     /// The changes `head` made since it diverged from `base`: the merge base of the two
@@ -304,9 +306,9 @@ pub enum DiffSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     /// `HEAD` when the snapshot was taken, or `None` while `HEAD` was unborn.
-    pub base: Option<CommitId>,
+    pub(crate) base: Option<CommitId>,
     /// Every file in the worktree at that moment.
-    pub tree: TreeId,
+    pub(crate) tree: TreeId,
 }
 
 /// One git worktree and the repository it belongs to.
@@ -415,7 +417,7 @@ impl Repo {
     ///
     /// [`GitError::UnknownRevision`] when the commit does not exist, or another [`GitError`]
     /// when git cannot be run.
-    pub fn tree_of(&self, commit: &CommitId) -> Result<TreeId, GitError> {
+    pub(crate) fn tree_of(&self, commit: &CommitId) -> Result<TreeId, GitError> {
         let peeled = format!("{commit}^{{tree}}");
         let mut command =
             self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &peeled])?;
@@ -522,7 +524,7 @@ impl Repo {
     /// # Errors
     ///
     /// [`GitError::UnknownRevision`] when a commit does not exist, or another [`GitError`].
-    pub fn commits_in_range(
+    pub(crate) fn commits_in_range(
         &self,
         base: &CommitId,
         head: &CommitId,
@@ -575,7 +577,7 @@ impl Repo {
     /// # Errors
     ///
     /// Any [`GitError`], including [`GitError::Io`] when the index cannot be copied.
-    pub fn snapshot_worktree(&self) -> Result<Snapshot, GitError> {
+    pub(crate) fn snapshot_worktree(&self) -> Result<Snapshot, GitError> {
         self.snapshot_worktree_keeping_mtime_with(File::set_modified)
     }
 
@@ -584,7 +586,7 @@ impl Repo {
     ///
     /// # Errors
     ///
-    /// The errors of [`Repo::snapshot_worktree`].
+    /// Any [`GitError`], including [`GitError::Io`] when the index cannot be copied.
     pub fn uncommitted_changes(&self) -> Result<Option<Snapshot>, GitError> {
         let snapshot = self.snapshot_worktree()?;
         let base_tree = match &snapshot.base {
@@ -637,7 +639,7 @@ impl Repo {
     /// # Errors
     ///
     /// [`GitError::UnknownRevision`] when an object does not exist, or another [`GitError`].
-    pub fn diff(&self, spec: &DiffSpec) -> Result<String, GitError> {
+    pub(crate) fn diff(&self, spec: &DiffSpec) -> Result<String, GitError> {
         let mut args = vec!["-c", "core.quotePath=false", "-c", "diff.suppressBlankEmpty=false"];
         let empty_tree;
         let merge_base;
@@ -681,7 +683,11 @@ impl Repo {
     /// [`GitError::UnknownRevision`] when `tree` does not exist, [`GitError::UnexpectedOutput`]
     /// when git's answer does not list exactly the paths asked about, in order, or another
     /// [`GitError`].
-    pub fn generated_paths(&self, tree: &str, paths: &[&str]) -> Result<HashSet<String>, GitError> {
+    pub(crate) fn generated_paths(
+        &self,
+        tree: &str,
+        paths: &[&str],
+    ) -> Result<HashSet<String>, GitError> {
         if paths.is_empty() {
             return Ok(HashSet::new());
         }
@@ -781,7 +787,7 @@ impl Repo {
     /// # Errors
     ///
     /// A [`GitError`] when git cannot be run or prints no path.
-    pub fn hooks_dir(&self) -> Result<PathBuf, GitError> {
+    pub(crate) fn hooks_dir(&self) -> Result<PathBuf, GitError> {
         self.git_path("hooks")
     }
 
@@ -792,7 +798,7 @@ impl Repo {
     ///
     /// [`GitError::NonUtf8Path`] when `path` is not valid UTF-8, or another [`GitError`]
     /// when git cannot be run.
-    pub fn tracks(&self, path: &Path) -> Result<bool, GitError> {
+    pub(crate) fn tracks(&self, path: &Path) -> Result<bool, GitError> {
         let Ok(relative) = path.strip_prefix(&self.worktree) else {
             return Ok(false);
         };
@@ -809,7 +815,7 @@ impl Repo {
     /// # Errors
     ///
     /// A [`GitError`] when git cannot be run or prints no path.
-    pub fn git_dir(&self) -> Result<PathBuf, GitError> {
+    pub(crate) fn git_dir(&self) -> Result<PathBuf, GitError> {
         let mut command = self.git(&["rev-parse", "--absolute-git-dir"])?;
         let stdout = utf8_path(stdout(&mut command)?)?;
         let path = stdout.strip_suffix('\n').unwrap_or(&stdout);
@@ -826,7 +832,7 @@ impl Repo {
     /// # Errors
     ///
     /// A [`GitError`] when git cannot be run.
-    pub fn is_own_worktree(&self) -> Result<bool, GitError> {
+    pub(crate) fn is_own_worktree(&self) -> Result<bool, GitError> {
         let mut command = self.git(&["worktree", "list", "--porcelain"])?;
         let listing = stdout(&mut command)?;
         let listed = String::from_utf8_lossy(&listing);
@@ -855,7 +861,7 @@ impl Repo {
     /// # Errors
     ///
     /// A [`GitError`] when git cannot be run.
-    pub fn root_commits(&self, limit: usize) -> Result<Vec<CommitId>, GitError> {
+    pub(crate) fn root_commits(&self, limit: usize) -> Result<Vec<CommitId>, GitError> {
         let Some(head) = self.try_resolve_commit("HEAD")? else {
             return Ok(Vec::new());
         };
@@ -870,7 +876,7 @@ impl Repo {
     /// # Errors
     ///
     /// A [`GitError`] when git cannot be run.
-    pub fn has_commits(&self, ids: &[CommitId]) -> Result<bool, GitError> {
+    pub(crate) fn has_commits(&self, ids: &[CommitId]) -> Result<bool, GitError> {
         match self.check_commits_exist(ids) {
             Ok(()) => Ok(true),
             Err(GitError::UnknownRevision { .. }) => Ok(false),
@@ -885,7 +891,7 @@ impl Repo {
     ///
     /// [`GitError::NonUtf8Path`] when `path` is not valid UTF-8, or another [`GitError`]
     /// when git cannot be run.
-    pub fn ignores(&self, path: &Path) -> Result<bool, GitError> {
+    pub(crate) fn ignores(&self, path: &Path) -> Result<bool, GitError> {
         let Ok(relative) = path.strip_prefix(&self.worktree) else {
             return Ok(false);
         };

@@ -202,11 +202,11 @@ impl MinConfidence {
 
     /// `delivery.min_confidence` by default. On the development set it delivered every true
     /// finding a lower minimum did, and the fewest false ones.
-    pub const DEFAULT: MinConfidence = MinConfidence(0.9);
+    pub(crate) const DEFAULT: MinConfidence = MinConfidence(0.9);
 
     /// The confidence itself.
     #[must_use]
-    pub fn get(self) -> f64 {
+    fn get(self) -> f64 {
         self.0
     }
 }
@@ -283,7 +283,7 @@ pub enum Actor {
 impl Actor {
     /// The text stored in the database and used in JSON: `user`, `archer` or the agent name.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Actor::User => "user",
             Actor::Archer => "archer",
@@ -333,11 +333,13 @@ pub struct Fingerprint(String);
 
 impl Fingerprint {
     const LEN: usize = 64;
+    #[cfg(test)]
     const SHORT_LEN: usize = 12;
 
     /// The first 12 hex characters, for people to read.
+    #[cfg(test)]
     #[must_use]
-    pub fn short(&self) -> &str {
+    fn short(&self) -> &str {
         &self.0[..Self::SHORT_LEN]
     }
 
@@ -356,7 +358,7 @@ impl fmt::Display for Fingerprint {
 /// The fingerprint of a finding at `path` that quotes `evidence`. Runs of whitespace in the
 /// evidence count as one space, and leading and trailing whitespace is ignored.
 #[must_use]
-pub fn fingerprint(path: &str, evidence: &str) -> Fingerprint {
+pub(crate) fn fingerprint(path: &str, evidence: &str) -> Fingerprint {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"archer-finding-v2\0");
     hasher.update(path.as_bytes());
@@ -402,9 +404,9 @@ pub struct NewFinding {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     /// The finding as the pass reported it.
-    pub finding: NewFinding,
+    pub(crate) finding: NewFinding,
     /// The prompt version of the pass.
-    pub prompt_version: u32,
+    pub(crate) prompt_version: u32,
 }
 
 /// The review that produced a finding. The repository is the job's.
@@ -487,19 +489,19 @@ pub struct Finding {
     /// The exact model digest that produced it.
     pub model: String,
     /// When it was first stored.
-    pub created_at: Timestamp,
+    pub(crate) created_at: Timestamp,
     /// The repository it belongs to.
     #[serde(skip)]
     pub repo: RepoId,
     /// The job that last reported it.
     #[serde(skip)]
-    pub job: JobId,
+    pub(crate) job: JobId,
     /// The version of the prompt that produced it.
     #[serde(skip)]
-    pub prompt_version: u32,
+    pub(crate) prompt_version: u32,
     /// When it last changed.
     #[serde(skip)]
-    pub updated_at: Timestamp,
+    pub(crate) updated_at: Timestamp,
 }
 
 /// Which findings [`list`] returns.
@@ -1163,7 +1165,7 @@ pub fn snooze(
 /// # Errors
 ///
 /// Fails if the database fails.
-pub fn reopen_due_snoozes(store: &mut Store, now: Timestamp) -> Result<usize, FindingError> {
+pub(crate) fn reopen_due_snoozes(store: &mut Store, now: Timestamp) -> Result<usize, FindingError> {
     Ok(store.write(|tx| {
         Ok(tx.execute(
             "UPDATE findings SET state = 'open', snoozed_until = NULL, updated_at = ?1
@@ -1250,9 +1252,9 @@ pub fn list(store: &Store, filter: &Filter) -> Result<Vec<Finding>, FindingError
 /// A finding returned by [`live_or_rejected_on`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PastFinding {
-    pub finding: Finding,
+    pub(crate) finding: Finding,
     /// The reason given with its latest `rejected` verdict, when it is rejected.
-    pub rejection_reason: Option<String>,
+    pub(crate) rejection_reason: Option<String>,
 }
 
 /// How many paths one query of [`live_or_rejected_on`] names, well under SQLite's limit on

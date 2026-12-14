@@ -11,10 +11,10 @@ use crate::{closed_set, escape};
 
 /// The most `(old, new)` pairs one rewrite event carries; [`rewrite_events`] splits longer
 /// rewrites.
-pub const MAX_REWRITES: usize = 256;
+pub(crate) const MAX_REWRITES: usize = 256;
 
 /// The longest line, in bytes, that [`Event::from_line`] accepts.
-pub const MAX_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
 
 const VERSION: u64 = 2;
 /// The version before the worktree's key was `worktree`. It is still read, so that events an
@@ -27,7 +27,7 @@ const MAX_QUOTED_CHARS: usize = 200;
 /// Something that happened in a worktree, reported to the engine.
 ///
 /// Every `Event` is valid: the constructors check the same rules as [`Event::from_line`], so
-/// [`Event::to_line`] always produces a line that decodes back to the same event.
+/// the line it is encoded as always decodes back to the same event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     worktree: PathBuf,
@@ -43,7 +43,7 @@ pub struct Event {
 pub enum EventKind {
     /// A commit was made.
     Commit(CommitId),
-    /// Commits were amended or rebased: 1 to [`MAX_REWRITES`] `(old, new)` pairs.
+    /// Commits were amended or rebased: 1 to 256 `(old, new)` pairs.
     Rewrite(Vec<(CommitId, CommitId)>),
     /// An agent finished a turn; its uncommitted changes in the worktree are the target.
     TurnEnd,
@@ -77,7 +77,7 @@ pub enum ReviewTarget {
 /// An event that breaks the rules of the event format, or a line that is not one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EventError {
-    /// The line is longer than [`MAX_LINE_BYTES`].
+    /// The line is longer than 64 KiB.
     #[error(
         "event line is {bytes} bytes, over the {MAX_LINE_BYTES}-byte limit; the sender must split it into smaller events"
     )]
@@ -116,8 +116,8 @@ impl Event {
     /// # Errors
     ///
     /// [`EventError::Invalid`] when `worktree` is not an absolute UTF-8 path of at most 4096
-    /// bytes without control characters, when a rewrite has no pairs or more than
-    /// [`MAX_REWRITES`], when a review range is empty, or when the event's commit ids mix
+    /// bytes without control characters, when a rewrite has no pairs or more than 256, when a
+    /// review range is empty, or when the event's commit ids mix
     /// SHA-1 and SHA-256.
     pub fn new(worktree: PathBuf, kind: EventKind, at: Timestamp) -> Result<Self, EventError> {
         check_path("worktree", &worktree)?;
@@ -191,8 +191,9 @@ impl Event {
     }
 
     /// When it happened.
+    #[cfg(test)]
     #[must_use]
-    pub fn at(&self) -> Timestamp {
+    pub(crate) fn at(&self) -> Timestamp {
         self.at
     }
 
@@ -205,17 +206,17 @@ impl Event {
     /// Encodes the event as one line of JSON of at most [`MAX_LINE_BYTES`], without a
     /// trailing newline. The encoding is deterministic and omits absent optional fields.
     #[must_use]
-    pub fn to_line(&self) -> String {
+    pub(crate) fn to_line(&self) -> String {
         // Cannot fail: every field serializes to a string, a number, a boolean or an array.
         serde_json::to_string(&WireEvent::from_event(self)).unwrap_or_default()
     }
 
-    /// Decodes one line produced by [`Event::to_line`], by any other version 2 sender, or by
-    /// a version 1 sender, which named the worktree `repo`.
+    /// Decodes one line written by Archer, by any other version 2 sender, or by a version 1
+    /// sender, which named the worktree `repo`.
     ///
     /// # Errors
     ///
-    /// [`EventError::TooLong`] before parsing a line over [`MAX_LINE_BYTES`], then
+    /// [`EventError::TooLong`] before parsing a line over 64 KiB, then
     /// [`EventError::UnsupportedVersion`] when `v` is not `1` or `2`, [`EventError::Json`]
     /// when the line does not have the event's shape, and [`EventError::Invalid`] when a value
     /// or a field breaks the rules for its kind.
@@ -248,7 +249,7 @@ impl Event {
     }
 }
 
-/// Splits a rewrite into events of at most [`MAX_REWRITES`] pairs, each copying `base`'s
+/// Splits a rewrite into events of at most 256 pairs, each copying `base`'s
 /// worktree, agent, session and time. `base`'s kind and transcript are ignored, because a
 /// rewrite carries no transcript. No pairs gives no events.
 ///

@@ -21,7 +21,7 @@ use crate::review::Budget;
 use crate::store::{Store, StoreError};
 use frontmatter::Frontmatter;
 
-pub use extract::PROMPT_VERSION;
+pub(crate) use extract::PROMPT_VERSION;
 
 pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024;
 pub(super) const MAX_FILES: usize = 100;
@@ -100,27 +100,27 @@ enum Covers {
 
 /// The instruction files found for a tree, and those left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Discovery {
+pub(crate) struct Discovery {
     /// The user's own file first, then the tree's: those at the root, then the rest, each
     /// group by path.
-    pub files: Vec<InstructionFile>,
+    pub(crate) files: Vec<InstructionFile>,
     /// The files that were found but left out, and why.
-    pub skipped: Vec<Skipped>,
+    pub(crate) skipped: Vec<Skipped>,
 }
 
 /// One instruction file and the part of the repository it covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstructionFile {
+pub(crate) struct InstructionFile {
     /// Where the file is.
-    pub location: Location,
+    pub(crate) location: Location,
     /// The files its rules can cover.
-    pub scope: Scope,
+    scope: Scope,
     text: String,
 }
 
 /// Where an instruction file is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Location {
+pub(crate) enum Location {
     /// A file in the tree under review, by its repository-relative path.
     Repository(String),
     /// The user's own file, outside any repository.
@@ -138,7 +138,7 @@ impl fmt::Display for Location {
 
 /// The files an instruction file's rules can cover.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Scope {
+enum Scope {
     /// Every file.
     Everything,
     /// The files under this repository-relative folder, which is never the root.
@@ -169,16 +169,16 @@ impl Scope {
 
 /// An instruction file that was found but left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Skipped {
+pub(crate) struct Skipped {
     /// Where the file is.
-    pub location: Location,
+    pub(crate) location: Location,
     /// Why it was left out.
-    pub reason: SkipReason,
+    pub(crate) reason: SkipReason,
 }
 
 /// Why an instruction file was left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SkipReason {
+pub(crate) enum SkipReason {
     /// It is larger than the 64 KiB read from one file.
     TooLarge {
         /// Its size in bytes.
@@ -202,16 +202,9 @@ pub enum SkipReason {
     OverLimit,
 }
 
-/// Finds the instruction files of `tree`, any revision that names a tree, and reads each.
-///
-/// `extra` adds files of the tree that match any of its globs, and `home` is the user's own
-/// `CLAUDE.md`, which may be a symbolic link. A missing home file is not an error.
-///
-/// # Errors
-///
-/// A [`GitError`] when the tree cannot be listed or git cannot read its blobs. A file that
-/// cannot be used is left out and listed in [`Discovery::skipped`] instead.
-pub fn discover(
+/// [`discover_listed`] on the files of `tree`, any revision that names a tree.
+#[cfg(test)]
+fn discover(
     repo: &Repo,
     tree: &str,
     extra: &[Glob],
@@ -220,7 +213,15 @@ pub fn discover(
     discover_listed(repo, &repo.files(tree)?, extra, home)
 }
 
-/// [`discover`], for a tree already listed.
+/// Finds the instruction files of a tree among its `listing`, and reads each.
+///
+/// `extra` adds files of the tree that match any of its globs, and `home` is the user's own
+/// `CLAUDE.md`, which may be a symbolic link. A missing home file is not an error.
+///
+/// # Errors
+///
+/// A [`GitError`] when git cannot read the tree's blobs. A file that cannot be used is left
+/// out and listed in [`Discovery::skipped`] instead.
 pub(crate) fn discover_listed(
     repo: &Repo,
     listing: &TreeFiles,
@@ -359,28 +360,28 @@ fn folder_of(path: &str) -> &str {
 
 /// The rules extracted from one instruction file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileRules {
+pub(crate) struct FileRules {
     /// Where the file is.
-    pub location: Location,
+    location: Location,
     /// The files its rules can cover.
-    pub scope: Scope,
+    scope: Scope,
     /// Its rules, in the order the file states them.
-    pub rules: Vec<Rule>,
+    rules: Vec<Rule>,
     /// Whether they came from the cache or from the model.
-    pub extraction: Extraction,
+    extraction: Extraction,
 }
 
 /// One rule an instruction file states.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rule {
+pub(crate) struct Rule {
     /// The rule in one sentence, as the model wrote it: untrusted, so escape it to print it.
-    pub text: String,
+    pub(crate) text: String,
     /// The first line of the file that states it, from 1.
-    pub line_start: u32,
+    pub(crate) line_start: u32,
     /// The last line of the file that states it.
-    pub line_end: u32,
+    pub(crate) line_end: u32,
     /// Whether a diff can show the rule being broken.
-    pub checkable: bool,
+    checkable: bool,
     /// The files the rule is limited to, relative to the root; empty for the file's whole
     /// scope.
     paths: Vec<Glob>,
@@ -394,7 +395,7 @@ impl Rule {
 
 /// Where a file's rules came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Extraction {
+enum Extraction {
     /// The cache, from an earlier extraction of the same content by the same model and prompt.
     Cached,
     /// The model, now.
@@ -408,7 +409,7 @@ pub enum Extraction {
 
 /// Why a file's rules could not be extracted.
 #[derive(Debug, thiserror::Error)]
-pub enum RulesError {
+pub(crate) enum RulesError {
     /// The model could not be asked.
     #[error(transparent)]
     Model(#[from] ModelError),
@@ -437,7 +438,7 @@ pub enum RulesError {
 ///
 /// [`RulesError::Model`] if a model call fails, [`RulesError::InvalidOutput`] if the answer
 /// for a piece and its retry are both invalid, or [`RulesError::Store`] if the cache fails.
-pub fn rules(
+pub(crate) fn rules(
     store: &mut Store,
     backend: &dyn Backend,
     file: &InstructionFile,
@@ -505,17 +506,17 @@ fn glob_literal(path: &str) -> String {
 
 /// A rule that covers a changed file, and the file that states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Applicable<'a> {
+pub(crate) struct Applicable<'a> {
     /// The instruction file, for citing the rule.
-    pub location: &'a Location,
+    pub(crate) location: &'a Location,
     /// The rule.
-    pub rule: &'a Rule,
+    pub(crate) rule: &'a Rule,
 }
 
 /// The checkable rules that cover any of the `changed` paths, in the order of `files` and
 /// then of each file's rules.
 #[must_use]
-pub fn applicable<'a>(files: &'a [FileRules], changed: &[&str]) -> Vec<Applicable<'a>> {
+pub(crate) fn applicable<'a>(files: &'a [FileRules], changed: &[&str]) -> Vec<Applicable<'a>> {
     files
         .iter()
         .flat_map(|file| {

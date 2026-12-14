@@ -44,7 +44,7 @@ pub enum Wake {
 
 /// The engine's socket, bound and not yet accepting.
 #[derive(Debug)]
-pub struct Listener {
+pub(crate) struct Listener {
     socket: UnixListener,
     path: PathBuf,
 }
@@ -59,7 +59,7 @@ impl Listener {
     /// [`IpcError::SocketPathTooLong`] when the path does not fit in a socket address,
     /// [`IpcError::NotASocket`] when something other than a socket is at the path, and
     /// [`IpcError::Bind`] when the socket cannot be removed, created or restricted.
-    pub fn bind(_lock: &EngineLock, paths: &Paths) -> Result<Self, IpcError> {
+    pub(crate) fn bind(_lock: &EngineLock, paths: &Paths) -> Result<Self, IpcError> {
         let path = paths.socket();
         let length = path.as_os_str().len();
         let limit = SUN_PATH_BYTES - 1;
@@ -82,7 +82,7 @@ impl Listener {
     /// # Errors
     ///
     /// [`IpcError::Spawn`] when the thread cannot be started.
-    pub fn spawn(self) -> Result<Receiver<()>, IpcError> {
+    pub(crate) fn spawn(self) -> Result<Receiver<()>, IpcError> {
         let Self { socket, path } = self;
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()

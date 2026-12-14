@@ -15,13 +15,13 @@ use crate::time::Timestamp;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Accepted {
     /// The repository the event came from.
-    pub repo: RepoId,
+    repo: RepoId,
     /// The jobs the event added, or merged into the existing job for the same target.
-    pub queued: Vec<(JobId, Enqueued)>,
+    pub(crate) queued: Vec<(JobId, Enqueued)>,
     /// The queued jobs the event made pointless: those of rewritten commits, and the
     /// worktree's snapshots once a turn ends with nothing uncommitted. A snapshot that
     /// supersedes an older queued snapshot cancels it inside the queue, unlisted here.
-    pub cancelled: Vec<JobId>,
+    pub(crate) cancelled: Vec<JobId>,
 }
 
 /// Why an event made no change to the queue.

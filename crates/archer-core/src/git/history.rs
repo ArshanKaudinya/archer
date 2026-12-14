@@ -22,7 +22,7 @@ const BRANCH_REF_PREFIX: &str = "refs/heads/";
 
 /// Why the history of some lines could not be read.
 #[derive(Debug, thiserror::Error)]
-pub enum LineHistoryError {
+pub(crate) enum LineHistoryError {
     /// The path names nothing in the commit asked about.
     #[error("`{path}` does not exist in commit {rev}; ask about a path the commit has")]
     PathNotInCommit {
@@ -66,15 +66,15 @@ pub enum LineHistoryError {
 
 /// An earlier commit that changed some lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PastCommit {
+pub(crate) struct PastCommit {
     /// The commit.
-    pub id: CommitId,
+    pub(crate) id: CommitId,
     /// The first paragraph of its message, joined onto one line.
-    pub subject: String,
+    pub(crate) subject: String,
     /// When it was authored, in Unix milliseconds.
-    pub author_time_ms: i64,
+    pub(crate) author_time_ms: i64,
     /// Whether its subject names a fix, a bug, a revert or a regression.
-    pub is_fix: bool,
+    pub(crate) is_fix: bool,
 }
 
 impl Repo {
@@ -89,7 +89,7 @@ impl Repo {
     /// [`LineHistoryError::LinesOutOfRange`] when `lines` starts at 0 or past the end of the
     /// file or ends before it starts, [`LineHistoryError::TimedOut`], and otherwise a
     /// [`GitError`], such as [`GitError::UnknownRevision`] when `rev` does not exist.
-    pub fn line_history(
+    pub(crate) fn line_history(
         &self,
         rev: &CommitId,
         path: &str,
@@ -153,7 +153,7 @@ impl Repo {
     /// # Errors
     ///
     /// [`GitError::UnknownRevision`] when `commit` does not exist, or another [`GitError`].
-    pub fn branch_containing(&self, commit: &CommitId) -> Result<Option<String>, GitError> {
+    pub(crate) fn branch_containing(&self, commit: &CommitId) -> Result<Option<String>, GitError> {
         let mut symbolic_ref = self.git(&["symbolic-ref", "-q", "HEAD"])?;
         let found = output(&mut symbolic_ref)?;
         match found.status.code() {

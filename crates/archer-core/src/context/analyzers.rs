@@ -90,84 +90,84 @@ impl Analyzer {
 
 /// A file the change added or modified.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedFile {
+pub(crate) struct ChangedFile {
     /// Relative to the top of the worktree, with `/` between folders.
-    pub path: String,
+    pub(crate) path: String,
     /// The blob that holds its content after the change.
-    pub blob: BlobId,
+    pub(crate) blob: BlobId,
     /// The lines the change added or modified, numbered from 1 on the new side.
-    pub lines: Vec<RangeInclusive<u32>>,
+    pub(crate) lines: Vec<RangeInclusive<u32>>,
 }
 
 /// What to analyze, and how.
 #[derive(Debug, Clone, Copy)]
-pub struct Request<'a> {
+pub(crate) struct Request<'a> {
     /// The repository, whose worktree holds the analyzers' own configuration.
-    pub repo: &'a Repo,
+    pub(crate) repo: &'a Repo,
     /// The tree under review.
-    pub tree: &'a TreeId,
+    pub(crate) tree: &'a TreeId,
     /// The files the change added or modified, as they are in `tree`.
-    pub changed: &'a [ChangedFile],
+    pub(crate) changed: &'a [ChangedFile],
     /// Analyzers the user turned off.
-    pub disabled: &'a [Analyzer],
+    pub(crate) disabled: &'a [Analyzer],
     /// Whether the user trusts this repository to run its code.
-    pub trusted: bool,
+    pub(crate) trusted: bool,
     /// How long each analyzer may run, over all the files it checks.
-    pub time_limit: Duration,
+    pub(crate) time_limit: Duration,
     /// Where to look for the analyzers' programs, in the form of `PATH`. Relative entries
     /// are skipped, so a `.` cannot pick up a program from the repository.
-    pub search_path: &'a OsStr,
+    pub(crate) search_path: &'a OsStr,
     /// Archer's cache folder, [`Paths::cache_dir`](crate::paths::Paths::cache_dir). clippy
     /// builds in a folder of it kept for this repository, never in the user's own target.
-    pub cache_dir: &'a Path,
+    pub(crate) cache_dir: &'a Path,
 }
 
 /// The analyzers' warnings on the changed lines, and which analyzers gave none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Report {
+pub(crate) struct Report {
     /// For each analyzer in [`Analyzer::ALL`] order: the most severe first, where the tool
     /// rates them, then by path and line.
-    pub hints: Vec<Hint>,
+    pub(crate) hints: Vec<Hint>,
     /// The analyzers that gave more hints than the 50 kept.
-    pub cut: Vec<Cut>,
+    pub(crate) cut: Vec<Cut>,
     /// The analyzers that had changed files to check but gave no hints on them, in
     /// [`Analyzer::ALL`] order. An analyzer with nothing to check, such as ruff when no
     /// Python file changed, is in neither list.
-    pub unavailable: Vec<Unavailable>,
+    pub(crate) unavailable: Vec<Unavailable>,
 }
 
 /// One warning an analyzer gave on a line the change added or modified.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hint {
+pub(crate) struct Hint {
     /// The analyzer that gave it.
-    pub analyzer: Analyzer,
+    pub(crate) analyzer: Analyzer,
     /// The changed file it is about.
-    pub path: String,
+    pub(crate) path: String,
     /// The first changed line the warning covers, from 1.
-    pub line: u32,
+    pub(crate) line: u32,
     /// The analyzer's id for the rule: untrusted, at most 300 bytes, so escape it to print.
-    pub rule: String,
+    pub(crate) rule: String,
     /// What the analyzer said: untrusted, at most 300 bytes, so escape it to print. A
     /// secret scanner's message describes the rule, never the secret.
-    pub message: String,
+    pub(crate) message: String,
 }
 
 /// How many of an analyzer's hints were left out, beyond the 50 kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cut {
+pub(crate) struct Cut {
     /// The analyzer.
-    pub analyzer: Analyzer,
+    pub(crate) analyzer: Analyzer,
     /// How many hints were left out.
-    pub hints: usize,
+    pub(crate) hints: usize,
 }
 
 /// An analyzer that did not check the changed files, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unavailable {
+pub(crate) struct Unavailable {
     /// The analyzer.
-    pub analyzer: Analyzer,
+    analyzer: Analyzer,
     /// Why it gave no hints.
-    pub reason: Reason,
+    reason: Reason,
 }
 
 impl fmt::Display for Unavailable {
@@ -178,7 +178,7 @@ impl fmt::Display for Unavailable {
 
 /// Why an analyzer did not check the changed files.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reason {
+enum Reason {
     /// Its program is not on the search path.
     NotInstalled,
     /// The user turned it off.
@@ -256,7 +256,7 @@ impl fmt::Display for Reason {
 ///
 /// [`BlobError::NotFound`] when a changed file's blob is missing, or [`BlobError::Git`] when
 /// git cannot read blobs or, for an analyzer that needs the whole project, the worktree.
-pub fn run(request: &Request<'_>) -> Result<Report, BlobError> {
+pub(crate) fn run(request: &Request<'_>) -> Result<Report, BlobError> {
     let mut report = Report::default();
     let mut worktree = WorktreeState { request, matches_tree: None };
     let search_folders = search_folders(request.search_path, request.repo);

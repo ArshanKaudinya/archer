@@ -23,17 +23,17 @@ const MAX_STDERR_CHARS: usize = 200;
 
 /// Shows a desktop notification. The engine calls it on its worker thread, after a job's
 /// findings are stored, so it never holds up or fails a review.
-pub type Notifier = Box<dyn Fn(&DesktopNotification) -> Result<(), NotifyError> + Send>;
+pub(crate) type Notifier = Box<dyn Fn(&DesktopNotification) -> Result<(), NotifyError> + Send>;
 
 /// One desktop notification, its text escaped, shortened and on one line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopNotification {
     /// `Archer: critical finding in <repository>`.
-    pub title: String,
+    pub(crate) title: String,
     /// The most confident finding's title, how to show it, and how many more there are.
-    pub body: String,
+    pub(crate) body: String,
     /// The reviewed worktree, whose folders on `PATH` are never searched for the program.
-    pub worktree: PathBuf,
+    pub(crate) worktree: PathBuf,
 }
 
 /// Why a desktop notification was not shown.

@@ -58,15 +58,15 @@ pub struct Config {
     /// How findings are delivered.
     pub delivery: DeliveryConfig,
     /// What the context engine may fetch from outside the repository.
-    pub context: ContextConfig,
+    pub(crate) context: ContextConfig,
     /// Where notes live, and how they are found by meaning.
     pub notes: NotesConfig,
     /// Instruction files to read besides the ones agents read.
-    pub instructions: InstructionsConfig,
+    pub(crate) instructions: InstructionsConfig,
     /// Which analyzers run, and for how long.
-    pub analyzers: AnalyzersConfig,
+    pub(crate) analyzers: AnalyzersConfig,
     /// How the review engine asks the model.
-    pub review: ReviewConfig,
+    pub(crate) review: ReviewConfig,
 }
 
 /// The `[model]` table.
@@ -91,9 +91,9 @@ pub struct DeliveryConfig {
     pub wait: Duration,
     /// The least severity and confidence pushed into an agent's session; a finding with less
     /// of either is only listed.
-    pub threshold: Threshold,
+    pub(crate) threshold: Threshold,
     /// Whether a review that finds a new critical finding shows a desktop notification.
-    pub desktop_notifications: bool,
+    pub(crate) desktop_notifications: bool,
     /// The most rounds of findings pushed into one agent session between two of your
     /// prompts.
     pub max_rounds: u32,
@@ -101,9 +101,9 @@ pub struct DeliveryConfig {
 
 /// The `[context]` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextConfig {
+pub(crate) struct ContextConfig {
     /// Whether to fetch the issue a commit links to with `gh`, which uses the network.
-    pub github_issues: bool,
+    pub(crate) github_issues: bool,
 }
 
 /// The `[notes]` table.
@@ -117,30 +117,30 @@ pub struct NotesConfig {
 
 /// The `[instructions]` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstructionsConfig {
+pub(crate) struct InstructionsConfig {
     /// Patterns of more instruction files to read, at most 32.
-    pub extra: Vec<Glob>,
+    pub(crate) extra: Vec<Glob>,
 }
 
 /// The `[analyzers]` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnalyzersConfig {
+pub(crate) struct AnalyzersConfig {
     /// Analyzers never to run.
-    pub disabled: BTreeSet<Analyzer>,
+    pub(crate) disabled: BTreeSet<Analyzer>,
     /// How long one analyzer may take.
-    pub timeout: Duration,
+    pub(crate) timeout: Duration,
 }
 
 /// The `[review]` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewConfig {
+pub(crate) struct ReviewConfig {
     /// Whether a review call the model answered before is answered from the call cache.
-    pub cache: bool,
+    pub(crate) cache: bool,
     /// Whether each finding that could be delivered gets a second call that must show how
     /// it fails, or quote the code that prevents it.
-    pub refute: bool,
+    pub(crate) refute: bool,
     /// How long one job may take, from when it starts running, its context included.
-    pub time_budget: Duration,
+    pub(crate) time_budget: Duration,
 }
 
 /// Something in a config file that was ignored rather than rejected.

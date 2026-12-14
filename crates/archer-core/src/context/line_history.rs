@@ -27,27 +27,27 @@ const FIX_MARK: &str = "[fix] ";
 
 /// The change whose lines' history is read.
 #[derive(Debug, Clone, Copy)]
-pub struct Request<'a> {
+pub(crate) struct Request<'a> {
     /// The repository.
-    pub repo: &'a Repo,
+    pub(crate) repo: &'a Repo,
     /// The commit on the old side of `files`, whose line numbers the history is read at.
-    pub base: &'a CommitId,
+    pub(crate) base: &'a CommitId,
     /// The change, as `Repo::diff` makes it.
-    pub files: &'a [FileDiff],
+    pub(crate) files: &'a [FileDiff],
 }
 
 /// The `line_history` items, and what could not be read.
 #[derive(Debug)]
-pub struct LineHistoryContext {
+pub(crate) struct LineHistoryContext {
     /// One item per changed file with history, in the order of the files.
-    pub items: Vec<Item>,
+    pub(crate) items: Vec<Item>,
     /// What was left out, in the order it was found.
-    pub left_out: Vec<LeftOut>,
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 /// Lines of the change whose history no item covers.
 #[derive(Debug)]
-pub enum LeftOut {
+pub(crate) enum LeftOut {
     /// Ranges past the first 20 read per change.
     Ranges {
         /// How many ranges.
@@ -102,14 +102,8 @@ impl fmt::Display for LeftOut {
 /// most 5 commits; a file lists at most 8, each once, newest first, with its short id, its
 /// author date in UTC, `[fix]` when its subject names a fix, and its subject.
 ///
-/// At most 20 ranges are read per change, sharing 5 s. A range that fails or runs out of
+/// At most 20 ranges are read per change, sharing `budget`. A range that fails or runs out of
 /// time is reported in [`LineHistoryContext::left_out`], never as an error.
-#[must_use]
-pub fn items(request: &Request<'_>) -> LineHistoryContext {
-    items_within(TIME_BUDGET, request)
-}
-
-/// [`items`], with every range sharing `budget`.
 pub(super) fn items_within(budget: Duration, request: &Request<'_>) -> LineHistoryContext {
     let deadline = Instant::now().checked_add(budget);
     let mut items = Vec::new();

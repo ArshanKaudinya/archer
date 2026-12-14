@@ -38,14 +38,14 @@ const DEFAULT_RATIO: u64 = 3;
 
 /// How many bytes of prompt make one token for a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TokenRatio {
+pub(crate) struct TokenRatio {
     bytes: u64,
     tokens: u64,
 }
 
 impl TokenRatio {
     /// Three bytes per token, which code averages, for a model not measured yet.
-    pub const DEFAULT: TokenRatio = TokenRatio { bytes: DEFAULT_RATIO, tokens: 1 };
+    pub(crate) const DEFAULT: TokenRatio = TokenRatio { bytes: DEFAULT_RATIO, tokens: 1 };
 
     /// How many bytes make one token.
     #[must_use]
@@ -53,20 +53,20 @@ impl TokenRatio {
         clippy::cast_precision_loss,
         reason = "a stored row is halved before passing a few million, far below 2^53"
     )]
-    pub fn bytes_per_token(self) -> f64 {
+    pub(crate) fn bytes_per_token(self) -> f64 {
         self.bytes as f64 / self.tokens as f64
     }
 
     /// The most bytes of prompt estimated to take at most `tokens`.
     #[must_use]
-    pub fn bytes_within(self, tokens: u64) -> usize {
+    pub(crate) fn bytes_within(self, tokens: u64) -> usize {
         let scaled = u128::from(tokens) * u128::from(self.bytes) / u128::from(self.tokens);
         usize::try_from(scaled).unwrap_or(usize::MAX)
     }
 
     /// The tokens `bytes` of prompt are estimated to take, rounded up.
     #[must_use]
-    pub fn tokens(self, bytes: usize) -> u64 {
+    pub(crate) fn tokens(self, bytes: usize) -> u64 {
         let scaled = u128::from(u64::try_from(bytes).unwrap_or(u64::MAX)) * u128::from(self.tokens);
         u64::try_from(scaled.div_ceil(u128::from(self.bytes))).unwrap_or(u64::MAX)
     }
@@ -176,7 +176,7 @@ fn next_row(row: Option<(u64, u64)>, measurement: Measurement) -> (u64, u64) {
 /// # Errors
 ///
 /// Fails if the database fails.
-pub fn read(store: &Store, model: &str) -> Result<Option<TokenRatio>, StoreError> {
+pub(crate) fn read(store: &Store, model: &str) -> Result<Option<TokenRatio>, StoreError> {
     let model = key(model);
     Ok(store.read(|conn| Ok(stored(conn, &model)?))?.and_then(|(bytes, tokens)| {
         (tokens >= MIN_MEASURED_TOKENS).then(|| TokenRatio::clamped(bytes, tokens))

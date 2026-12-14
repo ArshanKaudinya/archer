@@ -43,34 +43,34 @@ const MAX_ARCHERIGNORE_BYTES: u64 = 64 * 1024;
 /// What a job reviews with, besides its own repository and the queue.
 pub(crate) struct Reviewer<'a> {
     /// The model that reviews, which also extracts the rules of instruction files.
-    pub backend: &'a dyn Backend,
+    pub(crate) backend: &'a dyn Backend,
     /// The configuration in effect for the job's worktree.
-    pub config: &'a Config,
+    pub(crate) config: &'a Config,
     /// What was ignored while `config` was loaded.
-    pub config_warnings: &'a [ConfigWarning],
+    pub(crate) config_warnings: &'a [ConfigWarning],
     /// Where to look for analyzers and `gh`, in the form of `PATH`.
-    pub search_path: &'a OsStr,
+    pub(crate) search_path: &'a OsStr,
     /// Archer's cache folder, where analyzers that build keep their output.
-    pub cache_dir: &'a Path,
+    pub(crate) cache_dir: &'a Path,
     /// The user's own `~/.claude/CLAUDE.md`, which may not exist.
-    pub home_instructions: Option<&'a Path>,
+    pub(crate) home_instructions: Option<&'a Path>,
     /// Where the engine reports what it did besides the outcome of the job.
-    pub report: &'a dyn Fn(Activity),
+    pub(crate) report: &'a dyn Fn(Activity),
 }
 
 /// What running one job did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ran {
     /// The job that ran.
-    pub job: JobId,
+    pub(crate) job: JobId,
     /// The outcome recorded in the queue.
-    pub outcome: Outcome,
+    pub(crate) outcome: Outcome,
     /// What the review found and stored; present only when the outcome is [`Outcome::Done`].
-    pub review: Option<ReviewSummary>,
+    pub(crate) review: Option<ReviewSummary>,
     /// The job is to be retried because the model server could not be reached.
-    pub model_unreachable: bool,
+    pub(crate) model_unreachable: bool,
     /// The findings this run made critical and deliverable, most confident first.
-    pub new_critical: Vec<NewCritical>,
+    pub(crate) new_critical: Vec<NewCritical>,
 }
 
 /// A finding a run stored as critical and deliverable that was not critical before it: new,
@@ -78,9 +78,9 @@ pub(crate) struct Ran {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NewCritical {
     /// The finding.
-    pub id: FindingId,
+    pub(crate) id: FindingId,
     /// Its title, as the model wrote it.
-    pub title: String,
+    pub(crate) title: String,
 }
 
 /// The outcome of a job, as recorded in the queue.
@@ -100,68 +100,68 @@ pub enum Outcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ReviewSummary {
     /// Changed files that were reviewed.
-    pub files: usize,
+    pub(crate) files: usize,
     /// Changed files left out as lockfiles, vendored, binary or generated, or because
     /// `.archerignore` matched them.
-    pub skipped: usize,
+    pub(crate) skipped: usize,
     /// Model calls, including retries and those the call cache answered.
-    pub calls: u32,
+    pub(crate) calls: u32,
     /// Calls the call cache answered with the model's earlier answer to the same request.
-    pub cached: u32,
+    pub(crate) cached: u32,
     /// Reads and writes of the call cache that failed: a read that fails asks the model, and
     /// a write that fails leaves the answer out of the cache.
-    pub cache_errors: u32,
+    pub(crate) cache_errors: u32,
     /// Findings stored as new.
-    pub inserted: usize,
+    pub(crate) inserted: usize,
     /// Findings that were already stored and moved to this review.
-    pub updated: usize,
+    pub(crate) updated: usize,
     /// Findings not stored because they were rejected before. A finding merged from several
     /// passes, some of whose reports quote a rejected finding, counts once, and is stored from
     /// its other reports.
-    pub suppressed: usize,
+    pub(crate) suppressed: usize,
     /// Findings stored, new or updated, with `gate = 'report'`: their severity is below
     /// `delivery.min_severity`, their confidence below `delivery.min_confidence`, or a
     /// refutation found code to prevent them, so this review sends none of them to an agent.
-    pub report_only: usize,
+    pub(crate) report_only: usize,
     /// Findings merged into another one of the review about the same lines, from another pass
     /// or another call, or stored on the finding of another that quotes the same code.
-    pub merged: usize,
+    pub(crate) merged: usize,
     /// Findings left out because their evidence was not in the diff of their call.
-    pub dropped: usize,
+    pub(crate) dropped: usize,
     /// Findings a second call quoted the code that prevents, stored but only reported.
-    pub refuted: usize,
+    pub(crate) refuted: usize,
     /// Calls, or parts of one, not reviewed because the model server may have cut their
     /// prompt even when they were asked again smaller.
-    pub truncated: usize,
+    pub(crate) truncated: usize,
     /// Passes that did not review a call: skipped because the call left out a source they
     /// require, or whose answers were invalid twice. Counted once per pass and call.
-    pub passes_not_reviewed: usize,
+    pub(crate) passes_not_reviewed: usize,
     /// What the job's time budget cut; left out of the JSON when it cut nothing.
     #[serde(skip_serializing_if = "OutOfTime::is_nothing")]
-    pub out_of_time: OutOfTime,
+    pub(crate) out_of_time: OutOfTime,
     /// What the review read besides the diff.
-    pub context: ContextSummary,
+    pub(crate) context: ContextSummary,
     /// Whether the change had anything to review, what it touches, and how risky it is.
-    pub triage: Triage,
+    pub(crate) triage: Triage,
 }
 
 /// What a review did not do because its job's time budget ran out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-pub struct OutOfTime {
+pub(crate) struct OutOfTime {
     /// Pass calls cut: not made, or stopped at the deadline. Counted once per pass and call
     /// of the plan, however many pieces a call was planned again in.
-    pub calls: usize,
+    pub(crate) calls: usize,
     /// Whether the whole-change pass was skipped or stopped.
-    pub whole_change: bool,
+    pub(crate) whole_change: bool,
     /// Findings that could be delivered and would have been refuted, delivered unrefuted at
     /// the gate they had.
-    pub not_refuted: usize,
+    pub(crate) not_refuted: usize,
 }
 
 impl OutOfTime {
     /// Whether the budget cut nothing.
     #[must_use]
-    pub fn is_nothing(&self) -> bool {
+    fn is_nothing(&self) -> bool {
         *self == OutOfTime::default()
     }
 

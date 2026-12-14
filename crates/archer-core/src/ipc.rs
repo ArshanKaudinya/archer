@@ -10,11 +10,11 @@ use std::path::PathBuf;
 
 use crate::paths::{Paths, PathsError};
 
+pub(crate) use socket::Listener;
 #[cfg(test)]
 pub(crate) use socket::send_all_within;
-pub use socket::{Listener, SEND_DEADLINE, Wake, send, send_all};
-pub use spool::spool_append;
-pub(crate) use spool::{Drained, spool_drain};
+pub use socket::{SEND_DEADLINE, Wake, send, send_all};
+pub(crate) use spool::{Drained, spool_append, spool_drain};
 
 const PRIVATE_FILE_MODE: u32 = 0o600;
 

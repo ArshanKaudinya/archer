@@ -19,7 +19,7 @@ use crate::time::Timestamp;
 
 /// The version of the rules prompt and its schema, part of the cache key. Raise it whenever
 /// either file changes.
-pub const PROMPT_VERSION: u32 = 1;
+pub(crate) const PROMPT_VERSION: u32 = 1;
 
 const SYSTEM_PROMPT: &str = include_str!("../../../prompts/rules.md");
 const SCHEMA_TEXT: &str = include_str!("../../../prompts/rules.schema.json");

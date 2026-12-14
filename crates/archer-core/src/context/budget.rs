@@ -12,19 +12,19 @@ const SPARE_PARTS: u64 = 20;
 
 /// What one model call has room for.
 #[derive(Debug, Clone, Copy)]
-pub struct Window {
+pub(crate) struct Window {
     /// The model's context window in tokens, shared by the prompt and the answer.
-    pub context_tokens: u32,
+    pub(crate) context_tokens: u32,
     /// The tokens kept for the answer.
-    pub answer_tokens: u32,
+    pub(crate) answer_tokens: u32,
     /// How many bytes of prompt make a token for the model.
-    pub ratio: TokenRatio,
+    pub(crate) ratio: TokenRatio,
 }
 
 impl Window {
     /// The tokens the prompt may take: the window less 5% spare, rounded up, and the answer.
     #[must_use]
-    pub fn prompt_capacity(&self) -> u64 {
+    pub(crate) fn prompt_capacity(&self) -> u64 {
         let window = u64::from(self.context_tokens);
         (window - window.div_ceil(SPARE_PARTS)).saturating_sub(u64::from(self.answer_tokens))
     }
@@ -32,41 +32,41 @@ impl Window {
 
 /// One chunk's prompt, before its context is fitted.
 #[derive(Debug, Clone, Copy)]
-pub struct Chunk<'a> {
+pub(crate) struct Chunk<'a> {
     /// The bytes of the system prompt and the diff's delimiters.
-    pub fixed_bytes: usize,
+    pub(crate) fixed_bytes: usize,
     /// The bytes of the chunk's rendered diff.
-    pub diff_bytes: usize,
+    pub(crate) diff_bytes: usize,
     /// The items that apply to the chunk, each source's most relevant first.
-    pub items: &'a [Item],
+    pub(crate) items: &'a [Item],
     /// The bytes an item takes in the prompt, its delimiters included.
-    pub item_bytes: fn(&Item) -> usize,
+    pub(crate) item_bytes: fn(&Item) -> usize,
 }
 
 /// The items of a chunk that fit, as indexes into [`Chunk::items`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Packed {
+pub(crate) struct Packed {
     /// The items kept, in prompt order: by source, most important first, then as given.
-    pub kept: Vec<usize>,
+    pub(crate) kept: Vec<usize>,
     /// The items left out, in the order they were dropped.
-    pub dropped: Vec<Dropped>,
+    pub(crate) dropped: Vec<Dropped>,
     /// The tokens of the whole prompt: fixed parts, diff and the items kept.
-    pub prompt_tokens: u64,
+    pub(crate) prompt_tokens: u64,
 }
 
 /// An item left out of a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Dropped {
+pub(crate) struct Dropped {
     /// Its index in [`Chunk::items`].
-    pub item: usize,
+    pub(crate) item: usize,
     /// Why it was left out.
-    pub reason: DropReason,
+    pub(crate) reason: DropReason,
 }
 
 /// Why an item was left out of a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DropReason {
+pub(crate) enum DropReason {
     /// The window had no room for it.
     OverBudget,
 }
@@ -74,11 +74,11 @@ pub enum DropReason {
 /// The diff, the intent and the scoped notes alone do not fit the window, so the chunk must
 /// be split further.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Overflow {
+pub(crate) struct Overflow {
     /// The tokens of the parts that are never dropped.
-    pub essential_tokens: u64,
+    pub(crate) essential_tokens: u64,
     /// The tokens the prompt may take.
-    pub capacity_tokens: u64,
+    pub(crate) capacity_tokens: u64,
 }
 
 /// Fits `chunk`'s items into `window`, dropping them in the order of `docs/context.md` and,
@@ -87,7 +87,7 @@ pub struct Overflow {
 /// # Errors
 ///
 /// [`Overflow`] if the items that are never dropped do not fit even alone.
-pub fn pack(window: &Window, chunk: &Chunk<'_>) -> Result<Packed, Overflow> {
+pub(crate) fn pack(window: &Window, chunk: &Chunk<'_>) -> Result<Packed, Overflow> {
     let ratio = window.ratio;
     let capacity_tokens = window.prompt_capacity();
     let tokens: Vec<u64> =
@@ -128,7 +128,7 @@ pub fn pack(window: &Window, chunk: &Chunk<'_>) -> Result<Packed, Overflow> {
 /// fixed parts, because a diff's context is usually about as long as the diff, and a smaller
 /// diff reviewed with its context finds more than a larger one reviewed without.
 #[must_use]
-pub fn diff_capacity(window: &Window, fixed_bytes: usize) -> u64 {
+pub(crate) fn diff_capacity(window: &Window, fixed_bytes: usize) -> u64 {
     window.prompt_capacity().saturating_sub(window.ratio.tokens(fixed_bytes)) / 2
 }
 

@@ -253,7 +253,9 @@ it into findings worth an agent's time. Against the design above:
   live terminal are not built.
 - **Learning:** not built.
 
-The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
+The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them. The crate
+exports only what `archer-cli` and `archer-evals` use, and the types those items' signatures
+expose; every other module and item is private to the crate, marked (private) below:
 
 | Module | What it does |
 | --- | --- |
@@ -263,14 +265,14 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `config` | Defaults, the global and repository config files, and environment overrides |
 | `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |
 | `deliver` | Which findings an agent session sees next, how many rounds of them it may be pushed between two of your prompts, the message it reads, and recognising a shell command that commits |
-| `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers |
+| `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers (private) |
 | `engine` | Taking events, running one job at a time on a worker thread, notifying you of new critical findings, and reporting what it does |
 | `escape` | Making text from outside Archer safe to print on one line |
 | `event` | Events and their one-line JSON encoding |
 | `finding` | Fingerprints, storage, lifecycle transitions, verdicts and deliveries |
 | `git` | Typed access to git, through the `git` command |
-| `glob` | Matching paths against patterns in `.gitignore` syntax |
-| `index` | The code index: definitions, references and imports of every supported file, keyed by git blob |
+| `glob` | Matching paths against patterns in `.gitignore` syntax (private) |
+| `index` | The code index: definitions, references and imports of every supported file, keyed by git blob (private) |
 | `install` | What `archer init` adds and `archer uninstall` removes, and the install manifest |
 | `ipc` | Getting events to the engine: the engine lock, the socket and the spool |
 | `model` | The Ollama client, the call cache that answers a review call made before, and the replay backends that tests use |
@@ -278,7 +280,7 @@ The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:
 | `paths` | Where Archer keeps its files |
 | `process` | Running another program with a time limit and capped output, and stopping everything it started (private) |
 | `queue` | The job queue: idempotent enqueueing, priorities, retries and cancellation |
-| `review` | Prompts, planning the model calls of a review, output validation, grounding and merging |
+| `review` | Prompts, planning the model calls of a review, output validation, grounding and merging (private) |
 | `store` | The SQLite database: connections, transactions and migrations |
 | `time` | Points in time, as Unix milliseconds in UTC |
 | `truncate` | Cutting text to a budget of bytes without splitting a character, and the mark of a cut (private) |

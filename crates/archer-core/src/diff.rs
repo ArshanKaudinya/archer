@@ -30,30 +30,30 @@ const SUBMODULE_MODE: &str = "160000";
 
 /// One file's change, as git reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileDiff {
+pub(crate) struct FileDiff {
     /// Path before the change, relative to the repository root; `None` for an added file.
-    pub old_path: Option<String>,
+    pub(crate) old_path: Option<String>,
     /// Path after the change, relative to the repository root; `None` for a deleted file.
-    pub new_path: Option<String>,
+    pub(crate) new_path: Option<String>,
     /// What happened to the file.
-    pub change: Change,
+    pub(crate) change: Change,
     /// Whether git treated the content as binary, in which case there are no hunks.
-    pub binary: bool,
+    pub(crate) binary: bool,
     /// The changed regions, in file order.
-    pub hunks: Vec<Hunk>,
+    pub(crate) hunks: Vec<Hunk>,
 }
 
 impl FileDiff {
     /// The path the file has after the change, or its old path if it was deleted.
     #[must_use]
-    pub fn path(&self) -> &str {
+    pub(crate) fn path(&self) -> &str {
         self.new_path.as_deref().or(self.old_path.as_deref()).unwrap_or_default()
     }
 }
 
 /// What happened to a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
+pub(crate) enum Change {
     /// The file is new.
     Added,
     /// The file was removed.
@@ -71,37 +71,37 @@ pub enum Change {
 
 /// One changed region of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hunk {
+pub(crate) struct Hunk {
     /// First old-side line the hunk covers.
-    pub old_start: u32,
+    pub(crate) old_start: u32,
     /// Number of old-side lines the hunk covers.
-    pub old_len: u32,
+    pub(crate) old_len: u32,
     /// First new-side line the hunk covers.
-    pub new_start: u32,
+    pub(crate) new_start: u32,
     /// Number of new-side lines the hunk covers.
-    pub new_len: u32,
+    pub(crate) new_len: u32,
     /// The enclosing function or section git named after the second `@@`; may be empty.
-    pub section: String,
+    pub(crate) section: String,
     /// The hunk's lines, in order.
-    pub lines: Vec<Line>,
+    pub(crate) lines: Vec<Line>,
 }
 
 /// One line of a hunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
+pub(crate) struct Line {
     /// Whether the line was kept, added or removed.
-    pub kind: LineKind,
+    pub(crate) kind: LineKind,
     /// Line number on the old side; `None` for an added line.
-    pub old_no: Option<u32>,
+    pub(crate) old_no: Option<u32>,
     /// Line number on the new side; `None` for a removed line.
-    pub new_no: Option<u32>,
+    pub(crate) new_no: Option<u32>,
     /// The line's content, without its marker or line ending.
-    pub text: String,
+    pub(crate) text: String,
 }
 
 /// Whether a hunk line was kept, added or removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineKind {
+pub(crate) enum LineKind {
     /// Unchanged line shown for context.
     Context,
     /// Line present only on the new side.
@@ -112,7 +112,7 @@ pub enum LineKind {
 
 /// Why a file is left out of review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkipReason {
+pub(crate) enum SkipReason {
     /// A package manager's lockfile.
     Lockfile,
     /// Third-party code checked into the repository.
@@ -128,7 +128,7 @@ pub enum SkipReason {
 impl SkipReason {
     /// Its name, as `archer context` and the Context JSON write it.
     #[must_use]
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             SkipReason::Lockfile => "lockfile",
             SkipReason::Vendored => "vendored",
@@ -175,7 +175,7 @@ pub enum DiffError {
 ///
 /// Returns a [`DiffError`] naming the first line that is not valid diff syntax, or a hunk
 /// whose lines do not match the counts in its header.
-pub fn parse(diff: &str) -> Result<Vec<FileDiff>, DiffError> {
+pub(crate) fn parse(diff: &str) -> Result<Vec<FileDiff>, DiffError> {
     let mut parser = Parser::new(diff);
     let mut files = Vec::new();
     while parser.peek().is_some() {
@@ -188,7 +188,10 @@ pub fn parse(diff: &str) -> Result<Vec<FileDiff>, DiffError> {
 ///
 /// `is_generated` reports whether `.gitattributes` marks a path as generated.
 #[must_use]
-pub fn skip_reason(file: &FileDiff, is_generated: impl Fn(&str) -> bool) -> Option<SkipReason> {
+pub(crate) fn skip_reason(
+    file: &FileDiff,
+    is_generated: impl Fn(&str) -> bool,
+) -> Option<SkipReason> {
     let path = file.path();
     let (directory, file_name) = path.rsplit_once('/').unwrap_or(("", path));
     if LOCKFILE_NAMES.contains(&file_name) {
@@ -232,7 +235,7 @@ pub fn skip_reason(file: &FileDiff, is_generated: impl Fn(&str) -> bool) -> Opti
 /// 87 +⇥    if amount <= order.total:
 /// ```
 #[must_use]
-pub fn render(files: &[FileDiff]) -> String {
+pub(crate) fn render(files: &[FileDiff]) -> String {
     let mut out = String::new();
     for file in files {
         render_file(&mut out, file);

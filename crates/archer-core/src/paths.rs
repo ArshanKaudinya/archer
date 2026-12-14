@@ -16,7 +16,7 @@ pub(crate) const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 
 /// Where proposed notes are written, relative to the worktree's root. The notes loader
 /// never reads it, whatever `notes.dir` says.
-pub const PROPOSALS_DIR: &str = ".archer/proposed-notes";
+pub(crate) const PROPOSALS_DIR: &str = ".archer/proposed-notes";
 
 /// Archer's per-user directories, resolved from the environment by the XDG rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +87,7 @@ impl Paths {
 
     /// The global config file.
     #[must_use]
-    pub fn config_file(&self) -> PathBuf {
+    pub(crate) fn config_file(&self) -> PathBuf {
         self.config.join("config.toml")
     }
 
@@ -111,14 +111,14 @@ impl Paths {
 
     /// Events written while the engine was not running, replayed on its next start.
     #[must_use]
-    pub fn spool(&self) -> PathBuf {
+    pub(crate) fn spool(&self) -> PathBuf {
         self.state.join("spool.jsonl")
     }
 
     /// Events a drain has taken out of the spool and not yet finished handling. One left
     /// behind by a crash is handled by the next drain.
     #[must_use]
-    pub fn spool_draining(&self) -> PathBuf {
+    pub(crate) fn spool_draining(&self) -> PathBuf {
         self.state.join("spool.draining")
     }
 
@@ -158,13 +158,13 @@ impl Paths {
 
 /// The repository's own config file in `worktree`.
 #[must_use]
-pub fn repo_config(worktree: &Path) -> PathBuf {
+pub(crate) fn repo_config(worktree: &Path) -> PathBuf {
     worktree.join(".archer").join("config.toml")
 }
 
 /// The record of every file `archer init` changed in the repository whose git directory is `git_dir`.
 #[must_use]
-pub fn install_manifest(git_dir: &Path) -> PathBuf {
+pub(crate) fn install_manifest(git_dir: &Path) -> PathBuf {
     git_dir.join(APP_DIR).join("manifest.json")
 }
 

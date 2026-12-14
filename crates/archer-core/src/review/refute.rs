@@ -48,23 +48,23 @@ pub(super) static SCHEMA: LazyLock<Value> =
 
 /// What a refutation concluded about a finding.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refutation {
+pub(crate) struct Refutation {
     /// What code made of the model's verdict.
-    pub verdict: RefutationVerdict,
+    pub(crate) verdict: RefutationVerdict,
     /// The input or situation the model said goes wrong, as it wrote it.
-    pub failing_input: String,
+    pub(crate) failing_input: String,
     /// The steps from that input to the failure, as the model wrote them.
-    pub trace: String,
+    pub(crate) trace: String,
     /// The code the model quoted as what prevents the defect, as it wrote it; empty when it
     /// quoted none.
-    pub preventing_code: String,
+    pub(crate) preventing_code: String,
     /// Why, in the model's words.
-    pub reason: String,
+    pub(crate) reason: String,
 }
 
 /// What a refutation made of a finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefutationVerdict {
+pub(crate) enum RefutationVerdict {
     /// The model named an input that breaks the code: the finding stands.
     Real,
     /// The model quoted post-change code its prompt shows that prevents the defect: the
@@ -79,7 +79,7 @@ pub enum RefutationVerdict {
 impl RefutationVerdict {
     /// The text stored in the database.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             RefutationVerdict::Real => "real",
             RefutationVerdict::NotReal => "not_real",

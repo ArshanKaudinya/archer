@@ -15,12 +15,12 @@ const HEADER_LIMIT: u64 = 128;
 
 /// The full id of a blob: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BlobId(ObjectId);
+pub(crate) struct BlobId(ObjectId);
 
 impl BlobId {
     /// The id as lowercase hex.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0.0
     }
 }
@@ -41,27 +41,27 @@ impl fmt::Display for BlobId {
 
 /// A regular file recorded in a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TreeFile {
+pub(crate) struct TreeFile {
     /// Relative to the root of the tree, with `/` between folders.
-    pub path: String,
+    pub(crate) path: String,
     /// The blob that holds its content.
-    pub oid: BlobId,
+    pub(crate) oid: BlobId,
     /// Whether git records it as executable (mode 100755).
-    pub executable: bool,
+    executable: bool,
 }
 
 /// The regular files of a tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TreeFiles {
+pub(crate) struct TreeFiles {
     /// Every regular file whose path is valid UTF-8, in git's order.
-    pub files: Vec<TreeFile>,
+    pub(crate) files: Vec<TreeFile>,
     /// How many regular files were left out of `files` because their path is not valid UTF-8.
-    pub non_utf8_paths: usize,
+    non_utf8_paths: usize,
 }
 
 /// What [`BlobReader::read`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Blob {
+pub(crate) enum Blob {
     /// The blob's bytes.
     Content(Vec<u8>),
     /// The blob is larger than the reader was allowed to keep, so its bytes were discarded.
@@ -73,7 +73,7 @@ pub enum Blob {
 
 /// Why a blob could not be read.
 #[derive(Debug, thiserror::Error)]
-pub enum BlobError {
+pub(crate) enum BlobError {
     /// The repository has no blob with this id: the object is missing, or is not a blob. The
     /// reader stays usable.
     #[error(
@@ -98,7 +98,7 @@ impl Repo {
     ///
     /// [`GitError::UnknownRevision`] when `tree` names no tree or commit, or another
     /// [`GitError`] when git cannot be run.
-    pub fn files(&self, tree: &str) -> Result<TreeFiles, GitError> {
+    pub(crate) fn files(&self, tree: &str) -> Result<TreeFiles, GitError> {
         let peeled = format!("{tree}^{{tree}}");
         let mut command =
             self.git(&["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", &peeled])?;
@@ -114,7 +114,7 @@ impl Repo {
     ///
     /// [`GitError::UnknownRevision`] when `tree` names no tree or commit, or another
     /// [`GitError`] when git cannot be run.
-    pub fn blob_at(&self, tree: &str, path: &str) -> Result<Option<BlobId>, GitError> {
+    pub(crate) fn blob_at(&self, tree: &str, path: &str) -> Result<Option<BlobId>, GitError> {
         let peeled = format!("{tree}^{{tree}}");
         let mut command =
             self.git(&["ls-tree", "-z", "--full-tree", "--end-of-options", &peeled, "--", path])?;
@@ -150,7 +150,7 @@ impl Repo {
     /// # Errors
     ///
     /// A [`GitError`] when git cannot be started.
-    pub fn blobs(&self) -> Result<BlobReader, GitError> {
+    pub(crate) fn blobs(&self) -> Result<BlobReader, GitError> {
         let process = CatFile::spawn(self)?;
         Ok(BlobReader { repo: self.clone(), process: Some(process) })
     }
@@ -199,7 +199,7 @@ fn parse_ls_tree(command: &Command, stdout: &[u8]) -> Result<TreeFiles, GitError
 
 /// Reads blobs through one long-lived `git cat-file --batch` process, so reading thousands of
 /// files starts git once. Dropping it ends the process.
-pub struct BlobReader {
+pub(crate) struct BlobReader {
     repo: Repo,
     /// `None` after a failure left git's output out of step with the requests; the next read
     /// starts a new process.
@@ -213,7 +213,7 @@ impl BlobReader {
     ///
     /// [`BlobError::NotFound`] when the repository has no such blob, or [`BlobError::Git`]
     /// when git fails or its answer cannot be read.
-    pub fn read(&mut self, oid: &BlobId, max_bytes: u64) -> Result<Blob, BlobError> {
+    pub(crate) fn read(&mut self, oid: &BlobId, max_bytes: u64) -> Result<Blob, BlobError> {
         let process = match &mut self.process {
             Some(process) => process,
             None => self.process.insert(CatFile::spawn(&self.repo)?),

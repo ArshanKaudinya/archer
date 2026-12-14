@@ -8,7 +8,7 @@ use serde::Serialize;
 
 /// How many call sites of each changed symbol are dropped late, with `changed_symbols`. The
 /// rest go early, in an item made with [`Item::callers_beyond_first`].
-pub const FIRST_CALLERS: usize = 3;
+pub(crate) const FIRST_CALLERS: usize = 3;
 
 /// Where a piece of context comes from, most important first, as in `docs/context.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,7 +103,7 @@ impl Item {
     /// whole change. For callers, this is the item with the first [`FIRST_CALLERS`] call
     /// sites of a symbol.
     #[must_use]
-    pub fn new(source: Source, title: String, paths: Vec<String>, text: String) -> Self {
+    pub(crate) fn new(source: Source, title: String, paths: Vec<String>, text: String) -> Self {
         Self { source, title, paths, text, tier: Tier::of(source), honest_titles: Vec::new() }
     }
 
@@ -134,7 +134,7 @@ impl Item {
     /// The call sites of a symbol beyond its first [`FIRST_CALLERS`], which are dropped
     /// earlier than the first ones.
     #[must_use]
-    pub fn callers_beyond_first(title: String, paths: Vec<String>, text: String) -> Self {
+    pub(crate) fn callers_beyond_first(title: String, paths: Vec<String>, text: String) -> Self {
         Self {
             source: Source::Callers,
             title,
@@ -159,7 +159,7 @@ impl Item {
 
     /// The changed files it is about; empty when it is about the whole change.
     #[must_use]
-    pub fn paths(&self) -> &[String] {
+    pub(crate) fn paths(&self) -> &[String] {
         &self.paths
     }
 

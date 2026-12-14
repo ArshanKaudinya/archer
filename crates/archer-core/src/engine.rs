@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 
 use self::accept::{AcceptError, Accepted, accept};
 pub use self::activity::Activity;
-pub use self::job::{JobError, OutOfTime, Outcome, ReviewSummary};
+pub use self::job::{JobError, Outcome, ReviewSummary};
 pub(crate) use self::job::{read_archerignore, skip_reason};
-pub use self::notification::{DesktopNotification, Notifier, NotifyError, desktop_notifier};
+pub(crate) use self::notification::Notifier;
+pub use self::notification::{DesktopNotification, NotifyError, desktop_notifier};
 use self::worker::{Backoff, RECONNECT, Worker};
 use crate::event::{Event, EventType};
 use crate::finding::{self, FindingError};

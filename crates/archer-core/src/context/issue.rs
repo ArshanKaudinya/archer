@@ -33,7 +33,7 @@ const CLOSING_WORDS: [&str; 9] =
 
 /// Why the linked issue could not be fetched. None of these fails a review.
 #[derive(Debug, thiserror::Error)]
-pub enum IssueError {
+pub(crate) enum IssueError {
     /// No `gh` program was found outside the repository.
     #[error(
         "issue #{number} could not be fetched: gh is not installed, or not on PATH; install \

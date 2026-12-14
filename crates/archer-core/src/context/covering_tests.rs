@@ -32,34 +32,34 @@ const TEST_NAMES_PER_FILE: usize = 5;
 
 /// The change whose tests are wanted.
 #[derive(Debug, Clone, Copy)]
-pub struct Request<'a> {
+pub(crate) struct Request<'a> {
     /// The tree after the change, indexed.
-    pub head: &'a IndexedTree,
+    pub(crate) head: &'a IndexedTree,
     /// Every file of the change.
-    pub files: &'a [ChangedFile<'a>],
+    pub(crate) files: &'a [ChangedFile<'a>],
 }
 
 /// A file of the change.
 #[derive(Debug, Clone)]
-pub struct ChangedFile<'a> {
+pub(crate) struct ChangedFile<'a> {
     /// Its change, as `Repo::diff` makes it.
-    pub diff: &'a FileDiff,
+    pub(crate) diff: &'a FileDiff,
     /// The names of the symbols the change touches in it: added, modified or removed.
-    pub symbols: Vec<&'a str>,
+    pub(crate) symbols: Vec<&'a str>,
 }
 
 /// The `tests` items, and what was left out of them.
 #[derive(Debug)]
-pub struct TestsContext {
+pub(crate) struct TestsContext {
     /// One item per changed file that has tests, in the order of the files.
-    pub items: Vec<Item>,
+    pub(crate) items: Vec<Item>,
     /// What was left out, in the order it was found.
-    pub left_out: Vec<LeftOut>,
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 /// Something about the change whose tests may be missing.
 #[derive(Debug)]
-pub enum LeftOut {
+pub(crate) enum LeftOut {
     /// Changed files past the first 50, whose tests are not looked for.
     Files {
         /// How many.
@@ -142,7 +142,7 @@ impl fmt::Display for LeftOut {
 /// # Errors
 ///
 /// [`IndexError`] when the code index cannot be queried.
-pub fn gather(store: &Store, request: &Request<'_>) -> Result<TestsContext, IndexError> {
+pub(crate) fn gather(store: &Store, request: &Request<'_>) -> Result<TestsContext, IndexError> {
     let mut left_out = Vec::new();
     let mut changed: Vec<&ChangedFile<'_>> = request
         .files

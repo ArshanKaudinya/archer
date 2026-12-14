@@ -16,7 +16,7 @@ use crate::time::Timestamp;
 use crate::truncate;
 
 /// The most notes one search finds.
-pub const SEARCH_LIMIT: usize = 3;
+pub(crate) const SEARCH_LIMIT: usize = 3;
 
 /// nomic-embed-text scores unrelated English texts 0.3 to 0.5, so 0.6 sits clear of them.
 /// A first value, to tune on real reviews.

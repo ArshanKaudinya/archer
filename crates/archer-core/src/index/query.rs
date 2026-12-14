@@ -65,14 +65,14 @@ fn reference_kind(text: &str) -> Result<ReferenceKind, IndexError> {
 impl IndexedTree {
     /// What indexing the tree found and did.
     #[must_use]
-    pub fn summary(&self) -> &IndexSummary {
+    pub(crate) fn summary(&self) -> &IndexSummary {
         &self.summary
     }
 
     /// The paths of the tree's files in a language the index reads, in no particular order,
     /// except those missing from the repository or out of time. Files too large to parse
     /// are among them.
-    pub fn paths(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
         self.blob_of_path.keys().map(String::as_str)
     }
 
@@ -83,7 +83,7 @@ impl IndexedTree {
     /// # Errors
     ///
     /// [`IndexError::Store`] when the database fails, or [`IndexError::InvalidRow`].
-    pub fn indexes(&self, store: &Store, path: &str) -> Result<bool, IndexError> {
+    pub(crate) fn indexes(&self, store: &Store, path: &str) -> Result<bool, IndexError> {
         // Too large blobs are in `blob_of_path` as well, so only their row tells them apart.
         let Some(blob) = self.blob_of_path.get(path) else { return Ok(false) };
         let outcome: Option<String> = store.read(|conn| {
@@ -101,7 +101,7 @@ impl IndexedTree {
     /// # Errors
     ///
     /// [`IndexError::Store`] when the database fails, or [`IndexError::InvalidRow`].
-    pub fn definitions_in(
+    pub(crate) fn definitions_in(
         &self,
         store: &Store,
         path: &str,
@@ -134,7 +134,7 @@ impl IndexedTree {
     /// # Errors
     ///
     /// [`IndexError::Store`] when the database fails, or [`IndexError::InvalidRow`].
-    pub fn definitions_named(
+    pub(crate) fn definitions_named(
         &self,
         store: &Store,
         name: &str,
@@ -176,7 +176,7 @@ impl IndexedTree {
     /// # Errors
     ///
     /// [`IndexError::Store`] when the database fails, or [`IndexError::InvalidRow`].
-    pub fn references_to(
+    pub(crate) fn references_to(
         &self,
         store: &Store,
         name: &str,
@@ -214,7 +214,7 @@ impl IndexedTree {
     /// # Errors
     ///
     /// [`IndexError::Store`] when the database fails, or [`IndexError::InvalidRow`].
-    pub fn references_in(
+    pub(crate) fn references_in(
         &self,
         store: &Store,
         path: &str,
@@ -247,7 +247,7 @@ impl IndexedTree {
     /// # Errors
     ///
     /// [`IndexError::Store`] when the database fails.
-    pub fn imports_of(&self, store: &Store, path: &str) -> Result<Vec<Import>, IndexError> {
+    pub(crate) fn imports_of(&self, store: &Store, path: &str) -> Result<Vec<Import>, IndexError> {
         let Some(blob) = self.blob_of_path.get(path) else { return Ok(Vec::new()) };
         Ok(store.read(|conn| {
             let mut statement = conn.prepare_cached(

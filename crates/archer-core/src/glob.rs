@@ -81,7 +81,7 @@ const CLASS_NAMES: &str =
 /// A pattern that is not a valid glob.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("glob pattern \"{}\" {problem}", escape::for_display(.pattern))]
-pub struct GlobError {
+pub(crate) struct GlobError {
     pattern: String,
     problem: Problem,
 }
@@ -124,7 +124,7 @@ impl Glob {
     ///
     /// When the pattern is empty, contains NUL, ends with a lone `\`, or has an unclosed `[`
     /// or an unknown `[:class:]`.
-    pub fn new(pattern: &str) -> Result<Glob, GlobError> {
+    pub(crate) fn new(pattern: &str) -> Result<Glob, GlobError> {
         Self::parse(pattern).map_err(|problem| GlobError { pattern: pattern.to_owned(), problem })
     }
 
@@ -154,7 +154,7 @@ impl Glob {
     /// How many characters of the pattern match only themselves: none for `**`, more the
     /// more narrowly it names files.
     #[must_use]
-    pub fn literal_bytes(&self) -> usize {
+    pub(crate) fn literal_bytes(&self) -> usize {
         let literal = |tokens: &[Token]| {
             tokens.iter().filter(|token| matches!(token, Token::Byte(_))).count()
         };
@@ -172,7 +172,7 @@ impl Glob {
 
     /// Whether the file at `path`, or a folder it is in, matches.
     #[must_use]
-    pub fn matches(&self, path: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str) -> bool {
         let components = components(path);
         (1..=components.len())
             .any(|depth| self.matches_entry(&components[..depth], depth < components.len()))
@@ -196,7 +196,7 @@ impl Glob {
 ///
 /// As in git, a file in a folder that matches cannot be brought back by negating the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GlobList {
+pub(crate) struct GlobList {
     rules: Vec<Rule>,
 }
 
@@ -209,7 +209,7 @@ struct Rule {
 /// A line of a [`GlobList`] that is not a valid pattern.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("line {line}: {source}")]
-pub struct GlobListError {
+pub(crate) struct GlobListError {
     line: usize,
     source: GlobError,
 }
@@ -222,7 +222,7 @@ impl GlobList {
     /// # Errors
     ///
     /// When a line is not a valid [`Glob`], naming the first such line.
-    pub fn parse(text: &str) -> Result<GlobList, GlobListError> {
+    pub(crate) fn parse(text: &str) -> Result<GlobList, GlobListError> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut rules = Vec::new();
         for (index, line) in text.lines().enumerate() {
@@ -243,7 +243,7 @@ impl GlobList {
     /// Whether the file at `path` is matched, by the last pattern that matches it or one of
     /// the folders it is in.
     #[must_use]
-    pub fn matches(&self, path: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str) -> bool {
         let components = components(path);
         (1..=components.len()).any(|depth| {
             let entry = &components[..depth];

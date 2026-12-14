@@ -33,7 +33,7 @@ const RISKY_TAGS: [Tag; 7] =
 
 /// What triage decided about a change. It is stored with its job, as `jobs.triage`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct Triage {
+pub(crate) struct Triage {
     /// Why the change was not reviewed; `None` when it was.
     pub(crate) skip: Option<NothingToReview>,
     /// What the change touches.
@@ -52,7 +52,7 @@ impl Triage {
 /// Why a change has nothing to review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NothingToReview {
+pub(crate) enum NothingToReview {
     /// No file left after lockfiles, vendored, binary and generated files, and those
     /// `.archerignore` matches, has a changed line, as with a rename or a mode change.
     NoReviewableLines,
@@ -65,7 +65,7 @@ pub enum NothingToReview {
 /// Something a change touches, a hint for the passes that read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Tag {
+pub(crate) enum Tag {
     /// Authentication, sessions, tokens, permissions, roles or passwords.
     Auth,
     /// Parsing or decoding outside input.
@@ -92,7 +92,7 @@ pub enum Tag {
 /// changed public signature.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
-pub struct Risk(pub(crate) u8);
+pub(crate) struct Risk(pub(crate) u8);
 
 /// How one tag is recognised. Lines are matched lowercased, comment-only lines left out.
 struct Rule {

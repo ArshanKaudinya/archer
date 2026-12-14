@@ -1,7 +1,7 @@
 //! The notes vault: short markdown files that tell the reviewer what the code cannot.
 //!
 //! The format is in `docs/data-model.md`, under "Notes". Reading never fails as a whole: a
-//! note that cannot be used is left out, and [`Notes::problems`] says why.
+//! note that cannot be used is left out, and the reason is kept.
 
 use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
@@ -13,16 +13,18 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::escape;
-use crate::glob::Glob;
 use crate::paths::PROPOSALS_DIR;
 
 mod propose;
 mod search;
 mod words;
 
-pub use propose::{MAX_SCOPE_PATTERNS, MAX_TEXT_BYTES, NewNote, ProposeError, propose};
-pub use search::{NoteEmbedder, SEARCH_LIMIT, Search, SearchError, search};
+pub use propose::{MAX_SCOPE_PATTERNS, NewNote, ProposeError, propose};
+pub(crate) use search::SEARCH_LIMIT;
+pub use search::{NoteEmbedder, Search, SearchError, search};
 pub use words::search_by_words;
+
+pub use crate::glob::Glob;
 
 const MAX_NOTE_BYTES: u64 = 16 * 1024;
 const MAX_NOTES: usize = 2000;
@@ -35,7 +37,7 @@ pub struct Notes {
     /// The notes, sorted by path.
     pub notes: Vec<Note>,
     /// Why each file or folder that was left out could not be used.
-    pub problems: Vec<NoteProblem>,
+    pub(crate) problems: Vec<NoteProblem>,
 }
 
 /// One note.
@@ -102,13 +104,13 @@ impl NoteKind {
 
 /// Why a file or folder in the vault was left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoteProblem {
+pub(crate) struct NoteProblem {
     /// The repository-relative path, as found: not escaped.
-    pub path: String,
+    path: String,
     /// The line of the file the problem is on, from 1, when it is on one.
-    pub line: Option<usize>,
+    line: Option<usize>,
     /// What is wrong and what to do, with any text from the file escaped.
-    pub message: String,
+    message: String,
 }
 
 impl fmt::Display for NoteProblem {
@@ -139,7 +141,7 @@ pub fn load(worktree: &Path, dir: &str) -> Notes {
 
 /// The notes whose scope matches any of the `changed` paths, in path order.
 #[must_use]
-pub fn scoped<'a>(notes: &'a [Note], changed: &[&str]) -> Vec<&'a Note> {
+pub(crate) fn scoped<'a>(notes: &'a [Note], changed: &[&str]) -> Vec<&'a Note> {
     let mut found: Vec<&Note> = notes
         .iter()
         .filter(|note| note.scope.iter().any(|glob| changed.iter().any(|path| glob.matches(path))))
@@ -150,20 +152,20 @@ pub fn scoped<'a>(notes: &'a [Note], changed: &[&str]) -> Vec<&'a Note> {
 
 /// A note that notes in `from` link to, and those that link to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Linked<'a> {
+pub(crate) struct Linked<'a> {
     /// The note linked to.
-    pub note: &'a Note,
+    pub(crate) note: &'a Note,
     /// The notes in `from` that link to it, in their order.
-    pub from: Vec<&'a Note>,
+    pub(crate) from: Vec<&'a Note>,
 }
 
 /// The notes that notes link to, as far as their links were followed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Links<'a> {
+pub(crate) struct Links<'a> {
     /// Each note linked to once, in the order the links are met.
-    pub linked: Vec<Linked<'a>>,
+    pub(crate) linked: Vec<Linked<'a>>,
     /// The links past the limit, which were not followed.
-    pub not_followed: usize,
+    pub(crate) not_followed: usize,
 }
 
 /// The notes that the notes in `from` link to, leaving out those already in `from`, each
@@ -173,7 +175,7 @@ pub struct Links<'a> {
 /// When several notes share a name, a link goes to the one with the shortest path, and among
 /// those to the first by path.
 #[must_use]
-pub fn linked<'a>(notes: &'a [Note], from: &[&'a Note], limit: usize) -> Links<'a> {
+pub(crate) fn linked<'a>(notes: &'a [Note], from: &[&'a Note], limit: usize) -> Links<'a> {
     let by_name = by_name(notes);
     let starting: HashSet<&str> = from.iter().map(|note| note.path.as_str()).collect();
     let mut links = Links { linked: Vec::new(), not_followed: 0 };

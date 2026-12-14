@@ -18,7 +18,7 @@ use crate::time::Timestamp;
 
 /// Raised when a change to the review pipeline should make already-reviewed targets be
 /// reviewed again: jobs are unique per pipeline version.
-pub const PIPELINE_VERSION: u32 = 7;
+pub(crate) const PIPELINE_VERSION: u32 = 7;
 
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
@@ -245,21 +245,21 @@ pub struct Job {
     /// The job.
     pub id: JobId,
     /// The repository it reviews.
-    pub repo: RepoId,
+    pub(crate) repo: RepoId,
     /// Absolute path of the worktree it came from.
-    pub worktree: PathBuf,
+    pub(crate) worktree: PathBuf,
     /// What it reviews.
     pub target: Target,
     /// How urgently it runs.
-    pub priority: Priority,
+    pub(crate) priority: Priority,
     /// Where it is in its life.
     pub state: JobState,
     /// How many times it has been claimed.
-    pub attempts: u32,
+    pub(crate) attempts: u32,
     /// The agent whose work it reviews, if known.
-    pub agent: Option<Agent>,
+    pub(crate) agent: Option<Agent>,
     /// The agent's session id, if known.
-    pub session: Option<String>,
+    pub(crate) session: Option<String>,
     /// Absolute path of the transcript file of the agent's session, if known.
     pub transcript: Option<PathBuf>,
     /// The last failure, if any.
@@ -411,7 +411,7 @@ pub fn enqueue(store: &mut Store, job: &NewJob, now: Timestamp) -> Result<Enqueu
 /// # Errors
 ///
 /// Fails if `worktree` is not UTF-8 or the database fails.
-pub fn cancel_queued_snapshots(
+pub(crate) fn cancel_queued_snapshots(
     store: &mut Store,
     repo: RepoId,
     worktree: &Path,
@@ -425,9 +425,9 @@ pub fn cancel_queued_snapshots(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Replaced {
     /// The queued jobs of old commits, now cancelled.
-    pub cancelled: Vec<JobId>,
+    pub(crate) cancelled: Vec<JobId>,
     /// The jobs enqueued for their new commits.
-    pub queued: Vec<(JobId, Enqueued)>,
+    pub(crate) queued: Vec<(JobId, Enqueued)>,
 }
 
 /// For each `(old, new)` pair whose old commit has a queued job in `repo`, cancels that job
@@ -807,7 +807,7 @@ pub(crate) fn join_into_range(
     found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
 }
 
-/// Starts the most urgent job of the current [`PIPELINE_VERSION`] that is due: lowest
+/// Starts the most urgent job of the current pipeline version that is due: lowest
 /// priority value first, then the oldest, then the lowest id. The job becomes `running` and
 /// its attempt count goes up by one.
 ///
@@ -930,7 +930,7 @@ pub(crate) fn keep_planned_ratio(
 ///
 /// [`QueueError::NotRunning`] if the job is not running, [`QueueError::UnknownJob`] if it
 /// does not exist, or another error if the database fails.
-pub fn retry_later(
+pub(crate) fn retry_later(
     store: &mut Store,
     id: JobId,
     error: &str,
@@ -968,7 +968,7 @@ pub fn retry_later(
 ///
 /// [`QueueError::NotRunning`] if the job is not running, [`QueueError::UnknownJob`] if it
 /// does not exist, or another error if the database fails.
-pub fn release(store: &mut Store, id: JobId, now: Timestamp) -> Result<(), QueueError> {
+pub(crate) fn release(store: &mut Store, id: JobId, now: Timestamp) -> Result<(), QueueError> {
     finish_running(
         store,
         id,
@@ -1013,7 +1013,7 @@ pub fn fail(store: &mut Store, id: JobId, error: &str, now: Timestamp) -> Result
 /// # Errors
 ///
 /// Fails if the database fails.
-pub fn upgrade_old_jobs(store: &mut Store, now: Timestamp) -> Result<(), QueueError> {
+pub(crate) fn upgrade_old_jobs(store: &mut Store, now: Timestamp) -> Result<(), QueueError> {
     Ok(store.write(|tx| {
         let old = tx
             .prepare(
@@ -1061,7 +1061,7 @@ pub fn upgrade_old_jobs(store: &mut Store, now: Timestamp) -> Result<(), QueueEr
 /// # Errors
 ///
 /// Fails if the database fails.
-pub fn requeue_interrupted(store: &mut Store, now: Timestamp) -> Result<usize, QueueError> {
+pub(crate) fn requeue_interrupted(store: &mut Store, now: Timestamp) -> Result<usize, QueueError> {
     Ok(store.write(|tx| {
         let interrupted = tx
             .prepare("SELECT id, attempts FROM jobs WHERE state = 'running'")?
@@ -1085,7 +1085,8 @@ pub fn requeue_interrupted(store: &mut Store, now: Timestamp) -> Result<usize, Q
 /// # Errors
 ///
 /// Fails if the database fails or the job's row is malformed.
-pub fn get(store: &Store, id: JobId) -> Result<Option<Job>, QueueError> {
+#[cfg(test)]
+pub(crate) fn get(store: &Store, id: JobId) -> Result<Option<Job>, QueueError> {
     let found = store.read(|conn| {
         let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
         Ok(conn.query_row(&sql, [id.0], read_job).optional()?)
@@ -1093,7 +1094,7 @@ pub fn get(store: &Store, id: JobId) -> Result<Option<Job>, QueueError> {
     found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
 }
 
-/// The job that reviews `target` in `repo` under the current [`PIPELINE_VERSION`], if
+/// The job that reviews `target` in `repo` under the current pipeline version, if
 /// there is one. Changes nothing.
 ///
 /// # Errors
@@ -1111,7 +1112,7 @@ pub fn find_job(store: &Store, repo: RepoId, target: &Target) -> Result<Option<J
     found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
 }
 
-/// The job that reviews `target` in `repo` under the current [`PIPELINE_VERSION`], if
+/// The job that reviews `target` in `repo` under the current pipeline version, if
 /// there is one: the target's own job, or, for a commit joined into a range, the range's
 /// job. Changes nothing.
 ///

@@ -31,7 +31,7 @@ pub(crate) enum Drained {
 ///
 /// [`IpcError::SpoolBusy`] when a drain held the lock past `deadline`, and
 /// [`IpcError::SpoolAppend`] when the spool cannot be opened, locked or written.
-pub fn spool_append(path: &Path, event: &Event, deadline: Duration) -> Result<(), IpcError> {
+pub(crate) fn spool_append(path: &Path, event: &Event, deadline: Duration) -> Result<(), IpcError> {
     let give_up = Instant::now() + deadline;
     let append_error = |source| IpcError::SpoolAppend { path: path.to_path_buf(), source };
     let line = format!("\n{}\n", event.to_line());
