@@ -2,6 +2,7 @@
 
 pub(crate) mod context;
 pub(crate) mod engine;
+pub(crate) mod export;
 pub(crate) mod findings;
 pub(crate) mod hook;
 pub(crate) mod init;

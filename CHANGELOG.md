@@ -36,6 +36,10 @@ and Claude Code as the only agent.
 - `archer findings`, `show`, `resolve` and `snooze` list this repository's findings (or
   every repository's with `--all-repos`), print one in full, record your verdict on it, or
   hide it for a while.
+- `archer export --sarif` writes this repository's findings as SARIF 2.1.0, to stdout or
+  atomically to a file with `--output`, for VS Code's SARIF viewer and GitHub code
+  scanning. It picks findings as `archer findings` does, and a finding keeps its identity
+  in code scanning when its lines move.
 - `archer review` asks for a review of a commit, a range or your uncommitted changes.
 - The engine says whether each report queued a review, joined an existing one or was
   already reviewed, and `archer review` tells you when a commit or range was already

@@ -229,8 +229,9 @@ it into findings worth an agent's time. Against the design above:
   which is retried. A finding the budget leaves unrefuted keeps its gate.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
-- **Delivery:** Claude Code's hooks and the CLI. The MCP server, the other agents, the
-  language server, SARIF, notifications and the live terminal are not built.
+- **Delivery:** Claude Code's hooks, the CLI, and SARIF export with `archer export`. The
+  MCP server, the other agents, the language server, notifications and the live terminal
+  are not built.
 - **Learning:** not built.
 
 The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them:

@@ -22,6 +22,7 @@ Every command:
 | [`archer show`](#archer-show) | Prints one finding in full |
 | [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
 | [`archer snooze`](#archer-snooze) | Hides a finding for a while |
+| [`archer export`](#archer-export) | Writes the findings of this repository as SARIF, for editors and code scanning |
 | [`archer review`](#archer-review) | Asks for a review of a commit, a range or your uncommitted changes |
 | [`archer context`](#archer-context) | Shows what a review would read, without reviewing |
 | [`archer trust`](#archer-trust) | Lets Archer run this repository's own tools, which run its code |
@@ -536,6 +537,67 @@ changed.
 **Exit status:** 1 when the finding does not exist or is in a state that cannot be
 snoozed, such as `#43 is accepted; only open, delivered or snoozed findings can be
 snoozed.` 2 when the duration cannot be read.
+
+## `archer export`
+
+```text
+archer export --sarif [--state <state>]... [--all] [--output <file>] [--json]
+```
+
+Writes the findings of the repository you are in as a
+[SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html) log. It
+picks findings exactly as [`archer findings`](#archer-findings) does: by default the ones
+you can act on now, `--state` for chosen states, `--all` for every state. `--sarif` is
+required, as the name of the format.
+
+- Without `--output`, the log goes to stdout. With `--output <file>`, it is written to a
+  new file in the same folder and renamed over `<file>`, so a reader never sees half of
+  it, and the command prints `Wrote 12 findings to archer.sarif`. It refuses a `<file>`
+  that is a symbolic link, a directory or anything but a regular file, and never writes
+  through a link.
+- The log holds one run. Its tool is `Archer`, with Archer's version, and one rule per
+  category that occurs among the findings, with a short description of the category.
+- Each finding is one result: its category as the rule, its level (`critical` and `high`
+  are `error`, `medium` is `warning`, `low` is `note`), its title then its body as the
+  message, and its path and lines as the location. The path is relative to the repository
+  root (`uriBaseId` `%SRCROOT%`), with characters such as spaces, `#`, `?`, `%` and
+  non-ASCII percent-encoded. Its fingerprint is under
+  `partialFingerprints."archerFingerprint/v1"`, so code scanning follows a finding when
+  its lines move, and its `properties` hold its `id`, `severity`, `confidence`, `pass`,
+  `state` and `gate`, named as in the
+  [finding JSON](data-model.md#finding-json-for-other-programs).
+- Control characters in the model's text are escaped as in `archer show`, except line
+  breaks and tabs in the body, so a viewer shows no terminal escapes.
+- The same findings give the same bytes, so a log can be committed or compared.
+- It only reads, and never creates the database. Without one, the log has no results.
+
+**JSON:** without `--output`, stdout is the SARIF log itself, which is already JSON, so
+`--json` changes nothing. With `--output`, it prints the path as given and the number of
+results:
+
+```json
+{"v": 1, "path": "archer.sarif", "results": 12}
+```
+
+**Exit status:** 1 when the current directory is not in a git worktree, or `<file>` cannot
+be written or is refused. 2 when `--sarif` is missing.
+
+### Editors and code scanning
+
+In VS Code, open the log with Microsoft's SARIF Viewer extension to see each finding at its
+line. To show findings in GitHub code scanning, write the log in a workflow and upload it
+with `github/codeql-action/upload-sarif`; Archer itself sends nothing anywhere:
+
+```yaml
+- run: archer export --sarif --output archer.sarif
+- uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: archer.sarif
+    category: archer
+```
+
+The findings come from the database on the machine that reviewed the commits, so the step
+runs on that machine, such as a self-hosted runner, or you upload a log you wrote there.
 
 ## `archer review`
 

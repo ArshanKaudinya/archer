@@ -1,8 +1,9 @@
 //! `archer findings`: lists findings in this repository.
 
 use archer_core::escape;
-use archer_core::finding::{self, Filter, Finding, Gate, Severity, State};
+use archer_core::finding::{self, Filter, Finding, FindingError, Gate, Severity, State};
 use archer_core::queue::{self, RepoId};
+use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use serde::Serialize;
@@ -21,19 +22,8 @@ const GROUPED_INDENT: &str = "  ";
 /// Arguments of `archer findings`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
-    /// Only findings in STATE; repeatable. Default: open and delivered findings, and snoozes
-    /// that have ended.
-    #[arg(
-        long = "state",
-        value_name = "STATE",
-        value_parser = state_parser(),
-        conflicts_with = "all"
-    )]
-    states: Vec<State>,
-
-    /// List findings in every state, including resolved and snoozed ones.
-    #[arg(long)]
-    all: bool,
+    #[command(flatten)]
+    selection: StateSelection,
 
     /// List the findings of every repository, grouped by repository.
     #[arg(long)]
@@ -44,6 +34,31 @@ pub(crate) struct Args {
     limit: Option<u32>,
 }
 
+/// The states findings are picked in, shared with `archer export` so both pick alike.
+#[derive(Debug, clap::Args)]
+pub(super) struct StateSelection {
+    /// Only findings in STATE; repeatable. Default: open and delivered findings, and snoozes
+    /// that have ended.
+    #[arg(
+        long = "state",
+        value_name = "STATE",
+        value_parser = state_parser(),
+        conflicts_with = "all"
+    )]
+    states: Vec<State>,
+
+    /// Findings in every state, including resolved and snoozed ones.
+    #[arg(long)]
+    all: bool,
+}
+
+impl StateSelection {
+    /// Whether neither `--state` nor `--all` was given.
+    fn is_default(&self) -> bool {
+        self.states.is_empty() && !self.all
+    }
+}
+
 /// What `--json` prints: a versioned object, so later versions can add fields.
 #[derive(Serialize)]
 struct Listing<'a> {
@@ -52,7 +67,7 @@ struct Listing<'a> {
 }
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
-    let default_states = args.states.is_empty() && !args.all;
+    let default_states = args.selection.is_default();
     let grouped = args.all_repos;
     let now = Timestamp::now();
     let findings = load(args, now)?;
@@ -84,7 +99,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 }
 
 fn load(args: Args, now: Timestamp) -> Result<Vec<Finding>, Failure> {
-    let Args { states, all, all_repos, limit } = args;
+    let Args { selection, all_repos, limit } = args;
     let only_repo = if all_repos {
         None
     } else {
@@ -108,14 +123,27 @@ fn load(args: Args, now: Timestamp) -> Result<Vec<Finding>, Failure> {
             Some(id)
         }
     };
+    Ok(select(&store, repo, selection, limit, now)?)
+}
+
+/// The findings of `repo`, or of every repository, in the states `selection` picks, at most
+/// `limit` of them, as `archer findings` orders them.
+pub(super) fn select(
+    store: &Store,
+    repo: Option<RepoId>,
+    selection: StateSelection,
+    limit: Option<u32>,
+    now: Timestamp,
+) -> Result<Vec<Finding>, FindingError> {
+    let StateSelection { states, all } = selection;
     if all || !states.is_empty() {
         let states = if all { State::ALL.to_vec() } else { states };
-        return Ok(finding::list(&store, &Filter { repo, states, limit })?);
+        return finding::list(store, &Filter { repo, states, limit });
     }
     // A snooze that is still running hides its finding, and the store cannot filter on
     // that, so the limit is applied after filtering.
     let filter = Filter { repo, states: ACTIONABLE.to_vec(), limit: None };
-    let mut findings = finding::list(&store, &filter)?;
+    let mut findings = finding::list(store, &filter)?;
     findings.retain(|finding| !is_snooze_running(finding, now));
     if let Some(limit) = limit {
         findings.truncate(usize::try_from(limit).unwrap_or(usize::MAX));

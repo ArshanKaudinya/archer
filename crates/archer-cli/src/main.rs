@@ -43,6 +43,8 @@ enum Command {
     Resolve(command::resolve::Args),
     /// Hide a finding for a while.
     Snooze(command::snooze::Args),
+    /// Write this repository's findings as SARIF, for editors and code scanning.
+    Export(command::export::Args),
     /// Set Archer up in this repository.
     Init(command::init::Args),
     /// Remove everything `archer init` added.
@@ -69,6 +71,7 @@ fn main() -> ExitCode {
         Some(Command::Show(args)) => command::show::run(args, &mut out),
         Some(Command::Resolve(args)) => command::resolve::run(args, &mut out),
         Some(Command::Snooze(args)) => command::snooze::run(args, &mut out),
+        Some(Command::Export(args)) => command::export::run(args, &mut out),
         Some(Command::Init(args)) => command::init::run(args, &mut out),
         Some(Command::Uninstall(args)) => command::uninstall::run(args, &mut out),
         Some(Command::Trust(args)) => command::trust::run(args, &mut out),
