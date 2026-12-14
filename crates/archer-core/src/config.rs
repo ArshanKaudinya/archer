@@ -14,7 +14,7 @@ use crate::context::analyzers::Analyzer;
 use crate::escape;
 use crate::finding::{MinConfidence, Severity, Threshold};
 use crate::glob::Glob;
-use crate::paths::{Paths, repo_config};
+use crate::paths::{DEFAULT_NOTES_DIR, Paths, repo_config};
 
 const DEFAULT_MODEL_NAME: &str = "qwen2.5-coder:14b";
 const DEFAULT_MODEL_URL: &str = "http://127.0.0.1:11434";
@@ -26,7 +26,6 @@ const DEFAULT_MIN_SEVERITY: Severity = Severity::Medium;
 const DEFAULT_DESKTOP_NOTIFICATIONS: bool = true;
 const DEFAULT_MAX_ROUNDS: u32 = 2;
 const DEFAULT_GITHUB_ISSUES: bool = false;
-const DEFAULT_NOTES_DIR: &str = ".archer/notes";
 const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_REVIEW_CACHE: bool = true;

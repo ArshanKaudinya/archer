@@ -9,13 +9,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{Change, ContentHash, InstallError};
+use crate::paths;
 
 const VERSION: u8 = 1;
 
 /// Far more than any real manifest, so that reading one never costs much.
 const MAX_BYTES: u64 = 1 << 20;
-
-const LOCK_FILE: &str = "install.lock";
 
 /// How often taking the lock may find its file removed by the holder before giving up.
 /// Each time means another run finished meanwhile, so this is never reached in practice.
@@ -39,18 +38,19 @@ pub(super) struct Manifest {
 }
 
 impl Manifest {
-    /// Takes the lock beside the manifest at `path`, waiting for another run to finish,
-    /// and then reads the manifest. A missing one has no changes.
+    /// Takes the install lock of the repository whose git directory is `git_dir`, waiting
+    /// for another run to finish, and then reads its manifest. A missing one has no changes.
     ///
     /// # Errors
     ///
     /// [`InstallError::BadManifest`] when it is not a regular file, is too large, or does not
     /// parse, and [`InstallError::Io`] when it cannot be read or the lock cannot be taken.
-    pub(super) fn open(path: &Path) -> Result<Self, InstallError> {
-        let lock_path = path.with_file_name(LOCK_FILE);
+    pub(super) fn open(git_dir: &Path) -> Result<Self, InstallError> {
+        let lock_path = paths::install_lock(git_dir);
         let lock = lock(&lock_path)?;
-        let changes = load(path)?;
-        Ok(Self { path: path.to_owned(), lock_path, _lock: lock, changes })
+        let path = paths::install_manifest(git_dir);
+        let changes = load(&path)?;
+        Ok(Self { path, lock_path, _lock: lock, changes })
     }
 
     pub(super) fn changes(&self) -> &[Change] {

@@ -14,14 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::escape;
 use crate::glob::Glob;
+use crate::paths::PROPOSALS_DIR;
 
 mod propose;
 mod search;
 mod words;
 
-pub use propose::{
-    MAX_SCOPE_PATTERNS, MAX_TEXT_BYTES, NewNote, PROPOSALS_DIR, ProposeError, propose,
-};
+pub use propose::{MAX_SCOPE_PATTERNS, MAX_TEXT_BYTES, NewNote, ProposeError, propose};
 pub use search::{NoteEmbedder, SEARCH_LIMIT, Search, SearchError, search};
 pub use words::search_by_words;
 

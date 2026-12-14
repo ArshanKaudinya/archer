@@ -1,13 +1,22 @@
-//! Where Archer keeps its files: config, data, state and cache directories.
+//! Where Archer keeps its files: config, data, state and cache directories, and its files
+//! in a repository.
 
 use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 const APP_DIR: &str = "archer";
 const PRIVATE_DIR_MODE: u32 = 0o700;
+
+/// The notes directory `notes.dir` names when it is not set, relative to the worktree's root.
+pub(crate) const DEFAULT_NOTES_DIR: &str = ".archer/notes";
+
+/// Where proposed notes are written, relative to the worktree's root. The notes loader
+/// never reads it, whatever `notes.dir` says.
+pub const PROPOSALS_DIR: &str = ".archer/proposed-notes";
 
 /// Archer's per-user directories, resolved from the environment by the XDG rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +168,20 @@ pub fn install_manifest(git_dir: &Path) -> PathBuf {
     git_dir.join(APP_DIR).join("manifest.json")
 }
 
+/// The lock held while `archer init` or `archer uninstall` changes the repository whose git
+/// directory is `git_dir`.
+#[must_use]
+pub(crate) fn install_lock(git_dir: &Path) -> PathBuf {
+    git_dir.join(APP_DIR).join("install.lock")
+}
+
+/// This repository's folder in Archer's cache, named by a hash of its git directory, so that
+/// every worktree of a clone shares it and no two clones do.
+#[must_use]
+pub(crate) fn repository_cache(cache_dir: &Path, git_dir: &Path) -> PathBuf {
+    cache_dir.join(blake3::hash(git_dir.as_os_str().as_bytes()).to_hex().as_str())
+}
+
 fn create_private_dir(dir: &Path) -> Result<(), PathsError> {
     DirBuilder::new().recursive(true).mode(PRIVATE_DIR_MODE).create(dir).map_err(|source| {
         match source.kind() {
@@ -170,7 +193,7 @@ fn create_private_dir(dir: &Path) -> Result<(), PathsError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Paths, PathsError, install_manifest, repo_config};
+    use super::{Paths, PathsError, install_lock, install_manifest, repo_config};
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::fs;
@@ -416,6 +439,14 @@ mod tests {
         assert_eq!(
             install_manifest(Path::new("/src/shop/.git")),
             PathBuf::from("/src/shop/.git/archer/manifest.json")
+        );
+    }
+
+    #[test]
+    fn install_lock_is_beside_the_install_manifest() {
+        assert_eq!(
+            install_lock(Path::new("/src/shop/.git")),
+            PathBuf::from("/src/shop/.git/archer/install.lock")
         );
     }
 }

@@ -22,7 +22,6 @@ use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io::Read;
 use std::ops::RangeInclusive;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -30,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use crate::escape;
 use crate::git::{Blob, BlobError, BlobId, GitError, Repo, TreeId};
+use crate::paths::repository_cache;
 use crate::process::{self, Failure, Limits};
 
 /// The most hints kept from one analyzer.
@@ -490,12 +490,6 @@ fn environment(
     environment.push(("PATH".into(), path));
     environment.push(("NO_COLOR".into(), "1".into()));
     environment
-}
-
-/// This repository's folder in Archer's cache, named by a hash of its git directory, so that
-/// every worktree of a clone shares it and no two clones do.
-fn repository_cache(cache_dir: &Path, common_dir: &Path) -> PathBuf {
-    cache_dir.join(blake3::hash(common_dir.as_os_str().as_bytes()).to_hex().as_str())
 }
 
 /// The content of each of `files` from git, by path, leaving out those too large to analyze.

@@ -30,7 +30,8 @@ that read and write it, see [commands.md](commands.md).
 | Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
 | Analyzer builds   | `$XDG_CACHE_HOME/archer/<hash>/` (`~/.cache/archer/`)           | clippy's and tsc's build folders, one per repository, named by a hash of its git common dir. clippy's is roughly the size of a debug build; safe to delete |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
-| Notes             | `<repo>/.archer/notes/*.md`                                     | See [Notes](#notes); safe to commit                      |
+| Notes             | `<repo>/.archer/notes/*.md`                                     | The default `notes.dir`; see [Notes](#notes); safe to commit |
+| Proposed notes    | `<repo>/.archer/proposed-notes/*.md`                            | Written by agents, never read by reviews; see [agents.md](agents.md#mcp-server) |
 | Install manifest  | `<git common dir>/archer/manifest.json`                         | See [Install manifest](#install-manifest)                |
 | Install lock      | `<git common dir>/archer/install.lock`                          | Held while `archer init` or `archer uninstall` runs      |
 

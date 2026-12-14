@@ -14,10 +14,7 @@ use rustix::io::Errno;
 use super::{FENCE, NOTE_EXTENSION, NoteKind, list};
 use crate::escape;
 use crate::glob::Glob;
-
-/// Where proposed notes are written, relative to the worktree's root. The notes loader
-/// never reads it, whatever `notes.dir` says.
-pub const PROPOSALS_DIR: &str = ".archer/proposed-notes";
+use crate::paths::PROPOSALS_DIR;
 
 /// The most text a proposed note may hold, in bytes of UTF-8.
 pub const MAX_TEXT_BYTES: usize = 8 * 1024;

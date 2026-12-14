@@ -665,7 +665,7 @@ pub fn init(repo: &Repo, archer: &Path) -> Result<Report<Change>, InstallError> 
         return Err(InstallError::SharedHooksDir { path: hooks_dir });
     }
     let tracked = repo.tracks(&hooks_dir)?;
-    let mut manifest = Manifest::open(&paths::install_manifest(repo.common_dir()))?;
+    let mut manifest = Manifest::open(repo.common_dir())?;
     let installed = install_all(&mut manifest, repo, &hooks_dir, tracked, archer);
     let closed = manifest.close();
     let report = installed?;
@@ -718,7 +718,7 @@ pub fn uninstall(repo: &Repo) -> Result<Report<Undone>, InstallError> {
         return Ok(Report::default());
     }
     let hooks_dir = hooks_dir(repo, false)?;
-    let mut manifest = Manifest::open(&manifest_path)?;
+    let mut manifest = Manifest::open(repo.common_dir())?;
     let undone = undo_all(&mut manifest, &hooks_dir, repo);
     let closed = manifest.close();
     let report = undone?;
