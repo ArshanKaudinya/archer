@@ -921,10 +921,28 @@ up in Neovim and Helix.
 - Findings change while the editor is open, when a review stores some or a verdict resolves
   one. The server keeps one connection to the database and checks every 2 seconds whether
   it changed, or was replaced by another file; when a finding changed in what a mark shows,
-  or a snooze ended, it marks the open documents again. It never changes a finding and never
-  creates the database; it opens it as the other commands that read findings do, which may
-  bring an older database to the current schema. Before a first review, documents get no
-  marks, and the server picks the database up once it exists.
+  or a snooze ended, it marks the open documents again. It changes a finding only through a
+  quick action you choose, and never creates the database; it opens it as the other commands
+  that read findings do, which may bring an older database to the current schema. Before a
+  first review, documents get no marks, and the server picks the database up once it exists.
+- Each mark offers quick actions, the editor's quick fixes: **Snooze for a day**, **Snooze
+  for a week**, **Reject…**, **Accept** and **Mark as fixed**, each titled with the finding's
+  number. They are your verdicts, recorded with actor `user` as
+  [`archer resolve`](#archer-resolve) and [`archer snooze`](#archer-snooze) record them, by
+  the same rules, never as an agent's. Reject asks why, because the protocol cannot ask for
+  text: it shows a message with four reasons, `Not a bug: the code is correct`,
+  `Intended behaviour`, `Handled elsewhere` and `Not worth fixing here`, and records the one
+  you choose; dismissing it records nothing. An editor that cannot show a message with
+  choices is not offered Reject. Accept and Mark as fixed record `no reason given`, as
+  `archer resolve` does without `--reason`.
+- After a quick action the server marks the open documents again at once. A refused one,
+  such as on a finding that is fixed, shows the command's message, such as
+  `#43 is fixed, which is final.`, as a warning. Actions are offered only for a mark of a
+  finding the document still shows, and only when the editor asks for quick fixes, never for
+  another kind such as fixing all on save. They are commands the server carries out through
+  `workspace/executeCommand`, named `archer.snoozeForADay`, `archer.snoozeForAWeek`,
+  `archer.reject`, `archer.accept` and `archer.markFixed`, with the finding's number as
+  their one argument, not edits to the document.
 - The worktree is the one the server starts in. Started outside any, it takes the worktree
   of the folder the client names in `initialize`, its `rootUri` or else its first workspace
   folder. A document outside the worktree, or not a `file:` URI, gets no diagnostics.

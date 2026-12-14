@@ -261,7 +261,8 @@ leaves your findings in Archer's database.
 `archer lsp` is a language server that marks each open finding in the files you open: a
 warning, or information for a report-only finding, on the lines whose code it quotes. Your
 editor starts it in the worktree; [docs/commands.md](docs/commands.md#archer-lsp) says what
-it shows and how. It runs beside your other language servers.
+it shows and how. It runs beside your other language servers. Each mark's quick fixes snooze,
+reject, accept or mark fixed its finding, as your own verdict.
 
 **Neovim** (0.10 or later), in your `init.lua`:
 

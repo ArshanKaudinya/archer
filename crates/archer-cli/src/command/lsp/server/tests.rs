@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use archer_core::finding::{
-    self, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, Stored, Threshold,
+    self, Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State,
+    Stored, Threshold, Verdict,
 };
 use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
@@ -93,6 +94,31 @@ impl Fixture {
     fn seed(&self, finding: &NewFinding) -> FindingId {
         self.seed_in(&self.root, finding, Severity::Low)
     }
+
+    fn state_of(&self, id: FindingId) -> State {
+        finding::get(&Store::open(&self.database()).unwrap(), id).unwrap().unwrap().state
+    }
+
+    fn snoozed_until(&self, id: FindingId) -> Option<Timestamp> {
+        finding::get(&Store::open(&self.database()).unwrap(), id).unwrap().unwrap().snoozed_until
+    }
+
+    /// The verdicts recorded on finding `id`, oldest first, as (verdict, reason, actor).
+    fn verdicts(&self, id: FindingId) -> Vec<(String, String, String)> {
+        let conn = rusqlite::Connection::open(self.database()).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT verdict, reason, actor FROM verdicts WHERE finding_id = ?1 ORDER BY id",
+            )
+            .unwrap();
+        statement
+            .query_map([id.to_string().parse::<i64>().unwrap()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
 }
 
 /// A high finding on `path` at line 88, which quotes `evidence`.
@@ -138,6 +164,48 @@ fn initialize(server: &mut Server) {
     let outgoing = initialize_offering(server, &["utf-16"]);
     assert!(outgoing.last().unwrap()["result"].is_object(), "{outgoing:?}");
     exchange(server, &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+}
+
+/// Initializes `server` as a client that can show a message with actions to choose from, and
+/// returns the capabilities the server answered with.
+fn initialize_able_to_ask(server: &mut Server) -> Value {
+    let outgoing = exchange(
+        server,
+        &json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                 "params": { "capabilities": {
+                     "window": { "showMessage": { "messageActionItem": {} } } } } }),
+    );
+    exchange(server, &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+    outgoing[0]["result"]["capabilities"].clone()
+}
+
+/// The code actions the server offers in `uri` for `diagnostics`.
+fn code_actions(server: &mut Server, uri: &str, diagnostics: &[Value]) -> Vec<Value> {
+    let outgoing = exchange(
+        server,
+        &json!({ "jsonrpc": "2.0", "id": "actions", "method": "textDocument/codeAction",
+                 "params": { "textDocument": { "uri": uri },
+                             "range": { "start": { "line": 0, "character": 0 },
+                                        "end": { "line": 0, "character": 0 } },
+                             "context": { "diagnostics": diagnostics } } }),
+    );
+    assert_eq!(outgoing.len(), 1, "{outgoing:?}");
+    assert_eq!(outgoing[0]["id"], json!("actions"));
+    outgoing[0]["result"].as_array().unwrap().clone()
+}
+
+/// What the server sends when the client runs `command` on finding `id`.
+fn execute(server: &mut Server, command: &str, id: FindingId) -> Vec<Value> {
+    exchange(
+        server,
+        &json!({ "jsonrpc": "2.0", "id": "run", "method": "workspace/executeCommand",
+                 "params": { "command": command, "arguments": [id] } }),
+    )
+}
+
+/// The response to request `id` among `outgoing`.
+fn response<'a>(outgoing: &'a [Value], id: &str) -> &'a Value {
+    outgoing.iter().find(|message| message["id"] == id && message.get("method").is_none()).unwrap()
 }
 
 fn open(server: &mut Server, uri: &str, text: &str) -> Vec<Value> {
@@ -212,7 +280,11 @@ fn initialize_offers_whole_document_sync_and_utf_16_positions_by_default() {
     assert_eq!(
         outgoing[0]["result"]["capabilities"],
         json!({ "positionEncoding": "utf-16",
-                "textDocumentSync": { "openClose": true, "change": 1 } })
+                "textDocumentSync": { "openClose": true, "change": 1 },
+                "codeActionProvider": { "codeActionKinds": ["quickfix"] },
+                "executeCommandProvider": { "commands": [
+                    "archer.snoozeForADay", "archer.snoozeForAWeek", "archer.accept",
+                    "archer.markFixed"] } })
     );
     assert_eq!(
         outgoing[0]["result"]["serverInfo"],
@@ -801,4 +873,391 @@ fn percent_escapes_decode_to_their_bytes_in_either_case() {
     assert_eq!(percent_decoded("%"), None);
     assert_eq!(percent_decoded("%4"), None);
     assert_eq!(percent_decoded("%g0"), None);
+}
+
+#[test]
+fn an_archer_diagnostic_gets_each_quick_action_as_a_command_on_its_finding() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    let capabilities = initialize_able_to_ask(&mut server);
+    let uri = fixture.uri("refund.py");
+    let diagnostic = published(&open(&mut server, &uri, EVIDENCE))[0][0].clone();
+
+    let actions = code_actions(&mut server, &uri, std::slice::from_ref(&diagnostic));
+
+    assert_eq!(
+        capabilities["executeCommandProvider"]["commands"],
+        json!([
+            "archer.snoozeForADay",
+            "archer.snoozeForAWeek",
+            "archer.reject",
+            "archer.accept",
+            "archer.markFixed"
+        ])
+    );
+    let offered: Vec<(&str, &str)> = actions
+        .iter()
+        .map(|action| {
+            (action["title"].as_str().unwrap(), action["command"]["command"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            (format!("Snooze #{id} for a day").as_str(), "archer.snoozeForADay"),
+            (format!("Snooze #{id} for a week").as_str(), "archer.snoozeForAWeek"),
+            (format!("Reject #{id}…").as_str(), "archer.reject"),
+            (format!("Accept #{id}").as_str(), "archer.accept"),
+            (format!("Mark #{id} as fixed").as_str(), "archer.markFixed"),
+        ]
+    );
+    for action in &actions {
+        assert_eq!(action["kind"], json!("quickfix"));
+        assert_eq!(action["diagnostics"], json!([diagnostic]));
+        assert_eq!(action["command"]["arguments"], json!([id]));
+        assert!(action.get("edit").is_none(), "{action}");
+    }
+}
+
+#[test]
+fn a_diagnostic_from_another_source_or_of_a_finding_the_document_does_not_show_gets_no_actions() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let other = fixture.seed(&refund("other.py", "pay(amount)"));
+    let mut server = fixture.server();
+    initialize_able_to_ask(&mut server);
+    let uri = fixture.uri("refund.py");
+    let diagnostic = published(&open(&mut server, &uri, EVIDENCE))[0][0].clone();
+
+    let pyright = code_actions(
+        &mut server,
+        &uri,
+        &[json!({ "range": diagnostic["range"], "source": "Pyright", "code": json!(id),
+                  "message": "\"order\" is possibly unbound" })],
+    );
+    let elsewhere = code_actions(
+        &mut server,
+        &uri,
+        &[json!({ "range": diagnostic["range"], "source": "archer", "code": json!(other),
+                  "message": "" })],
+    );
+    let unknown = code_actions(
+        &mut server,
+        &uri,
+        &[json!({ "range": diagnostic["range"], "source": "archer", "code": 999,
+                  "message": "" })],
+    );
+
+    assert!(pyright.is_empty(), "{pyright:?}");
+    assert!(elsewhere.is_empty(), "{elsewhere:?}");
+    assert!(unknown.is_empty(), "{unknown:?}");
+}
+
+#[test]
+fn a_diagnostic_of_a_finding_resolved_since_it_was_published_gets_no_actions() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize_able_to_ask(&mut server);
+    let uri = fixture.uri("refund.py");
+    let diagnostic = published(&open(&mut server, &uri, EVIDENCE))[0][0].clone();
+    let mut store = Store::open(&fixture.database()).unwrap();
+    finding::resolve(
+        &mut store,
+        id,
+        Verdict::Accepted,
+        "real",
+        Actor::User,
+        None,
+        Timestamp::now(),
+    )
+    .unwrap();
+    server.tick(Timestamp::now(), &mut Vec::new());
+
+    let actions = code_actions(&mut server, &uri, &[diagnostic]);
+
+    assert!(actions.is_empty(), "{actions:?}");
+}
+
+#[test]
+fn a_request_for_kinds_other_than_quick_fixes_gets_no_actions() {
+    let fixture = Fixture::new();
+    fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize_able_to_ask(&mut server);
+    let uri = fixture.uri("refund.py");
+    let diagnostic = published(&open(&mut server, &uri, EVIDENCE))[0][0].clone();
+    let request = |only: Value| {
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "textDocument/codeAction",
+                "params": { "textDocument": { "uri": uri }, "range": diagnostic["range"],
+                            "context": { "diagnostics": [diagnostic], "only": only } } })
+    };
+
+    let fix_all = exchange(&mut server, &request(json!(["source.fixAll"])));
+    let quick_fixes = exchange(&mut server, &request(json!(["quickfix"])));
+
+    assert_eq!(fix_all[0]["result"], json!([]));
+    assert_eq!(quick_fixes[0]["result"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn snoozing_for_a_day_hides_the_finding_and_republishes_at_once() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize(&mut server);
+    let uri = fixture.uri("refund.py");
+    open(&mut server, &uri, EVIDENCE);
+    let before = Timestamp::now();
+
+    let outgoing = execute(&mut server, "archer.snoozeForADay", id);
+
+    assert_eq!(response(&outgoing, "run")["result"], Value::Null);
+    assert_eq!(published(&outgoing), [Vec::<Value>::new()]);
+    assert_eq!(fixture.state_of(id), State::Snoozed);
+    let until = fixture.snoozed_until(id).unwrap().as_millis() - before.as_millis();
+    assert!((86_400_000..86_400_000 + 60_000).contains(&until), "{until}");
+}
+
+#[test]
+fn snoozing_for_a_week_hides_the_finding_for_seven_days() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize(&mut server);
+    let before = Timestamp::now();
+
+    execute(&mut server, "archer.snoozeForAWeek", id);
+
+    assert_eq!(fixture.state_of(id), State::Snoozed);
+    let until = fixture.snoozed_until(id).unwrap().as_millis() - before.as_millis();
+    assert!((604_800_000..604_800_000 + 60_000).contains(&until), "{until}");
+}
+
+#[test]
+fn accepting_records_the_users_verdict_and_republishes_at_once() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize(&mut server);
+    open(&mut server, &fixture.uri("refund.py"), EVIDENCE);
+
+    let outgoing = execute(&mut server, "archer.accept", id);
+
+    assert_eq!(response(&outgoing, "run")["result"], Value::Null);
+    assert_eq!(published(&outgoing), [Vec::<Value>::new()]);
+    assert_eq!(fixture.state_of(id), State::Accepted);
+    assert_eq!(
+        fixture.verdicts(id),
+        [("accepted".to_owned(), "no reason given".to_owned(), "user".to_owned())]
+    );
+}
+
+#[test]
+fn marking_fixed_records_the_users_verdict() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize(&mut server);
+
+    let outgoing = execute(&mut server, "archer.markFixed", id);
+
+    assert_eq!(response(&outgoing, "run")["result"], Value::Null);
+    assert_eq!(fixture.state_of(id), State::Fixed);
+    assert_eq!(
+        fixture.verdicts(id),
+        [("fixed".to_owned(), "no reason given".to_owned(), "user".to_owned())]
+    );
+}
+
+#[test]
+fn reject_asks_for_a_reason_and_records_the_one_chosen_as_the_users() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize_able_to_ask(&mut server);
+    open(&mut server, &fixture.uri("refund.py"), EVIDENCE);
+
+    let asked = execute(&mut server, "archer.reject", id);
+    let request = asked.iter().find(|message| message["method"] == "window/showMessageRequest");
+    let request = request.unwrap_or_else(|| panic!("no request in {asked:?}"));
+    let unchanged = fixture.state_of(id);
+    let answered = exchange(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "title": "Handled elsewhere" } }),
+    );
+
+    assert_eq!(response(&asked, "run")["result"], Value::Null);
+    assert_eq!(
+        request["params"]["actions"],
+        json!([{ "title": "Not a bug: the code is correct" }, { "title": "Intended behaviour" },
+               { "title": "Handled elsewhere" }, { "title": "Not worth fixing here" }])
+    );
+    assert!(
+        request["params"]["message"].as_str().unwrap().contains(&format!("#{id}")),
+        "{request}"
+    );
+    assert_eq!(unchanged, State::Open);
+    assert_eq!(published(&answered), [Vec::<Value>::new()]);
+    assert_eq!(fixture.state_of(id), State::Rejected);
+    assert_eq!(
+        fixture.verdicts(id),
+        [("rejected".to_owned(), "Handled elsewhere".to_owned(), "user".to_owned())]
+    );
+}
+
+#[test]
+fn a_dismissed_request_for_a_reason_records_nothing() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize_able_to_ask(&mut server);
+    open(&mut server, &fixture.uri("refund.py"), EVIDENCE);
+    let state = fixture.state_of(id);
+
+    let asked = execute(&mut server, "archer.reject", id);
+    let request_id = asked[0]["id"].clone();
+    let dismissed =
+        exchange(&mut server, &json!({ "jsonrpc": "2.0", "id": request_id, "result": null }));
+    let late = exchange(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": request_id, "result": { "title": "Intended behaviour" } }),
+    );
+
+    assert_eq!(asked[0]["method"], json!("window/showMessageRequest"));
+    assert!(dismissed.is_empty(), "{dismissed:?}");
+    assert!(late.is_empty(), "{late:?}");
+    assert_eq!(fixture.state_of(id), state);
+    assert!(fixture.verdicts(id).is_empty());
+}
+
+#[test]
+fn a_client_that_cannot_show_choices_is_offered_no_reject_and_cannot_run_it() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize(&mut server);
+    let uri = fixture.uri("refund.py");
+    let diagnostic = published(&open(&mut server, &uri, EVIDENCE))[0][0].clone();
+
+    let actions = code_actions(&mut server, &uri, &[diagnostic]);
+    let rejected = execute(&mut server, "archer.reject", id);
+
+    let commands: Vec<&Value> =
+        actions.iter().map(|action| &action["command"]["command"]).collect();
+    assert_eq!(
+        commands,
+        [
+            &json!("archer.snoozeForADay"),
+            &json!("archer.snoozeForAWeek"),
+            &json!("archer.accept"),
+            &json!("archer.markFixed")
+        ]
+    );
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(error_code(&rejected[0]), -32602);
+    assert!(fixture.verdicts(id).is_empty());
+}
+
+#[test]
+fn a_refused_action_shows_the_commands_message_as_a_warning_and_answers_null() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize(&mut server);
+    let mut store = Store::open(&fixture.database()).unwrap();
+    finding::resolve(&mut store, id, Verdict::Fixed, "done", Actor::User, None, Timestamp::now())
+        .unwrap();
+
+    let outgoing = execute(&mut server, "archer.accept", id);
+
+    assert_eq!(response(&outgoing, "run")["result"], Value::Null);
+    let warning =
+        outgoing.iter().find(|message| message["method"] == "window/showMessage").unwrap();
+    assert_eq!(
+        warning["params"],
+        json!({ "type": 2, "message": format!("#{id} is fixed, which is final.") })
+    );
+    assert_eq!(fixture.verdicts(id).len(), 1);
+}
+
+#[test]
+fn an_action_on_a_finding_of_another_worktree_is_refused() {
+    let fixture = Fixture::new();
+    let feature = fixture.dir.path().join("shop-feature");
+    let id = fixture.seed_in(&feature, &refund("refund.py", EVIDENCE), Severity::Low);
+    let mut server = fixture.server();
+    initialize(&mut server);
+
+    let outgoing = execute(&mut server, "archer.accept", id);
+
+    assert_eq!(outgoing[0]["method"], json!("window/showMessage"));
+    assert_eq!(
+        outgoing[0]["params"]["message"],
+        json!(format!("#{id} is not a finding of this worktree."))
+    );
+    assert!(fixture.verdicts(id).is_empty());
+}
+
+#[test]
+fn an_action_without_a_database_is_refused_and_creates_none() {
+    let fixture = Fixture::new();
+    let mut server = fixture.server();
+    initialize(&mut server);
+
+    let outgoing = execute(&mut server, "archer.snoozeForADay", "7".parse().unwrap());
+
+    assert_eq!(outgoing[0]["method"], json!("window/showMessage"));
+    assert_eq!(outgoing[0]["params"]["message"], json!("there is no finding #7"));
+    assert!(!fixture.database().exists());
+}
+
+#[test]
+fn an_unknown_command_or_a_bad_argument_is_invalid_params() {
+    let fixture = Fixture::new();
+    let mut server = fixture.server();
+    initialize(&mut server);
+    let run = |arguments: Value, command: &str| {
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "workspace/executeCommand",
+                "params": { "command": command, "arguments": arguments } })
+    };
+
+    for message in [
+        run(json!([1]), "archer.delete"),
+        run(json!([]), "archer.accept"),
+        run(json!(["7"]), "archer.accept"),
+        run(json!([0]), "archer.accept"),
+        run(json!([1, 2]), "archer.accept"),
+    ] {
+        let outgoing = exchange(&mut server, &message);
+        assert_eq!(outgoing.len(), 1, "{message}: {outgoing:?}");
+        assert_eq!(error_code(&outgoing[0]), -32602, "{message}");
+    }
+}
+
+#[test]
+fn a_response_to_a_request_the_server_never_sent_is_ignored() {
+    let fixture = Fixture::new();
+    let id = fixture.seed(&refund("refund.py", EVIDENCE));
+    let mut server = fixture.server();
+    initialize_able_to_ask(&mut server);
+    let asked = execute(&mut server, "archer.reject", id);
+    let request_id = asked[0]["id"].as_u64().unwrap();
+
+    for unknown in [json!(request_id + 1), json!("1"), json!(-1)] {
+        let outgoing = exchange(
+            &mut server,
+            &json!({ "jsonrpc": "2.0", "id": unknown, "result": { "title": "Intended behaviour" } }),
+        );
+        assert!(outgoing.is_empty(), "{unknown}: {outgoing:?}");
+    }
+    let error = exchange(
+        &mut server,
+        &json!({ "jsonrpc": "2.0", "id": request_id,
+                 "error": { "code": -32800, "message": "cancelled" } }),
+    );
+
+    assert!(error.is_empty(), "{error:?}");
+    assert!(fixture.verdicts(id).is_empty());
 }

@@ -220,7 +220,7 @@ fn answer_message(value: Value, session: &mut Session, workspace: &Workspace) ->
                 Err(error) => error_response(Some(&id), &error),
             })
         }
-        Ok(Message::Notification { .. } | Message::Response) => None,
+        Ok(Message::Notification { .. } | Message::Response { .. }) => None,
         Err((id, error)) => Some(error_response(id.as_ref(), &error)),
     }
 }

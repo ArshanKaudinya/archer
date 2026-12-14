@@ -4,8 +4,11 @@
 //! so it is placed by the code it quotes, normalised as its fingerprint normalises it.
 
 use archer_core::deliver;
-use archer_core::finding::{Finding, Gate, normalize_evidence};
+use archer_core::finding::{Finding, FindingId, Gate, normalize_evidence};
 use serde_json::{Value, json};
+
+/// The `source` of every diagnostic Archer publishes, which tells them from other servers'.
+const SOURCE: &str = "archer";
 
 /// How a position counts the characters before it on its line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +106,7 @@ impl<'a> Document<'a> {
                         "end": { "line": position(last), "character": position(end) },
                     },
                     "severity": Severity::of(finding.gate) as u8,
-                    "source": "archer",
+                    "source": SOURCE,
                     "code": finding.id,
                     "message": deliver::annotation(finding),
                 }))
@@ -133,6 +136,19 @@ impl<'a> Document<'a> {
         let after = self.line_starts.partition_point(|&(start, _)| start <= offset);
         Some(self.line_starts.get(after.checked_sub(1)?)?.1)
     }
+}
+
+/// The finding `diagnostic` shows, if it is one of Archer's: its code is the finding's number.
+pub(super) fn finding_of(diagnostic: &Value) -> Option<FindingId> {
+    if diagnostic.get("source")?.as_str()? != SOURCE {
+        return None;
+    }
+    finding_id(diagnostic.get("code")?)
+}
+
+/// A finding's number, as a diagnostic's code and a quick action's argument carry it.
+pub(super) fn finding_id(value: &Value) -> Option<FindingId> {
+    value.as_i64()?.to_string().parse().ok()
 }
 
 /// `text`'s lines, without their endings: `\n`, `\r\n` or `\r`, as the protocol counts them.

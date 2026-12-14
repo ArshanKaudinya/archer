@@ -1,5 +1,5 @@
 //! The language server's side of the conversation: its lifecycle, the documents the editor
-//! has open, and the diagnostics it publishes for them.
+//! has open, the diagnostics it publishes for them, and the quick actions it offers on them.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -8,16 +8,19 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
 use archer_core::escape;
+use archer_core::finding::{FindingId, Verdict};
 use archer_core::git::Repo;
 use archer_core::time::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::diagnostics::{Document, PositionEncoding};
+use super::actions::{self, Action, Change, QUICKFIX, REJECT_REASONS};
+use super::diagnostics::{self, Document, PositionEncoding};
 use super::findings::{Findings, Worktree};
 use super::framing::{Frame, MAX_CONTENT_LENGTH};
-use crate::jsonrpc::{self, ErrorCode, Message, RpcError, error_response, success};
+use crate::command::snooze::SnoozeLength;
+use crate::jsonrpc::{self, ErrorCode, Id, Message, RpcError, error_response, success};
 
 /// How the conversation ended, which decides the exit status: the protocol asks for 0 after
 /// `shutdown` and 1 without it.
@@ -29,12 +32,15 @@ pub(super) enum Exit {
 
 const LOG_MESSAGE: &str = "window/logMessage";
 
+const NO_WORKTREE: &str =
+    "Archer was not started in a git worktree, so it has no findings to act on here.";
+
 /// How many log messages wait for `initialize` to be answered; later ones are dropped.
 const MAX_HELD_LOGS: usize = 16;
 
-/// The protocol's `MessageType` of a log message.
+/// The protocol's `MessageType` of a message to log or show.
 #[derive(Debug, Clone, Copy)]
-enum Log {
+enum MessageType {
     Error = 1,
     Warning = 2,
     Info = 3,
@@ -63,6 +69,13 @@ struct Running {
     documents: BTreeMap<String, OpenDocument>,
     /// The last failure to read the findings, so that one that repeats is logged once.
     failure: Option<String>,
+    /// The quick actions offered: all but Reject when the client cannot be asked its reason.
+    actions: Vec<Action>,
+    /// The id of the next request the server sends the client.
+    next_request_id: u64,
+    /// The findings whose rejection waits for a reason, by the id of the request that asked
+    /// the client for it.
+    awaiting_reason: BTreeMap<u64, FindingId>,
 }
 
 struct OpenDocument {
@@ -105,10 +118,10 @@ impl Server {
         match frame {
             Frame::Message(body) => return self.answer(&body, outgoing),
             Frame::BadHeader(why) => {
-                outgoing.push(log(Log::Error, &format!("Skipped a message: {why}.")));
+                outgoing.push(log(MessageType::Error, &format!("Skipped a message: {why}.")));
             }
             Frame::TooLong(length) => outgoing.push(log(
-                Log::Error,
+                MessageType::Error,
                 &format!(
                     "Skipped a message of {length} bytes, longer than the {MAX_CONTENT_LENGTH} \
                      a message may be."
@@ -121,10 +134,8 @@ impl Server {
     /// Reads the findings again if they changed, and publishes the diagnostics of every open
     /// document again when they did.
     pub(super) fn tick(&mut self, now: Timestamp, outgoing: &mut Vec<Value>) {
-        if let Session::Running(running) = &mut self.session
-            && running.refresh(now, outgoing)
-        {
-            running.publish_all(now, outgoing);
+        if let Session::Running(running) = &mut self.session {
+            running.update(now, outgoing);
         }
     }
 
@@ -155,7 +166,11 @@ impl Server {
             Ok(Message::Notification { method, params }) => {
                 return self.notification(&method, params, outgoing);
             }
-            Ok(Message::Response) => {}
+            Ok(Message::Response { id, result }) => {
+                if let Session::Running(running) = &mut self.session {
+                    running.answered(id.as_ref(), result.as_ref(), outgoing);
+                }
+            }
             Err((id, error)) => outgoing.push(error_response(id.as_ref(), &error)),
         }
         None
@@ -167,7 +182,7 @@ impl Server {
         params: Option<Value>,
         outgoing: &mut Vec<Value>,
     ) -> Result<Value, RpcError> {
-        match (&self.session, method) {
+        match (&mut self.session, method) {
             (Session::AwaitingInitialize, "initialize") => self.initialize(params, outgoing),
             (Session::AwaitingInitialize, _) => Err(RpcError::new(
                 ErrorCode::ServerNotInitialized,
@@ -179,6 +194,12 @@ impl Server {
             (Session::Running(_), "shutdown") => {
                 self.session = Session::ShutDown;
                 Ok(Value::Null)
+            }
+            (Session::Running(running), "textDocument/codeAction") => {
+                Ok(running.code_actions(request_params(method, params.unwrap_or(Value::Null))?))
+            }
+            (Session::Running(running), "workspace/executeCommand") => {
+                running.execute(request_params(method, params.unwrap_or(Value::Null))?, outgoing)
             }
             (Session::Running(_), method) => Err(RpcError::new(
                 ErrorCode::MethodNotFound,
@@ -195,32 +216,30 @@ impl Server {
         params: Option<Value>,
         outgoing: &mut Vec<Value>,
     ) -> Result<Value, RpcError> {
-        let params: InitializeParams = serde_json::from_value(params.unwrap_or(json!({})))
-            .map_err(|error| {
-                RpcError::new(
-                    ErrorCode::InvalidParams,
-                    format!(
-                        "initialize's params are not valid: {}",
-                        escape::for_display(&error.to_string())
-                    ),
-                )
-            })?;
+        let params: InitializeParams = request_params("initialize", params.unwrap_or(json!({})))?;
         let encoding = PositionEncoding::negotiate(
             params.capabilities.general.position_encodings.as_deref().unwrap_or_default(),
         );
         let worktree = self.started_in.clone().or_else(|| params.root().and_then(worktree_of));
         if worktree.is_none() {
             outgoing.push(log(
-                Log::Info,
+                MessageType::Info,
                 "Archer was not started in a git worktree, and the client named none, so it \
                  shows no findings. Start it with the worktree as its working directory.",
             ));
         }
+        let can_ask = params.capabilities.window.show_message.is_some();
+        let actions: Vec<Action> =
+            Action::ALL.into_iter().filter(|&action| action != Action::Reject || can_ask).collect();
+        let commands: Vec<&str> = actions.iter().map(|action| action.command()).collect();
         let mut running = Running {
             encoding,
             findings: worktree.map(|worktree| Findings::new(worktree, self.database.clone())),
             documents: BTreeMap::new(),
             failure: None,
+            actions,
+            next_request_id: 1,
+            awaiting_reason: BTreeMap::new(),
         };
         running.refresh(Timestamp::now(), outgoing);
         self.session = Session::Running(Box::new(running));
@@ -228,6 +247,8 @@ impl Server {
             "capabilities": {
                 "positionEncoding": encoding.as_str(),
                 "textDocumentSync": { "openClose": true, "change": 1 },
+                "codeActionProvider": { "codeActionKinds": [QUICKFIX] },
+                "executeCommandProvider": { "commands": commands },
             },
             "serverInfo": { "name": "archer", "version": env!("CARGO_PKG_VERSION") },
         }))
@@ -271,6 +292,14 @@ impl Server {
 }
 
 impl Running {
+    /// Reads the findings again if they changed, and publishes the diagnostics of every open
+    /// document again when they did.
+    fn update(&mut self, now: Timestamp, outgoing: &mut Vec<Value>) {
+        if self.refresh(now, outgoing) {
+            self.publish_all(now, outgoing);
+        }
+    }
+
     /// Reads the findings again if they changed, and says whether they did. A failure is
     /// logged, once while it repeats.
     fn refresh(&mut self, now: Timestamp, outgoing: &mut Vec<Value>) -> bool {
@@ -285,7 +314,7 @@ impl Running {
             Err(failure) => {
                 if self.failure.as_ref() != Some(&failure) {
                     outgoing.push(log(
-                        Log::Warning,
+                        MessageType::Warning,
                         &format!("Could not read Archer's findings: {failure}"),
                     ));
                     self.failure = Some(failure);
@@ -313,7 +342,7 @@ impl Running {
         };
         if last.range.is_some() {
             outgoing.push(log(
-                Log::Warning,
+                MessageType::Warning,
                 "Ignored a change to part of a document; Archer asked for whole documents.",
             ));
             return;
@@ -332,6 +361,124 @@ impl Running {
                 json!({ "uri": uri, "diagnostics": [] }),
             ));
         }
+    }
+
+    /// The quick actions on each of Archer's diagnostics in `params` whose finding the
+    /// document still shows. A request for kinds other than quick fixes gets none, so that an
+    /// action is never taken on the editor's own, such as when it fixes all on save.
+    fn code_actions(&self, params: CodeActionParams) -> Value {
+        let CodeActionParams { text_document, context } = params;
+        if context.only.is_some_and(|only| !only.iter().any(|kind| kind == QUICKFIX)) {
+            return json!([]);
+        }
+        let path =
+            self.documents.get(&text_document.uri).and_then(|document| document.path.as_deref());
+        let (Some(findings), Some(path)) = (&self.findings, path) else {
+            return json!([]);
+        };
+        let now = Timestamp::now();
+        let offered = context
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| {
+                let id = diagnostics::finding_of(diagnostic)?;
+                findings.on(path, now).any(|finding| finding.id == id).then_some((id, diagnostic))
+            })
+            .flat_map(|(id, diagnostic)| {
+                self.actions.iter().map(move |action| action.code_action(id, diagnostic))
+            })
+            .collect();
+        Value::Array(offered)
+    }
+
+    /// Carries out the quick action `params` names. Reject first asks the client for a
+    /// reason, and is carried out when it answers.
+    fn execute(
+        &mut self,
+        params: ExecuteCommandParams,
+        outgoing: &mut Vec<Value>,
+    ) -> Result<Value, RpcError> {
+        let ExecuteCommandParams { command, arguments } = params;
+        let shown = || escape::for_display(&command).into_owned();
+        let action =
+            self.actions.iter().copied().find(|action| action.command() == command).ok_or_else(
+                || {
+                    RpcError::new(
+                        ErrorCode::InvalidParams,
+                        format!("there is no command `{}`", shown()),
+                    )
+                },
+            )?;
+        let id = match arguments.as_deref() {
+            Some([argument]) => diagnostics::finding_id(argument),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("`{}` takes one argument, a finding's number", shown()),
+            )
+        })?;
+        if self.findings.is_none() {
+            outgoing.push(show(MessageType::Warning, NO_WORKTREE));
+            return Ok(Value::Null);
+        }
+        let change = match action {
+            Action::Reject => {
+                self.ask_reason(id, outgoing);
+                return Ok(Value::Null);
+            }
+            Action::SnoozeForADay => Change::Snooze(SnoozeLength::DAY),
+            Action::SnoozeForAWeek => Change::Snooze(SnoozeLength::WEEK),
+            Action::Accept => Change::Verdict(Verdict::Accepted, None),
+            Action::MarkFixed => Change::Verdict(Verdict::Fixed, None),
+        };
+        self.apply(id, change, outgoing);
+        Ok(Value::Null)
+    }
+
+    /// Asks the client which of [`REJECT_REASONS`] rejects finding `id`.
+    fn ask_reason(&mut self, id: FindingId, outgoing: &mut Vec<Value>) {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        self.awaiting_reason.insert(request_id, id);
+        outgoing.push(jsonrpc::request(
+            request_id,
+            "window/showMessageRequest",
+            json!({
+                "type": MessageType::Info as u8,
+                "message": format!(
+                    "Why reject #{id}? Archer keeps the reason, so that it does not raise the \
+                     same finding again."
+                ),
+                "actions": REJECT_REASONS.map(|title| json!({ "title": title })),
+            }),
+        ));
+    }
+
+    /// Handles the client's answer to a request of the server's. An answer to a request it
+    /// did not send, or sent and was answered already, is ignored.
+    fn answered(&mut self, id: Option<&Id>, result: Option<&Value>, outgoing: &mut Vec<Value>) {
+        let Some(finding) = id.and_then(Id::as_u64).and_then(|id| self.awaiting_reason.remove(&id))
+        else {
+            return;
+        };
+        if let Some(reason) = actions::chosen_reason(result) {
+            self.apply(finding, Change::Verdict(Verdict::Rejected, Some(reason)), outgoing);
+        }
+    }
+
+    /// Records `change` on finding `id`, shows why when it was refused, and publishes the
+    /// diagnostics again at once if findings changed.
+    fn apply(&mut self, id: FindingId, change: Change, outgoing: &mut Vec<Value>) {
+        let Some(findings) = &self.findings else {
+            return;
+        };
+        let now = Timestamp::now();
+        if let Err(refusal) = actions::apply(findings, id, change, now) {
+            outgoing.push(show(MessageType::Warning, &refusal));
+        }
+        self.update(now, outgoing);
     }
 
     fn publish_all(&self, now: Timestamp, outgoing: &mut Vec<Value>) {
@@ -381,6 +528,14 @@ impl InitializeParams {
 #[serde(default)]
 struct ClientCapabilities {
     general: GeneralCapabilities,
+    window: WindowCapabilities,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct WindowCapabilities {
+    /// Present when the client can show a message with actions to choose from.
+    show_message: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -437,11 +592,40 @@ struct TextDocument {
     uri: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodeActionParams {
+    text_document: TextDocument,
+    context: CodeActionContext,
+}
+
+#[derive(Deserialize)]
+struct CodeActionContext {
+    diagnostics: Vec<Value>,
+    only: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct ExecuteCommandParams {
+    command: String,
+    arguments: Option<Vec<Value>>,
+}
+
 fn decode(body: &[u8]) -> Result<Value, RpcError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| RpcError::new(ErrorCode::Parse, "the message is not valid UTF-8"))?;
     serde_json::from_str(text).map_err(|error| {
         RpcError::new(ErrorCode::Parse, format!("the message is not JSON: {error}"))
+    })
+}
+
+/// A request's `params` as `T`, or an invalid params error when they are not one.
+fn request_params<T: DeserializeOwned>(method: &str, params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params).map_err(|error| {
+        RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("{method}'s params are not valid: {}", escape::for_display(&error.to_string())),
+        )
     })
 }
 
@@ -455,7 +639,7 @@ fn parse<T: DeserializeOwned>(
         Ok(parsed) => Some(parsed),
         Err(error) => {
             outgoing.push(log(
-                Log::Warning,
+                MessageType::Warning,
                 &format!(
                     "Ignored {method}, whose params are not valid: {}",
                     escape::for_display(&error.to_string())
@@ -466,8 +650,13 @@ fn parse<T: DeserializeOwned>(
     }
 }
 
-fn log(kind: Log, message: &str) -> Value {
+fn log(kind: MessageType, message: &str) -> Value {
     jsonrpc::notification(LOG_MESSAGE, json!({ "type": kind as u8, "message": message }))
+}
+
+/// A message the client shows the user, rather than logs.
+fn show(kind: MessageType, message: &str) -> Value {
+    jsonrpc::notification("window/showMessage", json!({ "type": kind as u8, "message": message }))
 }
 
 /// The worktree that holds the folder `uri` names, if it names one in a worktree.

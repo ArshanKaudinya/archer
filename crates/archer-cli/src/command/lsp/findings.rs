@@ -109,6 +109,14 @@ impl Findings {
         &self.worktree.root
     }
 
+    pub(super) fn worktree(&self) -> &Worktree {
+        &self.worktree
+    }
+
+    pub(super) fn database(&self) -> &Path {
+        &self.database
+    }
+
     /// Reads the findings again if the database appeared, was replaced or changed since they
     /// were last read, and says whether diagnostics may show differently at `now`: a finding
     /// changed in what they show, or a snooze ended. After a failure the findings last read

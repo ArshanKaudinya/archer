@@ -1,7 +1,8 @@
 //! `archer lsp`: a language server on stdin and stdout that shows this worktree's findings as
-//! diagnostics in the documents an editor has open, and keeps them current while findings
-//! change.
+//! diagnostics in the documents an editor has open, keeps them current while findings
+//! change, and offers quick actions that record your verdict on them.
 
+mod actions;
 mod diagnostics;
 mod findings;
 mod framing;

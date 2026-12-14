@@ -12,6 +12,13 @@ use serde_json::{Value, json};
 #[serde(transparent)]
 pub(crate) struct Id(Value);
 
+impl Id {
+    /// The id as a whole number, which every id of a request the server sends is.
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        self.0.as_u64()
+    }
+}
+
 /// The errors Archer's servers answer with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ErrorCode {
@@ -61,8 +68,11 @@ pub(crate) enum Message {
         method: String,
         params: Option<Value>,
     },
-    /// A response to a request of the server's.
-    Response,
+    /// A response to a request of the server's: its result, or `None` when it is an error.
+    Response {
+        id: Option<Id>,
+        result: Option<Value>,
+    },
 }
 
 /// How messages are delimited on the stream.
@@ -102,8 +112,9 @@ pub(crate) fn read_message(value: Value) -> Result<Message, (Option<Id>, RpcErro
     }
     let method = match object.remove("method") {
         Some(Value::String(method)) => method,
-        None if object.contains_key("result") || object.contains_key("error") => {
-            return Ok(Message::Response);
+        None if object.contains_key("error") => return Ok(Message::Response { id, result: None }),
+        None if object.contains_key("result") => {
+            return Ok(Message::Response { id, result: object.remove("result") });
         }
         _ => return Err(invalid(&id, "a request's method must be a string")),
     };
@@ -129,6 +140,13 @@ pub(crate) fn error_response(id: Option<&Id>, error: &RpcError) -> Value {
         "id": id,
         "error": { "code": code.number(), "message": message },
     })
+}
+
+/// A request from the server, which the client answers with a response that has the same `id`.
+pub(crate) fn request(id: u64, method: &str, params: Value) -> Value {
+    let mut request = json!({ "jsonrpc": "2.0", "id": id, "method": method });
+    request["params"] = params;
+    request
 }
 
 /// A notification from the server, which the client does not answer.

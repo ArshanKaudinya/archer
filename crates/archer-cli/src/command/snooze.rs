@@ -4,6 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 use archer_core::finding::{self, FindingId, Resolution};
+use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use serde::Serialize;
 
@@ -38,9 +39,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let Some(mut store) = open_existing_store()? else {
         return Err(no_such_finding(id));
     };
-    let now = Timestamp::now();
-    let until = now.saturating_add(length.duration());
-    let resolution = finding::snooze(&mut store, id, until, now).map_err(finding_failure)?;
+    let (resolution, until) = record(&mut store, id, length, Timestamp::now())?;
 
     let changed = resolution == Resolution::Changed;
     if out.is_json() {
@@ -56,6 +55,19 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     } else {
         Ok(out.line(format!("#{id} was already snoozed until then."))?)
     }
+}
+
+/// Snoozes finding `id` for `length` from `now`, by the rules of `archer snooze`, and says
+/// when the snooze ends.
+pub(crate) fn record(
+    store: &mut Store,
+    id: FindingId,
+    length: SnoozeLength,
+    now: Timestamp,
+) -> Result<(Resolution, Timestamp), Failure> {
+    let until = now.saturating_add(length.duration());
+    let resolution = finding::snooze(store, id, until, now).map_err(finding_failure)?;
+    Ok((resolution, until))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,12 +110,17 @@ impl Unit {
 
 /// How long a snooze lasts, as the user wrote it: a count of one unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SnoozeLength {
+pub(crate) struct SnoozeLength {
     count: u64,
     unit: Unit,
 }
 
 impl SnoozeLength {
+    /// One day.
+    pub(crate) const DAY: SnoozeLength = SnoozeLength { count: 1, unit: Unit::Day };
+    /// One week.
+    pub(crate) const WEEK: SnoozeLength = SnoozeLength { count: 1, unit: Unit::Week };
+
     /// Reads `30m`, `12h`, `7d` or `2w`, from 1 minute to 365 days.
     fn parse(text: &str) -> Result<SnoozeLength, String> {
         SnoozeLength::read(text).ok_or_else(|| {

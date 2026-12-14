@@ -278,3 +278,78 @@ fn a_client_that_stops_reading_before_shutdown_ends_with_status_1() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("stdout"), "{output:?}");
 }
+
+/// The verdicts recorded on finding `id`, oldest first, as (verdict, reason, actor).
+fn verdicts(sandbox: &Sandbox, id: FindingId) -> Vec<(String, String, String)> {
+    let database = sandbox.root.join("data").join("archer").join("archer.db");
+    let conn = rusqlite::Connection::open(database).unwrap();
+    let mut statement = conn
+        .prepare("SELECT verdict, reason, actor FROM verdicts WHERE finding_id = ?1 ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([id.to_string().parse::<i64>().unwrap()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn an_editor_snoozes_a_finding_then_rejects_it_with_a_reason_chosen_from_a_message() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.git_repo();
+    let id = seed_finding(&mut sandbox.store(), &repo);
+    let uri = format!("file://{}/payments/refund.py", repo.display());
+    let input = framed(&[
+        json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": { "processId": null,
+                            "capabilities": { "window": { "showMessage": {} } } } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": { "textDocument": {
+                    "uri": uri, "languageId": "python", "version": 1,
+                    "text": "def refund(order, amount):\n    if amount <= order.total:\n" } } }),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "workspace/executeCommand",
+                "params": { "command": "archer.snoozeForADay", "arguments": [id] } }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "workspace/executeCommand",
+                "params": { "command": "archer.reject", "arguments": [id] } }),
+        // The server numbers its own requests from 1, so its question about the reason is 1.
+        json!({ "jsonrpc": "2.0", "id": 1, "result": { "title": "Intended behaviour" } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+
+    let output = sandbox.archer(&repo, &["lsp"], &input);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?}: {stderr}", output.status);
+    let messages = unframed(&output.stdout);
+    let diagnostics: Vec<usize> = messages
+        .iter()
+        .filter(|message| message["method"] == "textDocument/publishDiagnostics")
+        .map(|message| message["params"]["diagnostics"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(diagnostics, [1, 0, 0], "{messages:?}");
+    let question = messages
+        .iter()
+        .find(|message| message["method"] == "window/showMessageRequest")
+        .unwrap_or_else(|| panic!("no question in {messages:?}"));
+    assert_eq!(question["id"], json!(1));
+    for answered in [1, 2, 3] {
+        let response = messages
+            .iter()
+            .find(|message| message["id"] == answered && message.get("method").is_none());
+        assert_eq!(response.map(|response| &response["result"]), Some(&Value::Null), "{answered}");
+    }
+    assert!(
+        !messages.iter().any(|message| message["method"] == "window/showMessage"),
+        "{messages:?}"
+    );
+    let state = finding::get(&sandbox.store(), id).unwrap().unwrap().state;
+    assert_eq!(state.as_str(), "rejected");
+    assert_eq!(
+        verdicts(&sandbox, id),
+        [("rejected".to_owned(), "Intended behaviour".to_owned(), "user".to_owned())]
+    );
+}
