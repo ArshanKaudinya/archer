@@ -8,12 +8,13 @@ printed are in [data-model.md](data-model.md#context), and the settings in
 
 A small model reviews well only when it is shown the right few things: the change, the code
 around it, why it was made, and the rules it must respect. Archer finds code by structure,
-meaning who defines and who calls what, never by similarity search. The diff, the code, the
-instruction files and `.archerignore` are read from the commit under review, not from your
-worktree, so a review is the same however far you have moved on. Two things come from your
-worktree: [notes](#notes), so a note you have just written applies at once, and the
-[analyzers'](#analyzers) own configuration, along with the whole project that tsc and
-clippy check.
+meaning who defines and who calls what, never by similarity search. The diff, the code and
+the instruction files are read from the commit under review, not from your worktree, so a
+review is the same however far you have moved on. What decides how a change is reviewed,
+[`.archerignore`, `.gitattributes`](#leaving-files-out) and [notes](#notes), is read from
+the commit before it, so no change can decide its own review. Only the
+[analyzers'](#analyzers) own configuration comes from your worktree, along with the whole
+project that tsc and clippy check.
 
 Everything here works without setup. To see what a review reads, run `archer context`
 ([Seeing the context](#seeing-the-context)). To teach the reviewer what the code cannot
@@ -47,8 +48,9 @@ left out from the bottom of this order up (see
 ## Leaving files out
 
 Some files are never reviewed: package managers' lockfiles, vendored code (anything in a
-`vendor`, `node_modules` or `third_party` folder), files git treats as binary, and files
-that `.gitattributes` marks `linguist-generated`. A review counts them as skipped.
+`vendor`, `node_modules` or `third_party` folder), files git treats as binary, which
+includes every file over 1 MiB, and files that `.gitattributes` marks `linguist-generated`.
+A review counts them as skipped.
 
 To leave out more, commit a `.archerignore` file at the root of your repository. It uses
 `.gitignore` syntax:
@@ -59,9 +61,16 @@ generated/
 !tools/keep.min.js
 ```
 
-- It is read from the tree under review: a commit's own `.archerignore`, or for your
-  uncommitted changes, the one in your worktree. An edit you have not committed does not
-  change the review of a commit.
+- It is read from the commit before the change under review: a commit's first parent, a
+  range's merge base, or for your uncommitted changes, `HEAD`. Only a change with nothing
+  before it, a root commit or changes before the first commit, is read by its own. So a
+  change cannot leave itself out: a commit that adds `*` to `.archerignore` is reviewed
+  whole, and the pattern applies to the changes after it. Neither the version in your
+  worktree nor an edit you have not committed counts.
+- `.gitattributes` is read from the same commit, both its `linguist-generated` and the
+  `-diff` or `binary` that make git show a file as binary.
+- A change to `.archerignore`, or to a `.gitattributes` in any folder, is always reviewed,
+  even when its own patterns match it.
 - A renamed file is left out when its new path matches, and a deleted file when its old
   path does.
 - If a line is not a valid pattern, or the file is over 64 KiB or not UTF-8, it leaves out
@@ -160,13 +169,18 @@ A refund never exceeds the captured amount, even for a partial capture.
   `archer context` says so too, but a review waits and runs again later rather than review
   without the search.
 
-- Notes are read from your worktree, so a note applies as soon as you save it, committed
-  or not. A note must be at most 16 KiB, and at most 2000 notes are read.
+- Notes are read from the commit before the change under review, as
+  [`.archerignore`](#leaving-files-out) is, never from your worktree or from the change
+  itself. A note applies to the changes made after you commit it, and a note that a change
+  adds or edits is reviewed as part of that change, never followed by its review, so an
+  agent cannot steer the review of its own changes by writing one. A note must be at most
+  16 KiB, and at most 2000 notes are read.
 - To keep notes elsewhere in the repository, set `notes.dir`.
 - A coding agent can search the notes and propose one through the
-  [MCP server](agents.md#mcp-server). Its search is the one above, by meaning, and falls
-  back to words when the embedding model cannot be used: the notes that share the most of
-  the query's words, in their name, type, tags and text, come first.
+  [MCP server](agents.md#mcp-server). Its search reads the notes in your worktree, and is
+  the one above, by meaning, falling back to words when the embedding model cannot be used:
+  the notes that share the most of the query's words, in their name, type, tags and text,
+  come first.
 - A proposed note is not a note. It is a file in `.archer/proposed-notes/`, uncommitted,
   which no review and no search reads, even when `notes.dir` contains that folder, so an
   agent cannot steer the review of its own changes. It becomes a note when you move it into
@@ -200,10 +214,17 @@ changes, so the first review in a repository takes one extra model call per file
 rules that a diff can show being broken are used. A finding about a broken rule quotes it
 and names its file and line.
 
-If the model's list of a file's rules breaks its schema twice, that file's rules are left
-out and the review goes on. If the model server cannot be reached, does not answer in time
-or breaks the connection, the remaining files are not tried, and the review waits and runs
-again later.
+A list of a file's rules that breaks its schema is asked for once more, above temperature
+0 as a review pass's retry is, so that it is not the same answer again. If the second
+breaks it too, that file's rules are left out and the review goes on. If the model server
+cannot be reached, does not answer in time or breaks the connection, the remaining files
+are not tried, and the review waits and runs again later.
+
+A review reads rules only within its [time budget](review.md#time): no extraction starts
+with under 10 seconds of it left or outlives it. A file whose rules were not read in time
+is listed under "Unavailable", its rules are left out of that review, and nothing of it is
+cached, so a later review reads it. Rules already read are used whatever the time.
+`archer context` has no budget and reads every file.
 
 A repository's `.archer/config.toml` that cannot be read or is invalid is ignored, and is
 listed under "Unavailable" as `rules`, because it is the repository's own instructions to
@@ -487,8 +508,9 @@ A review uses exactly this context: the engine assembles it the same way, from t
 sources, settings and caches, and sends each call's messages as `--prompt` prints them.
 The two differ only where what they read changes in between, such as a finding stored or
 a verdict given since, a token ratio measured by another review, a worktree that moved on
-for tsc and clippy, or an agent's transcript, which only the review of an agent's work
-reads, because `archer context` does not know the session. The
+for tsc and clippy, the rules of instruction files a review had no time to read, or an
+agent's transcript, which only the review of an agent's work reads, because
+`archer context` does not know the session. The
 [whole-change pass](review.md#whole-change-pass)'s two calls are not shown at all: they
 read the passes' findings and the lookups the model asks for, which only a review has.
 `--json` prints the
@@ -616,8 +638,8 @@ diff: `.archerignore` ignores nothing, because line 2: glob pattern "foo[" has a
 ```
 
 Fix the line, or shorten a file over 64 KiB, or save it as UTF-8, and commit it. Until
-then it leaves out nothing. It is read from the commit under review, so the fix applies to
-commits made after it, and at once to your uncommitted changes.
+then it leaves out nothing. It is read from the commit before the change under review, so
+the fix applies to the changes made after you commit it.
 
 **The embedding model is not installed.**
 

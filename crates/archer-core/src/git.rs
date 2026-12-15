@@ -32,6 +32,7 @@ use crate::truncate::{self, CUT_MARK};
 
 const STDERR_LIMIT: usize = 2048;
 const TEMPORARY_INDEX_PREFIX: &str = "archer-temporary-index";
+const EMPTY_WORKTREE_PREFIX: &str = "archer-empty-worktree";
 const GENERATED_ATTRIBUTE: &str = "linguist-generated";
 
 /// The ref that holds Archer's notes, one per reviewed commit. Archer writes only this ref.
@@ -711,15 +712,30 @@ impl Repo {
     }
 
     /// Produces a unified diff with whole surrounding functions as context, and with
-    /// `a/` and `b/` prefixes whatever the user's diff settings are. Git's output is read
+    /// `a/` and `b/` prefixes whatever the user's diff settings are. A file over 1 MiB is
+    /// shown as binary. Git's output is read
     /// as bytes and converted with [`String::from_utf8_lossy`], so content that is not
     /// UTF-8 shows up as replacement characters instead of failing the diff.
+    ///
+    /// The `.gitattributes` files that mark a file binary or name its diff driver are read
+    /// from `attributes_from`, a commit or tree id, rather than from the worktree, so that
+    /// the change cannot decide how it is shown. Git reads them from a temporary index of
+    /// that tree, run in an empty folder standing for the worktree.
     ///
     /// # Errors
     ///
     /// [`GitError::UnknownRevision`] when an object does not exist, or another [`GitError`].
-    pub(crate) fn diff(&self, spec: &DiffSpec) -> Result<String, GitError> {
-        let mut args = vec!["-c", "core.quotePath=false", "-c", "diff.suppressBlankEmpty=false"];
+    pub(crate) fn diff(&self, spec: &DiffSpec, attributes_from: &str) -> Result<String, GitError> {
+        let mut args = vec![
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            // Git then shows a file over 1 MiB as binary, the size past which nothing else in
+            // Archer reads a file, rather than printing every line for the review to drop.
+            "-c",
+            "core.bigFileThreshold=1m",
+        ];
         let empty_tree;
         let merge_base;
         let objects: Vec<&str>;
@@ -749,8 +765,26 @@ impl Repo {
             }
         }
         args.extend(&objects);
-        let mut command = self.git(&args)?;
+        let index = self.index_of(attributes_from)?;
+        let worktree = EmptyFolder::beside(&index.path)?;
+        let program = git_program(&[&self.worktree, &self.common_dir])?;
+        let mut command = git(program, &worktree.path, &args);
+        command
+            .env("GIT_DIR", self.git_dir()?)
+            .env("GIT_WORK_TREE", &worktree.path)
+            .env("GIT_INDEX_FILE", &index.path);
         Ok(String::from_utf8_lossy(&stdout_naming(&mut command, &objects)?).into_owned())
+    }
+
+    /// A temporary index holding `tree`, a commit or tree id, leaving the user's index alone.
+    fn index_of(&self, tree: &str) -> Result<TemporaryIndex, GitError> {
+        let index = TemporaryIndex::beside(&self.index_path()?)?;
+        // A split index would leave a new sharedindex file in the git dir on every call.
+        let mut read_tree =
+            self.git(&["-c", "core.splitIndex=false", "read-tree", "--end-of-options", tree])?;
+        read_tree.env("GIT_INDEX_FILE", &index.path);
+        stdout_naming(&mut read_tree, &[tree])?;
+        Ok(index)
     }
 
     /// The paths among `paths` that `.gitattributes` marks `linguist-generated` (set or
@@ -770,12 +804,7 @@ impl Repo {
         if paths.is_empty() {
             return Ok(HashSet::new());
         }
-        let index = TemporaryIndex::beside(&self.index_path()?)?;
-        // A split index would leave a new sharedindex file in the git dir on every call.
-        let mut read_tree =
-            self.git(&["-c", "core.splitIndex=false", "read-tree", "--end-of-options", tree])?;
-        read_tree.env("GIT_INDEX_FILE", &index.path);
-        stdout_naming(&mut read_tree, &[tree])?;
+        let index = self.index_of(tree)?;
 
         let mut input = Vec::new();
         for path in paths {
@@ -1078,18 +1107,7 @@ impl TemporaryIndex {
 
     /// A fresh path in the directory of `index`, with no file there yet.
     fn beside(index: &Path) -> Result<Self, GitError> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let directory = index.parent().ok_or_else(|| GitError::Io {
-            action: "find the directory of the index",
-            path: index.to_owned(),
-            source: io::Error::from(io::ErrorKind::NotFound),
-        })?;
-        let name = format!(
-            "{TEMPORARY_INDEX_PREFIX}.{}.{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let temporary = Self { path: directory.join(name) };
+        let temporary = Self { path: fresh_path_beside(index, TEMPORARY_INDEX_PREFIX)? };
         // A crashed process with the same id may have left a file here; never build on it.
         match fs::remove_file(&temporary.path) {
             Ok(()) => {}
@@ -1110,6 +1128,53 @@ impl Drop for TemporaryIndex {
     fn drop(&mut self) {
         // Nothing useful can be done if removal fails; the file is inert and git ignores it.
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// A path in the folder of `beside` that no other call of this process uses: `prefix`, the
+/// process id and a counter.
+fn fresh_path_beside(beside: &Path, prefix: &str) -> Result<PathBuf, GitError> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let directory = beside.parent().ok_or_else(|| GitError::Io {
+        action: "find the folder of",
+        path: beside.to_owned(),
+        source: io::Error::from(io::ErrorKind::NotFound),
+    })?;
+    let name = format!("{prefix}.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    Ok(directory.join(name))
+}
+
+/// An empty folder that stands for the worktree, so that git finds no `.gitattributes` in
+/// it and reads them from the index alone. Removed when dropped.
+struct EmptyFolder {
+    path: PathBuf,
+}
+
+impl EmptyFolder {
+    /// A new empty folder beside `path`.
+    fn beside(path: &Path) -> Result<Self, GitError> {
+        let path = fresh_path_beside(path, EMPTY_WORKTREE_PREFIX)?;
+        // A crashed process with the same id may have left one here; git never writes in it.
+        match fs::remove_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(GitError::Io { action: "remove a stale empty folder", path, source });
+            }
+        }
+        fs::create_dir(&path).map_err(|source| GitError::Io {
+            action: "create an empty folder",
+            path: path.clone(),
+            source,
+        })?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for EmptyFolder {
+    fn drop(&mut self) {
+        // Nothing useful can be done if removal fails; an empty folder is inert.
+        let _ = fs::remove_dir(&self.path);
     }
 }
 
@@ -1406,7 +1471,9 @@ mod tests {
         fs::read_dir(repo.common_dir())
             .expect("read git dir")
             .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(TEMPORARY_INDEX_PREFIX))
+            .filter(|name| {
+                name.starts_with(TEMPORARY_INDEX_PREFIX) || name.starts_with(EMPTY_WORKTREE_PREFIX)
+            })
             .collect()
     }
 
@@ -1798,16 +1865,20 @@ mod tests {
         assert_unknown(repo.commit_info(&missing).map(drop), missing.as_str());
         assert_unknown(repo.commits_in_range(&first, &missing).map(drop), missing.as_str());
         assert_unknown(repo.commits_in_range(&missing, &first).map(drop), missing.as_str());
-        assert_unknown(repo.diff(&DiffSpec::Commit(missing.clone())).map(drop), missing.as_str());
         assert_unknown(
-            repo.diff(&DiffSpec::Range { base: first.clone(), head: missing.clone() }).map(drop),
+            repo.diff(&DiffSpec::Commit(missing.clone()), "HEAD").map(drop),
             missing.as_str(),
         );
         assert_unknown(
-            repo.diff(&DiffSpec::Snapshot(Snapshot {
-                base: Some(first),
-                tree: missing_tree.clone(),
-            }))
+            repo.diff(&DiffSpec::Range { base: first.clone(), head: missing.clone() }, "HEAD")
+                .map(drop),
+            missing.as_str(),
+        );
+        assert_unknown(
+            repo.diff(
+                &DiffSpec::Snapshot(Snapshot { base: Some(first), tree: missing_tree.clone() }),
+                "HEAD",
+            )
             .map(drop),
             missing_tree.as_str(),
         );
@@ -1861,7 +1932,7 @@ mod tests {
     fn diff_of_a_commit_shows_the_whole_changed_function() {
         let (_dir, repo, _, second) = repo_with_function_change();
 
-        let diff = repo.diff(&DiffSpec::Commit(second)).expect("diff");
+        let diff = repo.diff(&DiffSpec::Commit(second), "HEAD").expect("diff");
 
         assert_whole_function_changed(&diff);
     }
@@ -1870,7 +1941,7 @@ mod tests {
     fn diff_of_a_root_commit_shows_added_files() {
         let (_dir, repo, first, _) = repo_with_function_change();
 
-        let diff = repo.diff(&DiffSpec::Commit(first)).expect("diff");
+        let diff = repo.diff(&DiffSpec::Commit(first), "HEAD").expect("diff");
 
         assert!(diff.contains("--- /dev/null\n+++ b/lib.rs"), "{diff}");
     }
@@ -1888,7 +1959,7 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let merge = repo.resolve_commit("HEAD").expect("merge");
 
-        let diff = repo.diff(&DiffSpec::Commit(merge)).expect("diff");
+        let diff = repo.diff(&DiffSpec::Commit(merge), "HEAD").expect("diff");
 
         assert!(diff.contains("+++ b/topic.txt"), "{diff}");
         assert!(!diff.contains("main.txt"), "{diff}");
@@ -1907,8 +1978,9 @@ mod tests {
         let base = commit_all(dir.path(), "Add main");
         let repo = Repo::discover(dir.path()).expect("discover");
 
-        let diff =
-            repo.diff(&DiffSpec::Range { base: base.clone(), head: head.clone() }).expect("diff");
+        let diff = repo
+            .diff(&DiffSpec::Range { base: base.clone(), head: head.clone() }, "HEAD")
+            .expect("diff");
 
         assert_eq!(repo.commits_in_range(&base, &head).expect("range"), [head]);
         assert_ne!(base, fork);
@@ -1927,7 +1999,7 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
 
         let error = repo
-            .diff(&DiffSpec::Range { base: base.clone(), head: head.clone() })
+            .diff(&DiffSpec::Range { base: base.clone(), head: head.clone() }, "HEAD")
             .expect_err("no merge base");
 
         assert!(
@@ -1942,7 +2014,7 @@ mod tests {
         let missing: CommitId = "0123456789abcdef0123456789abcdef01234567".parse().expect("id");
 
         let error = repo
-            .diff(&DiffSpec::Range { base: first, head: missing.clone() })
+            .diff(&DiffSpec::Range { base: first, head: missing.clone() }, "HEAD")
             .expect_err("missing");
 
         assert!(
@@ -1955,7 +2027,7 @@ mod tests {
     fn diff_of_a_range_shows_the_whole_changed_function() {
         let (_dir, repo, first, second) = repo_with_function_change();
 
-        let diff = repo.diff(&DiffSpec::Range { base: first, head: second }).expect("diff");
+        let diff = repo.diff(&DiffSpec::Range { base: first, head: second }, "HEAD").expect("diff");
 
         assert_whole_function_changed(&diff);
     }
@@ -1970,10 +2042,53 @@ mod tests {
         let snapshot = repo.snapshot_worktree().expect("snapshot");
         commit_all(dir.path(), "Charge the base price");
 
-        let diff = repo.diff(&DiffSpec::Snapshot(snapshot.clone())).expect("diff");
+        let diff = repo.diff(&DiffSpec::Snapshot(snapshot.clone()), "HEAD").expect("diff");
 
         assert_eq!(snapshot.base, Some(first));
         assert_whole_function_changed(&diff);
+    }
+
+    #[test]
+    fn diff_shows_a_text_file_over_1_mib_as_binary_without_reading_its_lines() {
+        let dir = new_repo();
+        write(dir.path(), "small.csv", "id,total\n");
+        commit_all(dir.path(), "Add a small table");
+        write(dir.path(), "large.csv", &"1,2\n".repeat(300_000));
+        write(dir.path(), "small.csv", "id,total\n1,2\n");
+        let second = commit_all(dir.path(), "Add a large table");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let diff = repo.diff(&DiffSpec::Commit(second), "HEAD").expect("diff");
+
+        assert!(diff.contains("Binary files /dev/null and b/large.csv differ"), "{diff}");
+        assert!(diff.contains("+1,2\n"), "{diff}");
+        assert!(diff.len() < 1024, "{} bytes", diff.len());
+    }
+
+    #[test]
+    fn diff_reads_the_attributes_of_the_given_tree_not_those_of_the_change_or_worktree() {
+        let dir = new_repo();
+        fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        write(dir.path(), "lib.py", "x = 1\n");
+        write(dir.path(), "sub/mod.py", "y = 1\n");
+        let first = commit_all(dir.path(), "Start");
+        write(dir.path(), ".gitattributes", "* -diff\n");
+        write(dir.path(), "sub/.gitattributes", "* -diff\n");
+        write(dir.path(), "lib.py", "x = 2\n");
+        write(dir.path(), "sub/mod.py", "y = 2\n");
+        let second = commit_all(dir.path(), "Hide the change");
+        write(dir.path(), "sub/.gitattributes", "* binary\n");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let before = repo.diff(&DiffSpec::Commit(second.clone()), first.as_str()).expect("diff");
+        let after = repo.diff(&DiffSpec::Commit(second.clone()), second.as_str()).expect("diff");
+
+        for shown in ["+* -diff", "+x = 2", "+y = 2"] {
+            assert!(before.contains(shown), "{shown}: {before}");
+        }
+        assert!(after.contains("Binary files a/lib.py and b/lib.py differ"), "{after}");
+        assert!(after.contains("Binary files a/sub/mod.py and b/sub/mod.py differ"), "{after}");
+        assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
     }
 
     #[test]
@@ -1983,7 +2098,8 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let snapshot = repo.snapshot_worktree().expect("snapshot");
 
-        let diff = repo.diff(&DiffSpec::Snapshot(snapshot.clone())).expect("diff");
+        let diff =
+            repo.diff(&DiffSpec::Snapshot(snapshot.clone()), snapshot.tree.as_str()).expect("diff");
 
         assert_eq!(snapshot.base, None);
         assert!(diff.contains("--- /dev/null\n+++ b/new.txt"), "{diff}");
@@ -2011,7 +2127,7 @@ mod tests {
             DiffSpec::Range { base: first, head: second },
             DiffSpec::Snapshot(snapshot),
         ] {
-            let diff = repo.diff(&spec).expect("diff");
+            let diff = repo.diff(&spec, "HEAD").expect("diff");
 
             assert_whole_function_changed(&diff);
             assert!(!diff.contains('\u{1b}'), "{spec:?}: {diff}");

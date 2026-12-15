@@ -1082,8 +1082,8 @@ mod tests {
         let head = commit(dir.path(), after);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let files =
-            diff::parse(&repo.diff(&DiffSpec::Commit(head_id)).expect("diff")).expect("parse");
+        let files = diff::parse(&repo.diff(&DiffSpec::Commit(head_id), &head).expect("diff"))
+            .expect("parse");
         let mut store = Store::open_in_memory().expect("store");
         let head_index = index::update_within(
             &mut store,
@@ -1103,6 +1103,13 @@ mod tests {
             now: T0,
         };
         gather_within(&mut store, &request, LONG_ENOUGH, &mut index::Budget::for_review())
+    }
+
+    /// A function using more names than the index keeps for one file, so that a file holding
+    /// it is too large to index while its diff, under 1 MiB, is still shown as text.
+    fn too_many_uses() -> String {
+        let calls = (0..25_001).map(|n| format!("u{n}(); ")).collect::<Vec<_>>().concat();
+        format!("fn padding() {{ {calls}}}\n")
     }
 
     fn shown(context: &CodeContext, source: Source) -> Vec<(&str, &str)> {
@@ -1625,7 +1632,7 @@ Not shown, each defined in more than 5 places: new"
 
     #[test]
     fn a_file_too_large_to_index_falls_back_to_git_grep() {
-        let padding = format!("// {}\n", "x".repeat(1 << 20));
+        let padding = too_many_uses();
         let before = format!("{padding}fn refund(amount: u32) -> u32 {{\n    amount\n}}\n");
         let after = format!("{padding}fn refund(amount: u32) -> u32 {{\n    amount + 1\n}}\n");
 
@@ -1990,8 +1997,8 @@ end
 
     #[test]
     fn an_old_version_too_large_to_index_leaves_symbols_changed_not_added() {
-        let padding = format!("// {}\n", "x".repeat(1 << 20));
-        let before = format!("{padding}fn refund(amount: u32) -> u32 {{\n    amount\n}}\n");
+        let before =
+            format!("{}fn refund(amount: u32) -> u32 {{\n    amount\n}}\n", too_many_uses());
 
         let context = gathered(
             &[("src/huge.rs", before.as_str())],
@@ -2020,8 +2027,8 @@ end
         let head = commit(dir.path(), &[("src/pay.rs", Some(LONE_REFUND_AFTER))]);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let files =
-            diff::parse(&repo.diff(&DiffSpec::Commit(head_id)).expect("diff")).expect("parse");
+        let files = diff::parse(&repo.diff(&DiffSpec::Commit(head_id), &head).expect("diff"))
+            .expect("parse");
         let mut store = Store::open_in_memory().expect("store");
         let head_index = index::update_within(
             &mut store,

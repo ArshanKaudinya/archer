@@ -994,9 +994,10 @@ A refund never exceeds the captured amount, even for a partial capture. See [[ca
 - `[[name]]`, `[[name|alias]]` and `[[name#heading]]` link to the note whose file name,
   without `.md`, is `name`. When several notes share that name, the link goes to the one
   with the shortest path, then to the first by path.
-- A note is read from the worktree, so one you have just written applies at once. It must
-  be a regular file of at most 16 KiB. Symbolic links are refused, the notes directory's
-  own included.
+- A note is read from the commit before the change under review, never from the worktree
+  or the change, so one you have just written applies once you commit it. It must be a
+  regular file of at most 16 KiB. Symbolic links are refused, the notes directory's own
+  included.
 - Files and folders whose names start with `.` are skipped, as Obsidian does, so a vault's
   `.obsidian` settings and `.trash` are never read. At most 2000 notes are read, the first
   by path.

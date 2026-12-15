@@ -17,10 +17,10 @@ use serde::Deserialize;
 use crate::context::item::{Item, Source};
 use crate::context::line_history::commit_lines;
 use crate::context::notes::{self, Note, NoteEmbedder, Search};
-use crate::context::{MAX_FOLLOWED_LINKS, note_item};
+use crate::context::{MAX_FOLLOWED_LINKS, governing_revision, note_item};
 use crate::diff::{Change, FileDiff, escape_for_prompt, escape_path};
 use crate::engine::{read_archerignore, skip_reason};
-use crate::git::{Blob, BlobId, BlobReader, CommitId, LineHistoryError, Repo};
+use crate::git::{Blob, BlobId, BlobReader, CommitId, GitError, LineHistoryError, Repo};
 use crate::glob::GlobList;
 use crate::index::{self, IndexSummary, IndexedTree, Language};
 use crate::model::ModelError;
@@ -103,8 +103,9 @@ pub(crate) struct Sources<'a> {
     embedder: &'a dyn Fn() -> Result<NoteEmbedder, ModelError>,
     now: Timestamp,
     index: OnceCell<Result<IndexedTree, String>>,
-    /// `.archerignore` of the reviewed tree, as the context read it.
-    ignored: OnceCell<Result<GlobList, String>>,
+    /// The revision whose `.archerignore` and `.gitattributes` the review follows, and that
+    /// `.archerignore`, as the context read them.
+    rules: OnceCell<Result<(String, GlobList), String>>,
     /// One `git cat-file` for every read.
     blobs: RefCell<Option<BlobReader>>,
     /// The embedding model, or `None` when it could not be reached.
@@ -128,7 +129,7 @@ impl<'a> Sources<'a> {
             embedder,
             now,
             index: OnceCell::new(),
-            ignored: OnceCell::new(),
+            rules: OnceCell::new(),
             blobs: RefCell::new(None),
             connected: OnceCell::new(),
         }
@@ -368,25 +369,30 @@ impl<'a> Sources<'a> {
         }
     }
 
+    /// The revision whose `.archerignore` and `.gitattributes` the review follows, and that
+    /// `.archerignore`, which ignores nothing when it cannot be used, as for the diff.
+    fn read_rules(&self) -> Result<(String, GlobList), GitError> {
+        let governing = governing_revision(self.repo, self.target)?;
+        let ignored = read_archerignore(self.repo, &governing)?.unwrap_or_default();
+        Ok((governing, ignored))
+    }
+
     /// Of `paths`, those the review leaves out, as the diff and the context do, with the
     /// name of the rule: lockfiles, vendored and generated files, and `.archerignore`.
     fn left_out<'p>(&self, paths: &[&'p str]) -> Result<HashMap<&'p str, &'static str>, String> {
         if paths.is_empty() {
             return Ok(HashMap::new());
         }
-        let ignored = self
-            .ignored
-            .get_or_init(|| match read_archerignore(self.repo, self.head()) {
-                Ok(read) => Ok(read.unwrap_or_default()),
-                Err(error) => Err(could_not_read(&error)),
-            })
+        let (governing, ignored) = self
+            .rules
+            .get_or_init(|| self.read_rules().map_err(|error| could_not_read(&error)))
             .as_ref()
             .map_err(Clone::clone)?;
         let unique: Vec<&str> =
             paths.iter().copied().collect::<HashSet<&str>>().into_iter().collect();
         let generated = self
             .repo
-            .generated_paths(self.head(), &unique)
+            .generated_paths(governing, &unique)
             .map_err(|error| could_not_read(&error))?;
         Ok(unique
             .into_iter()
@@ -802,9 +808,30 @@ mod tests {
     }
 
     #[test]
-    fn lookups_answer_not_found_for_a_file_the_review_leaves_out_and_say_by_which_rule() {
+    fn lookups_leave_out_files_by_the_rules_before_the_change_not_those_it_adds() {
         let mut fixture = Fixture::new();
         fixture.head = commit(
+            fixture.dir.path(),
+            &[
+                (".archerignore", "secret/**\n"),
+                (".gitattributes", "gen/** linguist-generated\n"),
+                ("secret/keys.py", "refund(1)\n"),
+                ("gen/api.py", "refund(3)\n"),
+            ],
+            "Hide files from the review",
+        );
+
+        let secret = fixture.run(&read_file("secret/keys.py", 1, 1));
+        let generated = fixture.run(&read_file("gen/api.py", 1, 1));
+
+        assert!(secret.text().contains("refund(1)"), "{}", secret.text());
+        assert!(generated.text().contains("refund(3)"), "{}", generated.text());
+    }
+
+    #[test]
+    fn lookups_answer_not_found_for_a_file_the_review_leaves_out_and_say_by_which_rule() {
+        let mut fixture = Fixture::new();
+        commit(
             fixture.dir.path(),
             &[
                 (".archerignore", "secret/**\n"),
@@ -816,6 +843,7 @@ mod tests {
             ],
             "Add files the review leaves out",
         );
+        fixture.head = commit(fixture.dir.path(), &[("uses.py", "refund(4)\n")], "Use refund");
         index::update(&mut fixture.store, &fixture.repo, fixture.head.as_str(), T0).unwrap();
 
         for (path, rule) in [

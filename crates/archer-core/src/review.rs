@@ -41,7 +41,7 @@ const SYSTEM_PROMPT: &str = include_str!("../prompts/reviewer.md");
 const MAX_FINDINGS: usize = 5;
 pub(crate) const ANSWER_TOKENS: u32 = 2048;
 /// The seed of the first ask, and of the retry of an answer that is invalid or cut off.
-const SEEDS: [u64; 2] = [0, 1];
+pub(crate) const SEEDS: [u64; 2] = [0, 1];
 /// At temperature 0 a model repeats its answer to the same prompt whatever the seed, so the
 /// retry samples a little above it.
 const RETRY_TEMPERATURE: f32 = 0.3;
@@ -321,7 +321,7 @@ pub(crate) struct Deadline<'a> {
 }
 
 /// How long a model call may take.
-enum CallTime {
+pub(crate) enum CallTime {
     /// The model's own time limit.
     Unlimited,
     Within(Duration),
@@ -360,7 +360,8 @@ impl<'a> Deadline<'a> {
         Some(self.budget?.saturating_sub(self.since(self.started)))
     }
 
-    fn call_time(&self) -> CallTime {
+    /// How long a model call started now may take.
+    pub(crate) fn call_time(&self) -> CallTime {
         match self.remaining() {
             None => CallTime::Unlimited,
             Some(left) if left >= CALL_FLOOR => CallTime::Within(left),
@@ -368,8 +369,9 @@ impl<'a> Deadline<'a> {
         }
     }
 
-    /// Whether the deadline has come, give or take [`DEADLINE_SLACK`].
-    fn has_passed(&self) -> bool {
+    /// Whether the deadline has come, give or take [`DEADLINE_SLACK`]. Only this tells a call
+    /// the deadline cut from one that timed out on its own.
+    pub(crate) fn has_passed(&self) -> bool {
         self.remaining().is_some_and(|left| left < DEADLINE_SLACK)
     }
 }
@@ -798,15 +800,21 @@ fn keep_grounded(definition: &Definition, claims: Claims, files: &[FileDiff], re
     }
 }
 
-/// The request of `prompt` with `seed`, whose answer may take `answer_tokens`: at temperature
-/// 0 for the first ask, and above it for the retry.
+/// The temperature to ask with `seed`, one of [`SEEDS`]: 0 for the first ask, and above it
+/// for the retry, so that the retry is not the same answer again.
+pub(crate) fn temperature(seed: u64) -> f32 {
+    if seed == SEEDS[0] { 0.0 } else { RETRY_TEMPERATURE }
+}
+
+/// The request of `prompt` with `seed`, whose answer may take `answer_tokens`, at the
+/// [`temperature`] of `seed`.
 pub(crate) fn capped_request(
     prompt: &Prompt,
     seed: u64,
     context_tokens: u32,
     answer_tokens: u32,
 ) -> ChatRequest<'_> {
-    let temperature = if seed == SEEDS[0] { 0.0 } else { RETRY_TEMPERATURE };
+    let temperature = temperature(seed);
     ChatRequest {
         system: prompt.system,
         user: &prompt.user,

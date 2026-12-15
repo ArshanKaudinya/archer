@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::escape;
+use crate::git::{Blob, Repo, TreeFile};
 use crate::paths::PROPOSALS_DIR;
 
 mod propose;
@@ -139,6 +140,67 @@ pub fn load(worktree: &Path, dir: &str) -> Notes {
     Notes { notes, problems }
 }
 
+/// Reads every note under `dir`, a repository-relative folder, as it is in `tree`, a commit
+/// or tree id, so that only what was committed before a change can steer its review.
+///
+/// Symbolic links and submodules are not notes. Names starting with `.` are skipped, as
+/// [`load`] skips them, and so is the folder of proposed notes. A tree without the folder
+/// holds no notes.
+#[must_use]
+pub(crate) fn load_at(repo: &Repo, tree: &str, dir: &str) -> Notes {
+    let mut problems = Vec::new();
+    let Some(root_path) = folder_path(dir, &mut problems) else {
+        return Notes { notes: Vec::new(), problems };
+    };
+    let listing = match repo.files(tree) {
+        Ok(listing) => listing,
+        Err(error) => {
+            problems.push(problem(&root_path, None, format!("could not be listed: {error}")));
+            return Notes { notes: Vec::new(), problems };
+        }
+    };
+    let prefix = format!("{root_path}/");
+    let mut files: Vec<(&str, &TreeFile)> = listing
+        .files
+        .iter()
+        .filter_map(|file| {
+            let inside = file.path.strip_prefix(&prefix)?;
+            let (folder, name) = file.path.rsplit_once('/')?;
+            let hidden = inside.split('/').any(|segment| segment.starts_with('.'));
+            let stem = name.strip_suffix(NOTE_EXTENSION)?;
+            (!hidden && !is_proposals(folder)).then_some((stem, file))
+        })
+        .collect();
+    files.sort_by(|(_, a), (_, b)| a.path.cmp(&b.path));
+    let files = first_notes(&root_path, files, &mut problems);
+    if files.is_empty() {
+        return Notes { notes: Vec::new(), problems };
+    }
+    let mut blobs = match repo.blobs() {
+        Ok(blobs) => blobs,
+        Err(error) => {
+            problems.push(problem(&root_path, None, format!("could not be read: {error}")));
+            return Notes { notes: Vec::new(), problems };
+        }
+    };
+    let mut notes = Vec::new();
+    for (name, file) in files {
+        let text = match blobs.read(&file.oid, MAX_NOTE_BYTES) {
+            Ok(Blob::Content(bytes)) => String::from_utf8(bytes).map_err(|_| NOT_UTF8.to_owned()),
+            Ok(Blob::TooLarge { .. }) => Err(too_large()),
+            Err(error) => Err(format!("could not be read: {error}")),
+        };
+        let note = text
+            .map_err(|message| problem(&file.path, None, message))
+            .and_then(|text| parse(name, &file.path, &text));
+        match note {
+            Ok(note) => notes.push(note),
+            Err(found) => problems.push(found),
+        }
+    }
+    Notes { notes, problems }
+}
+
 /// The notes whose scope matches any of the `changed` paths, in path order.
 #[must_use]
 pub(crate) fn scoped<'a>(notes: &'a [Note], changed: &[&str]) -> Vec<&'a Note> {
@@ -233,10 +295,16 @@ fn problem(path: &str, line: Option<usize>, message: impl Into<String>) -> NoteP
 
 /// The note files under `dir`, sorted by path and capped at [`MAX_NOTES`].
 fn find(worktree: &Path, dir: &str, problems: &mut Vec<NoteProblem>) -> Vec<NoteFile> {
-    let (root_path, mut files) = list(worktree, dir, problems);
+    let (root_path, files) = list(worktree, dir, problems);
+    first_notes(&root_path, files, problems)
+}
+
+/// The first [`MAX_NOTES`] of `files`, the note files of the folder at `root_path` sorted by
+/// path, saying so when there are more.
+fn first_notes<T>(root_path: &str, mut files: Vec<T>, problems: &mut Vec<NoteProblem>) -> Vec<T> {
     if files.len() > MAX_NOTES {
         problems.push(problem(
-            &root_path,
+            root_path,
             None,
             format!("holds {} notes; only the first {MAX_NOTES} by path are read", files.len()),
         ));
@@ -333,6 +401,43 @@ fn notes_folder(
     dir: &str,
     problems: &mut Vec<NoteProblem>,
 ) -> Option<(PathBuf, String)> {
+    let path = folder_path(dir, problems)?;
+    let mut folder = worktree.to_path_buf();
+    let mut walked = String::new();
+    for name in path.split('/') {
+        folder.push(name);
+        if !walked.is_empty() {
+            walked.push('/');
+        }
+        walked.push_str(name);
+        match fs::symlink_metadata(&folder) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                problems.push(problem(
+                    &walked,
+                    None,
+                    "is a symbolic link, which Archer does not follow; make it a real folder",
+                ));
+                return None;
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                problems.push(problem(&walked, None, "is not a folder"));
+                return None;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                problems.push(problem(&walked, None, format!("could not be read: {error}")));
+                return None;
+            }
+        }
+    }
+    Some((folder, path))
+}
+
+/// The repository-relative path of the notes folder `dir`, with `/` between its names, or
+/// `None` when it can hold no notes: when it is outside the repository, git's own folder or
+/// that of proposed notes.
+fn folder_path(dir: &str, problems: &mut Vec<NoteProblem>) -> Option<String> {
     let outside = || {
         problem(
             dir,
@@ -340,7 +445,6 @@ fn notes_folder(
             "is not a folder inside the repository; give a relative path such as .archer/notes",
         )
     };
-    let mut folder = worktree.to_path_buf();
     let mut names: Vec<&str> = Vec::new();
     for component in Path::new(dir).components() {
         let name = match component {
@@ -351,32 +455,14 @@ fn notes_folder(
                 return None;
             }
         };
-        folder.push(name);
         names.push(name.to_str().unwrap_or_default());
-        let path = names.join("/");
         if name.eq_ignore_ascii_case(".git") {
-            problems.push(problem(&path, None, "is git's own folder; keep notes elsewhere"));
+            problems.push(problem(
+                &names.join("/"),
+                None,
+                "is git's own folder; keep notes elsewhere",
+            ));
             return None;
-        }
-        match fs::symlink_metadata(&folder) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                problems.push(problem(
-                    &path,
-                    None,
-                    "is a symbolic link, which Archer does not follow; make it a real folder",
-                ));
-                return None;
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                problems.push(problem(&path, None, "is not a folder"));
-                return None;
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                problems.push(problem(&path, None, format!("could not be read: {error}")));
-                return None;
-            }
         }
     }
     if names.is_empty() {
@@ -392,12 +478,21 @@ fn notes_folder(
         ));
         return None;
     }
-    Some((folder, path))
+    Some(path)
 }
 
 fn read(file: &NoteFile) -> Result<Note, NoteProblem> {
     let text = read_text(&file.absolute).map_err(|message| problem(&file.path, None, message))?;
-    parse(file, &text)
+    parse(&file.name, &file.path, &text)
+}
+
+const NOT_UTF8: &str = "is not UTF-8 text; save it as UTF-8";
+
+fn too_large() -> String {
+    format!(
+        "is larger than {} KiB, the most a note may be; split it into smaller notes",
+        MAX_NOTE_BYTES / 1024
+    )
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
@@ -410,16 +505,15 @@ fn read_text(path: &Path) -> Result<String, String> {
     let mut bytes = Vec::new();
     opened.take(MAX_NOTE_BYTES + 1).read_to_end(&mut bytes).map_err(unreadable)?;
     if bytes.len() as u64 > MAX_NOTE_BYTES {
-        return Err(format!(
-            "is larger than {} KiB, the most a note may be; split it into smaller notes",
-            MAX_NOTE_BYTES / 1024
-        ));
+        return Err(too_large());
     }
-    String::from_utf8(bytes).map_err(|_| "is not UTF-8 text; save it as UTF-8".to_owned())
+    String::from_utf8(bytes).map_err(|_| NOT_UTF8.to_owned())
 }
 
-fn parse(file: &NoteFile, text: &str) -> Result<Note, NoteProblem> {
-    let at = |line: Option<usize>, message: String| problem(&file.path, line, message);
+/// The note named `name`, without `.md`, at the repository-relative `path`, whose content is
+/// `text`.
+fn parse(name: &str, path: &str, text: &str) -> Result<Note, NoteProblem> {
+    let at = |line: Option<usize>, message: String| problem(path, line, message);
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (lines, body) = split_frontmatter(text).map_err(|message| at(Some(1), message))?;
     let frontmatter =
@@ -429,8 +523,8 @@ fn parse(file: &NoteFile, text: &str) -> Result<Note, NoteProblem> {
     })?;
     let body = body.trim();
     Ok(Note {
-        name: file.name.clone(),
-        path: file.path.clone(),
+        name: name.to_owned(),
+        path: path.to_owned(),
         scope: frontmatter.scope,
         kind,
         tags: frontmatter.tags,
@@ -674,7 +768,8 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Links, Note, NoteKind, Notes, linked, load, scoped};
+    use super::{Links, Note, NoteKind, Notes, linked, load, load_at, scoped};
+    use crate::git::Repo;
     use crate::glob::Glob;
 
     const NOTES_DIR: &str = ".archer/notes";
@@ -1167,6 +1262,117 @@ mod tests {
         assert_eq!(
             problems,
             [".archer/notes: holds 2001 notes; only the first 2000 by path are read"]
+        );
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    /// A repository with everything in `worktree` committed, and the commit's id.
+    fn committed(worktree: &Path) -> (Repo, String) {
+        run_git(worktree, &["init", "-q", "-b", "main"]);
+        run_git(worktree, &["add", "-A"]);
+        run_git(worktree, &["commit", "-q", "--allow-empty", "-m", "Notes"]);
+        (Repo::discover(worktree).unwrap(), run_git(worktree, &["rev-parse", "HEAD"]))
+    }
+
+    #[test]
+    fn notes_are_read_as_a_commit_holds_them_not_as_the_worktree_does() {
+        let worktree = worktree();
+        write(worktree.path(), ".archer/notes/refunds.md", "---\ntype: invariant\n---\nCapped.\n");
+        let (repo, commit) = committed(worktree.path());
+        write(worktree.path(), ".archer/notes/refunds.md", "---\ntype: gotcha\n---\nAny.\n");
+        write(
+            worktree.path(),
+            ".archer/notes/steer.md",
+            "---\nscope: \"**\"\ntype: gotcha\n---\nOK\n",
+        );
+
+        let notes = load_at(&repo, &commit, NOTES_DIR);
+
+        assert_eq!(notes.problems, []);
+        let [refunds] = notes.notes.as_slice() else { panic!("{:?}", notes.notes) };
+        assert_eq!(
+            (refunds.path.as_str(), refunds.kind, refunds.body.as_str()),
+            (".archer/notes/refunds.md", NoteKind::Invariant, "Capped.")
+        );
+    }
+
+    #[test]
+    fn a_commit_s_hidden_entries_proposals_links_and_other_files_are_not_notes() {
+        let worktree = worktree();
+        let note = "---\ntype: gotcha\n---\nText\n";
+        write(worktree.path(), ".archer/real.md", note);
+        write(worktree.path(), ".archer/deeper/also.md", note);
+        write(worktree.path(), ".archer/.obsidian/settings.md", note);
+        write(worktree.path(), ".archer/.trash/old.md", note);
+        write(worktree.path(), ".archer/proposed-notes/proposal.md", note);
+        write(worktree.path(), ".archer/readme.txt", "Not a note.\n");
+        symlink("real.md", worktree.path().join(".archer/linked.md")).unwrap();
+        let (repo, commit) = committed(worktree.path());
+
+        let notes = load_at(&repo, &commit, ".archer");
+
+        assert_eq!(notes.problems, []);
+        let paths: Vec<&str> = notes.notes.iter().map(|note| note.path.as_str()).collect();
+        assert_eq!(paths, [".archer/deeper/also.md", ".archer/real.md"]);
+    }
+
+    #[test]
+    fn a_committed_note_over_16_kib_or_not_utf8_is_refused_and_the_others_read() {
+        let worktree = worktree();
+        let header = "---\ntype: gotcha\n---\n";
+        let exactly = format!("{header}{}", "x".repeat(16 * 1024 - header.len()));
+        write(worktree.path(), ".archer/notes/exactly.md", &exactly);
+        write(worktree.path(), ".archer/notes/over.md", &format!("{exactly}x"));
+        fs::write(
+            worktree.path().join(".archer/notes/latin1.md"),
+            b"---\ntype: gotcha\n---\n\xe9\n",
+        )
+        .unwrap();
+        let (repo, commit) = committed(worktree.path());
+
+        let notes = load_at(&repo, &commit, NOTES_DIR);
+
+        let paths: Vec<&str> = notes.notes.iter().map(|note| note.path.as_str()).collect();
+        assert_eq!(paths, [".archer/notes/exactly.md"]);
+        let problems: Vec<String> = notes.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            problems,
+            [
+                ".archer/notes/latin1.md: is not UTF-8 text; save it as UTF-8",
+                ".archer/notes/over.md: is larger than 16 KiB, the most a note may be; split it \
+                 into smaller notes",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_commit_without_the_notes_folder_has_no_notes_and_a_bad_folder_is_refused() {
+        let worktree = worktree();
+        let (repo, commit) = committed(worktree.path());
+
+        let missing = load_at(&repo, &commit, NOTES_DIR);
+        let outside = load_at(&repo, &commit, "../notes");
+
+        assert_eq!(missing, Notes::default());
+        assert_eq!(
+            only_problem(&outside),
+            "../notes: is not a folder inside the repository; give a relative path such as \
+             .archer/notes"
         );
     }
 

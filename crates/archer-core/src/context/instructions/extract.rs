@@ -13,7 +13,7 @@ use crate::diff::escape_for_prompt;
 use crate::escape;
 use crate::glob::Glob;
 use crate::model::{Backend, ChatRequest, ModelError, Sampling, StopReason};
-use crate::review::Budget;
+use crate::review::{self, Budget, CallTime, Deadline, SEEDS};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -34,8 +34,6 @@ const MAX_TEXT_CHARS: usize = 400;
 /// About 4000 tokens, which leaves room for the prompt and the answer in a small model's
 /// context window.
 const MAX_PIECE_BYTES: usize = 12 * 1024;
-/// At temperature 0 the same seed repeats the same answer, so the retry needs another one.
-const SEEDS: [u64; 2] = [0, 1];
 /// Markdown headings go from `#` to `######`.
 const DEEPEST_HEADING: u8 = 6;
 
@@ -69,7 +67,8 @@ struct CacheKey<'a> {
     prompt_version: u32,
 }
 
-/// The rules in `text`, the content of the file at `location`, from the cache or the model.
+/// The rules in `text`, the content of the file at `location`, from the cache or the model,
+/// whose calls `deadline` bounds.
 pub(super) fn rules(
     store: &mut Store,
     backend: &dyn Backend,
@@ -77,6 +76,7 @@ pub(super) fn rules(
     text: &str,
     budget: &Budget,
     prompt_version: u32,
+    deadline: Option<&Deadline<'_>>,
 ) -> Result<Extracted, RulesError> {
     let lines = numbered(text);
     let whole_file = 1..=lines.last().map_or(0, |line| line.number);
@@ -95,7 +95,7 @@ pub(super) fn rules(
     for piece in pieces(&lines) {
         let shown = piece.first().map_or(0, |line| line.number)
             ..=piece.last().map_or(0, |line| line.number);
-        let answer = ask(backend, &user_message(piece), budget, &mut calls)?
+        let answer = ask(backend, &user_message(piece), budget, deadline, &mut calls)?
             .map_err(|detail| RulesError::InvalidOutput { file: location.to_string(), detail })?;
         for rule in answer {
             match checked(rule, &shown) {
@@ -194,17 +194,32 @@ fn checked(mut rule: RuleAnswer, shown: &RangeInclusive<u32>) -> Option<RuleAnsw
     })
 }
 
-/// Asks the model about one piece, retrying once with another seed if the answer is
-/// invalid. The inner error says what was wrong with both answers.
+/// Asks the model about one piece, retrying once as a review pass does, with another seed
+/// above temperature 0, if the answer is invalid. A call starts only with enough of
+/// `deadline` left, and may take no more than that. The inner error says what was wrong
+/// with both answers.
 fn ask(
     backend: &dyn Backend,
     user: &str,
     budget: &Budget,
+    deadline: Option<&Deadline<'_>>,
     calls: &mut u32,
-) -> Result<Result<Vec<RuleAnswer>, String>, ModelError> {
+) -> Result<Result<Vec<RuleAnswer>, String>, RulesError> {
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
-        let response = backend.chat(&request(user, seed, budget))?;
+        let time_limit = match deadline.map(Deadline::call_time) {
+            None | Some(CallTime::Unlimited) => None,
+            Some(CallTime::Within(left)) => Some(left),
+            Some(CallTime::TooLittle) => return Err(RulesError::OutOfTime),
+        };
+        let response =
+            match backend.chat(&ChatRequest { time_limit, ..request(user, seed, budget) }) {
+                Ok(response) => response,
+                Err(ModelError::Timeout { .. }) if deadline.is_some_and(Deadline::has_passed) => {
+                    return Err(RulesError::OutOfTime);
+                }
+                Err(error) => return Err(error.into()),
+            };
         *calls += 1;
         let problem = match response.stop {
             StopReason::TokenLimit => "cut off at its token limit".to_owned(),
@@ -232,7 +247,7 @@ fn request<'a>(user: &'a str, seed: u64, budget: &Budget) -> ChatRequest<'a> {
         user,
         schema: &SCHEMA,
         sampling: Sampling {
-            temperature: 0.0,
+            temperature: review::temperature(seed),
             seed,
             context_tokens: budget.context_tokens,
             // A piece's rules have no fixed size, so only the window bounds them.
@@ -366,6 +381,9 @@ fn split<'a>(lines: &'a [Line<'a>], level: u8, pieces: &mut Vec<&'a [Line<'a>]>)
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -442,7 +460,7 @@ mod tests {
     }
 
     fn extract(store: &mut Store, backend: &Replay) -> Result<Extracted, RulesError> {
-        rules(store, backend, &location(), FILE, &budget(), PROMPT_VERSION)
+        rules(store, backend, &location(), FILE, &budget(), PROMPT_VERSION, None)
     }
 
     fn as_json(rules: &[RuleAnswer]) -> Vec<Value> {
@@ -595,6 +613,7 @@ mod tests {
             FILE,
             &budget(),
             PROMPT_VERSION + 1,
+            None,
         )
         .unwrap();
         let same = extract(&mut store, &Replay::new(MODEL, [])).unwrap();
@@ -636,6 +655,77 @@ mod tests {
     }
 
     #[test]
+    fn past_the_deadline_nothing_is_asked_or_cached_but_cached_rules_are_still_read() {
+        let mut store = Store::open_in_memory().unwrap();
+        let clock = Instant::now;
+        let passed = Deadline::new(Duration::ZERO, &clock);
+        let ask_nothing = Replay::new(MODEL, []);
+
+        let late = rules(
+            &mut store,
+            &ask_nothing,
+            &location(),
+            FILE,
+            &budget(),
+            PROMPT_VERSION,
+            Some(&passed),
+        );
+        extract(&mut store, &backend(MODEL, &[answer(&[unwrap_rule()])])).unwrap();
+        let cached = rules(
+            &mut store,
+            &ask_nothing,
+            &location(),
+            FILE,
+            &budget(),
+            PROMPT_VERSION,
+            Some(&passed),
+        )
+        .unwrap();
+
+        assert!(matches!(late, Err(RulesError::OutOfTime)), "{:?}", late.err());
+        assert_eq!(cached.extraction, Extraction::Cached);
+        assert_eq!(as_json(&cached.rules), [unwrap_rule()]);
+    }
+
+    /// Times out every call at its time limit, moving `now` on by that much.
+    struct TimesOutAtTheDeadline<'a> {
+        now: &'a Mutex<Instant>,
+    }
+
+    impl Backend for TimesOutAtTheDeadline<'_> {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let limit = request.time_limit.unwrap();
+            *self.now.lock().unwrap() += limit;
+            Err(ModelError::Timeout { after: limit })
+        }
+
+        fn model_id(&self) -> &'static str {
+            MODEL
+        }
+    }
+
+    #[test]
+    fn a_call_cut_at_the_deadline_is_out_of_time_rather_than_a_model_failure() {
+        let mut store = Store::open_in_memory().unwrap();
+        let now = Mutex::new(Instant::now());
+        let clock = || *now.lock().unwrap();
+        let deadline = Deadline::new(Duration::from_secs(60), &clock);
+        let backend = TimesOutAtTheDeadline { now: &now };
+
+        let result = rules(
+            &mut store,
+            &backend,
+            &location(),
+            FILE,
+            &budget(),
+            PROMPT_VERSION,
+            Some(&deadline),
+        );
+
+        assert!(matches!(result, Err(RulesError::OutOfTime)), "{:?}", result.err());
+    }
+
+    #[test]
     fn model_errors_pass_through_and_nothing_is_cached() {
         let mut store = Store::open_in_memory().unwrap();
 
@@ -655,7 +745,8 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
 
         let extracted =
-            rules(&mut store, &Replay::new(MODEL, []), &location(), "", &budget(), 1).unwrap();
+            rules(&mut store, &Replay::new(MODEL, []), &location(), "", &budget(), 1, None)
+                .unwrap();
 
         assert!(extracted.rules.is_empty());
         assert_eq!(extracted.extraction, Extraction::Model { calls: 0, dropped: 0 });
@@ -677,8 +768,9 @@ mod tests {
         let backend = backend(MODEL, &[answer(&[unwrap_rule(), ask_rule()])]);
 
         let files = [
-            super::super::rules(&mut store, &backend, &nested, &budget()).unwrap(),
-            super::super::rules(&mut store, &Replay::new(MODEL, []), &root, &budget()).unwrap(),
+            super::super::rules(&mut store, &backend, &nested, &budget(), None).unwrap(),
+            super::super::rules(&mut store, &Replay::new(MODEL, []), &root, &budget(), None)
+                .unwrap(),
         ];
         let picked = |changed: &[&str]| -> Vec<String> {
             applicable(&files, changed).iter().map(|found| found.location.to_string()).collect()
@@ -780,7 +872,8 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
 
         let extracted =
-            rules(&mut store, &backend, &location(), &text, &budget(), PROMPT_VERSION).unwrap();
+            rules(&mut store, &backend, &location(), &text, &budget(), PROMPT_VERSION, None)
+                .unwrap();
 
         assert_eq!(as_json(&extracted.rules), [in_second, in_third]);
         assert_eq!(extracted.extraction, Extraction::Model { calls: 3, dropped: 1 });
@@ -806,7 +899,8 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
 
         let extracted =
-            rules(&mut store, &backend, &location(), &text, &budget(), PROMPT_VERSION).unwrap();
+            rules(&mut store, &backend, &location(), &text, &budget(), PROMPT_VERSION, None)
+                .unwrap();
 
         assert_eq!(extracted.rules.len(), MAX_RULES);
         assert_eq!(extracted.extraction, Extraction::Model { calls: 2, dropped: 10 });
@@ -825,14 +919,21 @@ mod tests {
     }
 
     #[test]
-    fn requests_a_deterministic_answer_under_the_rules_prompt() {
-        let request = request("user", 1, &Budget { context_tokens: 16_384 });
+    fn asks_at_temperature_0_under_the_rules_prompt_and_retries_as_a_review_pass_does() {
+        let budget = Budget { context_tokens: 16_384 };
+        let first = request("user", 0, &budget);
+        let retry = request("user", 1, &budget);
 
-        assert_eq!(request.system, include_str!("../../../prompts/rules.md"));
-        assert_eq!(*request.schema, *SCHEMA);
+        assert_eq!(first.system, include_str!("../../../prompts/rules.md"));
+        assert_eq!(*first.schema, *SCHEMA);
         assert_eq!(
-            request.sampling,
-            Sampling { temperature: 0.0, seed: 1, context_tokens: 16_384, answer_tokens: 16_384 }
+            first.sampling,
+            Sampling { temperature: 0.0, seed: 0, context_tokens: 16_384, answer_tokens: 16_384 }
+        );
+        assert!(retry.sampling.temperature > 0.0, "{:?}", retry.sampling);
+        assert_eq!(
+            retry.sampling,
+            Sampling { temperature: review::temperature(1), seed: 1, ..first.sampling }
         );
     }
 

@@ -37,6 +37,7 @@ use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
 const ARCHERIGNORE: &str = ".archerignore";
+const GITATTRIBUTES: &str = ".gitattributes";
 const MAX_ARCHERIGNORE_BYTES: u64 = 64 * 1024;
 
 /// What a job reviews with, besides its own repository and the queue.
@@ -281,6 +282,7 @@ fn context_of(
     reviewer: &Reviewer<'_>,
     repo: &Repo,
     job: &Job,
+    deadline: &Deadline<'_>,
     now: Timestamp,
 ) -> Result<Context, Failure> {
     let planned_ratio = queue::planned_ratio(store, job.id)?;
@@ -300,7 +302,7 @@ fn context_of(
         now,
         planned_ratio,
     };
-    let mut context = context::assemble(store, &request, &mut |_| {})?;
+    let mut context = context::assemble_before(store, &request, deadline, &mut |_| {})?;
     if planned_ratio.is_none() {
         queue::keep_planned_ratio(store, job.id, context.budget.ratio.bytes_per_token())?;
     }
@@ -376,7 +378,7 @@ fn review_and_store(
         return Ok((ReviewSummary::skipped(changed, reason), Vec::new()));
     }
     progress.began(ReviewStage::Context);
-    let context = context_of(store, reviewer, &repo, job, started)?;
+    let context = context_of(store, reviewer, &repo, job, deadline, started)?;
     let (mut review, mut cache_errors) =
         match run_review(store, reviewer, &repo, &context, deadline, &on_ask, started) {
             Ok(ran) => ran,
@@ -1059,8 +1061,8 @@ fn run_refutation(
 }
 
 /// The patterns in the `.archerignore` at the root of `tree`, none when there is no such
-/// file, or why it cannot be used. It is read from `tree` rather than the worktree, so a
-/// commit is reviewed by its own rules.
+/// file, or why it cannot be used. It is read from `tree`, the base of the change, rather
+/// than the worktree or the change, so a change cannot leave itself out of review.
 pub(crate) fn read_archerignore(
     repo: &Repo,
     tree: &str,
@@ -1085,14 +1087,22 @@ pub(crate) fn read_archerignore(
 }
 
 /// Why `file` is left out of review, or `None` if it is reviewed. A rename is ignored only
-/// when its new path matches `ignored`, and a deletion when its old path does.
+/// when its new path matches `ignored`, and a deletion when its old path does. A change to
+/// `.archerignore` or a `.gitattributes` is never ignored or taken for generated, since it
+/// changes what later reviews leave out.
 pub(crate) fn skip_reason(
     file: &FileDiff,
     is_generated: impl Fn(&str) -> bool,
     ignored: &GlobList,
 ) -> Option<SkipReason> {
+    let path = file.path();
+    let decides_what_is_left_out =
+        path == ARCHERIGNORE || path.rsplit('/').next() == Some(GITATTRIBUTES);
+    if decides_what_is_left_out {
+        return diff::skip_reason(file, |_| false);
+    }
     diff::skip_reason(file, is_generated)
-        .or_else(|| ignored.matches(file.path()).then_some(SkipReason::Ignored))
+        .or_else(|| ignored.matches(path).then_some(SkipReason::Ignored))
 }
 
 /// Why a job did not complete. Each failure is recorded in the queue as its outcome.
@@ -2521,6 +2531,119 @@ mod tests {
         let summary = review_of(dir.path(), commit, &["calc.py"]);
 
         assert_eq!((summary.files, summary.skipped, summary.calls), (1, 0, 2));
+    }
+
+    #[test]
+    fn an_archerignore_the_reviewed_commit_adds_does_not_skip_its_files() {
+        let dir = new_repo();
+        commit_files(dir.path(), &[("calc.py", "def total(items):\n    return 0\n")], "Start");
+        let commit = commit_files(
+            dir.path(),
+            &[(".archerignore", "*\n"), ("calc.py", "def total(items):\n    return sum(items)\n")],
+            INTENT,
+        );
+
+        let summary = review_of(dir.path(), commit, &[".archerignore", "calc.py"]);
+
+        assert_eq!((summary.files, summary.skipped), (2, 0));
+    }
+
+    #[test]
+    fn attributes_the_reviewed_commit_adds_neither_hide_nor_skip_its_files() {
+        let dir = new_repo();
+        commit_files(dir.path(), &[("calc.py", "def total(items):\n    return 0\n")], "Start");
+        let commit = commit_files(
+            dir.path(),
+            &[
+                (".gitattributes", "* linguist-generated -diff\n"),
+                ("calc.py", "def total(items):\n    return sum(items)\n"),
+            ],
+            INTENT,
+        );
+
+        let summary = review_of(dir.path(), commit, &[".gitattributes", "calc.py"]);
+
+        assert_eq!((summary.files, summary.skipped), (2, 0));
+    }
+
+    #[test]
+    fn changes_to_archerignore_and_gitattributes_are_reviewed_though_their_own_patterns_match() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[
+                (".archerignore", "*\n"),
+                (".gitattributes", "*.py linguist-generated\n"),
+                ("lib/.gitattributes", "* linguist-generated\n"),
+                ("calc.py", "def total(items):\n    return 0\n"),
+            ],
+            "Start",
+        );
+        let commit = commit_files(
+            dir.path(),
+            &[
+                (".archerignore", "*.lock\n"),
+                (".gitattributes", "*.pb.go linguist-generated\n"),
+                ("lib/.gitattributes", "*.pb.go linguist-generated\n"),
+                ("calc.py", "def total(items):\n    return sum(items)\n"),
+            ],
+            INTENT,
+        );
+
+        let summary = review_of(
+            dir.path(),
+            commit,
+            &[".archerignore", ".gitattributes", "lib/.gitattributes"],
+        );
+
+        assert_eq!((summary.files, summary.skipped), (3, 1));
+    }
+
+    #[test]
+    fn a_range_is_left_out_by_the_archerignore_of_its_base() {
+        let dir = new_repo();
+        let base = commit_files(
+            dir.path(),
+            &[(".archerignore", "legacy.py\n"), ("legacy.py", "x = 1\n"), ("calc.py", "x = 1\n")],
+            "Start",
+        );
+        commit_files(dir.path(), &[(".archerignore", "*\n")], "Ignore everything");
+        let head = commit_files(
+            dir.path(),
+            &[("legacy.py", "x = 2\n"), ("calc.py", "def total(items):\n    return 1\n")],
+            INTENT,
+        );
+        let repo = Repo::discover(dir.path()).unwrap();
+
+        let changed = context::changed_files(&repo, &Target::Range { base, head }).unwrap();
+
+        let reviewed: Vec<&str> = changed.reviewed.iter().map(FileDiff::path).collect();
+        let skipped: Vec<&str> = changed.skipped.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!((reviewed, skipped), (vec![".archerignore", "calc.py"], vec!["legacy.py"]));
+    }
+
+    #[test]
+    fn uncommitted_changes_are_left_out_by_the_archerignore_and_attributes_of_head() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[(".archerignore", "legacy.py\n"), ("legacy.py", "x = 1\n"), ("calc.py", "x = 1\n")],
+            "Start",
+        );
+        fs::write(dir.path().join(".archerignore"), "*\n").unwrap();
+        fs::write(dir.path().join(".gitattributes"), "* -diff linguist-generated\n").unwrap();
+        fs::write(dir.path().join("legacy.py"), "x = 2\n").unwrap();
+        fs::write(dir.path().join("calc.py"), "x = 2\n").unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let snapshot = repo.uncommitted_changes().unwrap().unwrap();
+
+        let changed = context::changed_files(&repo, &Target::Snapshot(snapshot)).unwrap();
+
+        let reviewed: Vec<(&str, usize)> =
+            changed.reviewed.iter().map(|file| (file.path(), file.hunks.len())).collect();
+        let skipped: Vec<&str> = changed.skipped.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(reviewed, [(".archerignore", 1), (".gitattributes", 1), ("calc.py", 1)]);
+        assert_eq!(skipped, ["legacy.py"]);
     }
 
     const PLANTED: &str = "return total - 1  # planted";

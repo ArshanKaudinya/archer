@@ -231,9 +231,12 @@ your shell prompt, desktop notifications and git notes.
 - Reviews read why a change was made: your latest requests to Claude, the commit messages
   and the branch.
 - Reviews check changes against the rules in `CLAUDE.md`, `AGENTS.md`, Cursor, Copilot and
-  contributor files.
+  contributor files. A list of rules that breaks its schema is asked for again above
+  temperature 0, as a review pass is, and reading rules keeps to the review's time budget:
+  the files it had no time for are left out of that review and read by a later one.
 - Notes in `.archer/notes/`: markdown files whose scope puts them in every review of the
-  files they cover.
+  files they cover. They are read from the commit before the change, never from the
+  worktree, so neither a change nor an agent can steer its own review with a note.
 - Notes are also found by meaning when `nomic-embed-text` is installed in Ollama.
 - Reviews read past open and rejected findings on the changed files, with the reasons given,
   leaving out the reviewed change's own.
@@ -245,7 +248,9 @@ your shell prompt, desktop notifications and git notes.
   that need trust.
 - `archer context` shows exactly what a review would read, and `--prompt` the messages the
   model gets.
-- A `.archerignore` file, in `.gitignore` syntax, lists files Archer never reviews.
+- A `.archerignore` file, in `.gitignore` syntax, lists files Archer never reviews. It is
+  read from the commit before the change, as `.gitattributes` is, so a change cannot leave
+  itself out of review, and a change to either file is always reviewed.
 - The `context.github_issues` setting fetches the issue a commit links to with `gh`; it is
   off by default.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and the
@@ -342,7 +347,8 @@ your shell prompt, desktop notifications and git notes.
 - ruff and gitleaks do not run when their configuration in the repository extends a file
   outside it.
 - A cloned repository can no longer hold up every review for minutes or fill the disk:
-  guessing changed functions and following links between notes take time in proportion to
+  a changed file over 1 MiB is left out as binary instead of read line by line, guessing
+  changed functions and following links between notes take time in proportion to
   their input, a review follows at most 200 links between notes, and the code index stores
   at most 25,000 rows per file, 2 million per review and 8 million in all, parses for at
   most 30 seconds per review, both trees of the change together, and stops retrying a file

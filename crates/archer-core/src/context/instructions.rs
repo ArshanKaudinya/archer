@@ -17,7 +17,7 @@ use crate::escape;
 use crate::git::{Blob, BlobError, BlobReader, GitError, Repo, TreeFile, TreeFiles};
 use crate::glob::Glob;
 use crate::model::{Backend, ModelError};
-use crate::review::Budget;
+use crate::review::{Budget, Deadline};
 use crate::store::{Store, StoreError};
 use frontmatter::Frontmatter;
 
@@ -428,24 +428,38 @@ pub(crate) enum RulesError {
     /// The cache could not be read or written.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The review's time budget ran out before the model had answered for every piece, so
+    /// nothing was cached and a later review asks again.
+    #[error("the review's time budget ran out before the rules were read")]
+    OutOfTime,
 }
 
 /// The rules in `file`, from the cache when this model and prompt version have read the same
 /// content before, and otherwise from the model, one call per piece of about 12 KiB, which
-/// are then cached.
+/// are then cached. With a `deadline`, no call starts with too little time left before it,
+/// and none outlives it.
 ///
 /// # Errors
 ///
 /// [`RulesError::Model`] if a model call fails, [`RulesError::InvalidOutput`] if the answer
-/// for a piece and its retry are both invalid, or [`RulesError::Store`] if the cache fails.
+/// for a piece and its retry are both invalid, [`RulesError::OutOfTime`] if `deadline` came
+/// first, or [`RulesError::Store`] if the cache fails.
 pub(crate) fn rules(
     store: &mut Store,
     backend: &dyn Backend,
     file: &InstructionFile,
     budget: &Budget,
+    deadline: Option<&Deadline<'_>>,
 ) -> Result<FileRules, RulesError> {
-    let extracted =
-        extract::rules(store, backend, &file.location, &file.text, budget, PROMPT_VERSION)?;
+    let extracted = extract::rules(
+        store,
+        backend,
+        &file.location,
+        &file.text,
+        budget,
+        PROMPT_VERSION,
+        deadline,
+    )?;
     let folder = file.scope.folder();
     let rules = extracted
         .rules

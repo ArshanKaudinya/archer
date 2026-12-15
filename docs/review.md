@@ -353,8 +353,9 @@ lockfile, a vendored or generated file or one `.archerignore` matches, by the sa
 diff is filtered with, is answered `not found: the review leaves this file out: <rule>`;
 `find_references` leaves out uses in such files and says how many. The code index is the
 one the context built for the reviewed tree; a lookup parses nothing new. Notes are those
-the context read from the worktree when the review began. Everything is escaped for the
-prompt. A lookup that finds nothing or asks for what it may not read, such as a path
+the context read from the commit before the change when the review began, and a file is
+left out by the `.archerignore` and `.gitattributes` of that commit, as the diff is.
+Everything is escaped for the prompt. A lookup that finds nothing or asks for what it may not read, such as a path
 outside the repository, a range past the end of the file or a name the index does not
 know, is answered with a `not found:` item saying why, never an error. Uncommitted changes
 have no line history yet.
@@ -885,7 +886,10 @@ review alone, without context assembly:
 its context counts too, within the context's own limits. It bounds how long one job holds
 the model server while the agent, and every job behind it, waits. It is measured on a
 monotonic clock, so a machine that sleeps, or a wall clock that is set, neither skips work
-nor stretches a call.
+nor stretches a call. The context's own model calls, which extract the rules of
+instruction files, keep to the budget as review calls do: none starts with under 10
+seconds left or outlives it, and the files not read in time are left out of the review,
+uncached, for a later review to read (see [context.md](context.md#instruction-files)).
 
 - **One call always runs.** The correctness pass of the riskiest call is asked whatever
   the budget says, once: when its prompt is cut, the smaller calls that replace it are

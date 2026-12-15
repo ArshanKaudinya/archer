@@ -212,8 +212,9 @@ above:
 - **Context engine:** every source in the table above, read from the code under review and
   packed into the model calls of the review by `context::assemble`, and shown by
   `archer context`. Lockfiles, vendored, binary and generated files, and files matched by
-  `.archerignore`, are left out. The budgeter's split and order are in
-  [context.md](context.md#fitting-it-into-the-context-window).
+  `.archerignore`, are left out. `.archerignore`, `.gitattributes` and the notes are read
+  from the commit before the change, so no change decides its own review. The budgeter's
+  split and order are in [context.md](context.md#fitting-it-into-the-context-window).
 - **Review engine:** a correctness, a security and an intent pass, defined as data in one
   list of passes. A job loads its repository's config, assembles its target's context exactly
   as `archer context` does, and makes one model call per pass for each planned call, with
