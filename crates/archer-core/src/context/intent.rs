@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use super::issue;
 pub(crate) use super::issue::IssueError;
-use super::item::{Item as ContextItem, Source};
+use super::item::Item as ContextItem;
 use crate::diff::escape_for_prompt;
 use crate::escape;
 use crate::git::{CommitId, CommitInfo, GitError, Repo};
@@ -471,7 +471,8 @@ pub(super) fn item_within(
         text = cut(text, max_bytes.saturating_sub(CUT_MARKER.len()));
         left_out.push(LeftOut::End { max_bytes });
     }
-    let item = ContextItem::new(Source::Intent, "Intent".to_owned(), Vec::new(), text);
+    let requests_end = blocks.requests_block().map_or(0, |block| block.len()).min(text.len());
+    let item = ContextItem::intent(text, 0..requests_end);
     Ok(IntentContext { item, has_request, left_out })
 }
 
@@ -553,14 +554,17 @@ impl Blocks {
         (requests, messages)
     }
 
+    /// The block of the user's requests, which [`Blocks::render`] puts first.
+    fn requests_block(&self) -> Option<String> {
+        (!self.requests.is_empty()).then(|| labelled_list(REQUESTS_LABEL, &self.requests))
+    }
+
     fn render(&self) -> String {
         let mut blocks = Vec::new();
         if self.nothing_said {
             blocks.push(NOTHING_SAID.to_owned());
         }
-        if !self.requests.is_empty() {
-            blocks.push(labelled_list(REQUESTS_LABEL, &self.requests));
-        }
+        blocks.extend(self.requests_block());
         blocks.extend(self.unreadable.clone());
         if !self.messages.is_empty() {
             blocks.push(labelled_list(MESSAGES_LABEL, &self.messages));
@@ -590,6 +594,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::context::item::Source;
 
     const NOON: &str = "2026-12-12T12:00:00.000Z";
     const AFTER_EVERYTHING: i64 = i64::MAX;
@@ -972,6 +977,12 @@ mod tests {
                  Branch: retry-uploads",
                 short(&id)
             )
+        );
+        assert_eq!(
+            context.item.requests(),
+            "The user's latest requests to the coding agent, newest last:\n\
+             - Add a retry to the uploader\n\
+             - Make it three \\u{7}attempts"
         );
         assert_eq!(context.item.source(), Source::Intent);
         assert_eq!(context.item.title(), "Intent");

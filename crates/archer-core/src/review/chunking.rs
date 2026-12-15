@@ -252,6 +252,7 @@ fn with_hunks(file: &FileDiff, hunks: Vec<Hunk>) -> FileDiff {
         new_path: file.new_path.clone(),
         change: file.change,
         binary: file.binary,
+        cut: file.cut,
         hunks,
     }
 }

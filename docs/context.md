@@ -53,8 +53,8 @@ Some files are never reviewed: package managers' lockfiles, vendored code (anyth
 includes every file over 1 MiB unless `.gitattributes` names a `diff` driver for it, and
 files that `.gitattributes` marks `linguist-generated`. Git never prints the diff of a
 lockfile or of vendored code, so they cost a review nothing. A review reads at most 8 MiB
-of diff, file by file: the files past it are left out as `over_diff_limit`. A review counts
-them all as skipped.
+of diff, file by file, besides the changes to `.archerignore` and `.gitattributes` below:
+the files past it are left out as `over_diff_limit`. A review counts them all as skipped.
 
 To leave out more, commit a `.archerignore` file at the root of your repository. It uses
 `.gitignore` syntax:
@@ -77,7 +77,11 @@ generated/
   `-diff` or `binary` that make git show a file as binary.
 - A change to `.archerignore`, or to a `.gitattributes` in any folder, is always reviewed,
   and shown as text, even when its own patterns match it or the attributes before it mark
-  it binary. Its diff is read first, so the 8 MiB limit never leaves it out.
+  it binary. These changes are read within 1 MiB of diff of their own, far more than they
+  hold in any honest repository, so the 8 MiB of the rest of the change never leaves them
+  out, and they never leave it out. The change those 1 MiB stop in keeps its lines up to
+  there, marked `(cut)` after its status in the diff, so the reviewer still sees what it
+  sets; the changes to them after it are left out as `over_diff_limit`.
 - A renamed file is left out when its new path matches, and a deleted file when its old
   path does.
 - If a line is not a valid pattern, or the file is over 64 KiB or not UTF-8, it leaves out

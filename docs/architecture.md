@@ -212,7 +212,8 @@ above:
 - **Context engine:** every source in the table above, read from the code under review and
   packed into the model calls of the review by `context::assemble`, and shown by
   `archer context`. Lockfiles, vendored, binary and generated files, and files matched by
-  `.archerignore`, are left out, and a review reads at most 8 MiB of diff.
+  `.archerignore`, are left out, and a review reads at most 8 MiB of diff, and 1 MiB more
+  of changes to `.archerignore` and `.gitattributes`.
   `.archerignore`, `.gitattributes`, the notes and the repository's `.archer/config.toml`
   are read from the commit before the change, or from nothing for a change with nothing
   before it, so no change decides its own review. The budgeter's
@@ -246,9 +247,9 @@ above:
   `delivery.min_confidence` (0.9), after merging, and a merged finding holds the severity
   and confidence of one pass's claim, so it is delivered only when one claim passes alone;
   only `deliver` findings reach an agent; a finding whose title, or a run of 40 characters
-  of whose body outside its quotes of code it read and of changed paths, the diff or a context
-  item already holds word for word, as a planted instruction would dictate, the intent,
-  notes and rules aside for a body's prose, is only
+  of whose body outside its quotes of the change's code and of changed paths, the diff or a
+  context item already holds word for word, as a planted instruction would dictate, the
+  user's requests, notes and rules aside for a body's prose, is only
   reported, then and on every later review while the finding reads as that claim; the
   titles of past findings count only when they were dictated. With `review.refute` on,
   which it is not by default, each finding that would be

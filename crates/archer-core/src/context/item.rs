@@ -83,6 +83,10 @@ pub struct Item {
     /// Archer's own words, which no one planted.
     #[serde(skip)]
     honest_titles: Vec<Range<usize>>,
+    /// The bytes of `text` that hold the user's requests to the agent: what a finding about
+    /// the change's intent exists to quote. Empty but in the intent.
+    #[serde(skip)]
+    requests: Range<usize>,
 }
 
 /// One past finding as an item of past findings lists it, each line already cut to length.
@@ -104,7 +108,14 @@ impl Item {
     /// sites of a symbol.
     #[must_use]
     pub(crate) fn new(source: Source, title: String, paths: Vec<String>, text: String) -> Self {
-        Self { source, title, paths, text, tier: Tier::of(source), honest_titles: Vec::new() }
+        let tier = Tier::of(source);
+        Self { source, title, paths, text, tier, honest_titles: Vec::new(), requests: 0..0 }
+    }
+
+    /// The intent, whose bytes `requests` hold the user's requests to the agent.
+    #[must_use]
+    pub(crate) fn intent(text: String, requests: Range<usize>) -> Self {
+        Self { requests, ..Self::new(Source::Intent, "Intent".to_owned(), Vec::new(), text) }
     }
 
     /// The past findings on `paths`, each entry's lines joined by line breaks.
@@ -128,7 +139,7 @@ impl Item {
             }
         }
         let source = Source::PastFindings;
-        Self { source, title, paths, text, tier: Tier::of(source), honest_titles }
+        Self { source, title, paths, text, tier: Tier::of(source), honest_titles, requests: 0..0 }
     }
 
     /// The call sites of a symbol beyond its first [`FIRST_CALLERS`], which are dropped
@@ -142,6 +153,7 @@ impl Item {
             text,
             tier: Some(Tier::CallersBeyondFirst),
             honest_titles: Vec::new(),
+            requests: 0..0,
         }
     }
 
@@ -172,21 +184,36 @@ impl Item {
     /// Its text, each title of a past finding no review found dictated put out as a line
     /// break: what in it someone other than Archer may have written.
     pub(crate) fn text_but_honest_titles(&self) -> Cow<'_, str> {
+        self.text_but(&self.honest_titles)
+    }
+
+    /// The user's requests to the agent that its text holds: empty but in the intent.
+    pub(crate) fn requests(&self) -> &str {
+        self.text.get(self.requests.clone()).unwrap_or_default()
+    }
+
+    /// Its text, the user's requests to the agent put out as a line break.
+    pub(crate) fn text_but_requests(&self) -> Cow<'_, str> {
+        self.text_but(std::slice::from_ref(&self.requests))
+    }
+
+    /// Its text, each of `ranges`, in order, put out as a line break.
+    fn text_but(&self, ranges: &[Range<usize>]) -> Cow<'_, str> {
         let cut = || {
             let mut kept = String::with_capacity(self.text.len());
             let mut from = 0;
-            for title in &self.honest_titles {
-                kept.push_str(self.text.get(from..title.start)?);
+            for range in ranges {
+                kept.push_str(self.text.get(from..range.start)?);
                 kept.push('\n');
-                from = title.end;
+                from = range.end;
             }
             kept.push_str(self.text.get(from..)?);
             Some(kept)
         };
-        if self.honest_titles.is_empty() {
+        if ranges.iter().all(Range::is_empty) {
             return Cow::Borrowed(&self.text);
         }
-        // Reading the whole text, titles too, is the safe side should a range ever be wrong.
+        // Reading the whole text is the safe side should a range ever be wrong.
         cut().map_or(Cow::Borrowed(&self.text), Cow::Owned)
     }
 

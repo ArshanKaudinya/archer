@@ -1112,7 +1112,8 @@ and validated like a review pass's output:
   to: here about 2,297 tokens of instructions and delimiters, plus 812 and 240.
 - `skipped_files` are changed files that are never reviewed, and why: `lockfile`,
   `vendored`, `binary`, `generated`, `ignored` (by `.archerignore`) or `over_diff_limit`
-  (past the 8 MiB of diff a review reads), in path order.
+  (past the 8 MiB of diff a review reads, or the 1 MiB of changes to `.archerignore` and
+  `.gitattributes`), in path order.
 - `unavailable` says which sources, or parts of them, could not be built: a tool missing
   or not trusted, a time limit, the model server down, or git or the database failing. A
   missing tool is never silent.

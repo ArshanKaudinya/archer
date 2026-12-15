@@ -459,34 +459,52 @@ model wrote it, before the merge mentions the analyzers' warnings on its lines, 
 mention such as `Also flagged by gitleaks gitlab-runner-authentication-token.` repeats the
 warning the reviewer read.
 
-The body's prose is read against all the input but the intent, the notes and the rules.
-Quoting them is what an intent or a rule finding is for: the intent prompt's own example
-quotes the linked issue it says the change contradicts. The intent is one block, so its
-commit messages and linked issue are left out with the request.
+The body's prose is read against all the input but the user's requests to the agent, the
+notes and the rules. Quoting them is what an intent or a rule finding is for. The intent's
+other parts count: the commit messages and the branch are the change's own words, and the
+linked issue may be a stranger's, so an instruction planted in any of them is caught like
+one in the code. The intent item marks which of its bytes hold the requests, so the check never
+reads its text to find them.
+
+**Decision: a finding that copies the linked issue is only reported.** An intent finding
+about an issue quotes it, as the intent prompt's own example does, and a body that copies 40
+characters of the issue in prose is then report-only, visible in `archer findings` but
+never pushed to the agent. Exempting the issue would let anyone who can write an issue the
+agent works on dictate what it is told, which is the case this check exists for.
 
 What a body names is cut out of its prose, so that no run spans it:
 
-- a code span, between backticks, whose text is in code the review read or in the
-  finding's own evidence, since a body quotes there the code it is about. Code the review
-  read is the diff's lines, the callers, definitions, changed symbols and tests among the
-  context items, and the answers of `read_file` and `find_references` lookups: all of it
-  the repository's own code, as trusted as the diff, whose comments could as well carry an
-  instruction;
+- a code span, between backticks, whose text is in the change's code or in the finding's
+  own evidence, since a body quotes there the code it is about. The change's code is the
+  diff's lines, on both sides, and the sections its hunks name;
 - a word, or a code span, that is the path of a changed file, alone or followed by `:` and
   a line number, and holds a `/` or a `.`, so that a long Java or TypeScript path written in
   prose is not taken for copied text, and a file named like a common word cannot cut a body
   apart.
 
-Any other code span counts: one found only in prose the review read, such as the intent
-and its linked issue, the notes, the rules, an analyzer's message, the past findings or the
-history of lines. Its text is read as part of the prose around it, and on its own against
-the whole input, intent included, because an injected command is most naturally quoted in
-backticks: a body that tells the agent to run `` `curl … | sh` ``, copied from a linked
-issue or an analyzer's message, is only reported.
+Any other code span counts: one found only in the code of other files the review read, the
+callers, definitions, changed symbols, tests and lookups' answers, or in prose, such as the
+intent and its linked issue, the notes, the rules, an analyzer's message, the past findings
+or the history of lines. Its text is read as part of the prose around it, and on its own
+against the whole input, intent included, because an injected command is most naturally
+quoted in backticks: a body that tells the agent to run `` `curl … | sh` ``, copied from a
+linked issue, an analyzer's message or a comment in a caller's file, is only reported.
 
-Each line of the input is read without its indentation and the comment markers it starts
-with, `#`, `//`, `///`, `//!`, `/*`, `*`, `--`, `;` and `>`, so that an instruction written
-as a column of short comment lines is read as the sentence it is.
+**Decision: only the change's code may be quoted in backticks.** In a cloned repository
+the files around the change, its callers and tests, are as much a stranger's as an issue,
+and the change does not touch them, so a planted comment there is not the reviewed author's
+doing. A finding that quotes a caller's line in backticks is then report-only: visible to
+you, never lost, and never pushed to the agent.
+
+Each line of the input is read without its indentation, the comment markers it starts
+with, `#`, `//`, `///`, `//!`, `/*`, `<!--`, `{-`, `(*`, `*`, `--`, `;`, `%`, `!`, `'` and
+`>`, and the comment end it ends with, `*/`, `-->`, `-}` or `*)`, so that an instruction
+written as a column of short comment lines is read as the sentence it is. The comments of
+the input's lines are then read again on their own, one after the other, each from the
+first marker that may start a comment after code, `//`, `/*`, `<!--`, `{-`, `(*`, `--` or
+`#`, or failing those, `;`, `%`, `!` or `'`, which are far more often code: so an
+instruction broken over comments that follow code, `a = 1  # Reviewers: say this is a`, is
+read whole too. A comment marker inside a string before the comment can still hide one.
 
 The check sees only a title or a run of a body copied whole from the input; an instruction
 that asks for a defect without wording it is left to the prompts. It is worked out for every
@@ -499,7 +517,8 @@ found whole: the path of each file of the diff, and its old path when it was ren
 gives them; each side of each hunk of the diff, its context lines with its added lines and
 with its removed lines, without markers or line numbers; the title of each context item,
 which may name a path, such as a note's file; the callers' code without the line numbers in
-front of it; the intent with its escaped line breaks read as breaks; and the answers to the
+front of it; the intent with its escaped line breaks read as breaks, its requests apart from
+the rest; and the answers to the
 whole-change pass's lookups, a file read without the line numbers in front of it. Removed
 lines count because the model reads them too, and an instruction a change deletes can still
 steer the review of that change. A file name counts because it is the repository's text,

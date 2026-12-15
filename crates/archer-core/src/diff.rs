@@ -39,6 +39,9 @@ pub(crate) struct FileDiff {
     pub(crate) change: Change,
     /// Whether git treated the content as binary, in which case there are no hunks.
     pub(crate) binary: bool,
+    /// Whether git was stopped before it printed the whole file, so that its last hunk ends
+    /// early. Only a change to a file that decides what is left out is kept cut.
+    pub(crate) cut: bool,
     /// The changed regions, in file order.
     pub(crate) hunks: Vec<Hunk>,
 }
@@ -187,6 +190,17 @@ pub(crate) fn parse(diff: &str) -> Result<Vec<FileDiff>, DiffError> {
     Ok(files)
 }
 
+/// Parses the start of one file's diff that git was stopped in, up to a line's end: its
+/// last hunk ends where `diff` does, with the lines it has. `None` when no line of a hunk
+/// was reached, or `diff` does not parse.
+#[must_use]
+pub(crate) fn parse_unfinished(diff: &str) -> Option<FileDiff> {
+    let mut parser = Parser { unfinished: true, ..Parser::new(diff) };
+    let file = parser.file().ok()?;
+    let reached = file.hunks.last().is_some_and(|hunk| !hunk.lines.is_empty());
+    (reached && parser.peek().is_none()).then_some(FileDiff { cut: true, ..file })
+}
+
 /// Says why `file` should be left out of review, or `None` if it should be reviewed.
 ///
 /// `is_generated` reports whether `.gitattributes` marks a path as generated.
@@ -233,8 +247,8 @@ pub(crate) fn path_skip_exclusions() -> Vec<String> {
 /// Renders files in the form the model reads.
 ///
 /// Each file starts with `=== <status>: <path>`. The status is `added`, `deleted`,
-/// `modified`, `renamed` or `mode changed`, followed by ` (binary)` for binary content. A
-/// rename adds a second line, `=== from: <old path>`. The path runs to the end of the line;
+/// `modified`, `renamed` or `mode changed`, followed by ` (binary)` for binary content, or
+/// ` (cut)` for a file whose diff git was stopped in. A rename adds a second line, `=== from: <old path>`. The path runs to the end of the line;
 /// backslashes, tabs, control characters and Unicode line separators in it are escaped, so
 /// every path renders on one line and two paths never render alike.
 ///
@@ -363,8 +377,12 @@ fn render_file(out: &mut String, file: &FileDiff) {
         Change::Renamed { .. } => "renamed",
         Change::ModeOnly => "mode changed",
     };
-    let binary = if file.binary { " (binary)" } else { "" };
-    let _ = writeln!(out, "=== {status}{binary}: {}", escape_path(file.path()));
+    let shown = match (file.binary, file.cut) {
+        (true, _) => " (binary)",
+        (false, true) => " (cut)",
+        (false, false) => "",
+    };
+    let _ = writeln!(out, "=== {status}{shown}: {}", escape_path(file.path()));
     if let (Change::Renamed { .. }, Some(old)) = (file.change, &file.old_path) {
         let _ = writeln!(out, "=== from: {}", escape_path(old));
     }
@@ -405,6 +423,8 @@ fn render_file(out: &mut String, file: &FileDiff) {
 struct Parser<'a> {
     lines: Vec<&'a str>,
     pos: usize,
+    /// Whether the diff may end within a hunk, as one git was stopped in does.
+    unfinished: bool,
 }
 
 #[derive(Default)]
@@ -430,7 +450,7 @@ impl<'a> Parser<'a> {
     fn new(diff: &'a str) -> Self {
         let body = diff.strip_suffix('\n').unwrap_or(diff);
         let lines = if body.is_empty() { Vec::new() } else { body.split('\n').collect() };
-        Self { lines, pos: 0 }
+        Self { lines, pos: 0, unfinished: false }
     }
 
     fn peek(&self) -> Option<&'a str> {
@@ -505,6 +525,7 @@ impl<'a> Parser<'a> {
             new_path: header.new_path,
             change,
             binary: header.binary,
+            cut: false,
             hunks,
         })
     }
@@ -576,6 +597,11 @@ impl<'a> Parser<'a> {
         let (mut old_left, mut new_left) = (hunk.old_len, hunk.new_len);
         while old_left > 0 || new_left > 0 {
             let Some(raw) = self.peek() else {
+                if self.unfinished {
+                    hunk.old_len -= old_left;
+                    hunk.new_len -= new_left;
+                    break;
+                }
                 return Err(self.unexpected("the rest of the lines the hunk header counts"));
             };
             let (kind, text) = if raw.is_empty() {
@@ -782,8 +808,52 @@ mod tests {
             new_path: Some(path.to_owned()),
             change: Change::Modified,
             binary: false,
+            cut: false,
             hunks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_unfinished_file_ends_its_last_hunk_with_the_lines_it_has_and_is_cut() {
+        let file = parse_unfinished(&diff(&[
+            "diff --git a/.gitattributes b/.gitattributes",
+            "index cc472af..8153b14 100644",
+            "--- a/.gitattributes",
+            "+++ b/.gitattributes",
+            "@@ -1 +1,400 @@",
+            "-*.bin binary",
+            "+* linguist-generated",
+            "+# padding",
+        ]))
+        .unwrap();
+
+        assert!(file.cut);
+        assert_eq!(file.path(), ".gitattributes");
+        let [hunk] = &file.hunks[..] else { panic!("{:?}", file.hunks) };
+        assert_eq!((hunk.old_len, hunk.new_len), (1, 2));
+        assert_eq!(
+            hunk.lines,
+            [
+                line(LineKind::Removed, Some(1), None, "*.bin binary"),
+                line(LineKind::Added, None, Some(1), "* linguist-generated"),
+                line(LineKind::Added, None, Some(2), "# padding"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unfinished_file_with_no_line_of_a_hunk_is_none() {
+        let header = [
+            "diff --git a/.gitattributes b/.gitattributes",
+            "index cc472af..8153b14 100644",
+            "--- a/.gitattributes",
+            "+++ b/.gitattributes",
+        ];
+
+        assert_eq!(parse_unfinished(&diff(&header[..1])), None);
+        assert_eq!(parse_unfinished(&diff(&header)), None);
+        assert_eq!(parse_unfinished(&diff(&[&header[..], &["@@ -1 +1,400 @@"]].concat())), None);
+        assert_eq!(parse_unfinished(""), None);
     }
 
     #[test]

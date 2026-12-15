@@ -821,6 +821,7 @@ mod tests {
             new_path: Some(path.to_owned()),
             change: Change::Modified,
             binary: false,
+            cut: false,
             hunks: vec![Hunk {
                 old_start: 1,
                 old_len: old_no - 1,
@@ -838,6 +839,7 @@ mod tests {
             new_path: Some(to.to_owned()),
             change: Change::Renamed { similarity: 100 },
             binary: false,
+            cut: false,
             hunks: Vec::new(),
         }
     }

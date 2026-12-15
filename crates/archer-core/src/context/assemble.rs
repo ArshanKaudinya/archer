@@ -359,10 +359,22 @@ pub struct LeftOut {
 /// The most links from scoped notes that one review follows to the notes they name.
 pub(crate) const MAX_FOLLOWED_LINKS: usize = 200;
 
-/// The most diff a review reads, in bytes: 8 times the 1 MiB past which git shows a file as
-/// binary, room for several of the largest files Archer reads, while no change can make a
-/// review read and parse more, which a review's time budget could not use anyway.
-const MAX_DIFF_BYTES: usize = 8 << 20;
+/// The most diff a review reads, in bytes, of the changes to the files that decide what is
+/// left out and of the rest, each read within its own limit so that neither can push the
+/// other out.
+#[derive(Debug, Clone, Copy)]
+struct DiffLimits {
+    /// Of the changes to `.archerignore` and the `.gitattributes` files.
+    deciding: usize,
+    /// Of the rest of the change.
+    rest: usize,
+}
+
+/// The deciding files may take 1 MiB, the size past which git shows a file as binary: far
+/// more than they hold in any honest repository. The rest may take 8 times that, room for
+/// several of the largest files Archer reads, while no change can make a review read and
+/// parse more, which a review's time budget could not use anyway.
+const DIFF_LIMITS: DiffLimits = DiffLimits { deciding: 1 << 20, rest: 8 << 20 };
 
 /// How long the slow steps of [`assemble`] may take, besides each analyzer's own limit.
 #[derive(Debug, Clone, Copy)]
@@ -632,7 +644,7 @@ impl Change {
 
     /// Its changed files, read as [`changed_files`] reads them.
     fn files(&self, repo: &Repo) -> Result<ChangedFiles, ContextError> {
-        reviewed_files(repo, &self.spec, &self.head, self.governing(), MAX_DIFF_BYTES)
+        reviewed_files(repo, &self.spec, &self.head, self.governing(), DIFF_LIMITS)
     }
 
     /// What to diff for `target`, and a revision naming the tree after the change.
@@ -679,7 +691,7 @@ pub(crate) struct ChangedFiles {
 /// [`ContextError`] when the change cannot be read.
 pub(crate) fn changed_files(repo: &Repo, target: &Target) -> Result<ChangedFiles, ContextError> {
     let (spec, head) = Change::diffed(target);
-    reviewed_files(repo, &spec, &head, &governing_revision(repo, target)?, MAX_DIFF_BYTES)
+    reviewed_files(repo, &spec, &head, &governing_revision(repo, target)?, DIFF_LIMITS)
 }
 
 /// The revision whose `.archerignore`, `.gitattributes` and notes the review of `target`
@@ -716,15 +728,16 @@ fn governing(repo: &Repo, base: Option<&CommitId>) -> Result<String, GitError> {
 }
 
 /// The changed files of the change `spec`, read with the `.archerignore` and
-/// `.gitattributes` of `governing`, and at most `limit` bytes of diff. Git never prints the
-/// files their path leaves out, and prints a change to `.archerignore` or a `.gitattributes`
-/// first and as text, so that it is always shown.
+/// `.gitattributes` of `governing`, within `limits`. Git never prints the files their path
+/// leaves out, and prints a change to `.archerignore` or a `.gitattributes` as text, within
+/// a limit of its own, so that it is always shown: the one that limit stops git in keeps
+/// its lines up to there, marked cut.
 fn reviewed_files(
     repo: &Repo,
     spec: &DiffSpec,
     head: &str,
     governing: &str,
-    limit: usize,
+    limits: DiffLimits,
 ) -> Result<ChangedFiles, ContextError> {
     let listed = repo.diff_paths(spec)?;
     let attributes = repo.attributes_of(governing)?;
@@ -737,15 +750,14 @@ fn reviewed_files(
         .collect();
     let exclusions = diff::path_skip_exclusions();
     let mut files = Vec::new();
-    let mut left = limit;
     let mut cut = false;
     if listed.iter().any(|file| paths_of(file).any(decides_what_is_left_out)) {
         let deciding = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(top,glob){glob}"));
         let pathspecs = [&deciding[..], &exclusions].concat();
-        let read = repo.diff(spec, &attributes, &pathspecs, Content::Text, left)?;
-        (left, cut) =
-            if read.cut { (0, true) } else { (left.saturating_sub(read.text.len()), false) };
+        let read = repo.diff(spec, &attributes, &pathspecs, Content::Text, limits.deciding)?;
+        cut = read.cut;
         files = diff::parse(&read.text)?;
+        files.extend(diff::parse_unfinished(&read.unfinished));
     }
     let others = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(exclude,top,glob){glob}"));
     let read = repo.diff(
@@ -753,7 +765,7 @@ fn reviewed_files(
         &attributes,
         &[&others[..], &exclusions].concat(),
         Content::AsGitSays,
-        left,
+        limits.rest,
     )?;
     cut |= read.cut;
     let mut others = diff::parse(&read.text)?;
@@ -2866,20 +2878,23 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_grafted_onto_nothing_still_follows_the_archerignore_of_its_parent() {
+    fn a_commit_grafted_onto_another_parent_still_follows_the_archerignore_of_its_own() {
         let dir = TempDir::new().unwrap();
         git(dir.path(), &["init", "-q", "-b", "main"]);
         write(dir.path(), "calc.py", "x = 1\n");
         commit(dir.path(), "Start");
+        git(dir.path(), &["checkout", "-q", "-b", "elsewhere"]);
         write(dir.path(), ".archerignore", "*\n");
+        let ignoring = commit(dir.path(), "Ignore everything");
+        git(dir.path(), &["checkout", "-q", "main"]);
         write(dir.path(), "calc.py", "x = 2\n");
-        let grafted = commit(dir.path(), "Ignore everything");
-        git(dir.path(), &["replace", "--graft", grafted.as_str()]);
+        let grafted = commit(dir.path(), "Change calc");
+        git(dir.path(), &["replace", "--graft", grafted.as_str(), ignoring.as_str()]);
         let repo = Repo::discover(dir.path()).unwrap();
 
         let changed = changed_files(&repo, &Target::Commit(grafted)).unwrap();
 
-        assert_eq!(changed_paths(&changed), (vec![".archerignore", "calc.py"], vec![]));
+        assert_eq!(changed_paths(&changed), (vec!["calc.py"], vec![]));
     }
 
     /// A new repository holding `files` in its first commit.
@@ -2898,13 +2913,13 @@ mod tests {
     /// A file left out, and the name of why.
     type Skipped = (String, &'static str);
 
-    /// The files of the commit that writes `files` into `dir`, reading at most `limit` bytes
-    /// of diff, and the files left out with why.
+    /// The files of the commit that writes `files` into `dir`, reading diff within `limits`,
+    /// and the files left out with why.
     fn change_within(
         dir: &Path,
         repo: &Repo,
         files: &[(&str, &str)],
-        limit: usize,
+        limits: DiffLimits,
     ) -> (Vec<(String, usize)>, Vec<Skipped>) {
         for (path, contents) in files {
             write(dir, path, contents);
@@ -2917,7 +2932,7 @@ mod tests {
             &DiffSpec::Commit(commit.clone()),
             commit.as_str(),
             &governing,
-            limit,
+            limits,
         )
         .unwrap();
         let reviewed = changed
@@ -2941,12 +2956,71 @@ mod tests {
         let files: Vec<(&str, &str)> =
             files.iter().map(|(path, text)| (*path, text.as_str())).collect();
 
-        let (reviewed, skipped) = change_within(dir.path(), &repo, &files, 3000);
+        let (reviewed, skipped) =
+            change_within(dir.path(), &repo, &files, DiffLimits { rest: 3000, ..DIFF_LIMITS });
 
         assert_eq!(reviewed, [("a.py".to_owned(), 1)]);
         assert_eq!(
             skipped,
             [("b.py".to_owned(), "over_diff_limit"), ("c.py".to_owned(), "over_diff_limit")]
+        );
+    }
+
+    #[test]
+    fn a_gitattributes_larger_than_the_diff_limit_is_read_whole_and_leaves_the_rest_its_limit() {
+        let (dir, repo) = repo_with(&[(".gitattributes", "*.bin binary\n")]);
+        let padding = "# padding\n".repeat(200);
+        let attributes = format!("* linguist-generated\n{padding}");
+
+        let (reviewed, skipped) = change_within(
+            dir.path(),
+            &repo,
+            &[(".gitattributes", &attributes), ("calc.py", "x = 1\n")],
+            DiffLimits { rest: 1000, ..DIFF_LIMITS },
+        );
+
+        assert_eq!(reviewed, [(".gitattributes".to_owned(), 1), ("calc.py".to_owned(), 1)]);
+        assert_eq!(skipped, []);
+    }
+
+    #[test]
+    fn a_gitattributes_past_its_own_limit_keeps_its_first_lines_marked_cut() {
+        let (dir, repo) = repo_with(&[(".gitattributes", "*.bin binary\n")]);
+        let padding = "# padding\n".repeat(200);
+        write(dir.path(), ".gitattributes", &format!("* linguist-generated\n{padding}"));
+        write(dir.path(), "lib/.gitattributes", "*.dat binary\n");
+        write(dir.path(), "calc.py", "x = 1\n");
+        let commit = commit(dir.path(), "Change");
+        let target = Target::Commit(commit.clone());
+        let governing = governing_revision(&repo, &target).unwrap();
+
+        let changed = reviewed_files(
+            &repo,
+            &DiffSpec::Commit(commit.clone()),
+            commit.as_str(),
+            &governing,
+            DiffLimits { deciding: 1000, ..DIFF_LIMITS },
+        )
+        .unwrap();
+
+        assert_eq!(
+            changed_paths(&changed),
+            (vec![".gitattributes", "calc.py"], vec!["lib/.gitattributes"])
+        );
+        assert_eq!(changed.skipped[0].reason, SkipReason::OverDiffLimit);
+        let attributes = &changed.reviewed[0];
+        assert!(attributes.cut);
+        let added: Vec<&str> = attributes.hunks[0]
+            .lines
+            .iter()
+            .filter(|line| line.kind == LineKind::Added)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(added[0], "* linguist-generated");
+        assert!(added.len() > 1 && added.len() < 201, "{}", added.len());
+        assert!(added[1..].iter().all(|line| *line == "# padding"), "{added:?}");
+        assert!(
+            diff::render(&changed.reviewed).starts_with("=== modified (cut): .gitattributes\n")
         );
     }
 
@@ -2959,7 +3033,7 @@ mod tests {
             dir.path(),
             &repo,
             &[("table.csv", &table), ("calc.py", "x = 1\n")],
-            64 * 1024,
+            DiffLimits { rest: 64 * 1024, ..DIFF_LIMITS },
         );
 
         assert_eq!(reviewed, [("calc.py".to_owned(), 1)]);
@@ -2980,7 +3054,8 @@ mod tests {
             ("scripts/vendor", "x = 1\n"),
         ];
 
-        let (reviewed, skipped) = change_within(dir.path(), &repo, &files, 1000);
+        let (reviewed, skipped) =
+            change_within(dir.path(), &repo, &files, DiffLimits { rest: 1000, ..DIFF_LIMITS });
 
         assert_eq!(
             reviewed,
@@ -3018,7 +3093,7 @@ mod tests {
                 ("lib/.gitattributes", "*.dat binary\n"),
                 ("lib/data.txt", "1\n"),
             ],
-            usize::MAX,
+            DIFF_LIMITS,
         );
 
         assert_eq!(

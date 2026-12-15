@@ -65,12 +65,6 @@ const READ_FILE: &str = "read_file ";
 /// How the title of a `find_references` lookup's answer starts.
 const FIND_REFERENCES: &str = "find_references ";
 
-/// Whether `answer`, a lookup's answer, is the repository's code: lines of a file, or the
-/// places that use a name, rather than notes or the history of lines.
-pub(crate) fn answers_with_code(answer: &Item) -> bool {
-    [READ_FILE, FIND_REFERENCES].iter().any(|start| answer.title().starts_with(start))
-}
-
 impl Lookup {
     /// What it asks for, as an item's title, escaped for the prompt.
     fn title(&self) -> String {
@@ -414,6 +408,7 @@ impl<'a> Sources<'a> {
                     new_path: Some(path.to_owned()),
                     change: Change::Modified,
                     binary: false,
+                    cut: false,
                     hunks: Vec::new(),
                 };
                 let reason = skip_reason(&file, |path| generated.contains(path), ignored)?;

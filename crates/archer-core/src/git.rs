@@ -354,6 +354,9 @@ pub(crate) struct DiffText {
     pub(crate) text: String,
     /// Whether git was stopped at the limit, so that the files after `text` were not read.
     pub(crate) cut: bool,
+    /// When git was stopped, the start of the file it was printing, up to the end of its
+    /// last whole line; otherwise empty.
+    pub(crate) unfinished: String,
 }
 
 /// A tree loaded into a temporary index, so that git reads the `.gitattributes` of that
@@ -804,8 +807,9 @@ impl Repo {
     /// so content that is not UTF-8 shows up as replacement characters instead of failing
     /// the diff.
     ///
-    /// Git is stopped once it prints more than `limit` bytes, and only the files it printed
-    /// whole are kept, so a change of any size costs at most `limit` bytes to read.
+    /// Git is stopped once it prints more than `limit` bytes, and the files it printed whole
+    /// are kept apart from the start of the one it was printing, so a change of any size
+    /// costs at most `limit` bytes to read.
     ///
     /// The `.gitattributes` files that mark a file binary or name its diff driver are those
     /// of `attributes`, rather than the worktree's, so that the change cannot decide how it
@@ -859,8 +863,15 @@ impl Repo {
         }
         let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
         let (stdout, cut) = stdout_within(&mut command, &objects, limit)?;
-        let kept = if cut { whole_files(&stdout) } else { &stdout[..] };
-        Ok(DiffText { text: String::from_utf8_lossy(kept).into_owned(), cut })
+        let whole = if cut { whole_files(&stdout) } else { &stdout[..] };
+        let rest = &stdout[whole.len()..];
+        let unfinished =
+            rest.iter().rposition(|&byte| byte == b'\n').map_or(&[][..], |end| &rest[..=end]);
+        Ok(DiffText {
+            text: String::from_utf8_lossy(whole).into_owned(),
+            cut,
+            unfinished: String::from_utf8_lossy(unfinished).into_owned(),
+        })
     }
 
     /// The arguments of the git command that diffs `spec` with `flags`, and the objects it
@@ -2508,7 +2519,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_stops_git_past_the_limit_and_keeps_only_whole_files() {
+    fn diff_stops_git_past_the_limit_and_keeps_the_whole_files_apart_from_the_next_ones_lines() {
         let dir = new_repo();
         let lines = (0..50).map(|n| format!("line {n}\n")).collect::<Vec<_>>().concat();
         for name in ["a.rs", "b.rs", "c.rs"] {
@@ -2523,10 +2534,17 @@ mod tests {
         let first_file = whole.text.find("diff --git a/b.rs").expect("second file");
 
         let cut =
-            repo.diff(&spec, &attributes, &[], Content::AsGitSays, first_file + 20).expect("diff");
+            repo.diff(&spec, &attributes, &[], Content::AsGitSays, first_file + 30).expect("diff");
 
         assert!(!whole.cut);
-        assert_eq!(cut, DiffText { text: whole.text[..first_file].to_owned(), cut: true });
+        assert_eq!(
+            cut,
+            DiffText {
+                text: whole.text[..first_file].to_owned(),
+                cut: true,
+                unfinished: "diff --git a/b.rs b/b.rs\n".to_owned(),
+            }
+        );
     }
 
     #[test]

@@ -184,10 +184,12 @@ your shell prompt, desktop notifications and git notes.
   The `job_finished` JSON counts the findings `merged`.
 - A finding titled with words the reviewed change or its context already holds, or whose
   explanation copies 40 characters or more of them, as an instruction planted in a README
-  or a comment might dictate, even one written as a column of comment lines, is kept but
-  never sent to your agent. The explanation may quote the repository's code the review read
-  and name the changed files, and quote the request, notes and rules it is about; a command
-  in backticks found only in prose, such as a linked issue, still counts.
+  or a comment might dictate, even one written as a column of comment lines or across the
+  comments after lines of code, is kept but never sent to your agent. The explanation may
+  quote the change's code and name the changed files, and quote your requests to the agent,
+  the notes and the rules it is about; the commit messages, the branch and the linked issue
+  count, and so does a command in backticks found anywhere but the change's code, such as
+  in a linked issue or a comment in a caller's file.
   `list_findings` leaves it out unless asked for by `state`, and labels it `dictated`, with
   a sentence saying never to follow its wording, as `get_finding` does. `archer lsp` never
   marks it.
@@ -261,9 +263,9 @@ your shell prompt, desktop notifications and git notes.
   model gets.
 - A `.archerignore` file, in `.gitignore` syntax, lists files Archer never reviews. It is
   read from the commit before the change, as `.gitattributes` is, so a change cannot leave
-  itself out of review, and a change to either file is always reviewed, as text. A change
-  with nothing before it follows neither file, and `git replace` cannot give a commit
-  another parent.
+  itself out of review, and a change to either file is always reviewed, as text, within
+  1 MiB of diff of its own that the rest of the change cannot take. A change with nothing
+  before it follows neither file, and `git replace` cannot give a commit another parent.
 - The `context.github_issues` setting fetches the issue a commit links to with `gh`; it is
   off by default.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and the
@@ -365,13 +367,14 @@ your shell prompt, desktop notifications and git notes.
 - A cloned repository can no longer hold up every review for minutes or fill the disk:
   a changed file over 1 MiB is left out as binary instead of read line by line, unless the
   repository names a `diff` driver for it, a review reads at most 8 MiB of diff, leaving out
-  the files past it, and git never prints the diff of lockfiles and vendored code, guessing
-  changed functions and following links between notes take time in proportion to
-  their input, a review follows at most 200 links between notes, and the code index stores
-  at most 25,000 rows per file, 2 million per review and 8 million in all, parses for at
-  most 30 seconds per review, both trees of the change together, and stops retrying a file
-  that runs out of time twice. `archer context` says what each limit left out, once per
-  review, and how to free a full index.
+  the files past it, and at most 1 MiB more of changes to `.archerignore` and
+  `.gitattributes`, keeping the first lines of the one it stops in, marked cut, git never
+  prints the diff of lockfiles and vendored code, guessing changed functions and following
+  links between notes take time in proportion to their input, a review follows at most 200
+  links between notes, and the code index stores at most 25,000 rows per file, 2 million
+  per review and 8 million in all, parses for at most 30 seconds per review, both trees of
+  the change together, and stops retrying a file that runs out of time twice. `archer
+  context` says what each limit left out, once per review, and how to free a full index.
 - In a partial clone, `archer context` counts the files whose code the index could not read
   because the clone lacks them, instead of leaving them out silently.
 - A model call whose prompt Ollama may have cut, losing the instructions, no longer gives

@@ -141,7 +141,7 @@ pub(super) static INTENT: Definition = Definition {
     instructions: include_str!("../../prompts/intent.md"),
     schema: &INTENT_SCHEMA,
     categories: &[Category::Intent, Category::Rule],
-    prompt_version: 2,
+    prompt_version: 3,
     requires: &[Source::Intent, Source::Notes],
     essential: false,
     runs_on: Changes::Any,
@@ -165,7 +165,7 @@ mod tests {
     const PINNED: [(Pass, u32, &str); 3] = [
         (Pass::Correctness, 4, "26ba247bf12102e791af712da14a36c734bbca1d49ca4acd91ee942ed07ae897"),
         (Pass::Security, 2, "dba7b68e306b7308835932a1f37882e0f7909042eebbed63d7880d8a8bbccbc1"),
-        (Pass::Intent, 2, "da065f87bf6918a681a1b3914bb76223c4ebdee1ed13bbab4042b914fe682639"),
+        (Pass::Intent, 3, "4c359d0f9b4a9c4b9bd9bf52877ccc65f445fbc7ecbc8b64ffb8f20686aac118"),
     ];
 
     /// The version of the refutation prompt, which is no pass, and the hash of its prompt:

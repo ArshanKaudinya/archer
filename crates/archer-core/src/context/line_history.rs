@@ -306,6 +306,7 @@ mod tests {
             new_path: Some(new_path.to_owned()),
             change: if old_path.is_some() { Change::Modified } else { Change::Added },
             binary: false,
+            cut: false,
             hunks,
         }
     }
