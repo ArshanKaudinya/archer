@@ -925,7 +925,8 @@ monotonic clock, so a machine that sleeps, or a wall clock that is set, neither 
 nor stretches a call. The context's own model calls, which extract the rules of
 instruction files, keep to the budget as review calls do: none starts with under 10
 seconds left or outlives it, and the files not read in time are left out of the review,
-uncached, for a later review to read (see [context.md](context.md#instruction-files)).
+keeping the pieces that were read, for a later review to finish (see
+[context.md](context.md#instruction-files)).
 
 - **One call always runs.** The correctness pass of the riskiest call is asked whatever
   the budget says, once: when its prompt is cut, the smaller calls that replace it are

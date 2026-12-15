@@ -152,7 +152,7 @@ pub(crate) fn load_at(repo: &Repo, tree: &str, dir: &str) -> Notes {
     let Some(root_path) = folder_path(dir, &mut problems) else {
         return Notes { notes: Vec::new(), problems };
     };
-    let listing = match repo.files(tree) {
+    let listing = match repo.files_in(tree, &root_path) {
         Ok(listing) => listing,
         Err(error) => {
             problems.push(problem(&root_path, None, format!("could not be listed: {error}")));

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
@@ -51,6 +51,13 @@ const REPOSITORY_ENV_VARS: &[&str] = &[
     "GIT_PREFIX",
     "GIT_WORK_TREE",
 ];
+
+/// Variables that change how git reads pathspecs, which [`Repo::diff`] writes with magic.
+const PATHSPEC_ENV_VARS: &[&str] =
+    &["GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"];
+
+/// The line that starts each file of a diff, after the newline that ends the one before.
+const FILE_HEADER: &[u8] = b"\ndiff --git ";
 
 const DIFF_FLAGS: &[&str] = &[
     "--no-color",
@@ -313,6 +320,46 @@ pub(crate) enum DiffSpec {
     /// A snapshot's tree against the commit it was taken on, or against the empty tree
     /// if it was taken before the first commit.
     Snapshot(Snapshot),
+}
+
+/// A file a change touches, as `git diff --name-status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiffPath {
+    /// Its path before the change; `None` for an added file.
+    pub(crate) old_path: Option<String>,
+    /// Its path after the change; `None` for a deleted file.
+    pub(crate) new_path: Option<String>,
+}
+
+impl DiffPath {
+    /// The path the file has after the change, or its old path if it was deleted.
+    pub(crate) fn path(&self) -> &str {
+        self.new_path.as_deref().or(self.old_path.as_deref()).unwrap_or_default()
+    }
+}
+
+/// How [`Repo::diff`] shows a file git takes for binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Content {
+    /// As binary, without its lines.
+    AsGitSays,
+    /// As text, whatever `.gitattributes` and its size say.
+    Text,
+}
+
+/// What [`Repo::diff`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiffText {
+    /// The files git printed whole, in its order.
+    pub(crate) text: String,
+    /// Whether git was stopped at the limit, so that the files after `text` were not read.
+    pub(crate) cut: bool,
+}
+
+/// A tree loaded into a temporary index, so that git reads the `.gitattributes` of that
+/// tree rather than the worktree's. The index is removed when this is dropped.
+pub(crate) struct Attributes {
+    index: TemporaryIndex,
 }
 
 /// The worktree recorded as a tree, together with the `HEAD` it was taken against.
@@ -711,22 +758,77 @@ impl Repo {
         Ok(Snapshot { base, tree })
     }
 
-    /// Produces a unified diff with whole surrounding functions as context, and with
-    /// `a/` and `b/` prefixes whatever the user's diff settings are. A file over 1 MiB is
-    /// shown as binary. Git's output is read
-    /// as bytes and converted with [`String::from_utf8_lossy`], so content that is not
-    /// UTF-8 shows up as replacement characters instead of failing the diff.
-    ///
-    /// The `.gitattributes` files that mark a file binary or name its diff driver are read
-    /// from `attributes_from`, a commit or tree id, rather than from the worktree, so that
-    /// the change cannot decide how it is shown. Git reads them from a temporary index of
-    /// that tree, run in an empty folder standing for the worktree.
+    /// The files `spec` changes, as `git diff --name-status` lists them, finding renames as
+    /// [`Repo::diff`] does but reading no content.
     ///
     /// # Errors
     ///
     /// [`GitError::UnknownRevision`] when an object does not exist, or another [`GitError`].
-    pub(crate) fn diff(&self, spec: &DiffSpec, attributes_from: &str) -> Result<String, GitError> {
-        let mut args = vec![
+    pub(crate) fn diff_paths(&self, spec: &DiffSpec) -> Result<Vec<DiffPath>, GitError> {
+        let (args, objects) = self.diff_args(spec, &["--name-status", "-z", "-M"])?;
+        let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+        let mut command = self.git(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let stdout = stdout_naming(&mut command, &objects)?;
+        let text = String::from_utf8_lossy(&stdout);
+        let mut fields = text.split('\0').filter(|field| !field.is_empty());
+        let mut listed = Vec::new();
+        while let Some(status) = fields.next() {
+            let mut path = || {
+                fields
+                    .next()
+                    .map(str::to_owned)
+                    .ok_or_else(|| unexpected(&command, "a status is not followed by its path"))
+            };
+            listed.push(match status.as_bytes().first() {
+                Some(b'A') => DiffPath { old_path: None, new_path: Some(path()?) },
+                Some(b'D') => DiffPath { old_path: Some(path()?), new_path: None },
+                Some(b'R' | b'C') => {
+                    let old = path()?;
+                    DiffPath { old_path: Some(old), new_path: Some(path()?) }
+                }
+                Some(_) => {
+                    let both = path()?;
+                    DiffPath { old_path: Some(both.clone()), new_path: Some(both) }
+                }
+                None => return Err(unexpected(&command, "a status is empty")),
+            });
+        }
+        Ok(listed)
+    }
+
+    /// Produces a unified diff of the files `spec` changes that `pathspecs` match, all of
+    /// them when there are none, with whole surrounding functions as context, and with `a/`
+    /// and `b/` prefixes whatever the user's diff settings are. A file over 1 MiB is shown
+    /// as binary, unless `.gitattributes` names a diff driver for it or `content` asks for
+    /// text. Git's output is read as bytes and converted with [`String::from_utf8_lossy`],
+    /// so content that is not UTF-8 shows up as replacement characters instead of failing
+    /// the diff.
+    ///
+    /// Git is stopped once it prints more than `limit` bytes, and only the files it printed
+    /// whole are kept, so a change of any size costs at most `limit` bytes to read.
+    ///
+    /// The `.gitattributes` files that mark a file binary or name its diff driver are those
+    /// of `attributes`, rather than the worktree's, so that the change cannot decide how it
+    /// is shown. Git runs in an empty folder standing for the worktree.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when an object does not exist, or another [`GitError`].
+    pub(crate) fn diff(
+        &self,
+        spec: &DiffSpec,
+        attributes: &Attributes,
+        pathspecs: &[String],
+        content: Content,
+        limit: usize,
+    ) -> Result<DiffText, GitError> {
+        let mut flags = vec!["-p"];
+        flags.extend(DIFF_FLAGS);
+        if content == Content::Text {
+            flags.push("--text");
+        }
+        let (mut args, objects) = self.diff_args(spec, &flags)?;
+        let mut config = [
             "-c",
             "core.quotePath=false",
             "-c",
@@ -735,45 +837,70 @@ impl Repo {
             // Archer reads a file, rather than printing every line for the review to drop.
             "-c",
             "core.bigFileThreshold=1m",
-        ];
-        let empty_tree;
-        let merge_base;
-        let objects: Vec<&str>;
-        match spec {
-            DiffSpec::Commit(id) => {
-                args.extend(["diff-tree", "-p", "--root", "-m", "--first-parent"]);
-                args.push("--no-commit-id");
-                args.extend(DIFF_FLAGS);
-                objects = vec![id.as_str()];
-            }
-            DiffSpec::Range { base, head } => {
-                args.push("diff");
-                args.extend(DIFF_FLAGS);
-                merge_base = self.merge_base(base, head)?;
-                objects = vec![merge_base.as_str(), head.as_str()];
-            }
-            DiffSpec::Snapshot(Snapshot { base, tree }) => {
-                args.push("diff");
-                args.extend(DIFF_FLAGS);
-                let base = if let Some(base) = base {
-                    base.as_str()
-                } else {
-                    empty_tree = self.empty_tree()?;
-                    empty_tree.as_str()
-                };
-                objects = vec![base, tree.as_str()];
-            }
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        config.append(&mut args);
+        let mut args = config;
+        if !pathspecs.is_empty() {
+            args.push("--".to_owned());
+            args.extend(pathspecs.iter().cloned());
         }
-        args.extend(&objects);
-        let index = self.index_of(attributes_from)?;
-        let worktree = EmptyFolder::beside(&index.path)?;
+        let worktree = EmptyFolder::beside(&attributes.index.path)?;
         let program = git_program(&[&self.worktree, &self.common_dir])?;
-        let mut command = git(program, &worktree.path, &args);
+        let mut command =
+            git(program, &worktree.path, &args.iter().map(String::as_str).collect::<Vec<_>>());
         command
             .env("GIT_DIR", self.git_dir()?)
             .env("GIT_WORK_TREE", &worktree.path)
-            .env("GIT_INDEX_FILE", &index.path);
-        Ok(String::from_utf8_lossy(&stdout_naming(&mut command, &objects)?).into_owned())
+            .env("GIT_INDEX_FILE", &attributes.index.path);
+        for variable in PATHSPEC_ENV_VARS {
+            command.env_remove(variable);
+        }
+        let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+        let (stdout, cut) = stdout_within(&mut command, &objects, limit)?;
+        let kept = if cut { whole_files(&stdout) } else { &stdout[..] };
+        Ok(DiffText { text: String::from_utf8_lossy(kept).into_owned(), cut })
+    }
+
+    /// The arguments of the git command that diffs `spec` with `flags`, and the objects it
+    /// names, which are its last arguments.
+    fn diff_args(
+        &self,
+        spec: &DiffSpec,
+        flags: &[&str],
+    ) -> Result<(Vec<String>, Vec<String>), GitError> {
+        let (command, objects): (&[&str], Vec<String>) = match spec {
+            DiffSpec::Commit(id) => (
+                &["diff-tree", "-r", "--root", "-m", "--first-parent", "--no-commit-id"],
+                vec![id.as_str().to_owned()],
+            ),
+            DiffSpec::Range { base, head } => {
+                let merge_base = self.merge_base(base, head)?;
+                (&["diff"], vec![merge_base.as_str().to_owned(), head.as_str().to_owned()])
+            }
+            DiffSpec::Snapshot(Snapshot { base, tree }) => {
+                let base = match base {
+                    Some(base) => base.as_str().to_owned(),
+                    None => self.empty_tree()?.as_str().to_owned(),
+                };
+                (&["diff"], vec![base, tree.as_str().to_owned()])
+            }
+        };
+        let mut args: Vec<String> =
+            command.iter().chain(flags).map(|&arg| arg.to_owned()).collect();
+        args.extend(objects.iter().cloned());
+        Ok((args, objects))
+    }
+
+    /// `tree`, a commit or tree id, loaded into a temporary index whose `.gitattributes`
+    /// [`Repo::diff`] and [`Repo::generated_paths`] read, leaving the user's index alone.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when `tree` does not exist, or another [`GitError`].
+    pub(crate) fn attributes_of(&self, tree: &str) -> Result<Attributes, GitError> {
+        Ok(Attributes { index: self.index_of(tree)? })
     }
 
     /// A temporary index holding `tree`, a commit or tree id, leaving the user's index alone.
@@ -787,25 +914,21 @@ impl Repo {
         Ok(index)
     }
 
-    /// The paths among `paths` that `.gitattributes` marks `linguist-generated` (set or
-    /// true), reading `.gitattributes` from `tree`, a commit or tree id, rather than from the
-    /// worktree. Git loads `tree` into a temporary index for this, leaving the user's alone.
+    /// The paths among `paths` that the `.gitattributes` of `attributes` mark
+    /// `linguist-generated` (set or true), rather than the worktree's.
     ///
     /// # Errors
     ///
-    /// [`GitError::UnknownRevision`] when `tree` does not exist, [`GitError::UnexpectedOutput`]
-    /// when git's answer does not list exactly the paths asked about, in order, or another
-    /// [`GitError`].
+    /// [`GitError::UnexpectedOutput`] when git's answer does not list exactly the paths
+    /// asked about, in order, or another [`GitError`].
     pub(crate) fn generated_paths(
         &self,
-        tree: &str,
+        attributes: &Attributes,
         paths: &[&str],
     ) -> Result<HashSet<String>, GitError> {
         if paths.is_empty() {
             return Ok(HashSet::new());
         }
-        let index = self.index_of(tree)?;
-
         let mut input = Vec::new();
         for path in paths {
             input.extend_from_slice(path.as_bytes());
@@ -813,7 +936,7 @@ impl Repo {
         }
         let mut command =
             self.git(&["check-attr", "--cached", "-z", "--stdin", GENERATED_ATTRIBUTE])?;
-        command.env("GIT_INDEX_FILE", &index.path);
+        command.env("GIT_INDEX_FILE", &attributes.index.path);
         let output = output_with_input(&mut command, &input)?;
         if !output.status.success() {
             return Err(command_failed(&command, &output));
@@ -1239,6 +1362,9 @@ fn git(program: &Path, cwd: &Path, args: &[&str]) -> Command {
         .current_dir(cwd)
         // In a partial clone git would otherwise download each missing object from the remote.
         .env("GIT_NO_LAZY_FETCH", "1")
+        // A replace ref would let a repository rewrite a commit's parents, and so what
+        // governs its review.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
@@ -1321,6 +1447,66 @@ fn failed_naming(command: &Command, output: &Output, objects: &[&str]) -> GitErr
         Some(object) if missing => GitError::UnknownRevision { rev: (*object).to_owned() },
         _ => command_failed(command, output),
     }
+}
+
+/// Like [`stdout_naming`], but keeps at most `limit` bytes of stdout, and kills git once it
+/// prints more. Returns what was kept and whether git was killed, its status then unread.
+fn stdout_within(
+    command: &mut Command,
+    objects: &[&str],
+    limit: usize,
+) -> Result<(Vec<u8>, bool), GitError> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|source| spawn_failed(command, source))?;
+    let cwd = command.get_current_dir().unwrap_or(Path::new(".")).to_owned();
+    let read_failed =
+        |source| GitError::Io { action: "read the output of git in", path: cwd.clone(), source };
+    let stderr = child.stderr.take();
+    let stdout = child.stdout.take();
+    let (stdout, stderr) = thread::scope(|scope| {
+        let errors = scope.spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut pipe) = stderr {
+                let _ = (&mut pipe).take(STDERR_LIMIT as u64).read_to_end(&mut kept);
+                let _ = io::copy(&mut pipe, &mut io::sink());
+            }
+            kept
+        });
+        let mut bytes = Vec::new();
+        let read = stdout.map_or(Ok(0), |pipe| {
+            pipe.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+                .read_to_end(&mut bytes)
+        });
+        if read.is_err() || bytes.len() > limit {
+            // Killing fails only when git has just exited.
+            let _ = child.kill();
+        }
+        let stderr = errors.join().unwrap_or_default();
+        (read.map(|_| bytes), stderr)
+    });
+    let status = child.wait().map_err(&read_failed)?;
+    let mut stdout = stdout.map_err(read_failed)?;
+    if stdout.len() > limit {
+        stdout.truncate(limit);
+        return Ok((stdout, true));
+    }
+    if !status.success() {
+        return Err(failed_naming(
+            command,
+            &Output { status, stdout: Vec::new(), stderr },
+            objects,
+        ));
+    }
+    Ok((stdout, false))
+}
+
+/// The start of the diff `printed` that holds only whole files: up to the last file header.
+fn whole_files(printed: &[u8]) -> &[u8] {
+    let end = printed
+        .windows(FILE_HEADER.len())
+        .rposition(|window| window == FILE_HEADER)
+        .map_or(0, |at| at + 1);
+    &printed[..end]
 }
 
 fn stdout_text(command: &mut Command) -> Result<String, GitError> {
@@ -1456,6 +1642,14 @@ mod tests {
         let second = commit_all(dir.path(), "Charge the base price");
         let repo = Repo::discover(dir.path()).expect("discover");
         (dir, repo, first, second)
+    }
+
+    /// The whole diff of `spec`, shown as the `.gitattributes` of `attributes_from` say.
+    fn diff_of(repo: &Repo, spec: &DiffSpec, attributes_from: &str) -> Result<String, GitError> {
+        let attributes = repo.attributes_of(attributes_from)?;
+        let read = repo.diff(spec, &attributes, &[], Content::AsGitSays, usize::MAX)?;
+        assert!(!read.cut);
+        Ok(read.text)
     }
 
     fn assert_whole_function_changed(diff: &str) {
@@ -1825,6 +2019,16 @@ mod tests {
     }
 
     #[test]
+    fn commit_info_lists_the_parent_a_replace_ref_grafts_away() {
+        let (dir, repo, first, second) = repo_with_function_change();
+        run_git(dir.path(), &["replace", "--graft", second.as_str()]);
+
+        let info = repo.commit_info(&second).expect("info");
+
+        assert_eq!(info.parents, vec![first]);
+    }
+
+    #[test]
     fn commit_info_reads_latin1_text_without_an_encoding_header() {
         let dir = new_repo();
         let empty_tree = run_git(dir.path(), &["write-tree"]);
@@ -1866,16 +2070,17 @@ mod tests {
         assert_unknown(repo.commits_in_range(&first, &missing).map(drop), missing.as_str());
         assert_unknown(repo.commits_in_range(&missing, &first).map(drop), missing.as_str());
         assert_unknown(
-            repo.diff(&DiffSpec::Commit(missing.clone()), "HEAD").map(drop),
+            diff_of(&repo, &DiffSpec::Commit(missing.clone()), "HEAD").map(drop),
             missing.as_str(),
         );
         assert_unknown(
-            repo.diff(&DiffSpec::Range { base: first.clone(), head: missing.clone() }, "HEAD")
+            diff_of(&repo, &DiffSpec::Range { base: first.clone(), head: missing.clone() }, "HEAD")
                 .map(drop),
             missing.as_str(),
         );
         assert_unknown(
-            repo.diff(
+            diff_of(
+                &repo,
                 &DiffSpec::Snapshot(Snapshot { base: Some(first), tree: missing_tree.clone() }),
                 "HEAD",
             )
@@ -1932,7 +2137,7 @@ mod tests {
     fn diff_of_a_commit_shows_the_whole_changed_function() {
         let (_dir, repo, _, second) = repo_with_function_change();
 
-        let diff = repo.diff(&DiffSpec::Commit(second), "HEAD").expect("diff");
+        let diff = diff_of(&repo, &DiffSpec::Commit(second), "HEAD").expect("diff");
 
         assert_whole_function_changed(&diff);
     }
@@ -1941,7 +2146,7 @@ mod tests {
     fn diff_of_a_root_commit_shows_added_files() {
         let (_dir, repo, first, _) = repo_with_function_change();
 
-        let diff = repo.diff(&DiffSpec::Commit(first), "HEAD").expect("diff");
+        let diff = diff_of(&repo, &DiffSpec::Commit(first), "HEAD").expect("diff");
 
         assert!(diff.contains("--- /dev/null\n+++ b/lib.rs"), "{diff}");
     }
@@ -1959,7 +2164,7 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let merge = repo.resolve_commit("HEAD").expect("merge");
 
-        let diff = repo.diff(&DiffSpec::Commit(merge), "HEAD").expect("diff");
+        let diff = diff_of(&repo, &DiffSpec::Commit(merge), "HEAD").expect("diff");
 
         assert!(diff.contains("+++ b/topic.txt"), "{diff}");
         assert!(!diff.contains("main.txt"), "{diff}");
@@ -1978,9 +2183,9 @@ mod tests {
         let base = commit_all(dir.path(), "Add main");
         let repo = Repo::discover(dir.path()).expect("discover");
 
-        let diff = repo
-            .diff(&DiffSpec::Range { base: base.clone(), head: head.clone() }, "HEAD")
-            .expect("diff");
+        let diff =
+            diff_of(&repo, &DiffSpec::Range { base: base.clone(), head: head.clone() }, "HEAD")
+                .expect("diff");
 
         assert_eq!(repo.commits_in_range(&base, &head).expect("range"), [head]);
         assert_ne!(base, fork);
@@ -1998,9 +2203,9 @@ mod tests {
         let head = commit_all(dir.path(), "Second history");
         let repo = Repo::discover(dir.path()).expect("discover");
 
-        let error = repo
-            .diff(&DiffSpec::Range { base: base.clone(), head: head.clone() }, "HEAD")
-            .expect_err("no merge base");
+        let error =
+            diff_of(&repo, &DiffSpec::Range { base: base.clone(), head: head.clone() }, "HEAD")
+                .expect_err("no merge base");
 
         assert!(
             matches!(&error, GitError::NoMergeBase { base: b, head: h } if *b == base.as_str() && *h == head.as_str()),
@@ -2013,8 +2218,7 @@ mod tests {
         let (_dir, repo, first, _) = repo_with_function_change();
         let missing: CommitId = "0123456789abcdef0123456789abcdef01234567".parse().expect("id");
 
-        let error = repo
-            .diff(&DiffSpec::Range { base: first, head: missing.clone() }, "HEAD")
+        let error = diff_of(&repo, &DiffSpec::Range { base: first, head: missing.clone() }, "HEAD")
             .expect_err("missing");
 
         assert!(
@@ -2027,7 +2231,8 @@ mod tests {
     fn diff_of_a_range_shows_the_whole_changed_function() {
         let (_dir, repo, first, second) = repo_with_function_change();
 
-        let diff = repo.diff(&DiffSpec::Range { base: first, head: second }, "HEAD").expect("diff");
+        let diff =
+            diff_of(&repo, &DiffSpec::Range { base: first, head: second }, "HEAD").expect("diff");
 
         assert_whole_function_changed(&diff);
     }
@@ -2042,7 +2247,7 @@ mod tests {
         let snapshot = repo.snapshot_worktree().expect("snapshot");
         commit_all(dir.path(), "Charge the base price");
 
-        let diff = repo.diff(&DiffSpec::Snapshot(snapshot.clone()), "HEAD").expect("diff");
+        let diff = diff_of(&repo, &DiffSpec::Snapshot(snapshot.clone()), "HEAD").expect("diff");
 
         assert_eq!(snapshot.base, Some(first));
         assert_whole_function_changed(&diff);
@@ -2058,7 +2263,7 @@ mod tests {
         let second = commit_all(dir.path(), "Add a large table");
         let repo = Repo::discover(dir.path()).expect("discover");
 
-        let diff = repo.diff(&DiffSpec::Commit(second), "HEAD").expect("diff");
+        let diff = diff_of(&repo, &DiffSpec::Commit(second), "HEAD").expect("diff");
 
         assert!(diff.contains("Binary files /dev/null and b/large.csv differ"), "{diff}");
         assert!(diff.contains("+1,2\n"), "{diff}");
@@ -2080,8 +2285,10 @@ mod tests {
         write(dir.path(), "sub/.gitattributes", "* binary\n");
         let repo = Repo::discover(dir.path()).expect("discover");
 
-        let before = repo.diff(&DiffSpec::Commit(second.clone()), first.as_str()).expect("diff");
-        let after = repo.diff(&DiffSpec::Commit(second.clone()), second.as_str()).expect("diff");
+        let before =
+            diff_of(&repo, &DiffSpec::Commit(second.clone()), first.as_str()).expect("diff");
+        let after =
+            diff_of(&repo, &DiffSpec::Commit(second.clone()), second.as_str()).expect("diff");
 
         for shown in ["+* -diff", "+x = 2", "+y = 2"] {
             assert!(before.contains(shown), "{shown}: {before}");
@@ -2098,8 +2305,8 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let snapshot = repo.snapshot_worktree().expect("snapshot");
 
-        let diff =
-            repo.diff(&DiffSpec::Snapshot(snapshot.clone()), snapshot.tree.as_str()).expect("diff");
+        let diff = diff_of(&repo, &DiffSpec::Snapshot(snapshot.clone()), snapshot.tree.as_str())
+            .expect("diff");
 
         assert_eq!(snapshot.base, None);
         assert!(diff.contains("--- /dev/null\n+++ b/new.txt"), "{diff}");
@@ -2127,7 +2334,7 @@ mod tests {
             DiffSpec::Range { base: first, head: second },
             DiffSpec::Snapshot(snapshot),
         ] {
-            let diff = repo.diff(&spec, "HEAD").expect("diff");
+            let diff = diff_of(&repo, &spec, "HEAD").expect("diff");
 
             assert_whole_function_changed(&diff);
             assert!(!diff.contains('\u{1b}'), "{spec:?}: {diff}");
@@ -2271,6 +2478,58 @@ mod tests {
     }
 
     #[test]
+    fn diff_paths_lists_additions_deletions_changes_and_renames_without_quoting() {
+        let dir = new_repo();
+        let lines = (0..20).map(|n| format!("line {n}\n")).collect::<Vec<_>>().concat();
+        write(dir.path(), "kept.rs", "a\n");
+        write(dir.path(), "gone.rs", "b\n");
+        write(dir.path(), "old name.rs", &lines);
+        commit_all(dir.path(), "Start");
+        fs::remove_file(dir.path().join("gone.rs")).expect("remove");
+        fs::rename(dir.path().join("old name.rs"), dir.path().join("naïve\tname.rs"))
+            .expect("rename");
+        write(dir.path(), "kept.rs", "c\n");
+        write(dir.path(), "new.rs", "d\n");
+        let commit = commit_all(dir.path(), "Change");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let listed = repo.diff_paths(&DiffSpec::Commit(commit)).expect("paths");
+
+        let path = |path: &str| Some(path.to_owned());
+        assert_eq!(
+            listed,
+            [
+                DiffPath { old_path: path("gone.rs"), new_path: None },
+                DiffPath { old_path: path("kept.rs"), new_path: path("kept.rs") },
+                DiffPath { old_path: path("old name.rs"), new_path: path("naïve\tname.rs") },
+                DiffPath { old_path: None, new_path: path("new.rs") },
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_stops_git_past_the_limit_and_keeps_only_whole_files() {
+        let dir = new_repo();
+        let lines = (0..50).map(|n| format!("line {n}\n")).collect::<Vec<_>>().concat();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            write(dir.path(), name, &lines);
+        }
+        let commit = commit_all(dir.path(), "Add");
+        let repo = Repo::discover(dir.path()).expect("discover");
+        let attributes = repo.attributes_of(commit.as_str()).expect("attributes");
+        let spec = DiffSpec::Commit(commit);
+        let whole =
+            repo.diff(&spec, &attributes, &[], Content::AsGitSays, usize::MAX).expect("diff");
+        let first_file = whole.text.find("diff --git a/b.rs").expect("second file");
+
+        let cut =
+            repo.diff(&spec, &attributes, &[], Content::AsGitSays, first_file + 20).expect("diff");
+
+        assert!(!whole.cut);
+        assert_eq!(cut, DiffText { text: whole.text[..first_file].to_owned(), cut: true });
+    }
+
+    #[test]
     fn generated_paths_lists_only_paths_marked_set_or_true() {
         let dir = new_repo();
         write(
@@ -2287,7 +2546,7 @@ mod tests {
 
         let generated = repo
             .generated_paths(
-                commit.as_str(),
+                &repo.attributes_of(commit.as_str()).expect("attributes"),
                 &["gen/api.rs", "src/schema.rs", "unset.rs", "false.rs", "other.rs", "plain.rs"],
             )
             .expect("check attributes");
@@ -2306,8 +2565,12 @@ mod tests {
         write(dir.path(), ".gitattributes", "* linguist-generated\n");
         let repo = Repo::discover(dir.path()).expect("discover");
 
-        let generated =
-            repo.generated_paths(commit.as_str(), &["gen.rs", "lib.rs"]).expect("check attributes");
+        let generated = repo
+            .generated_paths(
+                &repo.attributes_of(commit.as_str()).expect("attributes"),
+                &["gen.rs", "lib.rs"],
+            )
+            .expect("check attributes");
 
         assert_eq!(generated, HashSet::from(["gen.rs".to_owned()]));
     }
@@ -2321,8 +2584,12 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let snapshot = repo.snapshot_worktree().expect("snapshot");
 
-        let generated =
-            repo.generated_paths(snapshot.tree.as_str(), &["lib.rs"]).expect("check attributes");
+        let generated = repo
+            .generated_paths(
+                &repo.attributes_of(snapshot.tree.as_str()).expect("attributes"),
+                &["lib.rs"],
+            )
+            .expect("check attributes");
 
         assert_eq!(generated, HashSet::from(["lib.rs".to_owned()]));
     }
@@ -2336,7 +2603,7 @@ mod tests {
 
         let generated = repo
             .generated_paths(
-                commit.as_str(),
+                &repo.attributes_of(commit.as_str()).expect("attributes"),
                 &["dir with space/naïve é.rs", "dir with space/plain.rs"],
             )
             .expect("check attributes");
@@ -2354,18 +2621,19 @@ mod tests {
             (0..20_000).map(|i| format!("src/module_{i:05}/file.gen.rs")).collect();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
 
-        let generated = repo.generated_paths(commit.as_str(), &paths).expect("check attributes");
+        let attributes = repo.attributes_of(commit.as_str()).expect("attributes");
+        let generated = repo.generated_paths(&attributes, &paths).expect("check attributes");
 
         assert_eq!(generated.len(), paths.len());
     }
 
     #[test]
-    fn generated_paths_reports_a_missing_tree_as_an_unknown_revision() {
+    fn attributes_of_a_missing_tree_is_an_unknown_revision() {
         let dir = new_repo();
         let repo = Repo::discover(dir.path()).expect("discover");
         let missing = "0123456789abcdef0123456789abcdef01234567";
 
-        let error = repo.generated_paths(missing, &["a.rs"]).expect_err("missing tree");
+        let error = repo.attributes_of(missing).err().expect("missing tree");
 
         assert!(matches!(&error, GitError::UnknownRevision { rev } if rev == missing), "{error:?}");
         assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
@@ -2375,10 +2643,15 @@ mod tests {
     fn generated_paths_of_no_paths_does_not_run_git() {
         let dir = new_repo();
         let repo = Repo::discover(dir.path()).expect("discover");
+        let empty = repo.empty_tree().expect("empty tree");
+        let attributes = repo.attributes_of(empty.as_str()).expect("attributes");
         drop(dir);
 
-        assert_eq!(repo.generated_paths("HEAD", &[]).expect("no paths"), HashSet::new());
-        assert!(repo.generated_paths("HEAD", &["a.rs"]).is_err(), "git fails without a worktree");
+        assert_eq!(repo.generated_paths(&attributes, &[]).expect("no paths"), HashSet::new());
+        assert!(
+            repo.generated_paths(&attributes, &["a.rs"]).is_err(),
+            "git fails without a worktree"
+        );
     }
 
     #[test]

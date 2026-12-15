@@ -33,10 +33,14 @@ use crate::config::{Config, ConfigWarning};
 use crate::diff::{
     self, DiffError, FileDiff, LineKind, SkipReason, escape_for_prompt, escape_path,
 };
-use crate::engine::{read_archerignore, skip_reason};
+use crate::engine::{
+    DECIDING_WHAT_IS_LEFT_OUT, decides_what_is_left_out, read_archerignore, skip_reason,
+};
 use crate::escape;
 use crate::event::ReviewTarget;
-use crate::git::{BlobId, CommitId, DiffSpec, GitError, Repo, TreeFiles, TreeId};
+use crate::git::{
+    BlobId, CommitId, Content, DiffPath, DiffSpec, GitError, Repo, TreeFiles, TreeId,
+};
 use crate::glob::{Glob, GlobList};
 use crate::index;
 use crate::model::{Backend, ModelError};
@@ -355,6 +359,11 @@ pub struct LeftOut {
 /// The most links from scoped notes that one review follows to the notes they name.
 pub(crate) const MAX_FOLLOWED_LINKS: usize = 200;
 
+/// The most diff a review reads, in bytes: 8 times the 1 MiB past which git shows a file as
+/// binary, room for several of the largest files Archer reads, while no change can make a
+/// review read and parse more, which a review's time budget could not use anyway.
+const MAX_DIFF_BYTES: usize = 8 << 20;
+
 /// How long the slow steps of [`assemble`] may take, besides each analyzer's own limit.
 #[derive(Debug, Clone, Copy)]
 struct TimeLimits {
@@ -426,12 +435,13 @@ pub fn assemble(
     request: &Request<'_>,
     progress: &mut dyn FnMut(Step),
 ) -> Result<Context, ContextError> {
-    assemble_within(store, request, None, progress, TIME_LIMITS)
+    assemble_within(store, request, None, None, progress, TIME_LIMITS)
 }
 
-/// [`assemble`], for a review that must be done by `deadline`: no rules are extracted from
-/// instruction files once it has come, so those files are listed as unavailable, left
-/// uncached for a later review to read.
+/// [`assemble`], for a review that must be done by `deadline` and has read the `changed`
+/// files of its target already: no rules are extracted from instruction files once the
+/// deadline has come, so those files are listed as unavailable, for a later review to
+/// finish.
 ///
 /// # Errors
 ///
@@ -439,15 +449,18 @@ pub fn assemble(
 pub(crate) fn assemble_before(
     store: &mut Store,
     request: &Request<'_>,
+    changed: ChangedFiles,
     deadline: &Deadline<'_>,
     progress: &mut dyn FnMut(Step),
 ) -> Result<Context, ContextError> {
-    assemble_within(store, request, Some(deadline), progress, TIME_LIMITS)
+    assemble_within(store, request, Some(changed), Some(deadline), progress, TIME_LIMITS)
 }
 
+/// Builds the context, from the `changed` files of the target when they were read already.
 fn assemble_within(
     store: &mut Store,
     request: &Request<'_>,
+    changed: Option<ChangedFiles>,
     deadline: Option<&Deadline<'_>>,
     progress: &mut dyn FnMut(Step),
     limits: TimeLimits,
@@ -461,8 +474,8 @@ fn assemble_within(
             missing.unavailable(Source::Rules, warning);
         }
     }
-    let ChangedFiles { reviewed: files, skipped: skipped_files, unavailable, .. } =
-        reviewed_files(repo, &change.spec, &change.head, change.governing())?;
+    let changed = changed.map_or_else(|| change.files(repo), Ok)?;
+    let ChangedFiles { reviewed: files, skipped: skipped_files, unavailable, .. } = changed;
     missing.unavailable.extend(unavailable);
     let context_tokens = request.config.model.context_tokens;
     let (ratio, source) = ratio_to_plan_with(store, request)?;
@@ -592,6 +605,8 @@ struct Change {
     tree: TreeId,
     /// The commit before the change, if there is one.
     base: Option<CommitId>,
+    /// The revision whose `.archerignore`, `.gitattributes` and notes the review follows.
+    governing: String,
     /// The commits reviewed, oldest first; none for uncommitted changes.
     commits: Vec<CommitId>,
 }
@@ -600,25 +615,24 @@ impl Change {
     fn read(repo: &Repo, target: &Target) -> Result<Change, GitError> {
         let (spec, head) = Change::diffed(target);
         let base = base_of(repo, target)?;
-        Ok(match target {
-            Target::Commit(id) => {
-                Change { spec, head, tree: repo.tree_of(id)?, base, commits: vec![id.clone()] }
+        let governing = governing(repo, base.as_ref())?;
+        let (tree, commits) = match target {
+            Target::Commit(id) => (repo.tree_of(id)?, vec![id.clone()]),
+            Target::Range { base: range_base, head: head_commit } => {
+                (repo.tree_of(head_commit)?, repo.commits_in_range(range_base, head_commit)?)
             }
-            Target::Range { base: range_base, head: head_commit } => Change {
-                spec,
-                head,
-                tree: repo.tree_of(head_commit)?,
-                base,
-                commits: repo.commits_in_range(range_base, head_commit)?,
-            },
-            Target::Snapshot(snapshot) => {
-                Change { spec, head, tree: snapshot.tree.clone(), base, commits: Vec::new() }
-            }
-        })
+            Target::Snapshot(snapshot) => (snapshot.tree.clone(), Vec::new()),
+        };
+        Ok(Change { spec, head, tree, base, governing, commits })
     }
 
     fn governing(&self) -> &str {
-        governing(self.base.as_ref(), &self.head)
+        &self.governing
+    }
+
+    /// Its changed files, read as [`changed_files`] reads them.
+    fn files(&self, repo: &Repo) -> Result<ChangedFiles, ContextError> {
+        reviewed_files(repo, &self.spec, &self.head, self.governing(), MAX_DIFF_BYTES)
     }
 
     /// What to diff for `target`, and a revision naming the tree after the change.
@@ -645,7 +659,7 @@ impl Change {
 }
 
 /// The changed files of a target: those a review reads, and those it leaves out.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChangedFiles {
     /// A revision naming the tree after the change.
     pub(crate) head: String,
@@ -665,20 +679,18 @@ pub(crate) struct ChangedFiles {
 /// [`ContextError`] when the change cannot be read.
 pub(crate) fn changed_files(repo: &Repo, target: &Target) -> Result<ChangedFiles, ContextError> {
     let (spec, head) = Change::diffed(target);
-    reviewed_files(repo, &spec, &head, &governing_revision(repo, target)?)
+    reviewed_files(repo, &spec, &head, &governing_revision(repo, target)?, MAX_DIFF_BYTES)
 }
 
 /// The revision whose `.archerignore`, `.gitattributes` and notes the review of `target`
 /// follows, as [`assemble`] reads them: the commit before the change, or for a change with
-/// nothing before it, the change itself.
+/// nothing before it, the empty tree.
 ///
 /// # Errors
 ///
 /// [`GitError`] when the commit before the change cannot be read.
 pub(crate) fn governing_revision(repo: &Repo, target: &Target) -> Result<String, GitError> {
-    let (_, head) = Change::diffed(target);
-    let base = base_of(repo, target)?;
-    Ok(governing(base.as_ref(), &head).to_owned())
+    governing(repo, base_of(repo, target)?.as_ref())
 }
 
 /// The commit before the change `target`: a commit's first parent, a range's merge base, or
@@ -693,28 +705,86 @@ fn base_of(repo: &Repo, target: &Target) -> Result<Option<CommitId>, GitError> {
 }
 
 /// The revision whose `.archerignore`, `.gitattributes` and notes a review of the change
-/// from `base` to `head` follows: `base`, so that a change cannot decide how it is itself
-/// reviewed, or `head` when there is nothing before it.
-fn governing<'a>(base: Option<&'a CommitId>, head: &'a str) -> &'a str {
-    base.map_or(head, CommitId::as_str)
+/// from `base` follows: `base`, so that a change cannot decide how it is itself reviewed,
+/// or the empty tree when there is nothing before it, so that a change made baseless
+/// follows nothing rather than itself.
+fn governing(repo: &Repo, base: Option<&CommitId>) -> Result<String, GitError> {
+    match base {
+        Some(base) => Ok(base.as_str().to_owned()),
+        None => Ok(repo.empty_tree()?.as_str().to_owned()),
+    }
 }
 
+/// The changed files of the change `spec`, read with the `.archerignore` and
+/// `.gitattributes` of `governing`, and at most `limit` bytes of diff. Git never prints the
+/// files their path leaves out, and prints a change to `.archerignore` or a `.gitattributes`
+/// first and as text, so that it is always shown.
 fn reviewed_files(
     repo: &Repo,
     spec: &DiffSpec,
     head: &str,
     governing: &str,
+    limit: usize,
 ) -> Result<ChangedFiles, ContextError> {
-    let mut files = diff::parse(&repo.diff(spec, governing)?)?;
+    let listed = repo.diff_paths(spec)?;
+    let attributes = repo.attributes_of(governing)?;
+    let mut skipped: Vec<SkippedFile> = listed
+        .iter()
+        .filter_map(|file| {
+            let reason = diff::path_skip_reason(file.path())?;
+            Some(SkippedFile { path: file.path().to_owned(), reason })
+        })
+        .collect();
+    let exclusions = diff::path_skip_exclusions();
+    let mut files = Vec::new();
+    let mut left = limit;
+    let mut cut = false;
+    if listed.iter().any(|file| paths_of(file).any(decides_what_is_left_out)) {
+        let deciding = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(top,glob){glob}"));
+        let pathspecs = [&deciding[..], &exclusions].concat();
+        let read = repo.diff(spec, &attributes, &pathspecs, Content::Text, left)?;
+        (left, cut) =
+            if read.cut { (0, true) } else { (left.saturating_sub(read.text.len()), false) };
+        files = diff::parse(&read.text)?;
+    }
+    let others = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(exclude,top,glob){glob}"));
+    let read = repo.diff(
+        spec,
+        &attributes,
+        &[&others[..], &exclusions].concat(),
+        Content::AsGitSays,
+        left,
+    )?;
+    cut |= read.cut;
+    let mut others = diff::parse(&read.text)?;
+    for file in files {
+        let at = others.partition_point(|other| other.path() < file.path());
+        others.insert(at, file);
+    }
+    let mut files = others;
+    if cut {
+        let reached: HashSet<&str> = files
+            .iter()
+            .flat_map(|file| [file.old_path.as_deref(), file.new_path.as_deref()])
+            .flatten()
+            .collect();
+        let unreached = listed.iter().filter(|file| {
+            diff::path_skip_reason(file.path()).is_none()
+                && !paths_of(file).any(|path| reached.contains(path))
+        });
+        skipped.extend(unreached.map(|file| SkippedFile {
+            path: file.path().to_owned(),
+            reason: SkipReason::OverDiffLimit,
+        }));
+    }
     let paths: Vec<&str> = files.iter().map(FileDiff::path).collect();
-    let generated = repo.generated_paths(governing, &paths)?;
+    let generated = repo.generated_paths(&attributes, &paths)?;
     let mut unavailable = None;
     let ignored = read_archerignore(repo, governing)?.unwrap_or_else(|problem| {
         let detail = escape::for_display(&problem).into_owned();
         unavailable = Some(Unavailable { source: Source::Diff, detail });
         GlobList::default()
     });
-    let mut skipped = Vec::new();
     files.retain(|file| match skip_reason(file, |path| generated.contains(path), &ignored) {
         Some(reason) => {
             skipped.push(SkippedFile { path: file.path().to_owned(), reason });
@@ -722,7 +792,13 @@ fn reviewed_files(
         }
         None => true,
     });
+    skipped.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(ChangedFiles { head: head.to_owned(), reviewed: files, skipped, unavailable })
+}
+
+/// The paths `file` has before and after the change.
+fn paths_of(file: &DiffPath) -> impl Iterator<Item = &str> {
+    [file.old_path.as_deref(), file.new_path.as_deref()].into_iter().flatten()
 }
 
 /// What every source reads.
@@ -1971,7 +2047,7 @@ mod tests {
                 now: T0,
                 planned_ratio: None,
             };
-            assemble_within(&mut self.store, &request, deadline, &mut |_| {}, limits).unwrap()
+            assemble_within(&mut self.store, &request, None, deadline, &mut |_| {}, limits).unwrap()
         }
     }
 
@@ -2758,5 +2834,201 @@ mod tests {
             "{left_out}"
         );
         assert!(!left_out.contains(INCOMPLETE), "{left_out}");
+    }
+
+    fn changed_paths(changed: &ChangedFiles) -> (Vec<&str>, Vec<&str>) {
+        let reviewed = changed.reviewed.iter().map(FileDiff::path).collect();
+        let skipped = changed.skipped.iter().map(|file| file.path.as_str()).collect();
+        (reviewed, skipped)
+    }
+
+    #[test]
+    fn a_change_with_nothing_before_it_follows_no_archerignore_or_attributes() {
+        let dir = TempDir::new().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        write(dir.path(), ".archerignore", "*\n");
+        write(dir.path(), ".gitattributes", "* linguist-generated -diff\n");
+        write(dir.path(), "calc.py", "x = 1\n");
+        let root = commit(dir.path(), "Start");
+        let repo = Repo::discover(dir.path()).unwrap();
+        let target = Target::Commit(root);
+
+        let changed = changed_files(&repo, &target).unwrap();
+
+        assert_eq!(
+            changed_paths(&changed),
+            (vec![".archerignore", ".gitattributes", "calc.py"], vec![])
+        );
+        assert_eq!(
+            governing_revision(&repo, &target).unwrap(),
+            repo.empty_tree().unwrap().as_str()
+        );
+    }
+
+    #[test]
+    fn a_commit_grafted_onto_nothing_still_follows_the_archerignore_of_its_parent() {
+        let dir = TempDir::new().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        write(dir.path(), "calc.py", "x = 1\n");
+        commit(dir.path(), "Start");
+        write(dir.path(), ".archerignore", "*\n");
+        write(dir.path(), "calc.py", "x = 2\n");
+        let grafted = commit(dir.path(), "Ignore everything");
+        git(dir.path(), &["replace", "--graft", grafted.as_str()]);
+        let repo = Repo::discover(dir.path()).unwrap();
+
+        let changed = changed_files(&repo, &Target::Commit(grafted)).unwrap();
+
+        assert_eq!(changed_paths(&changed), (vec![".archerignore", "calc.py"], vec![]));
+    }
+
+    /// A new repository holding `files` in its first commit.
+    fn repo_with(files: &[(&str, &str)]) -> (TempDir, Repo) {
+        let dir = TempDir::new().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        for (path, contents) in files {
+            write(dir.path(), path, contents);
+        }
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        let repo = Repo::discover(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    /// A file left out, and the name of why.
+    type Skipped = (String, &'static str);
+
+    /// The files of the commit that writes `files` into `dir`, reading at most `limit` bytes
+    /// of diff, and the files left out with why.
+    fn change_within(
+        dir: &Path,
+        repo: &Repo,
+        files: &[(&str, &str)],
+        limit: usize,
+    ) -> (Vec<(String, usize)>, Vec<Skipped>) {
+        for (path, contents) in files {
+            write(dir, path, contents);
+        }
+        let commit = commit(dir, "Change");
+        let target = Target::Commit(commit.clone());
+        let governing = governing_revision(repo, &target).unwrap();
+        let changed = reviewed_files(
+            repo,
+            &DiffSpec::Commit(commit.clone()),
+            commit.as_str(),
+            &governing,
+            limit,
+        )
+        .unwrap();
+        let reviewed = changed
+            .reviewed
+            .iter()
+            .map(|file| (file.path().to_owned(), file.hunks.len()))
+            .collect();
+        let skipped =
+            changed.skipped.iter().map(|file| (file.path.clone(), file.reason.name())).collect();
+        (reviewed, skipped)
+    }
+
+    fn lines(count: usize) -> String {
+        (0..count).map(|n| format!("value_{n} = {n}\n")).collect::<Vec<_>>().concat()
+    }
+
+    #[test]
+    fn the_files_past_the_diff_limit_are_left_out_and_named() {
+        let (dir, repo) = repo_with(&[]);
+        let files = [("a.py", lines(100)), ("b.py", lines(100)), ("c.py", lines(100))];
+        let files: Vec<(&str, &str)> =
+            files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+
+        let (reviewed, skipped) = change_within(dir.path(), &repo, &files, 3000);
+
+        assert_eq!(reviewed, [("a.py".to_owned(), 1)]);
+        assert_eq!(
+            skipped,
+            [("b.py".to_owned(), "over_diff_limit"), ("c.py".to_owned(), "over_diff_limit")]
+        );
+    }
+
+    #[test]
+    fn a_diff_attribute_cannot_make_a_review_read_a_large_file_past_the_limit() {
+        let (dir, repo) = repo_with(&[(".gitattributes", "*.csv diff\n")]);
+        let table = "1,2,3\n".repeat(200_000);
+
+        let (reviewed, skipped) = change_within(
+            dir.path(),
+            &repo,
+            &[("table.csv", &table), ("calc.py", "x = 1\n")],
+            64 * 1024,
+        );
+
+        assert_eq!(reviewed, [("calc.py".to_owned(), 1)]);
+        assert_eq!(skipped, [("table.csv".to_owned(), "over_diff_limit")]);
+    }
+
+    #[test]
+    fn lockfiles_and_vendored_files_are_left_out_without_reading_their_diff() {
+        let (dir, repo) = repo_with(&[]);
+        let large = lines(1000);
+        let files = [
+            ("Cargo.lock", large.as_str()),
+            ("web/package-lock.json", &large),
+            ("vendor/lib.go", &large),
+            ("app/node_modules/left/index.js", &large),
+            ("Cargo.lock.md", "x = 1\n"),
+            ("vendors/lib.go", "x = 1\n"),
+            ("scripts/vendor", "x = 1\n"),
+        ];
+
+        let (reviewed, skipped) = change_within(dir.path(), &repo, &files, 1000);
+
+        assert_eq!(
+            reviewed,
+            [
+                ("Cargo.lock.md".to_owned(), 1),
+                ("scripts/vendor".to_owned(), 1),
+                ("vendors/lib.go".to_owned(), 1)
+            ]
+        );
+        assert_eq!(
+            skipped,
+            [
+                ("Cargo.lock".to_owned(), "lockfile"),
+                ("app/node_modules/left/index.js".to_owned(), "vendored"),
+                ("vendor/lib.go".to_owned(), "vendored"),
+                ("web/package-lock.json".to_owned(), "lockfile"),
+            ]
+        );
+    }
+
+    #[test]
+    fn changes_to_archerignore_and_gitattributes_are_shown_as_text_whatever_the_base_says() {
+        let (dir, repo) = repo_with(&[
+            (".gitattributes", ".archerignore -diff\n.gitattributes binary\nlib/** -diff\n"),
+            (".archerignore", "old/\n"),
+            ("lib/.gitattributes", "*.bin binary\n"),
+        ]);
+
+        let (reviewed, skipped) = change_within(
+            dir.path(),
+            &repo,
+            &[
+                (".gitattributes", "*.bin binary\n"),
+                (".archerignore", "build/\n"),
+                ("lib/.gitattributes", "*.dat binary\n"),
+                ("lib/data.txt", "1\n"),
+            ],
+            usize::MAX,
+        );
+
+        assert_eq!(
+            reviewed,
+            [
+                (".archerignore".to_owned(), 1),
+                (".gitattributes".to_owned(), 1),
+                ("lib/.gitattributes".to_owned(), 1)
+            ]
+        );
+        assert_eq!(skipped, [("lib/data.txt".to_owned(), "binary")]);
     }
 }

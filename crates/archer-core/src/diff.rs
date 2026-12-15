@@ -123,6 +123,8 @@ pub(crate) enum SkipReason {
     Generated,
     /// Matched by `.archerignore`.
     Ignored,
+    /// Past the most diff a review reads, so git was stopped before it printed the file.
+    OverDiffLimit,
 }
 
 impl SkipReason {
@@ -135,6 +137,7 @@ impl SkipReason {
             SkipReason::Binary => "binary",
             SkipReason::Generated => "generated",
             SkipReason::Ignored => "ignored",
+            SkipReason::OverDiffLimit => "over_diff_limit",
         }
     }
 }
@@ -193,11 +196,8 @@ pub(crate) fn skip_reason(
     is_generated: impl Fn(&str) -> bool,
 ) -> Option<SkipReason> {
     let path = file.path();
-    let (directory, file_name) = path.rsplit_once('/').unwrap_or(("", path));
-    if LOCKFILE_NAMES.contains(&file_name) {
-        Some(SkipReason::Lockfile)
-    } else if directory.split('/').any(|segment| VENDORED_DIRS.contains(&segment)) {
-        Some(SkipReason::Vendored)
+    if let Some(reason) = path_skip_reason(path) {
+        Some(reason)
     } else if file.binary {
         Some(SkipReason::Binary)
     } else if is_generated(path) {
@@ -205,6 +205,29 @@ pub(crate) fn skip_reason(
     } else {
         None
     }
+}
+
+/// Why the file at `path` is left out of review by its path alone, as a lockfile or as
+/// vendored code, or `None`.
+#[must_use]
+pub(crate) fn path_skip_reason(path: &str) -> Option<SkipReason> {
+    let (directory, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+    if LOCKFILE_NAMES.contains(&file_name) {
+        Some(SkipReason::Lockfile)
+    } else if directory.split('/').any(|segment| VENDORED_DIRS.contains(&segment)) {
+        Some(SkipReason::Vendored)
+    } else {
+        None
+    }
+}
+
+/// Pathspecs that exclude every path [`path_skip_reason`] leaves out, so that git never
+/// prints those files.
+#[must_use]
+pub(crate) fn path_skip_exclusions() -> Vec<String> {
+    let lockfiles = LOCKFILE_NAMES.iter().map(|name| format!(":(exclude,top,glob)**/{name}"));
+    let vendored = VENDORED_DIRS.iter().map(|dir| format!(":(exclude,top,glob)**/{dir}/**"));
+    lockfiles.chain(vendored).collect()
 }
 
 /// Renders files in the form the model reads.

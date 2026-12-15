@@ -11,10 +11,11 @@ around it, why it was made, and the rules it must respect. Archer finds code by 
 meaning who defines and who calls what, never by similarity search. The diff, the code and
 the instruction files are read from the commit under review, not from your worktree, so a
 review is the same however far you have moved on. What decides how a change is reviewed,
-[`.archerignore`, `.gitattributes`](#leaving-files-out) and [notes](#notes), is read from
-the commit before it, so no change can decide its own review. Only the
-[analyzers'](#analyzers) own configuration comes from your worktree, along with the whole
-project that tsc and clippy check.
+[`.archerignore`, `.gitattributes`](#leaving-files-out), [notes](#notes) and the
+repository's [`.archer/config.toml`](configuration.md#files), is read from the commit
+before it, so neither a change nor an edit you have not committed can decide its own
+review. Only the [analyzers'](#analyzers) own configuration comes from your worktree, along
+with the whole project that tsc and clippy check.
 
 Everything here works without setup. To see what a review reads, run `archer context`
 ([Seeing the context](#seeing-the-context)). To teach the reviewer what the code cannot
@@ -49,8 +50,11 @@ left out from the bottom of this order up (see
 
 Some files are never reviewed: package managers' lockfiles, vendored code (anything in a
 `vendor`, `node_modules` or `third_party` folder), files git treats as binary, which
-includes every file over 1 MiB, and files that `.gitattributes` marks `linguist-generated`.
-A review counts them as skipped.
+includes every file over 1 MiB unless `.gitattributes` names a `diff` driver for it, and
+files that `.gitattributes` marks `linguist-generated`. Git never prints the diff of a
+lockfile or of vendored code, so they cost a review nothing. A review reads at most 8 MiB
+of diff, file by file: the files past it are left out as `over_diff_limit`. A review counts
+them all as skipped.
 
 To leave out more, commit a `.archerignore` file at the root of your repository. It uses
 `.gitignore` syntax:
@@ -62,15 +66,18 @@ generated/
 ```
 
 - It is read from the commit before the change under review: a commit's first parent, a
-  range's merge base, or for your uncommitted changes, `HEAD`. Only a change with nothing
-  before it, a root commit or changes before the first commit, is read by its own. So a
-  change cannot leave itself out: a commit that adds `*` to `.archerignore` is reviewed
-  whole, and the pattern applies to the changes after it. Neither the version in your
-  worktree nor an edit you have not committed counts.
+  range's merge base, or for your uncommitted changes, `HEAD`. A change with nothing
+  before it, a root commit or changes before the first commit, follows no `.archerignore`,
+  `.gitattributes` or notes at all, its own included. So a change cannot leave itself out:
+  a commit that adds `*` to `.archerignore` is reviewed whole, and the pattern applies to
+  the changes after it. Neither the version in your worktree nor an edit you have not
+  committed counts. Archer reads commits as they are, ignoring `git replace`, so a
+  replacement cannot give a commit another parent.
 - `.gitattributes` is read from the same commit, both its `linguist-generated` and the
   `-diff` or `binary` that make git show a file as binary.
 - A change to `.archerignore`, or to a `.gitattributes` in any folder, is always reviewed,
-  even when its own patterns match it.
+  and shown as text, even when its own patterns match it or the attributes before it mark
+  it binary. Its diff is read first, so the 8 MiB limit never leaves it out.
 - A renamed file is left out when its new path matches, and a deleted file when its old
   path does.
 - If a line is not a valid pattern, or the file is over 64 KiB or not UTF-8, it leaves out
@@ -222,8 +229,10 @@ are not tried, and the review waits and runs again later.
 
 A review reads rules only within its [time budget](review.md#time): no extraction starts
 with under 10 seconds of it left or outlives it. A file whose rules were not read in time
-is listed under "Unavailable", its rules are left out of that review, and nothing of it is
-cached, so a later review reads it. Rules already read are used whatever the time.
+is listed under "Unavailable", and its rules are left out of that review. A file read in
+pieces keeps the answers to the pieces it was given, so the next review asks only for the
+rest, and a file slower than one review's budget is read over several. Rules already read
+are used whatever the time.
 `archer context` has no budget and reads every file.
 
 A repository's `.archer/config.toml` that cannot be read or is invalid is ignored, and is

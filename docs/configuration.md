@@ -12,7 +12,11 @@ the ones you need. Back to the [README](../README.md). For where other files liv
 | Repository | `<repo>/.archer/config.toml` | Anyone who can commit to the repository |
 
 A missing file is not an error. A file must be a regular file of at most 64 KiB of UTF-8
-text. Both files use the same TOML format:
+text. A review reads the repository file as the commit before its change records it, as it
+reads `.archerignore` (see [context.md](context.md#leaving-files-out)), so neither the
+change nor an edit you have not committed can set how the change is reviewed, and a change
+with nothing before it has no repository file. Every other command, `archer context`
+included, reads the file in your worktree. Both files use the same TOML format:
 
 ```toml
 [model]
@@ -143,8 +147,8 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
   file turns off, or trust its own repository.
 - **Links are refused.** If `.archer` or `.archer/config.toml` is a symbolic link, Archer
   ignores the file instead of following it, so a clone cannot point Archer at a device
-  or at a secret file. Links are followed for the global file, because you may link your
-  dotfiles.
+  or at a secret file; a review, which reads the file from git, finds no file there. Links
+  are followed for the global file, because you may link your dotfiles.
 - **Size is capped.** Anything other than a regular file, or a file larger than 64 KiB, is
   refused. Archer never reads more than 64 KiB of it.
 - An unknown table, or an unknown key in `[delivery]`, `[notes]`, `[instructions]`,

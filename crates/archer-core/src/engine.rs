@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 
 use self::accept::{AcceptError, Accepted, accept};
 pub use self::activity::{Activity, ReviewStage};
+pub(crate) use self::job::{
+    DECIDING_WHAT_IS_LEFT_OUT, decides_what_is_left_out, read_archerignore, skip_reason,
+};
 pub use self::job::{JobError, Outcome, ReviewSummary};
-pub(crate) use self::job::{read_archerignore, skip_reason};
 pub(crate) use self::notification::Notifier;
 pub use self::notification::{DesktopNotification, NotifyError, desktop_notifier};
 use self::worker::{Backoff, RECONNECT, Worker};
@@ -475,6 +477,27 @@ mod tests {
     fn repo_with_bug() -> (TempDir, PathBuf, CommitId) {
         let dir = TempDir::new().unwrap();
         run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        fs::write(dir.path().join("calc.py"), "def total(items):\n    return sum(items)\n")
+            .unwrap();
+        run_git(dir.path(), &["add", "-A"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "Add total"]);
+        fs::write(dir.path().join("calc.py"), format!("def total(items):\n    {EVIDENCE}\n"))
+            .unwrap();
+        run_git(dir.path(), &["commit", "-q", "-am", MESSAGE]);
+        let head = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+        let worktree = fs::canonicalize(dir.path()).unwrap();
+        (dir, worktree, head)
+    }
+
+    /// Like [`repo_with_bug`], after a first commit of `config` as the repository's
+    /// `.archer/config.toml`, which a review reads as the commit before its change records it.
+    fn repo_with_bug_configured(config: &str) -> (TempDir, PathBuf, CommitId) {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(dir.path().join(".archer")).unwrap();
+        fs::write(dir.path().join(".archer/config.toml"), config).unwrap();
+        run_git(dir.path(), &["add", "-A"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "Configure Archer"]);
         fs::write(dir.path().join("calc.py"), "def total(items):\n    return sum(items)\n")
             .unwrap();
         run_git(dir.path(), &["add", "-A"]);
@@ -1492,10 +1515,8 @@ mod tests {
     fn a_broken_repository_config_is_ignored_and_holds_no_review() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
-        let (broken, broken_worktree, broken_commit) = repo_with_bug();
+        let (broken, broken_worktree, broken_commit) = repo_with_bug_configured("[notes\n");
         let (other, _, other_commit) = repo_with_bug();
-        fs::create_dir_all(broken.path().join(".archer")).unwrap();
-        fs::write(broken.path().join(".archer/config.toml"), "[notes\n").unwrap();
         let model = Either(
             finds_the_bug(&paths, broken.path(), &broken_commit),
             finds_the_bug(&paths, other.path(), &other_commit),
@@ -1555,13 +1576,27 @@ mod tests {
     }
 
     #[test]
-    fn a_config_warning_is_reported_once_per_run() {
+    fn a_review_never_reads_an_uncommitted_repository_config() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let first: CommitId = run_git(dir.path(), &["rev-parse", "HEAD~1"]).parse().unwrap();
+        let model = finds_the_bug(&paths, dir.path(), &commit);
         fs::create_dir_all(dir.path().join(".archer")).unwrap();
-        fs::write(dir.path().join(".archer/config.toml"), "[model]\nname = \"other\"\n").unwrap();
+        fs::write(dir.path().join(".archer/config.toml"), "[notes\n").unwrap();
+
+        let seen = review_until_finished(&paths, dir.path(), &commit, model);
+
+        let finished = seen.iter().rfind(|activity| is_job_finished(activity)).unwrap();
+        assert!(found_the_bug(finished, job_of(finished), &commit), "{seen:?}");
+        assert!(!seen.iter().any(|activity| matches!(activity, Activity::ConfigWarning { .. })));
+    }
+
+    #[test]
+    fn a_config_warning_is_reported_once_per_run() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug_configured("[model]\nname = \"other\"\n");
+        let first: CommitId = run_git(dir.path(), &["rev-parse", "HEAD~1"]).parse().unwrap();
         paths.create_state_dir().unwrap();
         for reviewed in [&first, &commit] {
             spool_append(&paths.spool(), &commit_event(dir.path(), reviewed), PATIENCE).unwrap();
@@ -1628,10 +1663,8 @@ mod tests {
     fn a_repository_cannot_turn_desktop_notifications_on() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
-        let (dir, _, commit) = repo_with_bug();
-        fs::create_dir_all(dir.path().join(".archer")).unwrap();
         let on = "[delivery]\ndesktop_notifications = true\n";
-        fs::write(dir.path().join(".archer/config.toml"), on).unwrap();
+        let (dir, _, commit) = repo_with_bug_configured(on);
 
         let (seen, shown) = review_critical_bug(&paths, dir.path(), &commit);
 
@@ -1675,10 +1708,8 @@ mod tests {
     fn a_repository_that_turns_notifications_off_gets_none() {
         let home = TempDir::new().unwrap();
         let paths = paths_notifying(home.path());
-        let (dir, _, commit) = repo_with_bug();
-        fs::create_dir_all(dir.path().join(".archer")).unwrap();
         let off = "[delivery]\ndesktop_notifications = false\n";
-        fs::write(dir.path().join(".archer/config.toml"), off).unwrap();
+        let (dir, _, commit) = repo_with_bug_configured(off);
         let (notifier, shown) = recording();
         let model = finds_a_critical_bug(&paths, dir.path(), &commit);
         let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
@@ -1877,11 +1908,8 @@ mod tests {
     fn a_repository_cannot_turn_git_notes_on_and_is_warned() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
-        let (dir, _, commit) = repo_with_bug();
+        let (dir, _, commit) = repo_with_bug_configured("[delivery]\ngit_notes = true\n");
         identify(dir.path());
-        fs::create_dir_all(dir.path().join(".archer")).unwrap();
-        fs::write(dir.path().join(".archer/config.toml"), "[delivery]\ngit_notes = true\n")
-            .unwrap();
         let model = finds_the_bug(&paths, dir.path(), &commit);
 
         let seen = review_until_finished(&paths, dir.path(), &commit, model);
@@ -1900,11 +1928,8 @@ mod tests {
     fn a_repository_can_turn_git_notes_off() {
         let home = TempDir::new().unwrap();
         let paths = paths_writing_notes(home.path());
-        let (dir, _, commit) = repo_with_bug();
+        let (dir, _, commit) = repo_with_bug_configured("[delivery]\ngit_notes = false\n");
         identify(dir.path());
-        fs::create_dir_all(dir.path().join(".archer")).unwrap();
-        fs::write(dir.path().join(".archer/config.toml"), "[delivery]\ngit_notes = false\n")
-            .unwrap();
         let model = finds_the_bug(&paths, dir.path(), &commit);
 
         let seen = review_until_finished(&paths, dir.path(), &commit, model);

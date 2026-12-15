@@ -106,6 +106,30 @@ impl Repo {
         parse_ls_tree(&command, &stdout)
     }
 
+    /// The regular files of [`Repo::files`] inside `folder`, a path relative to the root of
+    /// `tree` matched literally, so that reading one folder does not list the whole tree.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when `tree` names no tree or commit, or another
+    /// [`GitError`] when git cannot be run.
+    pub(crate) fn files_in(&self, tree: &str, folder: &str) -> Result<TreeFiles, GitError> {
+        let peeled = format!("{tree}^{{tree}}");
+        let mut command = self.git(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            "--end-of-options",
+            &peeled,
+            "--",
+            folder,
+        ])?;
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+        let stdout = stdout_naming(&mut command, &[tree])?;
+        parse_ls_tree(&command, &stdout)
+    }
+
     /// The blob of the regular file at `path` in `tree`, a revision that names a tree, or
     /// `None` when there is no regular file there: nothing, a folder, a symlink or a
     /// submodule. `path` is relative to the root of the tree and matched literally.
@@ -464,6 +488,26 @@ mod tests {
                 non_utf8_paths: 0,
             }
         );
+    }
+
+    #[test]
+    fn files_in_lists_only_the_files_inside_a_folder_named_literally() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "notes/a.md", "a\n");
+        write(dir.path(), "notes/deep/b.md", "b\n");
+        write(dir.path(), "notes-old/c.md", "c\n");
+        write(dir.path(), "n*tes/d.md", "d\n");
+        write(dir.path(), "README.md", "hello\n");
+        commit_all(dir.path());
+
+        let paths = |folder: &str| -> Vec<String> {
+            let listing = repo.files_in("HEAD", folder).expect("files");
+            listing.files.into_iter().map(|file| file.path).collect()
+        };
+
+        assert_eq!(paths("notes"), ["notes/a.md", "notes/deep/b.md"]);
+        assert_eq!(paths("n*tes"), ["n*tes/d.md"]);
+        assert_eq!(paths("missing"), Vec::<String>::new());
     }
 
     #[test]

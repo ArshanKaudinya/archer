@@ -10,11 +10,13 @@ use super::activity::Activity;
 use super::job::{self, JobError, Outcome, Ran, Reviewer};
 use super::notification;
 use super::{EngineError, Setup, Stop, git_note, is_busy, join};
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, Loaded};
+use crate::context;
+use crate::git::Repo;
 use crate::index;
 use crate::model::{Backend, Cached};
 use crate::paths::Paths;
-use crate::queue::{self, JobId, QueueError};
+use crate::queue::{self, Job, JobId, QueueError};
 use crate::store::Store;
 use crate::time::Timestamp;
 
@@ -166,7 +168,7 @@ impl Worker {
             Err(QueueError::Store(error)) if is_busy(&error) => job,
             Err(error) => return Err(error.into()),
         };
-        let loaded = match Config::load(&self.paths, Some(&job.worktree)) {
+        let loaded = match review_config(&self.paths, &job) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.release(job.id)?;
@@ -312,6 +314,21 @@ impl Worker {
                 Waited::Stopped => return false,
             }
         }
+    }
+}
+
+/// The configuration `job` is reviewed with: the repository's file as the commit before the
+/// change records it, as its `.archerignore` is read, so that neither the change nor an
+/// uncommitted edit can set how it is reviewed.
+fn review_config(paths: &Paths, job: &Job) -> Result<Loaded, ConfigError> {
+    let governing = Repo::discover(&job.worktree).and_then(|repo| {
+        let revision = context::governing_revision(&repo, &job.target)?;
+        Ok((repo, revision))
+    });
+    match governing {
+        Ok((repo, revision)) => Config::load_at(paths, &repo, &revision),
+        // The job reads its change with the same git calls, and fails saying why.
+        Err(_) => Config::load(paths, None),
     }
 }
 

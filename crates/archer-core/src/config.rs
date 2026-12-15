@@ -13,8 +13,9 @@ use serde::Deserialize;
 use crate::context::analyzers::Analyzer;
 use crate::escape;
 use crate::finding::{MinConfidence, Severity, Threshold};
+use crate::git::{Blob, BlobError, Repo};
 use crate::glob::Glob;
-use crate::paths::{DEFAULT_NOTES_DIR, Paths, repo_config};
+use crate::paths::{DEFAULT_NOTES_DIR, Paths, REPO_CONFIG, repo_config};
 
 const DEFAULT_MODEL_NAME: &str = "qwen2.5-coder:14b";
 const DEFAULT_MODEL_URL: &str = "http://127.0.0.1:11434";
@@ -384,10 +385,27 @@ impl Config {
     /// Returns [`ConfigError`] when the global file exists but cannot be read or parsed, or
     /// when a value from it or the environment is out of range.
     pub fn load(paths: &Paths, worktree: Option<&Path>) -> Result<Loaded, ConfigError> {
-        load_from(&paths.config_file(), worktree, |name| {
-            std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
-        })
+        load_from(&paths.config_file(), worktree, process_env)
     }
+
+    /// Builds the configuration as [`Config::load`] does for the worktree of `repo`, but
+    /// reads the repository file as `revision`, a commit or tree id, records it, so that a
+    /// review reads it from the commit before the change, which the change cannot edit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Config::load`].
+    pub(crate) fn load_at(
+        paths: &Paths,
+        repo: &Repo,
+        revision: &str,
+    ) -> Result<Loaded, ConfigError> {
+        load_at_revision(&paths.config_file(), repo, revision, process_env)
+    }
+}
+
+fn process_env(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
 }
 
 fn load_from(
@@ -395,16 +413,48 @@ fn load_from(
     worktree: Option<&Path>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Loaded, ConfigError> {
+    let repo = worktree.map(|worktree| {
+        let file = repo_config(worktree);
+        let text = read_repo_file(&file);
+        RepoLayer { worktree, file, text }
+    });
+    load_with(global_file, repo, env)
+}
+
+fn load_at_revision(
+    global_file: &Path,
+    repo: &Repo,
+    revision: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Loaded, ConfigError> {
+    let file = repo_config(repo.worktree());
+    let text = read_committed_file(repo, revision, &file);
+    load_with(global_file, Some(RepoLayer { worktree: repo.worktree(), file, text }), env)
+}
+
+/// A repository's config file, and its text or why it could not be read.
+struct RepoLayer<'a> {
+    worktree: &'a Path,
+    /// Where the file is in the worktree, which names it in warnings.
+    file: PathBuf,
+    /// `None` when there is no file.
+    text: Result<Option<String>, ConfigError>,
+}
+
+fn load_with(
+    global_file: &Path,
+    repo: Option<RepoLayer<'_>>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Loaded, ConfigError> {
     let global_text = read_regular_file(global_file)?;
     let global = global_text.as_deref().map(|text| (global_file, text));
-    let Some(worktree) = worktree else {
+    let Some(RepoLayer { worktree, file, text }) = repo else {
         return resolve(global, None, env);
     };
-    let repo_file = repo_config(worktree);
-    let error = match read_repo_file(&repo_file) {
+    let error = match text {
         Ok(repo_text) => {
-            match resolve(global, repo_text.as_deref().map(|text| (&*repo_file, text)), &env) {
-                Err(error) if is_about(&error, &repo_file) => error,
+            match resolve(global, repo_text.as_deref().map(|text| (&*file, text)), &env) {
+                Err(error) if is_about(&error, &file) => error,
                 resolved => return resolved,
             }
         }
@@ -416,6 +466,32 @@ fn load_from(
         detail: error.to_string(),
     });
     Ok(loaded)
+}
+
+/// The text of the repository's config file as `revision` records it, or `None` when it
+/// records no regular file there. `file`, where the file is in the worktree, names it in
+/// errors.
+fn read_committed_file(
+    repo: &Repo,
+    revision: &str,
+    file: &Path,
+) -> Result<Option<String>, ConfigError> {
+    let read_error = |source| ConfigError::Read { file: file.to_path_buf(), source };
+    let Some(oid) =
+        repo.blob_at(revision, REPO_CONFIG).map_err(|error| read_error(io::Error::other(error)))?
+    else {
+        return Ok(None);
+    };
+    let read =
+        repo.blobs().map_err(BlobError::Git).and_then(|mut blobs| blobs.read(&oid, MAX_FILE_BYTES));
+    match read.map_err(|error| read_error(io::Error::other(error)))? {
+        Blob::Content(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| read_error(io::Error::new(io::ErrorKind::InvalidData, error))),
+        Blob::TooLarge { .. } => {
+            Err(ConfigError::TooLarge { file: file.to_path_buf(), limit_bytes: MAX_FILE_BYTES })
+        }
+    }
 }
 
 /// Whether `error` is about the file `file` rather than another file or the environment.
@@ -1156,10 +1232,11 @@ mod tests {
     use super::{
         AnalyzersConfig, Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig,
         InstructionsConfig, Loaded, LoweredMinimum, ModelConfig, NotesConfig, Origin, ReviewConfig,
-        UserOnlyReason, load_from, resolve,
+        UserOnlyReason, load_at_revision, load_from, resolve,
     };
     use crate::context::analyzers::Analyzer;
     use crate::finding::{MinConfidence, Severity, Threshold};
+    use crate::git::Repo;
     use crate::glob::Glob;
     use std::collections::{BTreeSet, HashMap};
     use std::fs;
@@ -2383,6 +2460,69 @@ mod tests {
         let loaded = load_from(&global, Some(&worktree), env(&[])).unwrap();
 
         assert_eq!(loaded.config.delivery.max_findings_per_commit, 3);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ada")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+            .env("GIT_COMMITTER_NAME", "Ada")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// A repository whose first commit holds `committed` as its `.archer/config.toml`.
+    fn repo_committing(committed: &str) -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(dir.path().join(".archer")).unwrap();
+        fs::write(dir.path().join(".archer/config.toml"), committed).unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-q", "-m", "Configure"]);
+        let repo = Repo::discover(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn a_revisions_repository_file_is_read_as_committed_never_from_the_worktree() {
+        let (dir, repo) = repo_committing("[delivery]\nmax_findings_per_commit = 3\n");
+        fs::write(
+            dir.path().join(".archer/config.toml"),
+            "[delivery]\nmax_findings_per_commit = 1\n",
+        )
+        .unwrap();
+        let global = dir.path().join("global.toml");
+
+        let committed = load_at_revision(&global, &repo, "HEAD", env(&[])).unwrap();
+        let empty = repo.empty_tree().unwrap();
+        let none = load_at_revision(&global, &repo, empty.as_str(), env(&[])).unwrap();
+
+        assert_eq!(committed.config.delivery.max_findings_per_commit, 3);
+        assert_eq!(none, Loaded { config: defaults(), warnings: vec![] });
+    }
+
+    #[test]
+    fn an_invalid_or_oversized_committed_repository_file_is_ignored_with_a_warning() {
+        for (committed, problem) in
+            [("[colour]\n", "unknown field"), (&*"#".repeat(64 * 1024 + 1), "larger than")]
+        {
+            let (dir, repo) = repo_committing(committed);
+            let global = dir.path().join("global.toml");
+
+            let loaded = load_at_revision(&global, &repo, "HEAD", env(&[])).unwrap();
+
+            assert_eq!(loaded.config, defaults());
+            let [ConfigWarning::RepoFileIgnored { detail, .. }] = &loaded.warnings[..] else {
+                panic!("{:?}", loaded.warnings);
+            };
+            assert!(detail.contains(problem), "{detail}");
+        }
     }
 
     #[test]

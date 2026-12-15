@@ -403,7 +403,8 @@ impl<'a> Sources<'a> {
             paths.iter().copied().collect::<HashSet<&str>>().into_iter().collect();
         let generated = self
             .repo
-            .generated_paths(governing, &unique)
+            .attributes_of(governing)
+            .and_then(|attributes| self.repo.generated_paths(&attributes, &unique))
             .map_err(|error| could_not_read(&error))?;
         Ok(unique
             .into_iter()

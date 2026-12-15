@@ -615,7 +615,7 @@ mod tests {
 
     use super::*;
     use crate::diff;
-    use crate::git::{CommitId, DiffSpec, Repo};
+    use crate::git::{CommitId, Repo};
     use crate::index;
     use crate::time::Timestamp;
 
@@ -661,8 +661,9 @@ mod tests {
         let head = commit(dir.path(), after);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let diffs = diff::parse(&repo.diff(&DiffSpec::Commit(head_id), &head).expect("diff"))
-            .expect("parse");
+        let diffs = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
+            .expect("changed files")
+            .reviewed;
         let mut store = Store::open_in_memory().expect("store");
         let indexed = index::update(&mut store, &repo, &head, T0).expect("index");
         let files: Vec<ChangedFile<'_>> = diffs

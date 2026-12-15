@@ -1030,8 +1030,7 @@ mod tests {
 
     use super::*;
     use crate::context::item::Tier;
-    use crate::diff;
-    use crate::git::{CommitId, DiffSpec};
+    use crate::git::CommitId;
 
     const T0: Timestamp = Timestamp::from_millis(1_700_000_000_000);
     /// Longer than any test needs, so a loaded machine cannot leave a file out of the index
@@ -1082,8 +1081,9 @@ mod tests {
         let head = commit(dir.path(), after);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let files = diff::parse(&repo.diff(&DiffSpec::Commit(head_id), &head).expect("diff"))
-            .expect("parse");
+        let files = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
+            .expect("changed files")
+            .reviewed;
         let mut store = Store::open_in_memory().expect("store");
         let head_index = index::update_within(
             &mut store,
@@ -2027,8 +2027,9 @@ end
         let head = commit(dir.path(), &[("src/pay.rs", Some(LONE_REFUND_AFTER))]);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let files = diff::parse(&repo.diff(&DiffSpec::Commit(head_id), &head).expect("diff"))
-            .expect("parse");
+        let files = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
+            .expect("changed files")
+            .reviewed;
         let mut store = Store::open_in_memory().expect("store");
         let head_index = index::update_within(
             &mut store,

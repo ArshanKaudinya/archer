@@ -598,6 +598,30 @@ ALTER TABLE findings ADD COLUMN dictated INTEGER NOT NULL DEFAULT 0 CHECK (dicta
   reads, so a finding that copies such a title, or that is found again under it, can be
   delivered. This affects only databases from before this version.
 
+### Schema version 6
+
+Keeps what the model answered for each piece of an instruction file too large for one call,
+until every piece is answered.
+
+```sql
+CREATE TABLE instruction_rule_pieces (
+    content_hash   TEXT    NOT NULL,    -- blake3 of the whole instruction file's bytes
+    model          TEXT    NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    line_start     INTEGER NOT NULL,    -- the piece's first and last lines in the file
+    line_end       INTEGER NOT NULL,
+    rules          TEXT    NOT NULL,    -- JSON; see Instruction rules
+    created_at     INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, model, prompt_version, line_start, line_end)
+);
+```
+
+- **A slow file is read over several reviews.** A review that runs out of time partway
+  through a file keeps the pieces it was answered, and the next review asks only for the
+  rest. Once every piece is answered, the file's rules are stored in `instruction_rules`
+  and its pieces deleted. A file read in one call never stores a piece. Pieces of a file
+  that changed before they were all answered stay, as the cache of a file's rules does.
+
 ## Repositories
 
 A repository is identified by its git common directory, so every worktree of one clone
@@ -1087,7 +1111,8 @@ and validated like a review pass's output:
   included, with the longest task of its passes, so they are more than its items add up
   to: here about 2,297 tokens of instructions and delimiters, plus 812 and 240.
 - `skipped_files` are changed files that are never reviewed, and why: `lockfile`,
-  `vendored`, `binary`, `generated` or `ignored` (by `.archerignore`).
+  `vendored`, `binary`, `generated`, `ignored` (by `.archerignore`) or `over_diff_limit`
+  (past the 8 MiB of diff a review reads), in path order.
 - `unavailable` says which sources, or parts of them, could not be built: a tool missing
   or not trusted, a time limit, the model server down, or git or the database failing. A
   missing tool is never silent.

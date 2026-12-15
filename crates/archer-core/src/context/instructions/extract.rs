@@ -68,7 +68,8 @@ struct CacheKey<'a> {
 }
 
 /// The rules in `text`, the content of the file at `location`, from the cache or the model,
-/// whose calls `deadline` bounds.
+/// whose calls `deadline` bounds. The answer to each piece of a file read in several calls is
+/// kept as it comes, so that a review out of time leaves the pieces it read for the next.
 pub(super) fn rules(
     store: &mut Store,
     backend: &dyn Backend,
@@ -92,11 +93,24 @@ pub(super) fn rules(
     let mut calls = 0;
     let mut dropped = 0;
     let mut rules = Vec::new();
-    for piece in pieces(&lines) {
+    let pieces = pieces(&lines);
+    let in_pieces = pieces.len() > 1;
+    for piece in pieces {
         let shown = piece.first().map_or(0, |line| line.number)
             ..=piece.last().map_or(0, |line| line.number);
-        let answer = ask(backend, &user_message(piece), budget, deadline, &mut calls)?
-            .map_err(|detail| RulesError::InvalidOutput { file: location.to_string(), detail })?;
+        let kept = if in_pieces { cached_piece(store, &key, &shown)? } else { None };
+        let answer = if let Some(answer) = kept {
+            answer
+        } else {
+            let answer =
+                ask(backend, &user_message(piece), budget, deadline, &mut calls)?.map_err(
+                    |detail| RulesError::InvalidOutput { file: location.to_string(), detail },
+                )?;
+            if in_pieces {
+                store_piece(store, &key, &shown, &answer)?;
+            }
+            answer
+        };
         for rule in answer {
             match checked(rule, &shown) {
                 Some(rule) => rules.push(rule),
@@ -142,24 +156,13 @@ fn cached(
     }))
 }
 
+/// Stores a file's `rules`, and deletes the answers to its pieces they were made of.
 fn store_rules(
     store: &mut Store,
     key: &CacheKey<'_>,
     rules: &[RuleAnswer],
 ) -> Result<(), StoreError> {
-    let rules: Vec<serde_json::Value> = rules
-        .iter()
-        .map(|rule| {
-            json!({
-                "text": rule.text,
-                "line_start": rule.line_start,
-                "line_end": rule.line_end,
-                "paths": rule.paths,
-                "checkable": rule.checkable,
-            })
-        })
-        .collect();
-    let json = json!({ "rules": rules }).to_string();
+    let json = rules_json(rules);
     store.write(|tx| {
         tx.execute(
             "INSERT OR REPLACE INTO instruction_rules
@@ -173,8 +176,83 @@ fn store_rules(
                 Timestamp::now().as_millis()
             ],
         )?;
+        tx.execute(
+            "DELETE FROM instruction_rule_pieces
+             WHERE content_hash = ?1 AND model = ?2 AND prompt_version = ?3",
+            params![key.content_hash, key.model, key.prompt_version],
+        )?;
         Ok(())
     })
+}
+
+/// The model's answer to the piece of the file at the lines `shown`, as it was kept, or
+/// `None` when there is none or it no longer parses, so that the piece is asked again.
+fn cached_piece(
+    store: &Store,
+    key: &CacheKey<'_>,
+    shown: &RangeInclusive<u32>,
+) -> Result<Option<Vec<RuleAnswer>>, StoreError> {
+    let json: Option<String> = store.read(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT rules FROM instruction_rule_pieces
+                 WHERE content_hash = ?1 AND model = ?2 AND prompt_version = ?3
+                   AND line_start = ?4 AND line_end = ?5",
+                params![
+                    key.content_hash,
+                    key.model,
+                    key.prompt_version,
+                    shown.start(),
+                    shown.end()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
+    })?;
+    Ok(json.and_then(|json| parse_answer(&json).ok()))
+}
+
+fn store_piece(
+    store: &mut Store,
+    key: &CacheKey<'_>,
+    shown: &RangeInclusive<u32>,
+    answer: &[RuleAnswer],
+) -> Result<(), StoreError> {
+    let json = rules_json(answer);
+    store.write(|tx| {
+        tx.execute(
+            "INSERT OR REPLACE INTO instruction_rule_pieces
+                 (content_hash, model, prompt_version, line_start, line_end, rules, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                key.content_hash,
+                key.model,
+                key.prompt_version,
+                shown.start(),
+                shown.end(),
+                json,
+                Timestamp::now().as_millis()
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// `rules` as the cache stores them, the form of [`Answer`].
+fn rules_json(rules: &[RuleAnswer]) -> String {
+    let rules: Vec<serde_json::Value> = rules
+        .iter()
+        .map(|rule| {
+            json!({
+                "text": rule.text,
+                "line_start": rule.line_start,
+                "line_end": rule.line_end,
+                "paths": rule.paths,
+                "checkable": rule.checkable,
+            })
+        })
+        .collect();
+    json!({ "rules": rules }).to_string()
 }
 
 /// `rule` with its text trimmed, or `None` when it breaks a check the schema cannot express:
@@ -723,6 +801,76 @@ mod tests {
         );
 
         assert!(matches!(result, Err(RulesError::OutOfTime)), "{:?}", result.err());
+    }
+
+    /// Answers as `replay` does, each call taking `step` on the clock `now`.
+    struct Slow<'a> {
+        replay: Replay,
+        now: &'a Mutex<Instant>,
+        step: Duration,
+    }
+
+    impl Backend for Slow<'_> {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            *self.now.lock().unwrap() += self.step;
+            self.replay.chat(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.replay.model_id()
+        }
+    }
+
+    #[test]
+    fn a_file_slower_than_one_review_is_read_over_several_and_then_cached() {
+        let text = sections(3, 70);
+        let first = rule("Rule 0.0", 2, 2, &[], true);
+        let second = rule("Rule 1.0", 73, 73, &[], true);
+        let third = rule("Rule 2.0", 144, 144, &[], true);
+        let replay = || {
+            Replay::new(
+                MODEL,
+                [
+                    (key_for(&text, 1..=71, 0), response(&answer(std::slice::from_ref(&first)))),
+                    (key_for(&text, 72..=142, 0), response(&answer(std::slice::from_ref(&second)))),
+                    (key_for(&text, 143..=213, 0), response(&answer(std::slice::from_ref(&third)))),
+                ],
+            )
+        };
+        let now = Mutex::new(Instant::now());
+        let clock = || *now.lock().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let mut review = || {
+            let backend = Slow { replay: replay(), now: &now, step: Duration::from_secs(60) };
+            let deadline = Deadline::new(Duration::from_secs(100), &clock);
+            rules(
+                &mut store,
+                &backend,
+                &location(),
+                &text,
+                &budget(),
+                PROMPT_VERSION,
+                Some(&deadline),
+            )
+        };
+
+        let out_of_time = review();
+        let finished = review().unwrap();
+        let cached = review().unwrap();
+        let pieces_left: i64 = store
+            .read(|conn| {
+                Ok(conn.query_row("SELECT count(*) FROM instruction_rule_pieces", [], |row| {
+                    row.get(0)
+                })?)
+            })
+            .unwrap();
+
+        assert!(matches!(out_of_time, Err(RulesError::OutOfTime)), "{:?}", out_of_time.err());
+        assert_eq!(pieces_left, 0);
+        assert_eq!(finished.extraction, Extraction::Model { calls: 1, dropped: 0 });
+        assert_eq!(as_json(&finished.rules), [first, second, third]);
+        assert_eq!(cached.extraction, Extraction::Cached);
+        assert_eq!(cached.rules, finished.rules);
     }
 
     #[test]

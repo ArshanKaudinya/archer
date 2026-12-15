@@ -282,6 +282,7 @@ fn context_of(
     reviewer: &Reviewer<'_>,
     repo: &Repo,
     job: &Job,
+    changed: &ChangedFiles,
     deadline: &Deadline<'_>,
     now: Timestamp,
 ) -> Result<Context, Failure> {
@@ -302,7 +303,8 @@ fn context_of(
         now,
         planned_ratio,
     };
-    let mut context = context::assemble_before(store, &request, deadline, &mut |_| {})?;
+    let mut context =
+        context::assemble_before(store, &request, changed.clone(), deadline, &mut |_| {})?;
     if planned_ratio.is_none() {
         queue::keep_planned_ratio(store, job.id, context.budget.ratio.bytes_per_token())?;
     }
@@ -378,7 +380,7 @@ fn review_and_store(
         return Ok((ReviewSummary::skipped(changed, reason), Vec::new()));
     }
     progress.began(ReviewStage::Context);
-    let context = context_of(store, reviewer, &repo, job, deadline, started)?;
+    let context = context_of(store, reviewer, &repo, job, &changed, deadline, started)?;
     let (mut review, mut cache_errors) =
         match run_review(store, reviewer, &repo, &context, deadline, &on_ask, started) {
             Ok(ran) => ran,
@@ -1230,14 +1232,21 @@ pub(crate) fn skip_reason(
     ignored: &GlobList,
 ) -> Option<SkipReason> {
     let path = file.path();
-    let decides_what_is_left_out =
-        path == ARCHERIGNORE || path.rsplit('/').next() == Some(GITATTRIBUTES);
-    if decides_what_is_left_out {
+    if decides_what_is_left_out(path) {
         return diff::skip_reason(file, |_| false);
     }
     diff::skip_reason(file, is_generated)
         .or_else(|| ignored.matches(path).then_some(SkipReason::Ignored))
 }
+
+/// Whether `path` is `.archerignore` or a `.gitattributes`, whose changes decide what later
+/// reviews leave out.
+pub(crate) fn decides_what_is_left_out(path: &str) -> bool {
+    path == ARCHERIGNORE || path.rsplit('/').next() == Some(GITATTRIBUTES)
+}
+
+/// Globs, from the root, of exactly the paths [`decides_what_is_left_out`] accepts.
+pub(crate) const DECIDING_WHAT_IS_LEFT_OUT: [&str; 2] = [".archerignore", "**/.gitattributes"];
 
 /// Why a job did not complete. Each failure is recorded in the queue as its outcome.
 #[derive(Debug, thiserror::Error)]

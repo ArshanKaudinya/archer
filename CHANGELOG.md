@@ -243,7 +243,8 @@ your shell prompt, desktop notifications and git notes.
 - Reviews check changes against the rules in `CLAUDE.md`, `AGENTS.md`, Cursor, Copilot and
   contributor files. A list of rules that breaks its schema is asked for again above
   temperature 0, as a review pass is, and reading rules keeps to the review's time budget:
-  the files it had no time for are left out of that review and read by a later one.
+  the files it had no time for are left out of that review and read by a later one, which
+  asks only for the pieces of a large file not read yet.
 - Notes in `.archer/notes/`: markdown files whose scope puts them in every review of the
   files they cover. They are read from the commit before the change, never from the
   worktree, so neither a change nor an agent can steer its own review with a note.
@@ -260,12 +261,15 @@ your shell prompt, desktop notifications and git notes.
   model gets.
 - A `.archerignore` file, in `.gitignore` syntax, lists files Archer never reviews. It is
   read from the commit before the change, as `.gitattributes` is, so a change cannot leave
-  itself out of review, and a change to either file is always reviewed.
+  itself out of review, and a change to either file is always reviewed, as text. A change
+  with nothing before it follows neither file, and `git replace` cannot give a commit
+  another parent.
 - The `context.github_issues` setting fetches the issue a commit links to with `gh`; it is
   off by default.
 - Settings in `~/.config/archer/config.toml`, `.archer/config.toml` in a repository, and the
   `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file cannot
-  choose the model or the model server.
+  choose the model or the model server, and a review reads it from the commit before the
+  change, so neither the change nor an edit you have not committed sets how it is reviewed.
 - Settings `notes.dir`, `notes.embed_model`, `instructions.extra`, `analyzers.disabled` and
   `analyzers.timeout_secs`.
 - `--json` output for every command but `archer mcp` and `archer lsp`, which speak JSON-RPC.
@@ -359,7 +363,9 @@ your shell prompt, desktop notifications and git notes.
   outside it. gitleaks is given the `.gitleaks.toml` Archer checked, and does not run when
   a `.gitleaks.json` beside it would be read in its place.
 - A cloned repository can no longer hold up every review for minutes or fill the disk:
-  a changed file over 1 MiB is left out as binary instead of read line by line, guessing
+  a changed file over 1 MiB is left out as binary instead of read line by line, unless the
+  repository names a `diff` driver for it, a review reads at most 8 MiB of diff, leaving out
+  the files past it, and git never prints the diff of lockfiles and vendored code, guessing
   changed functions and following links between notes take time in proportion to
   their input, a review follows at most 200 links between notes, and the code index stores
   at most 25,000 rows per file, 2 million per review and 8 million in all, parses for at

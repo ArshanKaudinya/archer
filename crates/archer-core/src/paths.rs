@@ -167,8 +167,11 @@ impl Paths {
 /// The repository's own config file in `worktree`.
 #[must_use]
 pub(crate) fn repo_config(worktree: &Path) -> PathBuf {
-    worktree.join(".archer").join("config.toml")
+    worktree.join(REPO_CONFIG)
 }
+
+/// Where a repository's config file is, from the root of its worktree.
+pub(crate) const REPO_CONFIG: &str = ".archer/config.toml";
 
 /// Archer's folder in the repository whose git directory is `git_dir`, which holds what
 /// `archer init` and `archer uninstall` keep there.
