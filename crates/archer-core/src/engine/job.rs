@@ -3252,8 +3252,10 @@ mod tests {
         let setting = Setting::new();
         let gitleaks = setting.bin.path().join("gitleaks");
         let leak = r#"[{"RuleID": "gitlab-runner-authentication-token", "Description": "Discovered a GitLab Runner Authentication Token.", "StartLine": 2, "EndLine": 2}]"#;
-        fs::write(&gitleaks, format!("#!/bin/sh\ncat > /dev/null\nprintf '%s' '{leak}'\n"))
-            .unwrap();
+        // Analyzers run with only the setting's bin folder on PATH, where `cat` is not: a
+        // fake that left its input unread would race Archer's write of it into a broken pipe.
+        let script = format!("#!/bin/sh\nwhile read -r line; do :; done\nprintf '%s' '{leak}'\n");
+        fs::write(&gitleaks, script).unwrap();
         fs::set_permissions(&gitleaks, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
         let context = setting.context(&mut store, dir.path(), &Target::Commit(second.clone()));
