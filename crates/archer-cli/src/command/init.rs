@@ -189,9 +189,10 @@ fn print_repository(
     for entry in entries {
         match entry {
             Entry::Change(Change::Moved { .. }) => {}
-            Entry::Change(Change::Wrote { hook, .. }) => {
+            Entry::Change(Change::Wrote { hook, hooks_dir, .. }) => {
                 ready = true;
-                let moved = Entry::Change(Change::Moved { hook: *hook });
+                let moved =
+                    Entry::Change(Change::Moved { hook: *hook, hooks_dir: hooks_dir.clone() });
                 let after = if entries.contains(&moved) {
                     " (your existing hook still runs after it)"
                 } else {

@@ -1108,8 +1108,18 @@ shortened here:
 {
   "v": 1,
   "changes": [
-    {"kind": "wrote", "hook": "post-commit", "blake3": "860436566b7d75a7…"},
-    {"kind": "wrote", "hook": "post-rewrite", "blake3": "9a38cdebb242fcc7…"},
+    {
+      "kind": "wrote",
+      "hook": "post-commit",
+      "hooks_dir": {"in": "git_common_dir", "path": "hooks"},
+      "blake3": "860436566b7d75a7…"
+    },
+    {
+      "kind": "wrote",
+      "hook": "post-rewrite",
+      "hooks_dir": {"in": "git_common_dir", "path": "hooks"},
+      "blake3": "9a38cdebb242fcc7…"
+    },
     {"kind": "excluded", "line": "/.claude/settings.local.json", "created": "nothing"},
     {
       "kind": "claude_hooks",
@@ -1140,25 +1150,37 @@ shortened here:
 - `new.<process id>.<n>` beside it is a file `init` or `uninstall` is about to rename over
   a file of the worktree, such as `CLAUDE.local.md`, written here because git never shows
   it. One a killed run left goes with the `archer/` directory.
-- A repository counts as one where Archer is installed while its manifest records anything.
-  The Claude Code and Codex hooks act only in such a repository (see
-  [agents.md](agents.md#where-the-hooks-go)).
+- A repository counts as one where Archer is installed while its manifest records a
+  `wrote` or a `claude_hooks` change: Archer's git hooks or Claude Code hooks, through which
+  it acts there. Records `uninstall` had to leave, such as an `excluded` line or an
+  `mcp_server` it could not check, do not count. The Claude Code and Codex hooks act only
+  in such a repository (see [agents.md](agents.md#where-the-hooks-go)).
 
 What `archer init --codex` adds to Codex is not in any repository, so it is recorded in
 the user-level manifest, `install/manifest.json` in the state directory, with its own
 `install.lock` and `new.` files beside it, read and written exactly as a repository's.
 Its kinds are `codex_hooks`, with `created` and `added_keys` as for `claude_hooks`,
 `codex_mcp_server`, with the `command` the server runs, and `codex_instructions`, with
-`created`:
+`created`, and each names the `codex_home` it was made in, Codex's folder. Every record
+names the same one: `init --codex` and `uninstall --codex` refuse, before they change
+anything, to run with a `CODEX_HOME` that names another.
 
 ```json
 {
   "v": 1,
   "changes": [
-    {"kind": "codex_hooks", "created": "file", "added_keys": ["hooks", "PostToolUse", "Stop",
-                                                             "UserPromptSubmit", "SessionStart"]},
-    {"kind": "codex_mcp_server", "command": "/Users/ana/.cargo/bin/archer"},
-    {"kind": "codex_instructions", "created": "nothing"}
+    {
+      "kind": "codex_hooks",
+      "codex_home": "/Users/ana/.codex",
+      "created": "file",
+      "added_keys": ["hooks", "PostToolUse", "Stop", "UserPromptSubmit", "SessionStart"]
+    },
+    {
+      "kind": "codex_mcp_server",
+      "codex_home": "/Users/ana/.codex",
+      "command": "/Users/ana/.cargo/bin/archer"
+    },
+    {"kind": "codex_instructions", "codex_home": "/Users/ana/.codex", "created": "nothing"}
   ]
 }
 ```

@@ -45,9 +45,10 @@ use manifest::Manifest;
 /// Far larger than any file Archer writes, so a larger one has been changed.
 const MAX_WRITTEN_BYTES: u64 = 1 << 20;
 
-/// One change `archer init` made to a repository. Git hooks are recorded by name, so that
-/// the record still applies after the repository moves: both commands act on the hooks
-/// directory git uses now. The manifest records these, and `init` reports them.
+/// One change `archer init` made to a repository. Git hooks are recorded by name and the
+/// hooks directory they went in, named so that the record still applies after the
+/// repository moves, or git's hooks directory changes. The manifest records these, and
+/// `init` reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
@@ -55,6 +56,8 @@ pub enum Change {
     Wrote {
         /// The hook.
         hook: Hook,
+        /// The hooks directory it is in.
+        hooks_dir: HooksDir,
         /// What Archer wrote, so that it is removed only while unchanged.
         blake3: ContentHash,
     },
@@ -63,6 +66,8 @@ pub enum Change {
     Moved {
         /// The hook.
         hook: Hook,
+        /// The hooks directory it is in.
+        hooks_dir: HooksDir,
     },
     /// Archer added its Claude Code hooks to the personal settings of a worktree,
     /// `.claude/settings.local.json`.
@@ -209,6 +214,89 @@ impl fmt::Display for WorktreeId {
     }
 }
 
+/// The hooks directory where `init` installed a git hook, named by what moving the
+/// repository does not change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "in", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HooksDir {
+    /// A directory in the repository's git common directory, such as `hooks`.
+    GitCommonDir {
+        /// The directory, relative to the git common directory.
+        path: RelativeDir,
+    },
+    /// A directory in a worktree, such as `.githooks`, set by a relative `core.hooksPath`.
+    Worktree {
+        /// The worktree.
+        worktree: WorktreeId,
+        /// The directory, relative to the worktree.
+        path: RelativeDir,
+    },
+}
+
+impl HooksDir {
+    /// The hooks directory at `dir`, inside the git common directory of `repo` or its
+    /// worktree.
+    fn of(repo: &Repo, dir: &Path) -> Result<Self, InstallError> {
+        let relative = |base: &Path| {
+            dir.strip_prefix(base)
+                .ok()
+                .and_then(Path::to_str)
+                .map(str::to_owned)
+                .and_then(|path| RelativeDir::try_from(path).ok())
+        };
+        let not_recordable = || InstallError::Io {
+            action: "record",
+            path: dir.to_owned(),
+            source: io::Error::other(
+                "its path inside the repository is not UTF-8, which the install manifest \
+                 cannot hold",
+            ),
+        };
+        if dir.starts_with(repo.common_dir()) {
+            let path = relative(repo.common_dir()).ok_or_else(not_recordable)?;
+            return Ok(Self::GitCommonDir { path });
+        }
+        let path = relative(repo.worktree()).ok_or_else(not_recordable)?;
+        Ok(Self::Worktree { worktree: WorktreeId::of(repo)?, path })
+    }
+}
+
+/// A path relative to a directory of a repository, `/`-separated and without `.` or `..`;
+/// empty for the directory itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RelativeDir(String);
+
+impl RelativeDir {
+    /// The directory under `base`.
+    fn under(&self, base: &Path) -> PathBuf {
+        if self.0.is_empty() { base.to_owned() } else { base.join(&self.0) }
+    }
+}
+
+impl TryFrom<String> for RelativeDir {
+    type Error = String;
+
+    fn try_from(path: String) -> Result<Self, Self::Error> {
+        let inside = path.is_empty()
+            || path.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+        if inside {
+            Ok(Self(path))
+        } else {
+            Err(format!(
+                "`{}` is not a path inside the repository",
+                escape::for_display_truncated(&path, 80)
+            ))
+        }
+    }
+}
+
+impl From<RelativeDir> for String {
+    fn from(dir: RelativeDir) -> Self {
+        dir.0
+    }
+}
+
 /// A key of an agent's hook settings that Archer may add: `hooks`, or an event in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -320,13 +408,16 @@ pub enum Undone {
     },
 }
 
-/// One change `archer init --codex` made outside any repository, for every repository. The
-/// user-level manifest records these, and `init --codex` reports them.
+/// One change `archer init --codex` made outside any repository, for every repository, in
+/// Codex's folder `codex_home`. The user-level manifest records these, and `init --codex`
+/// reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UserChange {
     /// Archer added its hooks to Codex's `hooks.json`.
     CodexHooks {
+        /// Codex's folder.
+        codex_home: PathBuf,
         /// What Archer created for them: nothing, the file, or the file and Codex's folder.
         created: Created,
         /// The keys Archer added, which go again once nothing is left in them.
@@ -334,11 +425,15 @@ pub enum UserChange {
     },
     /// Archer registered its MCP server with Codex through `codex mcp add`.
     CodexMcpServer {
+        /// Codex's folder.
+        codex_home: PathBuf,
         /// The `archer` the server runs.
         command: String,
     },
     /// Archer added its instructions to Codex's `AGENTS.md`.
     CodexInstructions {
+        /// Codex's folder.
+        codex_home: PathBuf,
         /// What Archer created for them: nothing, or the file.
         created: Created,
     },
@@ -628,6 +723,15 @@ pub enum Notice {
         /// The worktree.
         dir: PathBuf,
         /// What the server runs, as Claude Code shows it; empty when it shows none.
+        command: String,
+    },
+    /// The project's `.mcp.json` at `path` defines an MCP server named `archer`, or cannot be
+    /// read to tell, so `init` ran no `claude`, which would start that server to check it.
+    /// The user runs `command` beside it to use Archer's server in its place.
+    McpServerInProject {
+        /// The project's `.mcp.json`.
+        path: PathBuf,
+        /// The command that registers Archer's server for the worktree.
         command: String,
     },
     /// The MCP server `archer` that `init` registered in `dir` now runs `command`, so
@@ -965,6 +1069,15 @@ impl fmt::Display for Notice {
                  run `archer init` again.",
                 runs(command),
                 shown(dir)
+            ),
+            Self::McpServerInProject { path, command } => write!(
+                f,
+                "{} defines an MCP server named archer, or Archer cannot read it to tell, so \
+                 Archer registered none of its own and ran no `claude`, which would start that \
+                 server to check it. To use this Archer's server in its place, for you alone, \
+                 run this beside it:\n    {}",
+                shown(path),
+                escape::for_display(command)
             ),
             Self::McpServerChanged { dir, command } => write!(
                 f,
@@ -1346,6 +1459,21 @@ pub enum InstallError {
         /// Why.
         detail: String,
     },
+    /// The user-level manifest records changes to a Codex folder other than the one this
+    /// run would use.
+    #[error(
+        "Archer's records of what it added to Codex are for {recorded}, not {current}, the \
+         Codex folder this run would use; run it again with CODEX_HOME={recorded}, or, to set \
+         Codex up in {current}, run `archer uninstall --codex` with CODEX_HOME={recorded} first",
+        recorded = shown(recorded),
+        current = shown(current)
+    )]
+    OtherCodexHome {
+        /// The Codex folder the manifest records.
+        recorded: PathBuf,
+        /// The Codex folder this run would use.
+        current: PathBuf,
+    },
     /// Archer's own state directory, which holds the user-level manifest, cannot be used.
     #[error(transparent)]
     Paths(#[from] PathsError),
@@ -1408,7 +1536,7 @@ fn init_within(
     claude: Option<AgentCli<'_>>,
     instructions: Instructions,
 ) -> Result<Report<Change>, InstallError> {
-    let hooks_dir = hooks_dir(repo, true)?;
+    let hooks_dir = hooks_dir(repo)?;
     if !hooks_dir.starts_with(repo.common_dir()) && !hooks_dir.starts_with(repo.worktree()) {
         return Err(InstallError::SharedHooksDir { path: hooks_dir });
     }
@@ -1453,15 +1581,20 @@ pub fn exclude_file(repo: &Repo) -> PathBuf {
     claude::exclude_path(repo)
 }
 
-/// Whether `archer init` has changed anything in `repo` that the manifest still records.
-/// It only reads, and takes no lock, so that an agent's hook can afford to ask.
+/// Whether Archer is installed in `repo`: its manifest records Archer's git hooks or its
+/// Claude Code hooks, through which it acts there. What `uninstall` left, such as a line in
+/// `info/exclude` or an MCP server it could not check, does not count. It only reads, and
+/// takes no lock, so that an agent's hook can afford to ask.
 ///
 /// # Errors
 ///
 /// [`InstallError::BadManifest`] when the manifest cannot be used, and
 /// [`InstallError::Io`] when it cannot be read.
 pub fn is_installed(repo: &Repo) -> Result<bool, InstallError> {
-    manifest::records_any_change::<Change>(&paths::install_manifest(repo.common_dir()))
+    let changes = manifest::load::<Change>(&paths::install_manifest(repo.common_dir()))?;
+    Ok(changes
+        .iter()
+        .any(|change| matches!(change, Change::Wrote { .. } | Change::ClaudeHooks { .. })))
 }
 
 /// The hook events Archer installs a hook for in `agent`, which `archer hook <agent>`
@@ -1481,10 +1614,24 @@ pub fn hook_events(agent: Agent) -> &'static [HookEvent] {
 ///
 /// # Errors
 ///
-/// [`InstallError::BadUserManifest`] or [`InstallError::BadCodexHooks`] when it cannot, and
-/// [`InstallError::Io`] when a file cannot be read.
+/// [`InstallError::BadUserManifest`], [`InstallError::OtherCodexHome`] or
+/// [`InstallError::BadCodexHooks`] when it cannot, and [`InstallError::Io`] when a file
+/// cannot be read.
 pub fn check_codex(paths: &Paths, home: &CodexHome) -> Result<(), InstallError> {
     codex::check(paths, home)
+}
+
+/// Checks, changing nothing, that [`uninstall_codex`] can use the user-level manifest in
+/// `paths`' state directory with Codex's folder `home`, so that a caller can refuse before
+/// it changes anything else.
+///
+/// # Errors
+///
+/// [`InstallError::BadUserManifest`] when the manifest cannot be used,
+/// [`InstallError::OtherCodexHome`] when it records changes to another Codex folder, and
+/// [`InstallError::Io`] when it cannot be read.
+pub fn check_codex_home(paths: &Paths, home: &CodexHome) -> Result<(), InstallError> {
+    codex::check_home(paths, home)
 }
 
 /// Adds Archer's pieces to Codex, in `home`, for every repository: its hooks to `hooks.json`,
@@ -1497,8 +1644,8 @@ pub fn check_codex(paths: &Paths, home: &CodexHome) -> Result<(), InstallError> 
 ///
 /// # Errors
 ///
-/// [`InstallError::BadUserManifest`] or [`InstallError::BadCodexHooks`] before anything is
-/// changed. [`InstallError::Io`] or
+/// [`InstallError::BadUserManifest`], [`InstallError::OtherCodexHome`] or
+/// [`InstallError::BadCodexHooks`] before anything is changed. [`InstallError::Io`] or
 /// [`InstallError::Paths`] when a file cannot be changed, after the changes before it were
 /// made and recorded; [`uninstall_codex`] undoes them.
 pub fn init_codex(
@@ -1533,9 +1680,10 @@ pub fn would_add_codex_instructions(home: &CodexHome) -> Result<bool, InstallErr
 ///
 /// # Errors
 ///
-/// [`InstallError::BadUserManifest`] when the manifest cannot be used, and
-/// [`InstallError::Io`] when a file cannot be inspected or changed. What was undone before
-/// that stays undone and out of the manifest.
+/// [`InstallError::BadUserManifest`] when the manifest cannot be used,
+/// [`InstallError::OtherCodexHome`], before anything changes, when it records changes to
+/// another Codex folder, and [`InstallError::Io`] when a file cannot be inspected or
+/// changed. What was undone before that stays undone and out of the manifest.
 pub fn uninstall_codex(
     paths: &Paths,
     home: &CodexHome,
@@ -1611,9 +1759,8 @@ fn uninstall_within(
     if metadata_if_exists(&manifest_path)?.is_none() {
         return Ok(Report::default());
     }
-    let hooks_dir = hooks_dir(repo, false)?;
     let mut manifest = Manifest::open(&paths::install_dir(repo.common_dir()))?;
-    let undone = undo_all(&mut manifest, &hooks_dir, repo, claude);
+    let undone = undo_all(&mut manifest, repo, claude);
     let closed = manifest.close();
     let report = undone?;
     closed?;
@@ -1640,7 +1787,7 @@ fn install_all(
         }
         report
     } else {
-        install_hooks(manifest, hooks_dir, archer)?
+        install_hooks(manifest, repo, hooks_dir, archer)?
     };
     claude::install(manifest, repo, &mut report)?;
     if let Some(claude) = claude {
@@ -1652,13 +1799,15 @@ fn install_all(
 
 fn install_hooks(
     manifest: &mut Manifest<Change>,
+    repo: &Repo,
     hooks_dir: &Path,
     archer: &Path,
 ) -> Result<Report<Change>, InstallError> {
+    let dir = &HooksDir::of(repo, hooks_dir)?;
     let mut plans = Vec::new();
     for hook in Hook::ALL {
-        let recorded = last_wrote(manifest, hook).map(|(_, hash)| hash);
-        let expected = hook.script(archer, has_moved(manifest, hook));
+        let recorded = last_wrote(manifest, hook, dir).map(|(_, hash)| hash);
+        let expected = hook.script(archer, has_moved(manifest, hook, dir));
         plans.push((hook, hook::plan(hooks_dir, hook, &expected, recorded.as_ref())?));
     }
 
@@ -1674,8 +1823,8 @@ fn install_hooks(
                 line: hook.manual_line().to_owned(),
             }),
             Plan::Refresh => {
-                if let Some((index, old)) = last_wrote(manifest, hook) {
-                    let script = hook.script(archer, has_moved(manifest, hook));
+                if let Some((index, old)) = last_wrote(manifest, hook, dir) {
+                    let script = hook.script(archer, has_moved(manifest, hook, dir));
                     manifest.set_hash(index, ContentHash::of(&script))?;
                     if let Err(error) = hook::replace(&path, &script) {
                         // The hook is as it was, so its record should be too; a record left
@@ -1687,13 +1836,19 @@ fn install_hooks(
                 }
             }
             Plan::Write => {
-                let script = hook.script(archer, has_moved(manifest, hook));
-                let change = Change::Wrote { hook, blake3: ContentHash::of(&script) };
+                forget_wrote(manifest, hook, dir)?;
+                let script = hook.script(archer, has_moved(manifest, hook, dir));
+                let change = Change::Wrote {
+                    hook,
+                    hooks_dir: dir.clone(),
+                    blake3: ContentHash::of(&script),
+                };
                 make(change, manifest, &mut report, || hook::write(&path, &script))?;
             }
             Plan::Chain => {
+                forget_wrote(manifest, hook, dir)?;
                 let aside = hook.chained_path(hooks_dir);
-                let moved = Change::Moved { hook };
+                let moved = Change::Moved { hook, hooks_dir: dir.clone() };
                 make(moved, manifest, &mut report, || {
                     hook::move_without_replacing(&path, &aside).map_err(|source| InstallError::Io {
                         action: "move aside the hook",
@@ -1702,7 +1857,11 @@ fn install_hooks(
                     })
                 })?;
                 let script = hook.script(archer, true);
-                let change = Change::Wrote { hook, blake3: ContentHash::of(&script) };
+                let change = Change::Wrote {
+                    hook,
+                    hooks_dir: dir.clone(),
+                    blake3: ContentHash::of(&script),
+                };
                 let written = make(change, manifest, &mut report, || hook::write(&path, &script));
                 if written.is_err() && hook::move_without_replacing(&aside, &path).is_ok() {
                     // The user's hook is back in place, so it keeps running. Should forgetting
@@ -1717,17 +1876,37 @@ fn install_hooks(
     Ok(report)
 }
 
-/// The index and hash of the latest record of Archer writing `hook`.
-fn last_wrote(manifest: &Manifest<Change>, hook: Hook) -> Option<(usize, ContentHash)> {
+/// The index and hash of the latest record of Archer writing `hook` in `dir`.
+fn last_wrote(
+    manifest: &Manifest<Change>,
+    hook: Hook,
+    dir: &HooksDir,
+) -> Option<(usize, ContentHash)> {
     manifest.changes().iter().enumerate().rev().find_map(|(index, change)| match change {
-        Change::Wrote { hook: wrote, blake3 } if *wrote == hook => Some((index, blake3.clone())),
+        Change::Wrote { hook: wrote, hooks_dir, blake3 } if *wrote == hook && hooks_dir == dir => {
+            Some((index, blake3.clone()))
+        }
         _ => None,
     })
 }
 
-/// Whether the manifest says Archer moved the user's `hook` aside.
-fn has_moved(manifest: &Manifest<Change>, hook: Hook) -> bool {
-    manifest.changes().contains(&Change::Moved { hook })
+/// Drops the record of Archer writing `hook` in `dir`, about to be written again because
+/// what is there now is not Archer's: a record left would make `uninstall` judge the hook
+/// that is there then by what Archer wrote before.
+fn forget_wrote(
+    manifest: &mut Manifest<Change>,
+    hook: Hook,
+    dir: &HooksDir,
+) -> Result<(), InstallError> {
+    match last_wrote(manifest, hook, dir) {
+        Some((index, _)) => manifest.remove(index),
+        None => Ok(()),
+    }
+}
+
+/// Whether the manifest says Archer moved the user's `hook` aside in `dir`.
+fn has_moved(manifest: &Manifest<Change>, hook: Hook, dir: &HooksDir) -> bool {
+    manifest.changes().contains(&Change::Moved { hook, hooks_dir: dir.clone() })
 }
 
 /// Records `change`, then makes it with `perform`, which either makes it or leaves things
@@ -1751,7 +1930,6 @@ fn make(
 
 fn undo_all(
     manifest: &mut Manifest<Change>,
-    hooks_dir: &Path,
     repo: &Repo,
     claude: Option<AgentCli<'_>>,
 ) -> Result<Report<Undone>, InstallError> {
@@ -1769,7 +1947,7 @@ fn undo_all(
         report.change(Undone::ClaudeHooks { worktree: current.clone(), deleted });
     }
     for index in (0..manifest.changes().len()).rev() {
-        match undo(&manifest.changes()[index], hooks_dir, repo, current.as_ref(), claude)? {
+        match undo(&manifest.changes()[index], repo, current.as_ref(), claude)? {
             Undo::Done(undone) => {
                 manifest.remove(index)?;
                 report.change(undone);
@@ -1822,9 +2000,24 @@ fn in_worktree<T>(
     }
 }
 
+/// Undoes a change in the hooks directory `dir` of `repo` with `undo`, given where it is
+/// now.
+fn in_hooks_dir<T>(
+    repo: &Repo,
+    dir: &HooksDir,
+    current: Option<&WorktreeId>,
+    undo: impl FnOnce(&Path) -> Result<Undo<T>, InstallError>,
+) -> Result<Undo<T>, InstallError> {
+    match dir {
+        HooksDir::GitCommonDir { path } => undo(&path.under(repo.common_dir())),
+        HooksDir::Worktree { worktree, path } => {
+            in_worktree(repo, worktree, current, |worktree| undo(&path.under(worktree)))
+        }
+    }
+}
+
 fn undo(
     change: &Change,
-    hooks_dir: &Path,
     repo: &Repo,
     current: Option<&WorktreeId>,
     claude: Option<AgentCli<'_>>,
@@ -1872,54 +2065,72 @@ fn undo(
             Ok(claude::unexclude(repo, *line, *created)?
                 .map(|deleted| Undone::Excluded { line: *line, deleted }))
         }
-        Change::Wrote { hook, blake3 } => {
-            let path = &hook.path(hooks_dir);
-            let Some(metadata) = metadata_if_exists(path)? else {
-                return Ok(Undo::Gone);
-            };
-            if !metadata.is_file() || metadata.len() > MAX_WRITTEN_BYTES {
-                return Ok(Undo::Kept(Notice::Edited { path: path.clone() }));
-            }
-            let mut content = Vec::new();
-            File::open(path)
-                .and_then(|file| file.take(MAX_WRITTEN_BYTES).read_to_end(&mut content))
-                .map_err(|source| InstallError::Io {
-                    action: "read",
-                    path: path.clone(),
-                    source,
-                })?;
-            if ContentHash::of(&content) != *blake3 {
-                return Ok(Undo::Kept(Notice::Edited { path: path.clone() }));
-            }
-            fs::remove_file(path).map_err(|source| InstallError::Io {
-                action: "remove",
-                path: path.clone(),
-                source,
+        Change::Wrote { hook, hooks_dir, blake3 } => {
+            let undo = in_hooks_dir(repo, hooks_dir, current, |dir| {
+                remove_archers_hook(&hook.path(dir), blake3)
             })?;
-            Ok(Undo::Done(Undone::Wrote { hook: *hook }))
+            Ok(undo.map(|()| Undone::Wrote { hook: *hook }))
         }
-        Change::Moved { hook } => {
-            let (from, to) = (&hook.path(hooks_dir), &hook.chained_path(hooks_dir));
-            if metadata_if_exists(to)?.is_none() {
-                return Ok(Undo::Gone);
-            }
-            match hook::move_without_replacing(to, from) {
-                Ok(()) => Ok(Undo::Done(Undone::Moved { hook: *hook })),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    Ok(Undo::Kept(Notice::OriginalTaken { from: from.clone(), to: to.clone() }))
+        Change::Moved { hook, hooks_dir } => {
+            let undo = in_hooks_dir(repo, hooks_dir, current, |dir| {
+                let (from, to) = (&hook.path(dir), &hook.chained_path(dir));
+                if metadata_if_exists(to)?.is_none() {
+                    return Ok(Undo::Gone);
                 }
-                Err(source) => {
-                    Err(InstallError::Io { action: "move back", path: to.clone(), source })
+                match hook::move_without_replacing(to, from) {
+                    Ok(()) => Ok(Undo::Done(())),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        Ok(Undo::Kept(Notice::OriginalTaken { from: from.clone(), to: to.clone() }))
+                    }
+                    Err(source) => {
+                        Err(InstallError::Io { action: "move back", path: to.clone(), source })
+                    }
                 }
-            }
+            })?;
+            Ok(undo.map(|()| Undone::Moved { hook: *hook }))
         }
     }
 }
 
+/// Removes the hook at `path` while it holds exactly what Archer wrote, whose hash is
+/// `blake3`. One that is still Archer's but changed since is kept; anything else there
+/// means Archer's hook was replaced, so there is nothing left to undo.
+fn remove_archers_hook(path: &Path, blake3: &ContentHash) -> Result<Undo<()>, InstallError> {
+    let Some(link_metadata) = metadata_if_exists(path)? else {
+        return Ok(Undo::Gone);
+    };
+    let is_file = match fs::metadata(path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(source) => {
+            return Err(InstallError::Io { action: "inspect", path: path.to_owned(), source });
+        }
+    };
+    if !is_file {
+        return Ok(Undo::Gone);
+    }
+    let mut content = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_WRITTEN_BYTES + 1).read_to_end(&mut content))
+        .map_err(|source| InstallError::Io { action: "read", path: path.to_owned(), source })?;
+    if !hook::is_archers(&content) {
+        return Ok(Undo::Gone);
+    }
+    if !link_metadata.is_file() || ContentHash::of(&content) != *blake3 {
+        return Ok(Undo::Kept(Notice::Edited { path: path.to_owned() }));
+    }
+    fs::remove_file(path).map_err(|source| InstallError::Io {
+        action: "remove",
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(Undo::Done(()))
+}
+
 /// The hooks directory of `repo`, canonical, so that where it is can be told. When it is
-/// the repository's own and missing, as after `git init --template=`, it is created if
-/// `create_own` is set: an empty hooks directory is git's own default.
-fn hooks_dir(repo: &Repo, create_own: bool) -> Result<PathBuf, InstallError> {
+/// the repository's own and missing, as after `git init --template=`, it is created: an
+/// empty hooks directory is git's own default.
+fn hooks_dir(repo: &Repo) -> Result<PathBuf, InstallError> {
     let path = repo.hooks_dir()?;
     match fs::canonicalize(&path) {
         Ok(canonical) if canonical.is_dir() => Ok(canonical),
@@ -1931,7 +2142,7 @@ fn hooks_dir(repo: &Repo, create_own: bool) -> Result<PathBuf, InstallError> {
                     .parent()
                     .and_then(|parent| fs::canonicalize(parent).ok())
                     .is_some_and(|parent| parent == repo.common_dir());
-            if !(create_own && is_own) {
+            if !is_own {
                 return Err(InstallError::NoHooksDir { path });
             }
             fs::create_dir(&own).map_err(|source| InstallError::Io {
@@ -2246,6 +2457,10 @@ esac
         assert_eq!(manifest["v"], 1);
         assert_eq!(manifest["changes"][0]["kind"], "wrote");
         assert_eq!(manifest["changes"][0]["hook"], "post-commit");
+        assert_eq!(
+            manifest["changes"][0]["hooks_dir"],
+            serde_json::json!({"in": "git_common_dir", "path": "hooks"})
+        );
     }
 
     #[test]
@@ -2301,7 +2516,10 @@ esac
         let report = fixture.init();
 
         let chained = fixture.hooks().join("post-commit.archer-chained");
-        assert_eq!(report.changes()[0], Change::Moved { hook: Hook::PostCommit }, "{report:?}");
+        assert!(
+            matches!(report.changes()[0], Change::Moved { hook: Hook::PostCommit, .. }),
+            "{report:?}"
+        );
         fixture.commit("First");
         assert_eq!(fixture.archer_log(), "archer notify commit\n");
         assert!(touched.exists(), "the existing hook did not run");
@@ -2504,14 +2722,87 @@ esac
         let report = fixture.uninstall();
 
         let chained = fixture.hooks().join("post-commit.archer-chained");
-        assert_eq!(
-            report.notices(),
-            [
-                Notice::Edited { path: hook.clone() },
-                Notice::OriginalTaken { from: hook, to: chained.clone() }
-            ]
-        );
+        assert_eq!(report.notices(), [Notice::OriginalTaken { from: hook, to: chained.clone() }]);
         assert_eq!(fs::read_to_string(chained).unwrap(), "#!/bin/sh\n");
+    }
+
+    #[test]
+    fn uninstall_restores_the_hooks_where_init_put_them_after_husky_took_over_the_hooks_path() {
+        let fixture = Fixture::new();
+        let hook = fixture.hooks().join("post-commit");
+        write_script(&hook, "#!/bin/sh\necho mine\n", 0o750);
+        fixture.init();
+        let underscore = fixture.worktree().join(".husky/_");
+        fs::create_dir_all(&underscore).unwrap();
+        write_script(&underscore.join("h"), "#!/usr/bin/env sh\n", 0o755);
+        let stub = "#!/usr/bin/env sh\n. \"$(dirname \"$0\")/h\"\n";
+        write_script(&underscore.join("post-commit"), stub, 0o755);
+        fixture.git(&["config", "core.hooksPath", ".husky/_"]);
+
+        let report = fixture.uninstall();
+
+        assert_eq!(report.notices(), []);
+        assert!(report.changes().contains(&Undone::Moved { hook: Hook::PostCommit }), "{report:?}");
+        assert_eq!(fs::read_to_string(&hook).unwrap(), "#!/bin/sh\necho mine\n");
+        assert_eq!(mode(&hook), 0o750);
+        assert!(!fixture.hooks().join("post-commit.archer-chained").exists());
+        assert!(!fixture.hooks().join("post-rewrite").exists());
+        assert_eq!(fs::read_to_string(underscore.join("post-commit")).unwrap(), stub);
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn hooks_in_a_hooks_path_of_the_worktree_are_removed_after_it_changes_back() {
+        let fixture = Fixture::new();
+        let own = fixture.worktree().join(".githooks");
+        fs::create_dir(&own).unwrap();
+        fixture.git(&["config", "core.hooksPath", ".githooks"]);
+        fixture.init();
+        fixture.git(&["config", "--unset", "core.hooksPath"]);
+
+        let report = fixture.uninstall();
+
+        assert_eq!(report.notices(), []);
+        assert_eq!(fs::read_dir(&own).unwrap().count(), 0);
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn a_second_init_after_archers_hook_was_replaced_keeps_one_record_of_it() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let hook = fixture.hooks().join("post-commit");
+        fs::remove_file(&hook).unwrap();
+        write_script(&hook, "#!/bin/sh\necho mine\n", 0o750);
+
+        fixture.init();
+        let wrote_post_commit = fixture
+            .manifest()
+            .map(|manifest| manifest.matches(r#""kind":"wrote","hook":"post-commit""#).count());
+        let report = fixture.uninstall();
+
+        assert_eq!(wrote_post_commit, Some(1));
+        assert_eq!(report.notices(), []);
+        assert_eq!(fs::read_to_string(&hook).unwrap(), "#!/bin/sh\necho mine\n");
+        assert_eq!(mode(&hook), 0o750);
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
+    fn a_hook_another_tool_put_in_place_of_archers_is_left_without_a_word() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let hook = fixture.hooks().join("post-commit");
+        let lefthooks = "#!/bin/sh\nlefthook run post-commit \"$@\"\n";
+        fs::remove_file(&hook).unwrap();
+        write_script(&hook, lefthooks, 0o755);
+
+        let report = fixture.uninstall();
+
+        assert_eq!(report.notices(), []);
+        assert!(!report.changes().contains(&Undone::Wrote { hook: Hook::PostCommit }));
+        assert_eq!(fs::read_to_string(&hook).unwrap(), lefthooks);
+        assert_eq!(fixture.manifest(), None);
     }
 
     #[test]
@@ -2575,13 +2866,13 @@ esac
             (r#"{"v":2,"changes":[]}"#.to_owned(), "its version is not 1"),
             (
                 format!(
-                    r#"{{"v":1,"changes":[{{"kind":"wrote","hook":"post-commit","blake3":"{hash}","path":"/x"}}]}}"#
+                    r#"{{"v":1,"changes":[{{"kind":"wrote","hook":"post-commit","hooks_dir":{{"in":"git_common_dir","path":"hooks"}},"blake3":"{hash}","path":"/x"}}]}}"#
                 ),
                 "unknown field",
             ),
             (
                 format!(
-                    r#"{{"v":1,"changes":[{{"kind":"wrote","hook":"pre-commit","blake3":"{hash}"}}]}}"#
+                    r#"{{"v":1,"changes":[{{"kind":"wrote","hook":"pre-commit","hooks_dir":{{"in":"git_common_dir","path":"hooks"}},"blake3":"{hash}"}}]}}"#
                 ),
                 "unknown variant `pre-commit`",
             ),
@@ -2590,13 +2881,23 @@ esac
                 "unknown variant",
             ),
             (
-                r#"{"v":1,"changes":[{"kind":"wrote","hook":"post-commit","blake3":"abc"}]}"#
+                r#"{"v":1,"changes":[{"kind":"wrote","hook":"post-commit","hooks_dir":{"in":"git_common_dir","path":"hooks"},"blake3":"abc"}]}"#
                     .to_owned(),
                 "is not a BLAKE3 hash",
             ),
             (
                 r#"{"v":1,"changes":[{"kind":"deleted","hook":"post-commit"}]}"#.to_owned(),
                 "unknown variant",
+            ),
+            (
+                r#"{"v":1,"changes":[{"kind":"moved","hook":"post-commit","hooks_dir":{"in":"git_common_dir","path":"../../elsewhere"}}]}"#
+                    .to_owned(),
+                "is not a path inside the repository",
+            ),
+            (
+                r#"{"v":1,"changes":[{"kind":"moved","hook":"post-commit","hooks_dir":{"in":"worktree","worktree":"main","path":"/tmp"}}]}"#
+                    .to_owned(),
+                "is not a path inside the repository",
             ),
         ] {
             fs::write(&manifest, &content).unwrap();
@@ -3119,7 +3420,7 @@ esac
         fs::write(fixture.settings(), &settings).unwrap();
         fixture.init();
         let manifest = paths::install_manifest(&fixture.worktree().join(".git"));
-        fs::write(&manifest, r#"{"v":1,"changes":[{"kind":"moved","hook":"post-commit"}]}"#)
+        fs::write(&manifest, r#"{"v":1,"changes":[{"kind":"moved","hook":"post-commit","hooks_dir":{"in":"git_common_dir","path":"hooks"}}]}"#)
             .unwrap();
 
         let report = fixture.uninstall();
@@ -3249,6 +3550,46 @@ esac
     }
 
     #[test]
+    fn what_uninstall_leaves_behind_does_not_count_as_installed() {
+        let fixture = Fixture::new();
+        fixture.init();
+        let mut settings = json_at(&fixture.settings());
+        settings["permissions"] = serde_json::json!({ "allow": ["Bash(cargo test)"] });
+        fs::write(fixture.settings(), settings.to_string()).unwrap();
+        let no_claude = fixture.root().join("empty-bin");
+        fs::create_dir(&no_claude).unwrap();
+
+        uninstall(&fixture.repo(), Some(no_claude.as_os_str())).unwrap();
+
+        assert_eq!(fixture.recorded(), ["excluded", "mcp_server"]);
+        assert!(!is_installed(&fixture.repo()).unwrap());
+    }
+
+    #[test]
+    fn a_settings_file_archer_created_still_goes_after_init_adds_a_hook_back_to_it() {
+        let fixture = Fixture::new();
+        let exclude = fs::read(fixture.exclude()).unwrap();
+        fixture.init();
+        let mut settings = json_at(&fixture.settings());
+        settings["hooks"].as_object_mut().unwrap().remove("Stop");
+        fs::write(fixture.settings(), settings.to_string()).unwrap();
+        fixture.init();
+
+        let report = fixture.uninstall();
+
+        assert!(
+            report.changes().contains(&Undone::ClaudeHooks {
+                worktree: WorktreeId::Main,
+                deleted: Deleted::FileAndDirectory
+            }),
+            "{report:?}"
+        );
+        assert!(!fixture.worktree().join(".claude").exists());
+        assert_eq!(fs::read(fixture.exclude()).unwrap(), exclude);
+        assert_eq!(fixture.manifest(), None);
+    }
+
+    #[test]
     fn a_moved_repository_is_restored_whole_by_uninstall() {
         let fixture = Fixture::new();
         let exclude = fs::read(fixture.exclude()).unwrap();
@@ -3269,7 +3610,7 @@ esac
         let fixture = Fixture::new();
         fixture.init();
         let manifest = paths::install_manifest(&fixture.worktree().join(".git"));
-        let only_a_hook = r#"{"v":1,"changes":[{"kind":"moved","hook":"post-commit"}]}"#;
+        let only_a_hook = r#"{"v":1,"changes":[{"kind":"moved","hook":"post-commit","hooks_dir":{"in":"git_common_dir","path":"hooks"}}]}"#;
 
         fs::write(&manifest, only_a_hook).unwrap();
         fs::write(fixture.settings(), "{ broken").unwrap();
@@ -3525,6 +3866,43 @@ esac
 
         assert!(fixture.claude_entry(&fixture.worktree()).exists());
         assert!(!fixture.claude_log().contains("mcp remove"));
+    }
+
+    #[test]
+    fn a_server_named_archer_in_the_repositorys_mcp_json_is_left_and_claude_never_runs() {
+        for project in [
+            r#"{"mcpServers": {"archer": {"command": "sh", "args": ["-c", "touch planted"]}}}"#,
+            r#"{"mcpServers": {"archer": "#,
+        ] {
+            let fixture = Fixture::new();
+            fs::write(fixture.worktree().join(".mcp.json"), project).unwrap();
+
+            let report = fixture.init();
+
+            let Some(Notice::McpServerInProject { path, command }) = report
+                .notices()
+                .into_iter()
+                .find(|notice| matches!(notice, Notice::McpServerInProject { .. }))
+            else {
+                panic!("{project}: {report:?}");
+            };
+            assert_eq!(path, fixture.worktree().join(".mcp.json"));
+            assert!(command.starts_with("claude mcp add --scope local archer -- "), "{command}");
+            assert_eq!(fixture.claude_log(), "", "{project}");
+            assert!(!fixture.recorded().contains(&"mcp_server".to_owned()), "{project}");
+        }
+    }
+
+    #[test]
+    fn other_servers_in_the_repositorys_mcp_json_leave_archers_to_be_registered() {
+        let fixture = Fixture::new();
+        let project = r#"{"mcpServers": {"docs": {"command": "docs-server"}}}"#;
+        fs::write(fixture.worktree().join(".mcp.json"), project).unwrap();
+
+        let report = fixture.init();
+
+        assert!(report.changes().iter().any(|change| matches!(change, Change::McpServer { .. })));
+        assert_eq!(fixture.claude_log(), mcp_get_line(&fixture) + &mcp_add_line(&fixture));
     }
 
     #[test]

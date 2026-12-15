@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use archer_core::agent::Agent;
 use archer_core::config::Config;
-use archer_core::deliver::{self, Batch, Claim, Encoding, Push};
+use archer_core::deliver::{self, Batch, Claim, CommitCommand, Encoding, Push};
 use archer_core::event::{Event, EventKind};
 use archer_core::git::{CommitId, GitError, NotARepositoryReason, Repo};
 use archer_core::install::{self, CODEX_STOP_HOOK_MAX_WAIT, HookEvent};
@@ -108,6 +108,13 @@ struct ToolUse {
     tool_name: String,
     #[serde(default)]
     tool_input: Value,
+    /// What the tool gave back after a success, read leniently: Claude Code's Bash gives
+    /// an object of its `stdout` and `stderr`, Codex's an undocumented shape.
+    #[serde(default)]
+    tool_response: Value,
+    /// Claude Code's account of a failure, read for the output of the command it holds.
+    #[serde(default)]
+    error: Value,
     duration_ms: Option<u64>,
 }
 
@@ -233,22 +240,28 @@ fn handle(
 }
 
 /// After a Bash command that ran `git commit`, whether it then succeeded or failed: tags
-/// the new commit as `agent`'s. Claude Code can be woken later, so for Claude the hook then
+/// the new commit as `agent`'s, once what the command printed and when `HEAD` was made
+/// show it made `HEAD`. Claude Code can be woken later, so for Claude the hook then
 /// waits for the commit's review while the engine runs, and wakes Claude with what the
 /// review found.
 fn tool_use(hook: &Hook<'_>, agent: Agent, input: &ToolUse) -> Result<Outcome, Failure> {
     let paths = hook.paths;
     let command = input.tool_input.get("command").and_then(Value::as_str);
-    if input.tool_name != "Bash" || !command.is_some_and(deliver::runs_git_commit) {
+    let bash = command.filter(|_| input.tool_name == "Bash");
+    let Some(shown) = bash.and_then(deliver::git_commit) else {
         return Ok(Outcome::Done);
-    }
+    };
     let session = &input.session;
     let Some((repo, head)) = worktree_and_head(&session.cwd)? else {
         return Ok(Outcome::Done);
     };
+    let mut printed = printed_texts(&input.tool_response);
+    printed.extend(printed_texts(&input.error));
     let now = Timestamp::now();
     let committed = repo.commit_info(&head)?.committer_time_ms;
-    if !made_during(committed, now, input.duration_ms.map(Duration::from_millis)) {
+    if !may_have_made(shown, &printed, &head)
+        || !made_during(committed, now, input.duration_ms.map(Duration::from_millis))
+    {
         return Ok(Outcome::Done);
     }
 
@@ -296,6 +309,29 @@ fn tool_use(hook: &Hook<'_>, agent: Agent, input: &ToolUse) -> Result<Outcome, F
 /// Code's, through `asyncRewake`.
 fn wakes_later(agent: Agent) -> bool {
     agent == Agent::Claude
+}
+
+/// What a command printed, from a tool's result in either shape the hook knows: a text,
+/// or an object of `stdout` and `stderr` texts. Any other shape yields nothing, as if the
+/// command printed nothing, so that a shape an agent changes never hides a commit.
+fn printed_texts(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(text) => vec![text],
+        Value::Object(fields) => ["stdout", "stderr"]
+            .into_iter()
+            .filter_map(|stream| fields.get(stream).and_then(Value::as_str))
+            .collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => Vec::new(),
+    }
+}
+
+/// Whether a command that runs `git commit` and showed it as `shown` may have made `head`,
+/// given the texts it `printed`: git's summary names `head`, or the command printed no
+/// summary to look for, because its commit is quiet or it printed nothing at all.
+fn may_have_made(shown: CommitCommand, printed: &[&str], head: &CommitId) -> bool {
+    printed.iter().any(|text| deliver::summarises(text, head))
+        || shown == CommitCommand::Quiet
+        || printed.iter().all(|text| text.trim().is_empty())
 }
 
 /// Whether a commit made at `committed_ms` was made by a command that ran for `duration`
@@ -647,7 +683,9 @@ mod tests {
     use archer_core::agent::Agent;
     use archer_core::install::HookEvent;
 
-    use super::{Stop, ToolUse, engine_runs, made_during, parse, usage};
+    use serde_json::json;
+
+    use super::{Stop, ToolUse, engine_runs, made_during, parse, printed_texts, usage};
 
     #[test]
     fn an_engine_too_busy_to_answer_the_wake_up_still_counts_as_running() {
@@ -746,6 +784,36 @@ mod tests {
     fn input_without_a_session_or_directory_is_refused() {
         assert!(serde_json::from_str::<Stop>(r#"{"cwd":"/src"}"#).is_err());
         assert!(serde_json::from_str::<Stop>(r#"{"session_id":"s1"}"#).is_err());
+    }
+
+    #[test]
+    fn what_a_command_printed_is_read_from_a_text_or_from_both_stdout_and_stderr() {
+        let claude = json!({
+            "stdout": "[main 3c697c4] Fix\n",
+            "stderr": "Running the pre-commit hook\n",
+            "interrupted": false,
+            "isImage": false,
+        });
+
+        assert_eq!(printed_texts(&json!("[main 3c697c4] Fix\n")), ["[main 3c697c4] Fix\n"]);
+        assert_eq!(
+            printed_texts(&claude),
+            ["[main 3c697c4] Fix\n", "Running the pre-commit hook\n"]
+        );
+        assert_eq!(printed_texts(&json!({ "stderr": "fatal: no" })), ["fatal: no"]);
+    }
+
+    #[test]
+    fn a_result_in_any_other_shape_reads_as_printing_nothing() {
+        for result in [
+            json!(null),
+            json!(7),
+            json!(["[main 3c697c4] Fix"]),
+            json!({ "output": "nothing to commit" }),
+            json!({ "stdout": { "text": "nothing to commit" }, "stderr": null }),
+        ] {
+            assert!(printed_texts(&result).is_empty(), "{result}");
+        }
     }
 
     #[test]

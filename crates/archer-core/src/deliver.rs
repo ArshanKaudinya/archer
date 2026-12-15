@@ -18,7 +18,7 @@ pub use message::{
     Batch, CLAIMS_NOTICE, Encoding, Extent, annotation, finding_text, headline, message,
     rounds_note, select,
 };
-pub use shell::runs_git_commit;
+pub use shell::{CommitCommand, git_commit, summarises};
 
 /// The open findings of `repo` whose review came from `worktree` and whose gate delivers
 /// them, most severe first. A delivered finding is no longer open, so it is never chosen

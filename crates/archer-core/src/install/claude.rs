@@ -157,18 +157,24 @@ pub(super) fn install(
                     report.notice(Notice::ClaudeHooksInstalled { path });
                     return Ok(());
                 };
-                // A key Archer added before is still its own while it holds Archer's hooks;
-                // otherwise the file may be one the user made since.
+                // A key Archer added before, and the file it created, are still its own while
+                // they hold Archer's hooks; otherwise the file may be one the user made since.
                 let mut added_keys = addition.added_keys;
-                if let Some((_, Change::ClaudeHooks { added_keys: before, .. })) = &previous {
-                    added_keys
-                        .extend(before.iter().filter(|key| addition.holding_archers.contains(key)));
+                let mut created = Created::Nothing;
+                if let Some((_, Change::ClaudeHooks { added_keys: before, created: made, .. })) =
+                    &previous
+                {
+                    let own: Vec<SettingsKey> = before
+                        .iter()
+                        .copied()
+                        .filter(|key| addition.holding_archers.contains(key))
+                        .collect();
+                    if !own.is_empty() {
+                        created = *made;
+                    }
+                    added_keys.extend(own);
                 }
-                let change = Change::ClaudeHooks {
-                    worktree: id.clone(),
-                    created: Created::Nothing,
-                    added_keys,
-                };
+                let change = Change::ClaudeHooks { worktree: id.clone(), created, added_keys };
                 manifest.record_while(previous, change, || {
                     let (old, new) = (settings.text.as_bytes(), edited.as_bytes());
                     replace(&staging(repo), &path, old, new, settings.mode)

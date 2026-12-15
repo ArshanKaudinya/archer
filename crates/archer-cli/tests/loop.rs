@@ -656,7 +656,7 @@ fn an_agent_commit_is_reviewed_and_its_finding_reaches_codex() {
                 "tool_name": "Bash",
                 "tool_use_id": "call_1",
                 "tool_input": { "command": "git commit -m 'Skip the header row'" },
-                "tool_response": "[main 1a2b3c4] Skip the header row",
+                "tool_response": format!("[main {}] Skip the header row", &head[..7]),
             }),
         ),
     );

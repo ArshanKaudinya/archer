@@ -7,9 +7,12 @@
 //! becomes a notice with the command to run by hand, never an error.
 
 use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::path::Path;
 
 use super::super::agent_cli::{self, AgentCli, Program, Trouble};
+use super::super::file::read_capped;
 use super::super::manifest::Manifest;
 use super::super::{
     Change, InstallError, Notice, PerWorktree, Report, Undo, Undone, Unverified, WorktreeId,
@@ -23,8 +26,12 @@ const PROGRAM: &str = "claude";
 /// The server's name in Claude Code, which its tools are named after: `mcp__archer__…`.
 const NAME: &str = "archer";
 
+/// The file at the top of a worktree where a project shares its MCP servers.
+const PROJECT_SERVERS: &str = ".mcp.json";
+
 /// Registers the server that runs `archer mcp --agent claude` for `repo`'s worktree, unless
-/// Claude Code has a server of that name already. A server Archer registered for an `archer`
+/// Claude Code has a server of that name already, or the project's `.mcp.json` may give it
+/// one, when `claude` is not run at all. A server Archer registered for an `archer`
 /// that has moved since is registered again, for this one. The change is recorded before
 /// `claude` makes it, and stays recorded whatever `claude` does, because a `claude` that
 /// fails or is stopped may have made it all the same: `uninstall` asks before it removes.
@@ -42,6 +49,11 @@ pub(in crate::install) fn register(
 ) -> Result<(), InstallError> {
     let dir = repo.worktree();
     let add = add_arguments(archer);
+    let project = dir.join(PROJECT_SERVERS);
+    if may_define_archer(&project) {
+        report.notice(Notice::McpServerInProject { path: project, command: by_hand(&add) });
+        return Ok(());
+    }
     let Some(program) = find(repo, dir, claude) else {
         report.notice(notice(Trouble::NotFound, dir, &[&add]));
         return Ok(());
@@ -132,6 +144,23 @@ pub(in crate::install) fn unregister(
 /// which may still have the server, and how to remove it.
 pub(in crate::install) fn forgotten(worktree: &WorktreeId) -> Undone {
     Undone::McpServerForgotten { worktree: worktree.clone(), command: by_hand(&remove_arguments()) }
+}
+
+/// Whether the project's MCP servers at `path`, which the repository controls, define one
+/// named `archer`, or may: a file Archer cannot read as JSON counts, because `claude mcp get`
+/// would start such a server to check it.
+fn may_define_archer(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return true,
+        Err(error) => return error.kind() != io::ErrorKind::NotFound,
+    }
+    let Ok(Some(content)) = read_capped(path) else {
+        return true;
+    };
+    serde_json::from_slice::<serde_json::Value>(&content).map_or(true, |servers| {
+        servers.get("mcpServers").and_then(|by_name| by_name.get(NAME)).is_some()
+    })
 }
 
 /// The arguments of `claude` that remove Archer's server.

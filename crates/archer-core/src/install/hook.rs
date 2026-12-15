@@ -192,7 +192,7 @@ pub(super) fn plan(
         Err(source) => return Err(InstallError::Io { action: "inspect", path, source }),
     };
     let start = if runnable { read_start(&path)? } else { Vec::new() };
-    if start.starts_with(HEADER.as_bytes()) {
+    if is_archers(&start) {
         let unchanged = recorded.is_some_and(|hash| ContentHash::of(&start) == *hash);
         let stale = link_metadata.is_file() && start != expected && unchanged;
         return Ok(if stale { Plan::Refresh } else { Plan::Installed });
@@ -208,6 +208,11 @@ pub(super) fn plan(
         return Err(InstallError::ChainedHookTaken { hook: path, chained });
     }
     Ok(Plan::Chain)
+}
+
+/// Whether `script`, a hook or its start, is one Archer wrote, by its first lines.
+pub(super) fn is_archers(script: &[u8]) -> bool {
+    script.starts_with(HEADER.as_bytes())
 }
 
 /// Whether `hooks_dir` is husky's own, `.husky/_`, every hook in which husky writes.

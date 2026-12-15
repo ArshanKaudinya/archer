@@ -84,6 +84,21 @@ impl Sandbox {
         self.git(&["rev-parse", "HEAD"], &[])
     }
 
+    /// The line `git commit` prints for `HEAD` with `subject`, or for a commit that is not
+    /// there while `HEAD` is unborn.
+    fn head_summary(&self, subject: &str) -> String {
+        let head = Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(self.repo())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let abbrev = String::from_utf8(head.stdout).unwrap();
+        let abbrev = if head.status.success() { abbrev.trim() } else { "0000000" };
+        format!("[main {abbrev}] {subject}")
+    }
+
     fn git(&self, args: &[&str], env: &[(&str, &str)]) -> String {
         let output = Command::new("git")
             .args(args)
@@ -318,19 +333,38 @@ fn stop_input(sandbox: &Sandbox, active: bool) -> String {
     )
 }
 
-/// A Bash call's hook input after `command`, which began at `started`. The hook takes a
-/// commit as the command's only if it was made while the command ran, so the running time
-/// is measured, never assumed: on a loaded machine it is long.
-fn bash_input(sandbox: &Sandbox, command: &str, started: Instant) -> String {
-    let ran_for = u64::try_from(started.elapsed().as_millis()).unwrap();
-    timed_bash_input(sandbox, "PostToolUse", command, Some(ran_for))
+/// How long the commands of [`bash_input`] ran: far longer than a loaded machine takes
+/// between a test's commit and its hook, so that when the hook runs never decides a test.
+const LONG_RUN_MS: u64 = 10 * 60 * 1000;
+
+/// A Bash call's hook input after `command`, which ran for [`LONG_RUN_MS`].
+fn bash_input(sandbox: &Sandbox, command: &str) -> String {
+    timed_bash_input(sandbox, "PostToolUse", command, Some(LONG_RUN_MS))
 }
 
-/// A Bash call's hook input as `event` delivers it, with the command's running time if given.
+/// A Bash call's hook input as `event` delivers it, with the command's running time if given,
+/// after a command whose output holds git's summary of `HEAD`.
 fn timed_bash_input(
     sandbox: &Sandbox,
     event: &str,
     command: &str,
+    duration_ms: Option<u64>,
+) -> String {
+    let summary = sandbox.head_summary("Fix");
+    let printed = match event {
+        "PostToolUseFailure" => format!("{summary}\ntest result: FAILED"),
+        _ => summary,
+    };
+    printing_bash_input(sandbox, event, command, &printed, duration_ms)
+}
+
+/// A Bash call's hook input as `event` delivers it, after `command` printed `printed`: in
+/// `tool_response` after a success, and after `Exit code 1` in `error` after a failure.
+fn printing_bash_input(
+    sandbox: &Sandbox,
+    event: &str,
+    command: &str,
+    printed: &str,
     duration_ms: Option<u64>,
 ) -> String {
     let mut fields = json!({
@@ -339,10 +373,11 @@ fn timed_bash_input(
         "tool_use_id": "toolu_01ABC123",
     });
     if event == "PostToolUseFailure" {
-        fields["error"] = json!("Exit code 1\ntest result: FAILED");
+        fields["error"] = json!(format!("Exit code 1\n{printed}"));
         fields["is_interrupt"] = json!(false);
     } else {
-        fields["tool_response"] = json!({ "stdout": "[main 1a2b3c4] Fix", "stderr": "", "interrupted": false, "isImage": false });
+        fields["tool_response"] =
+            json!({ "stdout": printed, "stderr": "", "interrupted": false, "isImage": false });
     }
     if let Some(duration_ms) = duration_ms {
         fields["duration_ms"] = json!(duration_ms);
@@ -494,13 +529,12 @@ fn a_finding_below_the_minimum_severity_is_never_delivered() {
 #[test]
 fn a_commit_with_no_engine_running_is_tagged_and_the_hook_returns_at_once() {
     let sandbox = Sandbox::new();
-    let started = Instant::now();
     let head = sandbox.commit("Fix the refund");
 
     let start = Instant::now();
     let output = sandbox.hook(
         "post-tool-use",
-        &bash_input(&sandbox, "git add -A && git commit -m 'Fix the refund'", started),
+        &bash_input(&sandbox, "git add -A && git commit -m 'Fix the refund'"),
     );
     let elapsed = start.elapsed();
 
@@ -518,7 +552,6 @@ fn a_commit_with_no_engine_running_is_tagged_and_the_hook_returns_at_once() {
 /// The commit and turn-end events the hooks send for `transcript_path`, which is left out
 /// when `None`.
 fn events_sent_with_transcript(sandbox: &Sandbox, transcript_path: Option<&str>) -> Vec<Event> {
-    let started = Instant::now();
     sandbox.commit("Fix the refund");
     let with_transcript = |input: String| {
         let mut input: Value = serde_json::from_str(&input).unwrap();
@@ -530,7 +563,7 @@ fn events_sent_with_transcript(sandbox: &Sandbox, transcript_path: Option<&str>)
         }
         input.to_string()
     };
-    let commit = with_transcript(bash_input(sandbox, "git commit -m 'Fix the refund'", started));
+    let commit = with_transcript(bash_input(sandbox, "git commit -m 'Fix the refund'"));
     assert_silent_success(&sandbox.hook("post-tool-use", &commit));
     assert_silent_success(&sandbox.hook("stop", &with_transcript(stop_input(sandbox, false))));
     let events = sandbox.spooled();
@@ -574,7 +607,6 @@ fn an_invalid_transcript_path_is_logged_and_left_out_of_the_events() {
 #[test]
 fn commands_that_make_no_new_commit_are_ignored() {
     let sandbox = Sandbox::new();
-    let started = Instant::now();
     sandbox.commit_at("Old", Some("1600000000 +0000"));
     let edit = with(
         common(&sandbox, "PostToolUse"),
@@ -582,8 +614,8 @@ fn commands_that_make_no_new_commit_are_ignored() {
     );
 
     for input in [
-        bash_input(&sandbox, "git log --grep commit", started),
-        bash_input(&sandbox, "git commit -m x", started),
+        bash_input(&sandbox, "git log --grep commit"),
+        bash_input(&sandbox, "git commit -m x"),
         edit,
     ] {
         assert_silent_success(&sandbox.hook("post-tool-use", &input));
@@ -596,17 +628,14 @@ fn commands_that_make_no_new_commit_are_ignored() {
 #[test]
 fn a_reviewed_commit_wakes_claude_with_its_findings_on_stderr() {
     let sandbox = Sandbox::new();
-    let started = Instant::now();
     let head = sandbox.commit("Fix the refund");
     let mut store = sandbox.store();
     let ids = seed(&mut store, &sandbox, &head, true, &[refund()]);
     let earlier = seed(&mut store, &sandbox, OTHER_COMMIT, true, &[hostile()]);
     let _engine = sandbox.engine_socket();
 
-    let output = sandbox.hook(
-        "post-tool-use",
-        &bash_input(&sandbox, "git -C . commit -m 'Fix the refund'", started),
-    );
+    let output =
+        sandbox.hook("post-tool-use", &bash_input(&sandbox, "git -C . commit -m 'Fix the refund'"));
 
     assert_eq!(output.status.code(), Some(2), "log: {}", sandbox.log());
     assert_eq!(stdout(&output), "");
@@ -629,13 +658,12 @@ fn a_reviewed_commit_wakes_claude_with_its_findings_on_stderr() {
 #[test]
 fn a_reviewed_commit_with_nothing_found_exits_silently() {
     let sandbox = Sandbox::new();
-    let started = Instant::now();
     let head = sandbox.commit("Fix the refund");
     let mut store = sandbox.store();
     seed(&mut store, &sandbox, &head, true, &[]);
     let _engine = sandbox.engine_socket();
 
-    let output = sandbox.hook("post-tool-use", &bash_input(&sandbox, "git commit -m x", started));
+    let output = sandbox.hook("post-tool-use", &bash_input(&sandbox, "git commit -m x"));
 
     assert_silent_success(&output);
     assert_eq!(sandbox.log(), "");
@@ -708,9 +736,14 @@ fn an_agent_resolves_as_itself_and_cannot_overturn_a_rejection() {
 #[test]
 fn a_commit_made_early_in_a_long_command_is_still_tagged() {
     let sandbox = Sandbox::new();
-    sandbox.commit_at("Fix", Some(&seconds_ago(120)));
-    let long =
-        timed_bash_input(&sandbox, "PostToolUse", "git commit -m Fix && cargo test", Some(150_000));
+    sandbox.commit_at("Fix", Some(&seconds_ago(100 * 60)));
+    let two_hours = 2 * 60 * 60 * 1000;
+    let long = timed_bash_input(
+        &sandbox,
+        "PostToolUse",
+        "git commit -m Fix && cargo test",
+        Some(two_hours),
+    );
     let short = timed_bash_input(&sandbox, "PostToolUse", "git commit -m Fix", Some(1_000));
 
     assert_silent_success(&sandbox.hook("post-tool-use", &short));
@@ -728,6 +761,7 @@ fn without_a_running_time_a_commit_from_the_last_ten_minutes_is_tagged() {
     assert_silent_success(&sandbox.hook("post-tool-use", &input));
     assert_eq!(sandbox.spooled(), []);
     sandbox.commit_at("Recent", Some(&seconds_ago(5 * 60)));
+    let input = timed_bash_input(&sandbox, "PostToolUse", "git commit -m x", None);
     assert_silent_success(&sandbox.hook("post-tool-use", &input));
     assert_eq!(sandbox.spooled().len(), 1);
 }
@@ -740,7 +774,7 @@ fn a_commit_whose_command_then_failed_is_tagged() {
         &sandbox,
         "PostToolUseFailure",
         "git commit -m Fix && cargo test",
-        Some(30_000),
+        Some(LONG_RUN_MS),
     );
 
     assert_silent_success(&sandbox.hook("post-tool-use-failure", &input));
@@ -749,6 +783,158 @@ fn a_commit_whose_command_then_failed_is_tagged() {
     assert!(
         matches!(&events[..], [event] if matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head)),
         "{events:?}"
+    );
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_commit_command_whose_output_does_not_name_head_leaves_a_recent_commit_alone() {
+    let sandbox = Sandbox::new();
+    sandbox.commit_at("Your own", Some(&seconds_ago(60)));
+    let no_commit = [
+        ("git commit --dry-run", "On branch main\nnothing to commit, working tree clean\n"),
+        ("git commit -h", "usage: git commit [<options>] [--] <pathspec>...\n"),
+        ("echo git commit", "git commit\n"),
+        ("git commit -m x", "[main 9fceb02] Someone else's commit\n"),
+    ];
+
+    for (command, printed) in no_commit {
+        let input = printing_bash_input(&sandbox, "PostToolUse", command, printed, None);
+        assert_silent_success(&sandbox.hook("post-tool-use", &input));
+    }
+    let refused = "pre-commit: trailing whitespace in a.py\n";
+    let input =
+        printing_bash_input(&sandbox, "PostToolUseFailure", "git commit -m x", refused, None);
+    assert_silent_success(&sandbox.hook("post-tool-use-failure", &input));
+
+    assert_eq!(sandbox.spooled(), []);
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_quiet_commit_or_one_that_printed_nothing_is_tagged_by_when_it_was_made() {
+    let sandbox = Sandbox::new();
+    let head = sandbox.commit_at("Fix", Some(&seconds_ago(60)));
+    let quiet = "git commit -q -m Fix && cargo test";
+
+    for (event, command, printed) in [
+        ("PostToolUse", quiet, "test result: ok\n"),
+        ("PostToolUseFailure", quiet, "test result: FAILED\n"),
+        ("PostToolUse", "git commit -m Fix > /dev/null", ""),
+    ] {
+        let input = printing_bash_input(&sandbox, event, command, printed, None);
+        let argument =
+            if event == "PostToolUse" { "post-tool-use" } else { "post-tool-use-failure" };
+        assert_silent_success(&sandbox.hook(argument, &input));
+    }
+
+    let events = sandbox.spooled();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head))
+    );
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_commit_claude_reports_with_gits_own_output_is_tagged() {
+    let sandbox = Sandbox::new();
+    let printed = sandbox.git(&["commit", "--allow-empty", "-m", "Fix the refund"], &[]);
+    let head = sandbox.git(&["rev-parse", "HEAD"], &[]);
+    let input = with(
+        common(&sandbox, "PostToolUse"),
+        json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "git commit -m 'Fix the refund'" },
+            "tool_response": { "stdout": printed, "stderr": "", "interrupted": false, "isImage": false },
+            "duration_ms": LONG_RUN_MS,
+        }),
+    );
+
+    assert_silent_success(&sandbox.hook("post-tool-use", &input));
+
+    let events = sandbox.spooled();
+    assert!(
+        matches!(&events[..], [event] if matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head)),
+        "{printed:?}: {events:?}"
+    );
+}
+
+#[test]
+fn gits_summary_after_other_output_is_found_in_stdout_or_stderr() {
+    let sandbox = Sandbox::new();
+    let head = sandbox.commit("Fix");
+    let hooks = "Running the pre-commit hook\ntrim trailing whitespace.....Passed\n";
+    let summary = sandbox.head_summary("Fix");
+    let after_hooks = format!("{hooks}{summary}\n 1 file changed, 2 insertions(+)\n");
+    let claude = |stdout: &str, stderr: &str| {
+        with(
+            common(&sandbox, "PostToolUse"),
+            json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "git commit -m Fix" },
+                "tool_response": { "stdout": stdout, "stderr": stderr, "interrupted": false, "isImage": false },
+                "duration_ms": LONG_RUN_MS,
+            }),
+        )
+    };
+
+    for input in [claude(&after_hooks, ""), claude("", &after_hooks), claude(&summary, hooks)] {
+        assert_silent_success(&sandbox.hook("post-tool-use", &input));
+    }
+    let codex = codex_printing_bash_input(&sandbox, "git commit -m Fix", &after_hooks);
+    assert_silent_success(&codex_hook(&sandbox, "post-tool-use", &codex));
+
+    let events = sandbox.spooled();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head))
+    );
+}
+
+#[test]
+fn a_result_in_a_shape_the_hook_cannot_read_leaves_when_the_commit_was_made_to_decide() {
+    let sandbox = Sandbox::new();
+    let unreadable = [
+        json!(7),
+        json!(["[main 9fceb02] Someone else's commit"]),
+        json!({ "output": "nothing to commit, working tree clean" }),
+        json!({ "stdout": { "text": "nothing to commit, working tree clean" } }),
+    ];
+    let inputs = |sandbox: &Sandbox| -> Vec<(&str, String)> {
+        let mut inputs = Vec::new();
+        for result in &unreadable {
+            let fields = json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "git commit -m Fix" },
+                "tool_response": result,
+            });
+            inputs.push(("claude", with(common(sandbox, "PostToolUse"), fields.clone())));
+            inputs.push(("codex", with(codex_common(sandbox, "PostToolUse"), fields)));
+        }
+        inputs
+    };
+
+    sandbox.commit_at("Old", Some(&seconds_ago(11 * 60)));
+    for (agent, input) in inputs(&sandbox) {
+        assert_silent_success(&sandbox.hook_args(&[agent, "post-tool-use"], &input));
+    }
+    assert_eq!(sandbox.spooled(), [], "a commit older than any command is not its commit");
+    let head = sandbox.commit_at("Fix", Some(&seconds_ago(60)));
+    for (agent, input) in inputs(&sandbox) {
+        assert_silent_success(&sandbox.hook_args(&[agent, "post-tool-use"], &input));
+    }
+
+    let events = sandbox.spooled();
+    assert_eq!(events.len(), 2 * unreadable.len(), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head))
     );
     assert_eq!(sandbox.log(), "");
 }
@@ -785,10 +971,9 @@ fn outside_a_git_repository_every_hook_is_silent_and_logs_nothing() {
 fn the_wait_ends_as_soon_as_the_engine_stops() {
     let sandbox = Sandbox::new();
     sandbox.configure("[delivery]\nwait_secs = 60\n");
-    let started = Instant::now();
     sandbox.commit("Fix");
     let engine = sandbox.engine_socket();
-    let input = bash_input(&sandbox, "git commit -m Fix", started);
+    let input = bash_input(&sandbox, "git commit -m Fix");
 
     let start = Instant::now();
     let hook = thread::scope(|scope| {
@@ -807,7 +992,6 @@ fn the_wait_ends_as_soon_as_the_engine_stops() {
 #[test]
 fn in_a_repository_without_archer_every_hook_is_silent_and_sends_nothing() {
     let sandbox = Sandbox::without_archer();
-    let started = Instant::now();
     let head = sandbox.commit("Fix");
     let ids = seed(&mut sandbox.store(), &sandbox, &head, true, &[refund()]);
     let _engine = sandbox.engine_socket();
@@ -819,7 +1003,7 @@ fn in_a_repository_without_archer_every_hook_is_silent_and_sends_nothing() {
             with(common(&sandbox, "UserPromptSubmit"), json!({ "prompt": "hi" })),
         ),
         ("session-start", with(common(&sandbox, "SessionStart"), json!({ "source": "startup" }))),
-        ("post-tool-use", bash_input(&sandbox, "git commit -m Fix", started)),
+        ("post-tool-use", bash_input(&sandbox, "git commit -m Fix")),
         (
             "post-tool-use-failure",
             timed_bash_input(&sandbox, "PostToolUseFailure", "git commit -m Fix && false", None),
@@ -951,12 +1135,11 @@ fn after_its_rounds_a_reviewed_commit_does_not_wake_claude() {
     let mut store = sandbox.store();
     round_at_stop(&sandbox, &mut store, 1, SESSION);
     round_at_stop(&sandbox, &mut store, 2, SESSION);
-    let started = Instant::now();
     let head = sandbox.commit("Fix the refund again");
     let ids = seed_from_session(&mut store, &sandbox, &head, SESSION, &[refund()]);
     let _engine = sandbox.engine_socket();
 
-    let woken = sandbox.hook("post-tool-use", &bash_input(&sandbox, "git commit -m x", started));
+    let woken = sandbox.hook("post-tool-use", &bash_input(&sandbox, "git commit -m x"));
     let stop = sandbox.hook("stop", &stop_input(&sandbox, false));
 
     assert_silent_success(&woken);
@@ -1039,8 +1222,14 @@ fn codex_stop_input(sandbox: &Sandbox, active: bool) -> String {
     )
 }
 
-/// Codex's input after its Bash tool ran `command`. Codex never says how long it ran.
+/// Codex's input after its Bash tool ran `command`, whose output holds git's summary of
+/// `HEAD`. Codex never says how long it ran.
 fn codex_bash_input(sandbox: &Sandbox, command: &str) -> String {
+    codex_printing_bash_input(sandbox, command, &sandbox.head_summary("Fix"))
+}
+
+/// Codex's input after its Bash tool ran `command`, which printed `printed`.
+fn codex_printing_bash_input(sandbox: &Sandbox, command: &str, printed: &str) -> String {
     with(
         codex_common(sandbox, "PostToolUse"),
         json!({
@@ -1048,7 +1237,7 @@ fn codex_bash_input(sandbox: &Sandbox, command: &str) -> String {
             "tool_name": "Bash",
             "tool_use_id": "call_1",
             "tool_input": { "command": command },
-            "tool_response": "[main 1a2b3c4] Fix",
+            "tool_response": printed,
         }),
     )
 }
@@ -1292,6 +1481,22 @@ fn a_codex_command_that_made_no_new_commit_is_ignored() {
     for command in ["git commit -m x", "git log --grep commit"] {
         let output = codex_hook(&sandbox, "post-tool-use", &codex_bash_input(&sandbox, command));
         assert_silent_success(&output);
+    }
+
+    assert_eq!(sandbox.spooled(), []);
+}
+
+#[test]
+fn a_codex_commit_that_git_refused_leaves_a_recent_commit_alone() {
+    let sandbox = Sandbox::new();
+    sandbox.commit_at("Your own", Some(&seconds_ago(60)));
+
+    for (command, printed) in [
+        ("git commit -m x", "pre-commit: trailing whitespace in a.py\n"),
+        ("git commit --dry-run", "nothing to commit, working tree clean\n"),
+    ] {
+        let input = codex_printing_bash_input(&sandbox, command, printed);
+        assert_silent_success(&codex_hook(&sandbox, "post-tool-use", &input));
     }
 
     assert_eq!(sandbox.spooled(), []);

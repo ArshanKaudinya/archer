@@ -29,45 +29,54 @@ your shell prompt, desktop notifications and git notes.
   creates out of git for as long as the file is there.
 - `archer init` registers Archer's MCP server with Claude Code for the worktree, through
   `claude mcp add --scope local`, and leaves a server named `archer` that is not this
-  Archer's alone. It runs only a `claude` from outside the repository, with only those
-  folders on its `PATH`. Without `claude`, or when it fails or hangs, it prints the command
-  to run by hand. A server Archer registered for an `archer` that has moved is registered
-  again. `--no-mcp` skips the registration. `archer uninstall` removes the server only while
-  it is still the one Archer added, and keeps it, with the command to run, when it cannot
-  tell. `archer uninstall --forget-mcp` drops the record without running `claude`, for a
-  server that is already gone or a repository that has moved.
+  Archer's alone, and runs no `claude` at all when the repository's `.mcp.json` defines
+  one, which `claude mcp get` would start. It runs only a `claude` from outside the
+  repository, with only those folders on its `PATH`. Without `claude`, or when it fails or
+  hangs, it prints the command to run by hand. A server Archer registered for an `archer`
+  that has moved is registered again. `--no-mcp` skips the registration. `archer
+  uninstall` removes the server only while it is still the one Archer added, and keeps it,
+  with the command to run, when it cannot tell. `archer uninstall --forget-mcp` drops the
+  record without running `claude`, for a server that is already gone or a repository that
+  has moved.
 - `archer init` offers to add Archer's instructions for Claude Code to the worktree's
   `CLAUDE.local.md`, between marker comments, keeping the rest of the file. It asks on a
   terminal; `--instructions` and `--no-instructions` answer for scripts. `archer uninstall`
   removes only a block Archer wrote, and keeps the file out of git while it is there.
 - Claude Code integration. Claude's own commits are reviewed first, and their findings wake
-  Claude as soon as the review is done. Findings Claude has not seen arrive at the end of
-  its turn and with your next prompt. Claude records its verdicts with `archer resolve
-  --agent claude`. The hooks act only in repositories where Archer is installed.
+  Claude as soon as the review is done. A command counts as Claude's commit only when what
+  it printed holds git's summary of the commit, or, for `git commit -q` or a command that
+  printed nothing, when the commit was made while it ran, so a dry run, `git commit -h` or
+  a commit a hook refused never claims your own. Findings Claude has not seen arrive at the
+  end of its turn and with your next prompt. Claude records its verdicts with `archer
+  resolve --agent claude`. The hooks act only in repositories where Archer is installed,
+  which what `archer uninstall` had to leave behind does not make one.
 - Archer pushes at most 2 rounds of findings on an agent session's own changes into it
   between two of your prompts, so it never keeps an agent fixing and committing without end.
   After that, a commit's review no longer wakes Claude and the Stop hook lets it stop; the
   findings stay open in `archer findings`, Claude Code shows you one line saying so, and
   your next prompt starts the count over and brings them. The `delivery.max_rounds` setting,
   from 1 to 10, changes the limit, and a repository may lower it but not raise it.
-- `archer init --codex` sets Archer up for Codex, once for every repository where Archer is
-  installed: it adds Archer's hooks to `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json` by
-  default), keeping everything else in the file, registers Archer's MCP server with `codex
-  mcp add` when Codex's `config.toml`, which Archer only reads, has no server named
+- `archer init --codex` sets Archer up for Codex, once for every repository where Archer
+  is installed: it adds Archer's hooks to `$CODEX_HOME/hooks.json` (`~/.codex/hooks.json`
+  by default), keeping everything else in the file, registers Archer's MCP server with
+  `codex mcp add` when Codex's `config.toml`, which Archer only reads, has no server named
   `archer`, and offers Archer's instructions in Codex's own `AGENTS.md` unless Codex reads
   `AGENTS.override.md` instead. It notices hooks set in `config.toml` and hooks turned off
-  there. Codex's commits are tagged as Codex's, its `Stop` hook waits up to 20 seconds for
-  the review of the session's last commit and keeps Codex working on findings it has not
-  seen, within the same rounds limit, and a new session gets them as context. Each time a
-  hook is added or changed, `init` reminds you to trust it in Codex's `/hooks`. Plain
-  `archer init` names `--codex` once when `codex` is on your `PATH`. `archer uninstall
-  --codex` removes the hooks and instructions, and, while `config.toml` holds Archer's
-  server, says how to remove it, which Codex has no command for; plain `archer uninstall`
-  leaves them, with a notice. What `init --codex` adds is recorded in a user-level install
-  manifest in Archer's state directory. `archer hook codex <event>` is the command the hooks
-  run.
+  there. Codex's commits are tagged as Codex's, by the rule for Claude's, its `Stop` hook
+  waits up to 20 seconds for the review of the session's last commit and keeps Codex
+  working on findings it has not seen, within the same rounds limit, and a new session
+  gets them as context. Each time a hook is added or changed, `init` reminds you to trust
+  it in Codex's `/hooks`. Plain `archer init` names `--codex` once when `codex` is on your
+  `PATH`. `archer uninstall --codex` removes the hooks and instructions, and, while
+  `config.toml` holds Archer's server, says how to remove it, which Codex has no command
+  for; plain `archer uninstall` leaves them, with a notice. What `init --codex` adds is
+  recorded in a user-level install manifest in Archer's state directory, with Codex's
+  folder, and both commands refuse a `CODEX_HOME` that names another. `archer hook codex
+  <event>` is the command the hooks run.
 - `archer uninstall` removes exactly what `archer init` added and keeps anything you have
-  changed since.
+  changed since. It finds Archer's git hooks in the directory `init` put them in, even
+  after `core.hooksPath` changed, as husky's install changes it, and leaves a hook that
+  another tool put in place of Archer's without a word.
 - `archer mcp` serves this worktree's findings over the Model Context Protocol, so any agent
   that speaks MCP can pull them: `list_findings` lists them as `archer findings` does, and
   `get_finding` shows one in full. `request_review` asks for a review as `archer review`

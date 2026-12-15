@@ -1133,6 +1133,31 @@ fn uninstall_codex_with_a_relative_codex_home_changes_nothing() {
 }
 
 #[test]
+fn uninstall_codex_with_another_codex_home_changes_nothing() {
+    let sandbox = Sandbox::new().with_codex();
+    sandbox.archer_ok(&["init", "--codex", "--no-instructions"]);
+    let manifest = sandbox.manifest();
+    let user_manifest = sandbox.root.join("s/archer/install/manifest.json");
+    let recorded = fs::read(&user_manifest).unwrap();
+    let other = sandbox.root.join("other-codex");
+
+    let output = sandbox
+        .isolated(&mut Command::new(env!("CARGO_BIN_EXE_archer")))
+        .env("CODEX_HOME", &other)
+        .args(["uninstall", "--codex"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let home = sandbox.codex_home().display().to_string();
+    assert!(stderr.contains(&format!("run it again with CODEX_HOME={home}")), "{stderr}");
+    assert_eq!(sandbox.manifest(), manifest, "the repository is untouched");
+    assert_eq!(fs::read(&user_manifest).unwrap(), recorded);
+    assert!(sandbox.codex_home().join("hooks.json").exists());
+}
+
+#[test]
 fn a_user_manifest_of_an_unknown_version_stops_both_commands_before_the_repository_changes() {
     let sandbox = Sandbox::new().with_codex();
     sandbox.archer_ok(&["init", "--no-instructions"]);

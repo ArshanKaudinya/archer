@@ -34,7 +34,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let codex = if args.codex {
         let paths = Paths::from_env()?;
         let home = CodexHome::from_env()?;
-        install::codex_installed(&paths)?;
+        install::check_codex_home(&paths, &home)?;
         Some((paths, home))
     } else {
         None

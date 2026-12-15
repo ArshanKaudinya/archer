@@ -44,10 +44,11 @@ pub(in crate::install) fn register(
     let command = archer.to_string_lossy().into_owned();
     let previous = manifest.find(|change| matches!(change, UserChange::CodexMcpServer { .. }));
     let recorded = match &previous {
-        Some((_, UserChange::CodexMcpServer { command })) => Some(command.clone()),
+        Some((_, UserChange::CodexMcpServer { command, .. })) => Some(command.clone()),
         _ => None,
     };
-    let change = UserChange::CodexMcpServer { command: command.clone() };
+    let codex_home = home.path().to_owned();
+    let change = UserChange::CodexMcpServer { codex_home, command: command.clone() };
     if let Some(server) = &config.archer_server {
         let config = home.config_file();
         if server.runs(&command) {

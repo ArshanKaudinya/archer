@@ -217,8 +217,10 @@ every project. Run `init` in each worktree where you use Claude Code.
   git or an analyzer from such an entry (see [context.md](context.md#analyzers)), but it
   cannot change how the hooks are started: keep relative entries out of `PATH`.
 - **Only where Archer is installed.** A hook does nothing unless the repository Claude is
-  working in has an install manifest with something in it, so a session that moves into
-  another repository does not enrol it.
+  working in has an install manifest that records Archer's git hooks or Claude Code hooks,
+  so a session that moves into another repository does not enrol it. What `uninstall`
+  leaves behind, such as a line in `info/exclude` or an MCP server it could not check,
+  does not count.
 
 `archer uninstall` removes Archer's hooks from this worktree's settings and from those of
 every other worktree `init` ran in that still exists, even after the repository moved.
@@ -237,9 +239,21 @@ settings file `uninstall` cannot change safely is left as it is and reported.
   `&&`, `;` or `|`, as `git -C dir commit`, or inside a script run by `sh -c` (or `bash`,
   `zsh`, `dash`) or `eval`. Other quoted text is not looked into, so `echo "git commit"`
   is not a commit; an unquoted `echo git commit` still counts. Because the command may
-  not have committed, `HEAD` must also have been committed while it ran: at or after the
-  command's start, taken from the input's `duration_ms`, less 5 seconds. Without
-  `duration_ms`, the window is 10 minutes, the longest a Bash command may run.
+  not have committed, what it printed must show that it did: git's summary of `HEAD`,
+  such as `[main 3c697c4] Fix the refund`, at the start of a line of the input's
+  `tool_response`, or of its `error` after a failure, after any other output such as a
+  pre-commit hook's. Either may be a text or an object, of which `stdout` and `stderr`
+  are read. So `git commit --dry-run`, `git commit -h`, `echo git commit` and a commit a
+  hook refused are not taken for one. A commit run with `-q` or `--quiet` prints no
+  summary, so for it, as for a command that printed nothing at all, there is nothing to
+  look for. A result in any other shape counts as printing nothing, so that a change in
+  what an agent sends never hides a commit. A commit whose summary went
+  elsewhere while the command printed something else, as in
+  `git commit -m x > /dev/null && cargo test`, is not tagged as Claude's; it is still
+  reviewed as yours are. In every case `HEAD` must also have been committed while the
+  command ran: at or after its start, taken from the input's `duration_ms`, less
+  5 seconds. Without `duration_ms`, the window is 10 minutes, the longest a Bash command
+  may run.
 - **Waiting.** The hook runs in the background (`async`), so Claude carries on while the
   review runs. It checks that the engine is running by connecting to its socket, and
   stops waiting as soon as the engine stops. When the review has findings, the hook prints
@@ -418,8 +432,8 @@ applies to every project, and never to `config.toml` or a project's `.codex/`. B
 that changes Codex everywhere, it happens only with `--codex`.
 
 - **Only where Archer is installed.** Every Codex hook but one does nothing, at once and
-  silently, unless the repository Codex works in has an install manifest with something in
-  it, as for Claude's hooks. In the rest of your projects the hooks start, find no Archer,
+  silently, unless the repository Codex works in is one where Archer is installed, as for
+  Claude's hooks. In the rest of your projects the hooks start, find no Archer,
   and exit. The exception is `UserPromptSubmit`, which starts the session's rounds over
   wherever Codex works, because rounds count across repositories. It prints nothing, and it
   never creates Archer's database or upgrades it: without a database at the current
@@ -447,7 +461,9 @@ that changes Codex everywhere, it happens only with `--codex`.
 - **Recorded once for you.** What `init --codex` adds to Codex is recorded in the
   user-level manifest, `install/manifest.json` in Archer's state directory (see
   [data-model.md](data-model.md#install-manifest)), with the same lock and atomic writes as
-  a repository's.
+  a repository's, and with the Codex folder each change was made in: run with a
+  `CODEX_HOME` that names another, `init --codex` and `uninstall --codex` stop and say
+  which `CODEX_HOME` to run them with, so that nothing recorded is dropped as gone.
 - **Checked first.** `init --codex` and `uninstall --codex` check what they can about
   Codex, `CODEX_HOME`, the user-level manifest and `hooks.json`, before they change the
   repository. If Codex's part still fails after the repository's, they print what they did
@@ -479,8 +495,9 @@ with `--agent codex` in its commands.
   `UserPromptSubmit` decision rejects the prompt, and its `additionalContext` is not
   documented. The findings come at the end of the turn instead.
 - **A new session** gets the findings as plain text, which Codex adds as context.
-- **A commit** counts as Claude's commits do. Codex does not say how long a command ran,
-  so `HEAD` must have been committed in the last 10 minutes.
+- **A commit** counts as Claude's commits do, with git's summary looked for in what
+  `tool_response` holds. Codex does not say how long a command ran, so `HEAD` must have
+  been committed in the last 10 minutes.
 
 ### Archer's MCP server in Codex
 
@@ -694,6 +711,12 @@ claude mcp add --scope local archer -- /Users/ana/.cargo/bin/archer mcp --agent 
 The command names the `archer` that ran `init`, by its absolute path. Claude Code names
 the server's tools after it: `mcp__archer__list_findings` and so on.
 
+- **Never a project's server.** `claude mcp get archer` starts the server it finds to
+  check it, and before Archer registers its own, a server named `archer` in the
+  worktree's `.mcp.json`, which the repository controls, is the one it would find. So
+  when `.mcp.json` defines one, or is not a regular file Archer can read as JSON, `init`
+  runs no `claude` at all, registers nothing, and prints the `claude mcp add` command
+  above, which you can run to use Archer's server in its place, for you alone.
 - **Asked first.** `init` runs `claude mcp get archer` before it adds anything. A server
   named `archer` that runs this `archer mcp --agent claude` is left as it is, so running
   `init` again changes nothing. One that runs the `archer` Archer recorded, which has

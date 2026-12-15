@@ -229,16 +229,6 @@ fn remove_staged(dir: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-/// Whether the manifest at `path` records any change, read without the lock: it is only
-/// ever replaced whole, so a reader sees one complete version of it.
-///
-/// # Errors
-///
-/// As for [`Manifest::open`], when it cannot be read or used.
-pub(super) fn records_any_change<C: DeserializeOwned>(path: &Path) -> Result<bool, InstallError> {
-    Ok(!load::<C>(path)?.is_empty())
-}
-
 /// Takes the exclusive lock on the file at `path`, creating it and its directory. A holder
 /// may remove the file before releasing it, so the lock only counts once the file at
 /// `path` is still the one locked.
@@ -277,7 +267,13 @@ fn lock(path: &Path) -> Result<File, InstallError> {
     Err(io_error(io::Error::other("another Archer kept removing it; try again")))
 }
 
-fn load<C: DeserializeOwned>(path: &Path) -> Result<Vec<C>, InstallError> {
+/// The changes the manifest at `path` records, none when it is missing. It is read without
+/// the lock: it is only ever replaced whole, so a reader sees one complete version of it.
+///
+/// # Errors
+///
+/// As for [`Manifest::open`], when it cannot be read or used.
+pub(super) fn load<C: DeserializeOwned>(path: &Path) -> Result<Vec<C>, InstallError> {
     let bad = |detail: String| InstallError::BadManifest { path: path.to_owned(), detail };
     let io_error = |source| InstallError::Io { action: "read", path: path.to_owned(), source };
     let metadata = match fs::symlink_metadata(path) {

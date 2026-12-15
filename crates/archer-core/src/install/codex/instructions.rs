@@ -111,16 +111,18 @@ pub(in crate::install) fn install(
         };
         let written = match write {
             Write::Create => {
-                let change = UserChange::CodexInstructions { created: Created::File };
+                let codex_home = home.path().to_owned();
+                let change = UserChange::CodexInstructions { codex_home, created: Created::File };
                 manifest
                     .record_while(previous, change, || create(staging, &path, BLOCK.as_bytes()))?
             }
             Write::Replace { file, edited } => {
                 let created = match &previous {
-                    Some((_, UserChange::CodexInstructions { created })) => *created,
+                    Some((_, UserChange::CodexInstructions { created, .. })) => *created,
                     _ => Created::Nothing,
                 };
-                let change = UserChange::CodexInstructions { created };
+                let codex_home = home.path().to_owned();
+                let change = UserChange::CodexInstructions { codex_home, created };
                 manifest.record_while(previous, change, || {
                     replace(staging, &path, file.text.as_bytes(), edited.as_bytes(), file.mode)
                 })?

@@ -171,6 +171,7 @@ fn install_all(
     cli: Option<AgentCli<'_>>,
     instructions: Instructions,
 ) -> Result<Report<UserChange>, InstallError> {
+    same_home(manifest.changes(), home)?;
     let mut report = Report::default();
     install(manifest, staging, home, &mut report)?;
     let config_file = home.config_file();
@@ -221,22 +222,23 @@ fn undo_all(
     forget_mcp: bool,
     report: &mut Report<UserUndone>,
 ) -> Result<(), InstallError> {
+    same_home(manifest.changes(), home)?;
     let config = config::read(home);
     for index in (0..manifest.changes().len()).rev() {
         let undo = match &manifest.changes()[index] {
-            UserChange::CodexHooks { created, added_keys } => {
+            UserChange::CodexHooks { created, added_keys, .. } => {
                 uninstall(staging, home, *created, added_keys)?
                     .map(|deleted| UserUndone::CodexHooks { deleted })
             }
             UserChange::CodexMcpServer { .. } if forget_mcp => Undo::Done(mcp::forgotten(home)),
-            UserChange::CodexMcpServer { command } => match &config {
+            UserChange::CodexMcpServer { command, .. } => match &config {
                 Ok(config) => mcp::kept(home, config, command).map_or(Undo::Gone, Undo::Kept),
                 Err(Unreadable(detail)) => Undo::Kept(Notice::CodexConfigUnreadable {
                     config: home.config_file(),
                     detail: detail.clone(),
                 }),
             },
-            UserChange::CodexInstructions { created } => {
+            UserChange::CodexInstructions { created, .. } => {
                 instructions::uninstall(staging, home, *created)?
                     .map(|deleted| UserUndone::CodexInstructions { deleted })
             }
@@ -256,7 +258,8 @@ fn undo_all(
 /// Whether the user-level manifest in `paths`' state directory records anything. It only
 /// reads, and takes no lock.
 pub(super) fn installed(paths: &Paths) -> Result<bool, InstallError> {
-    manifest::records_any_change::<UserChange>(&paths::manifest_in(&paths.user_install_dir()))
+    manifest::load::<UserChange>(&paths::manifest_in(&paths.user_install_dir()))
+        .map(|changes| !changes.is_empty())
         .map_err(user_manifest_error)
 }
 
@@ -271,16 +274,55 @@ fn user_manifest_error(error: InstallError) -> InstallError {
 }
 
 /// Checks, changing nothing, that the user-level manifest in `paths`' state directory is
-/// one Archer can use, and that Archer can add its hooks to Codex's `hooks.json`, or will
-/// leave it alone and say why.
+/// one Archer can use, for Codex's folder `home`, and that Archer can add its hooks to
+/// Codex's `hooks.json`, or will leave it alone and say why.
 ///
 /// # Errors
 ///
-/// [`InstallError::BadUserManifest`] or [`InstallError::BadCodexHooks`] when it cannot, and
-/// [`InstallError::Io`] when a file cannot be read.
+/// [`InstallError::BadUserManifest`], [`InstallError::OtherCodexHome`] or
+/// [`InstallError::BadCodexHooks`] when it cannot, and [`InstallError::Io`] when a file
+/// cannot be read.
 pub(super) fn check(paths: &Paths, home: &CodexHome) -> Result<(), InstallError> {
-    installed(paths)?;
+    check_home(paths, home)?;
     check_hooks(home)
+}
+
+/// Checks, changing nothing, that the user-level manifest in `paths`' state directory is
+/// one Archer can use, and records changes to no Codex folder but `home`.
+///
+/// # Errors
+///
+/// [`InstallError::BadUserManifest`] or [`InstallError::OtherCodexHome`] when it does not,
+/// and [`InstallError::Io`] when it cannot be read.
+pub(super) fn check_home(paths: &Paths, home: &CodexHome) -> Result<(), InstallError> {
+    let changes = manifest::load::<UserChange>(&paths::manifest_in(&paths.user_install_dir()))
+        .map_err(user_manifest_error)?;
+    same_home(&changes, home)
+}
+
+/// Refuses `changes` recorded for a Codex folder other than `home`: what they record is
+/// not there, and acting on them here would drop them as gone.
+fn same_home(changes: &[UserChange], home: &CodexHome) -> Result<(), InstallError> {
+    let other =
+        changes.iter().map(UserChange::codex_home).find(|recorded| *recorded != home.path());
+    match other {
+        Some(recorded) => Err(InstallError::OtherCodexHome {
+            recorded: recorded.to_owned(),
+            current: home.path().to_owned(),
+        }),
+        None => Ok(()),
+    }
+}
+
+impl UserChange {
+    /// The Codex folder the change was made in.
+    fn codex_home(&self) -> &Path {
+        match self {
+            Self::CodexHooks { codex_home, .. }
+            | Self::CodexMcpServer { codex_home, .. }
+            | Self::CodexInstructions { codex_home, .. } => codex_home,
+        }
+    }
 }
 
 /// Checks, changing nothing, that Archer can add its hooks to Codex's `hooks.json`, or will
@@ -329,6 +371,7 @@ pub(super) fn install(
                 let Some(edited) = addition.text else {
                     if previous.is_none() {
                         manifest.record(UserChange::CodexHooks {
+                            codex_home: home.path().to_owned(),
                             created: Created::Nothing,
                             added_keys: Vec::new(),
                         })?;
@@ -336,14 +379,25 @@ pub(super) fn install(
                     report.notice(Notice::CodexHooksInstalled { path });
                     return Ok(());
                 };
-                // A key Archer added before is still its own while it holds Archer's hooks;
-                // otherwise the file may be one the user made since.
+                // A key Archer added before, and the file it created, are still its own while
+                // they hold Archer's hooks; otherwise the file may be one the user made since.
                 let mut added_keys = addition.added_keys;
-                if let Some((_, UserChange::CodexHooks { added_keys: before, .. })) = &previous {
-                    added_keys
-                        .extend(before.iter().filter(|key| addition.holding_archers.contains(key)));
+                let mut created = Created::Nothing;
+                if let Some((_, UserChange::CodexHooks { added_keys: before, created: made, .. })) =
+                    &previous
+                {
+                    let own: Vec<SettingsKey> = before
+                        .iter()
+                        .copied()
+                        .filter(|key| addition.holding_archers.contains(key))
+                        .collect();
+                    if !own.is_empty() {
+                        created = *made;
+                    }
+                    added_keys.extend(own);
                 }
-                let change = UserChange::CodexHooks { created: Created::Nothing, added_keys };
+                let codex_home = home.path().to_owned();
+                let change = UserChange::CodexHooks { codex_home, created, added_keys };
                 manifest.record_while(previous, change, || {
                     let (old, new) = (hooks.text.as_bytes(), edited.as_bytes());
                     replace(staging, &path, old, new, hooks.mode)
@@ -353,7 +407,11 @@ pub(super) fn install(
                 let document = hook_settings::new_document(&SCHEMA)
                     .map_err(|problem| bad_hooks(&path, &problem))?;
                 let created = if has_dir { Created::File } else { Created::FileAndDirectory };
-                let change = UserChange::CodexHooks { created, added_keys: SCHEMA.all_keys() };
+                let change = UserChange::CodexHooks {
+                    codex_home: home.path().to_owned(),
+                    created,
+                    added_keys: SCHEMA.all_keys(),
+                };
                 manifest.record_while(previous, change, || {
                     create_hooks(staging, home, has_dir, document.as_bytes())
                 })?
@@ -535,7 +593,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{CodexHome, init, instructions, uninstall_all};
+    use super::{CodexHome, check, init, instructions, uninstall_all};
     use crate::install::agent_cli::AgentCli;
     use crate::install::{
         CodexTrouble, Created, Deleted, InstallError, Instructions, Notice, Report, UserChange,
@@ -694,6 +752,51 @@ esac
     }
 
     #[test]
+    fn another_codex_folder_is_refused_before_anything_changes() {
+        let fixture = Fixture::new();
+        fixture.init_with(None, Instructions::Decline).unwrap();
+        let manifest_path = fixture.root().join("state/archer/install/manifest.json");
+        let manifest = fs::read(&manifest_path).unwrap();
+        let hooks = fs::read(fixture.hooks()).unwrap();
+        let other = CodexHome(fixture.root().join("other-codex"));
+
+        let uninstalled = uninstall_all(&fixture.paths(), &other, false).unwrap_err();
+        let checked = check(&fixture.paths(), &other).unwrap_err();
+        let initialised =
+            init(&fixture.paths(), &other, &[], &fixture.archer(), None, Instructions::Decline)
+                .unwrap_err();
+
+        for error in [uninstalled, checked, initialised] {
+            assert!(matches!(error, InstallError::OtherCodexHome { .. }), "{error:?}");
+            let shown = error.to_string();
+            assert!(shown.contains(fixture.home().path().to_str().unwrap()), "{shown}");
+            assert!(shown.contains(other.path().to_str().unwrap()), "{shown}");
+        }
+        assert_eq!(fs::read(&manifest_path).unwrap(), manifest);
+        assert_eq!(fs::read(fixture.hooks()).unwrap(), hooks);
+        assert!(!other.path().exists());
+    }
+
+    #[test]
+    fn codexs_folder_archer_created_still_goes_after_init_adds_a_hook_back() {
+        let fixture = Fixture::new();
+        fixture.init_with(None, Instructions::Decline).unwrap();
+        let mut hooks = json_at(&fixture.hooks());
+        hooks["hooks"].as_object_mut().unwrap().remove("Stop");
+        fs::write(fixture.hooks(), hooks.to_string()).unwrap();
+        fixture.init_with(None, Instructions::Decline).unwrap();
+
+        let undone = fixture.uninstall();
+
+        assert_eq!(
+            undone.changes(),
+            [UserUndone::CodexHooks { deleted: Deleted::FileAndDirectory }]
+        );
+        assert!(!fixture.home().path().exists());
+        assert_eq!(fixture.recorded(), Vec::<String>::new());
+    }
+
+    #[test]
     fn codexs_folder_and_hooks_file_are_created_trusted_by_hand_and_removed_by_uninstall() {
         let fixture = Fixture::new();
 
@@ -834,7 +937,8 @@ esac
         let report = fixture.init(Instructions::Decline);
 
         let command = fixture.archer().display().to_string();
-        assert!(report.changes().contains(&UserChange::CodexMcpServer { command }));
+        let codex_home = fixture.home().path().to_owned();
+        assert!(report.changes().contains(&UserChange::CodexMcpServer { codex_home, command }));
         assert_eq!(fixture.codex_log(), fixture.add_line());
         assert!(fixture.recorded().contains(&"codex_mcp_server".to_owned()));
         let config = super::config::read(&fixture.home()).unwrap();
@@ -1147,9 +1251,10 @@ esac
 
         let file = fixture.home().instructions_file();
         assert_eq!(fs::read_to_string(&file).unwrap(), instructions::BLOCK);
-        assert!(
-            report.changes().contains(&UserChange::CodexInstructions { created: Created::File })
-        );
+        assert!(report.changes().contains(&UserChange::CodexInstructions {
+            codex_home: fixture.home().path().to_owned(),
+            created: Created::File
+        }));
         assert_eq!(fixture.recorded(), ["codex_hooks", "codex_instructions"]);
 
         let undone = fixture.uninstall();
