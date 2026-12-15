@@ -32,7 +32,7 @@ impl Worktree {
 }
 
 /// The findings to act on whose review came from one worktree, as `archer findings` lists
-/// them by default.
+/// them by default, less the dictated ones, as `list_findings` lists them by default.
 pub(super) struct Findings {
     worktree: Worktree,
     database: PathBuf,
@@ -150,10 +150,10 @@ impl Findings {
             None => (Vec::new(), None),
             Some(repo) => {
                 let scope = Scope::Worktree { repo, root: &self.worktree.root };
-                (
-                    actionable::findings(&store, scope, now)?,
-                    actionable::next_snooze_end(&store, scope, now)?,
-                )
+                let mut found = actionable::findings(&store, scope, now)?;
+                // A dictated wording may be a planted instruction, as `list_findings` knows.
+                found.retain(|finding| !finding.dictated);
+                (found, actionable::next_snooze_end(&store, scope, now)?)
             }
         };
         self.connection = Some(Connection { store, seen, file });

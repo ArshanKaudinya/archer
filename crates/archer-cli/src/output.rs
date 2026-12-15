@@ -119,8 +119,7 @@ pub(crate) fn report(error: &dyn Error, json: bool) {
     let causes = escape::new_causes(error);
 
     if json {
-        let body = serde_json::json!({ "error": { "message": message, "causes": causes } });
-        let _ = Output::new(true).json(&Envelope::new(ERROR_VERSION, body));
+        report_json(&message, &causes);
     } else {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(stderr, "archer: {}", escape::for_display(&message));
@@ -128,6 +127,12 @@ pub(crate) fn report(error: &dyn Error, json: bool) {
             let _ = writeln!(stderr, "  because: {}", escape::for_display(&cause));
         }
     }
+}
+
+/// Prints a failure as JSON on stdout: its `message` and the `causes` behind it.
+pub(crate) fn report_json(message: &str, causes: &[String]) {
+    let body = serde_json::json!({ "error": { "message": message, "causes": causes } });
+    let _ = Output::new(true).json(&Envelope::new(ERROR_VERSION, body));
 }
 
 #[cfg(test)]

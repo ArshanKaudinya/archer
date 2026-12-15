@@ -140,14 +140,15 @@ fn write_replacing(target: &Path, bytes: &[u8]) -> Result<(), Failure> {
     };
     let (temporary, file) = create_temporary(folder, file_name)
         .map_err(|error| Message(format!("could not create a file beside {shown}: {error}")))?;
-    let written = fill(file, bytes, replaced)
-        .and_then(|()| fs::rename(&temporary, target))
-        .and_then(|()| File::open(folder)?.sync_all());
+    let written = fill(file, bytes, replaced).and_then(|()| fs::rename(&temporary, target));
     if let Err(error) = written {
         // The temporary file is ours, made a moment ago, and would only be litter.
         let _ = fs::remove_file(&temporary);
         return Err(Box::new(Message(format!("could not write {shown}: {error}"))));
     }
+    // The file is replaced already; syncing the folder only makes the rename outlast a
+    // crash sooner, and a folder that cannot be opened for it must not undo that success.
+    let _ = File::open(folder).and_then(|folder| folder.sync_all());
     Ok(())
 }
 
@@ -175,4 +176,47 @@ fn fill(mut file: File, bytes: &[u8], permissions: Option<Permissions>) -> io::R
     }
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use super::write_replacing;
+
+    /// Gives `folder` back its owner's read, write and search permission when dropped, so a
+    /// failing test still leaves a folder its temporary directory can remove.
+    struct Restore(PathBuf);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    fn restricted(folder: &Path, mode: u32) -> Restore {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        Restore(folder.to_path_buf())
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_opened_to_sync_still_gets_the_file_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("out");
+        fs::create_dir(&folder).unwrap();
+        let target = folder.join("archer.sarif");
+        fs::write(&target, "old\n").unwrap();
+        let restore = restricted(&folder, 0o333);
+
+        let written = write_replacing(&target, b"new\n");
+
+        drop(restore);
+        assert!(written.is_ok(), "{:?}", written.err().map(|failure| failure.to_string()));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+        let left: Vec<_> =
+            fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["archer.sarif"]);
+    }
 }

@@ -23,8 +23,9 @@ Every command:
 - prints JSON instead of text with `--json`, errors included, as
   `{"v": 1, "error": {"message": "…", "causes": ["…"]}}` on stdout. A usage error, such
   as an unknown flag or a missing argument, is printed so too when `--json` comes before
-  any `--`, with the first line of what it says as text as its `message`, and still exits
-  with status 2. `--help` and `--version` print text whatever is given.
+  any `--`, with the first line of what it says as text as its `message`, each line after
+  it but before its usage, such as the name of a missing argument, as a cause, and still
+  exits with status 2. `--help` and `--version` print text whatever is given.
   Every JSON document carries its version `v` first, and the version changes only when the
   document's shape does. All are at version 1 except these, at version 2: the
   [Context JSON](#archer-context) of `archer context --json`, the messages that
@@ -958,9 +959,10 @@ required, as the name of the format.
   new file in the same folder and renamed over `<file>`, so a reader never sees half of
   it, and the command prints `Wrote 12 findings to archer.sarif`. The new file keeps the
   permission bits of the one it replaces, and the folder is synced after the rename, so
-  the new file survives a crash. It refuses a `<file>`
-  that is a symbolic link, a directory or anything but a regular file, and never writes
-  through a link.
+  the new file survives a crash; a folder that cannot be opened to sync, such as one
+  without read permission, still gets the file, and the command still succeeds. It
+  refuses a `<file>` that is a symbolic link, a directory or anything but a regular file,
+  and never writes through a link.
 - The log holds one run. Its tool is `Archer`, with Archer's version, and one rule per
   category that occurs among the findings, with a short description of the category.
 - Each finding is one result: its category as the rule, its level (`critical` and `high`
@@ -1367,9 +1369,9 @@ archer lsp
 A language server on stdin and stdout, which an editor starts in the worktree whose findings
 it should show. In each document the editor opens in that worktree, it marks the lines of
 each finding [`archer findings`](#archer-findings) lists by default, from the reviews of
-that worktree alone, as `list_findings` chooses them (see
-[agents.md](agents.md#mcp-server)). The [README](../README.md#editors) shows how to set it
-up in Neovim and Helix.
+that worktree alone, less those marked dictated, as `list_findings` chooses them (see
+[agents.md](agents.md#mcp-server)): a dictated wording may be a planted instruction. The
+[README](../README.md#editors) shows how to set it up in Neovim and Helix.
 
 - A finding's lines are those of the commit that was reviewed, and the code may have moved
   since. The server looks for the code the finding quotes in the text the editor has open,

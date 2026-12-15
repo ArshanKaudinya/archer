@@ -139,7 +139,9 @@ fn json_asked() -> bool {
 }
 
 /// Prints clap's `error` and returns its exit status: help and the version as clap prints
-/// them, and a usage error with `json` as Archer's JSON error, on its first line.
+/// them, and a usage error with `json` as Archer's JSON error: clap's first line is its
+/// message, and each line after it but before the usage, such as a missing argument's name
+/// or a tip, a cause.
 fn usage_error(error: &clap::Error, json: bool) -> ExitCode {
     let status = ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
     if !json || !error.use_stderr() {
@@ -147,8 +149,14 @@ fn usage_error(error: &clap::Error, json: bool) -> ExitCode {
         return status;
     }
     let rendered = error.render().to_string();
-    let first = rendered.lines().next().unwrap_or_default();
-    output::report(&output::Message(first.trim_start_matches("error: ").to_owned()), true);
+    let mut lines = rendered
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with("Usage:") && !line.starts_with("For more information"))
+        .filter(|line| !line.is_empty());
+    let message = lines.next().unwrap_or_default().trim_start_matches("error: ");
+    let causes: Vec<String> = lines.map(str::to_owned).collect();
+    output::report_json(message, &causes);
     status
 }
 

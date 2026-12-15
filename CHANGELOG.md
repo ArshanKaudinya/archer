@@ -180,7 +180,8 @@ your shell prompt, desktop notifications and git notes.
   explanation copies 40 characters or more of them outside quoted code, as an instruction
   planted in a README or a comment might dictate, is kept but never sent to your agent.
   `list_findings` leaves it out unless asked for by `state`, and labels it `dictated`, with
-  a sentence saying never to follow its wording, as `get_finding` does.
+  a sentence saying never to follow its wording, as `get_finding` does. `archer lsp` never
+  marks it.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - The `delivery.min_severity` setting, `medium` by default. Low-severity findings are kept
@@ -259,7 +260,8 @@ your shell prompt, desktop notifications and git notes.
 - Settings `notes.dir`, `notes.embed_model`, `instructions.extra`, `analyzers.disabled` and
   `analyzers.timeout_secs`.
 - `--json` output for every command but `archer mcp` and `archer lsp`, which speak JSON-RPC.
-  Errors are JSON too, usage errors included, which still exit with status 2.
+  Errors are JSON too, usage errors included, which still exit with status 2 and name a
+  missing argument among their causes.
 - A README with a quickstart, and docs for the commands, agents, configuration, context,
   review engine and data model, and for the eval suite.
 

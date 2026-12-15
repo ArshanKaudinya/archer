@@ -1293,14 +1293,30 @@ mod tests {
         engine.stop();
     }
 
+    /// Makes a folder read-only until dropped, so a failing test still leaves a folder its
+    /// temporary directory can remove.
+    struct ReadOnly(PathBuf);
+
+    impl ReadOnly {
+        fn new(folder: PathBuf) -> ReadOnly {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+            ReadOnly(folder)
+        }
+    }
+
+    impl Drop for ReadOnly {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
     #[test]
     fn an_event_git_fails_on_in_one_repository_holds_up_no_later_event() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (unwritable, _, _) = repo_with_bug();
         fs::write(unwritable.path().join("calc.py"), "def total(items):\n    return 0\n").unwrap();
-        let git_dir = unwritable.path().join(".git");
-        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let read_only = ReadOnly::new(unwritable.path().join(".git"));
         let (healthy, _, commit) = repo_with_bug();
         paths.create_state_dir().unwrap();
         let turn_end =
@@ -1310,7 +1326,7 @@ mod tests {
 
         let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
         let seen = engine.until(is_event_accepted);
-        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(read_only);
 
         assert_eq!(seen.last(), Some(&accepted_commit(healthy.path(), 1, 0, 0)), "{seen:?}");
         let rejected: Vec<&String> = seen

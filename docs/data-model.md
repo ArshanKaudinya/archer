@@ -642,9 +642,10 @@ already-reviewed commits to be reviewed again. Only jobs of the current version 
 claimed. When the engine starts, it moves every queued or running job of an older version
 to the current one, in one transaction, or cancels it, saying why in `error`, when a job of
 the current version for the same target exists. The commit jobs a moved range joined move
-with it, so a range that fails puts them back in the queue at the current version; one
-whose commit already has a job of the current version leaves the range instead, and stays
-cancelled.
+with it, so a range that fails puts them back in the queue at the current version; those a
+cancelled range joined go back in the queue at the current version at once, because no
+range will review them. One whose commit already has a job of the current version leaves
+the range instead, and stays cancelled.
 
 Enqueueing a job that already exists merges into the existing row instead of failing:
 
@@ -910,7 +911,7 @@ Rules for transitions:
   which the engine's next tick opens again. An `accepted` one is not among them: its
   verdict is given, and it waits to become `fixed`. `archer findings`, `archer status`,
   `archer lsp` and `list_findings` show these by default, as `actionable::findings` selects
-  them.
+  them; `archer lsp` and `list_findings` leave out the dictated ones.
 
 ### Finding JSON for other programs
 
