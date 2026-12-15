@@ -50,6 +50,24 @@ case "$1 $2" in
 esac
 "#;
 
+/// Runs a program this test process has just written, from `dir`. On Linux another test's
+/// thread may fork while the file is still open for writing, and the child holds that
+/// descriptor until it execs, so running the file can fail with "Text file busy" for a moment.
+fn run_once_written(program: &Path, dir: &Path) {
+    for _ in 0..100 {
+        match Command::new(program).current_dir(dir).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => {
+                result.unwrap();
+                return;
+            }
+        }
+    }
+    panic!("{} stayed busy for a second", program.display());
+}
+
 /// A git repository, and a home and state directory for everything it runs, removed when
 /// dropped. Its `bin` folder, first on `PATH`, holds `archer` and a fake `claude`, and a fake
 /// `codex` once [`Sandbox::with_codex`] puts one there.
@@ -87,7 +105,7 @@ impl Sandbox {
         fs::write(&program, script.replace("ROOT", &self.root.display().to_string())).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         // macOS can hold a new program's first run for seconds, past Archer's time limit.
-        Command::new(&program).current_dir(&self.root).output().unwrap();
+        run_once_written(&program, &self.root);
         fs::remove_file(self.root.join(format!("{name}.log"))).unwrap();
     }
 
