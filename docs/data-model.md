@@ -1178,10 +1178,12 @@ shortened here:
 - `v` is `2`. A manifest of version `1`, which Archer wrote before git hooks' records
   named their `hooks_dir` and before the `installed` record existed, is read as what it
   stands for now: a `wrote` or `moved` record without `hooks_dir` gets the hooks
-  directory git uses now, where Archer then always put its hooks, and a manifest with any
-  record gets `installed`, since any record then made the repository count as one where
-  Archer is installed. Reading it changes nothing: it is written as version `2` the next
-  time `init` or `uninstall` saves it.
+  directory git uses now, where Archer then always put its hooks, or the repository's own
+  `hooks` when git now uses a folder outside the repository, which `init` refused then
+  too; and a manifest with a `wrote` or `claude_hooks` record gets `installed`, while one
+  holding only other records, such as the `excluded` line or `mcp_server` that
+  `uninstall` most often has to leave, does not. Reading it changes nothing: it is
+  written as version `2` the next time `init` or `uninstall` saves it.
 - `install.lock` beside it is an exclusive lock that `init` and `uninstall` hold while they
   run, so two runs take turns.
 - `new.<process id>.<n>` beside it is a file `init` or `uninstall` is about to rename over

@@ -272,6 +272,9 @@ your shell prompt, desktop notifications and git notes.
   `ARCHER_MODEL` and `ARCHER_MODEL_URL` environment variables. A repository's file cannot
   choose the model or the model server, and a review reads it from the commit before the
   change, so neither the change nor an edit you have not committed sets how it is reviewed.
+  The agents' hooks read its delivery settings from git too, a commit's from the commit
+  before it and the rest from `HEAD`, so an agent cannot change what is pushed to it by
+  editing the file.
 - Settings `notes.dir`, `notes.embed_model`, `instructions.extra`, `analyzers.disabled` and
   `analyzers.timeout_secs`.
 - `--json` output for every command but `archer mcp` and `archer lsp`, which speak JSON-RPC.

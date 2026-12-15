@@ -243,7 +243,9 @@ fn handle(
 /// After a Bash command that ran `git commit`, whether it then succeeded or failed: tags
 /// the new commit as `agent`'s once [`made_by_command`] says the command made `HEAD`.
 /// Claude Code can be woken later, so for Claude the hook then waits for the commit's
-/// review while the engine runs, and wakes Claude with what the review found.
+/// review while the engine runs, and wakes Claude with what the review found. The delivery
+/// settings are read as the review's are, from the commit before the change, so that the
+/// agent cannot change what is pushed to it.
 fn tool_use(hook: &Hook<'_>, agent: Agent, input: &ToolUse) -> Result<Outcome, Failure> {
     let paths = hook.paths;
     let command = input.tool_input.get("command").and_then(Value::as_str);
@@ -268,13 +270,15 @@ fn tool_use(hook: &Hook<'_>, agent: Agent, input: &ToolUse) -> Result<Outcome, F
         return Ok(Outcome::Done);
     }
 
-    let delivery = Config::load(paths, Some(repo.worktree()))?.config.delivery;
-    let Some((mut store, job)) = wait_for_review(paths, &repo, &head, delivery.wait)? else {
+    let reviewed = Target::Commit(head.clone());
+    let wait = Config::load_for_change(paths, &repo, &reviewed)?.config.delivery.wait;
+    let Some((mut store, job)) = wait_for_review(paths, &repo, &head, wait)? else {
         return Ok(Outcome::Done);
     };
     if job.state != JobState::Done || !delivered_by(&job, &head) {
         return Ok(Outcome::Done);
     }
+    let delivery = Config::load_for_change(paths, &repo, &job.target)?.config.delivery;
     let batch = match &job.target {
         Target::Range { base, head } => Batch::Range { base, head },
         Target::Commit(_) | Target::Snapshot(_) => Batch::Commit(&head),
@@ -476,9 +480,10 @@ fn stop(hook: &Hook<'_>, agent: Agent, input: &Stop, out: &mut Output) -> Result
 }
 
 /// Waits, while the engine runs, for the review of `HEAD` when it is a commit `agent` made
-/// in `session` and its review has not finished: at most `delivery.wait_secs`, and never
-/// longer than [`CODEX_STOP_HOOK_MAX_WAIT`], within the hook's time limit. A commit the
-/// session made before `HEAD` was joined into `HEAD`'s review if it was still waiting.
+/// in `session` and its review has not finished: at most `delivery.wait_secs`, as the
+/// commit before the reviewed change records the repository's, and never longer than
+/// [`CODEX_STOP_HOOK_MAX_WAIT`], within the hook's time limit. A commit the session made
+/// before `HEAD` was joined into `HEAD`'s review if it was still waiting.
 fn wait_for_session_commit(
     paths: &Paths,
     repo: &Repo,
@@ -506,7 +511,7 @@ fn wait_for_session_commit(
     if finished || !job.is_from_session(agent, session) {
         return Ok(());
     }
-    let wait = Config::load(paths, Some(repo.worktree()))?.config.delivery.wait;
+    let wait = Config::load_for_change(paths, repo, &job.target)?.config.delivery.wait;
     wait_for_review(paths, repo, &head, wait.min(CODEX_STOP_HOOK_MAX_WAIT))?;
     Ok(())
 }
@@ -592,10 +597,11 @@ enum Reply {
 }
 
 /// Claims the findings of `repo`'s worktree that the session has not seen, and prints the
-/// reply that `findings_reply` makes of their message, sized as sent in `encoding`. Once the
-/// session has had its rounds, prints instead, once, a note to you as the agent's
-/// `systemMessage`, which lets the agent stop or start without findings. Without a database
-/// there are none.
+/// reply that `findings_reply` makes of their message, sized as sent in `encoding`, with the
+/// delivery settings as `HEAD` records the repository's, which an edit the agent has not
+/// committed cannot change. Once the session has had its rounds, prints instead, once, a
+/// note to you as the agent's `systemMessage`, which lets the agent stop or start without
+/// findings. Without a database there are none.
 fn deliver_unseen(
     paths: &Paths,
     repo: &Repo,
@@ -615,7 +621,7 @@ fn deliver_unseen(
         return Ok(());
     };
     let findings = deliver::pending(&store, repo_id, repo.worktree())?;
-    let config = Config::load(paths, Some(repo.worktree()))?.config.delivery;
+    let config = Config::load_committed(paths, repo)?.config.delivery;
     let limit = config.max_findings_per_commit;
     let selected = deliver::select(&findings, limit, Batch::Unseen, agent, encoding);
     let claimed = deliver::claim(

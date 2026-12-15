@@ -1256,16 +1256,29 @@ fn two_sessions_get_their_rounds_apart() {
     assert!(block_reason(&other).contains("round 3"));
 }
 
+/// Writes `text` as the repository's `.archer/config.toml`, without committing it.
+fn write_repo_config(sandbox: &Sandbox, text: &str) {
+    fs::create_dir_all(sandbox.repo().join(".archer")).unwrap();
+    fs::write(sandbox.repo().join(".archer/config.toml"), text).unwrap();
+}
+
+/// Commits `text` as the repository's `.archer/config.toml`.
+fn commit_repo_config(sandbox: &Sandbox, text: &str) -> String {
+    write_repo_config(sandbox, text);
+    sandbox.git(&["add", ".archer/config.toml"], &[]);
+    sandbox.commit("Configure Archer")
+}
+
+/// How many of `titles` `text` names.
+fn named(text: &str, titles: &[&str]) -> usize {
+    titles.iter().filter(|title| text.contains(*title)).count()
+}
+
 #[test]
 fn a_repository_may_lower_the_rounds_but_never_raise_them() {
     for (repo_rounds, pushed) in [(1, 1), (5, 2)] {
         let sandbox = Sandbox::new();
-        fs::create_dir_all(sandbox.repo().join(".archer")).unwrap();
-        fs::write(
-            sandbox.repo().join(".archer/config.toml"),
-            format!("[delivery]\nmax_rounds = {repo_rounds}\n"),
-        )
-        .unwrap();
+        commit_repo_config(&sandbox, &format!("[delivery]\nmax_rounds = {repo_rounds}\n"));
         let mut store = sandbox.store();
 
         let blocked = (1..=4)
@@ -1274,6 +1287,67 @@ fn a_repository_may_lower_the_rounds_but_never_raise_them() {
             .count();
 
         assert_eq!(blocked, pushed, "the repository sets {repo_rounds}");
+    }
+}
+
+#[test]
+fn unseen_findings_follow_the_repository_config_as_head_records_it_never_an_uncommitted_edit() {
+    let titles = ["first finding", "second finding"];
+    for (committed, uncommitted, delivered) in
+        [(None, Some(1), 2), (Some(1), None, 1), (Some(1), Some(5), 1)]
+    {
+        let sandbox = Sandbox::new();
+        sandbox.commit("Start");
+        if let Some(limit) = committed {
+            commit_repo_config(
+                &sandbox,
+                &format!("[delivery]\nmax_findings_per_commit = {limit}\n"),
+            );
+        }
+        if let Some(limit) = uncommitted {
+            write_repo_config(
+                &sandbox,
+                &format!("[delivery]\nmax_findings_per_commit = {limit}\n"),
+            );
+        }
+        let mut store = sandbox.store();
+        seed(&mut store, &sandbox, OTHER_COMMIT, true, &titles.map(titled));
+
+        let stop = sandbox.hook("stop", &stop_input(&sandbox, false));
+
+        let case = format!("committed {committed:?}, uncommitted {uncommitted:?}");
+        assert_eq!(named(&block_reason(&stop), &titles), delivered, "{case}");
+        assert_eq!(sandbox.log(), "", "{case}");
+    }
+}
+
+#[test]
+fn a_commits_findings_follow_the_repository_config_of_the_commit_before_it() {
+    let titles = ["first finding", "second finding"];
+    let limit = "[delivery]\nmax_findings_per_commit = 1\n";
+    for (placed, delivered) in [("before", 1), ("in the commit", 2), ("uncommitted", 2)] {
+        let sandbox = Sandbox::new();
+        sandbox.commit("Start");
+        let head = match placed {
+            "before" => {
+                commit_repo_config(&sandbox, limit);
+                sandbox.commit("Fix the refund")
+            }
+            "in the commit" => commit_repo_config(&sandbox, limit),
+            _ => {
+                let head = sandbox.commit("Fix the refund");
+                write_repo_config(&sandbox, limit);
+                head
+            }
+        };
+        let mut store = sandbox.store();
+        seed(&mut store, &sandbox, &head, true, &titles.map(titled));
+        let _engine = sandbox.engine_socket();
+
+        let output = sandbox.hook("post-tool-use", &bash_input(&sandbox, "git commit -m x"));
+
+        assert_eq!(output.status.code(), Some(2), "{placed}: log {}", sandbox.log());
+        assert_eq!(named(&stderr(&output), &titles), delivered, "{placed}");
     }
 }
 

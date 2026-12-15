@@ -1,6 +1,9 @@
 //! Recognising a shell command that makes a git commit, and git's summary of the commit it
 //! made in what the command printed.
 
+use std::iter::Peekable;
+use std::str::Chars;
+
 use crate::git::CommitId;
 
 /// Git's own options that take their value as the next word, as in `git -C dir commit`.
@@ -33,14 +36,23 @@ const COMMIT_LONG_OPTIONS_WITH_VALUE: [&str; 12] = [
 
 /// The long options of `git commit` that make it print help or a status instead of
 /// committing: `--short`, `--porcelain` and `--long` imply `--dry-run`.
-const NO_COMMIT_LONG_OPTIONS: [&str; 5] = ["dry-run", "help", "short", "porcelain", "long"];
+const NO_COMMIT_LONG_OPTIONS: [&str; 6] = ["dry-run", "help", "short", "porcelain", "long", "null"];
 
 /// The short options of `git commit` that make it print help or a status instead of
-/// committing: `-z` implies `--porcelain`.
+/// committing: `-z`, the short form of `--null`, implies `--porcelain`.
 const NO_COMMIT_SHORT_OPTIONS: [char; 2] = ['h', 'z'];
 
 /// Shells whose `-c` argument is a script, which may run `git commit` in turn.
 const SHELLS: [&str; 4] = ["sh", "bash", "zsh", "dash"];
+
+/// The most words of scripts, each script counting one more, read for one command. Every
+/// `eval` runs the words after it as a script that may hold another `eval`, so reading them
+/// all costs twice as much for each `eval` in a row; an agent's real command reads a few
+/// hundred at most, in well under a millisecond.
+const MAX_SCRIPT_WORDS: usize = 10_000;
+
+/// Reading a command's scripts reached [`MAX_SCRIPT_WORDS`].
+struct TooManyScriptWords;
 
 /// The fewest hex digits git abbreviates a commit id to.
 const MIN_ABBREV: usize = 4;
@@ -59,19 +71,27 @@ pub enum CommitCommand {
 /// `&&`, `;` or `|`, inside `$( )`, with git's own options before `commit`, such as
 /// `git -C dir commit`, and inside a script run by `sh -c` (or `bash`, `zsh`, `dash`) or
 /// `eval`. Other quoted text is never looked into, so `echo "git commit"` does not match.
-/// A `git commit` given `--dry-run`, `-h`, `--help`, `--short`, `--porcelain`, `--long` or
-/// `-z`, written in full, commits nothing and does not count.
+/// A `$( )` inside double quotes, here-documents in it included, is one word with the text
+/// around it, as in Claude Code's `git commit -m "$(cat <<'EOF' … EOF\n)"`.
+/// A `git commit` given `--dry-run`, `-h`, `--help`, `--short`, `--porcelain`, `--long`,
+/// `-z` or `--null`, written in full, commits nothing and does not count, unless its words
+/// show that this reading lost track of the quoting. A command whose scripts hold more than
+/// 10,000 words is not read further, and counts as a commit.
 ///
 /// This is a cheap filter, not a shell parser, and it errs towards yes: unquoted `git` and
 /// `commit` given to another program, as in `echo git commit`, match too. A caller confirms
 /// that a commit was really made, as with [`summarises`].
 #[must_use]
 pub fn git_commit(command: &str) -> Option<CommitCommand> {
-    let invocations = commit_invocations(command);
+    let mut words_left = MAX_SCRIPT_WORDS;
+    let Ok(invocations) = commit_invocations(command, &mut words_left) else {
+        return Some(CommitCommand::Summarised);
+    };
     let committing: Vec<Vec<CommitOption<'_>>> = invocations
         .iter()
-        .map(|arguments| commit_options(arguments))
-        .filter(|options| !options.iter().any(CommitOption::makes_no_commit))
+        .map(|arguments| (lost_track(arguments), commit_options(arguments)))
+        .filter(|(lost, options)| *lost || !options.iter().any(CommitOption::makes_no_commit))
+        .map(|(_, options)| options)
         .collect();
     if committing.is_empty() {
         None
@@ -127,16 +147,19 @@ fn names_commit(inside: &str, commit: &CommitId) -> bool {
 }
 
 /// The arguments after `commit` of each `git commit` that `command` runs, those of the
-/// scripts it runs included.
-fn commit_invocations(command: &str) -> Vec<Vec<String>> {
+/// scripts it runs included, reading at most `words_left` more words of scripts.
+fn commit_invocations(
+    command: &str,
+    words_left: &mut usize,
+) -> Result<Vec<Vec<String>>, TooManyScriptWords> {
     let mut invocations = Vec::new();
     for words in simple_commands(command) {
         invocations.extend(commit_arguments(&words));
-        for script in scripts(&words) {
-            invocations.extend(commit_invocations(&script));
+        for script in scripts(&words, words_left)? {
+            invocations.extend(commit_invocations(&script, words_left)?);
         }
     }
-    invocations
+    Ok(invocations)
 }
 
 /// The arguments after `commit` of each `git commit` among the words of a simple command.
@@ -175,6 +198,16 @@ impl CommitOption<'_> {
     }
 }
 
+/// Whether the words given to a `git commit` show that reading the command lost track of
+/// its quoting: a `$(` without its `)`, or an option holding whitespace, which a shell
+/// would have split. Its options then cannot be told apart from text in its message.
+fn lost_track(arguments: &[String]) -> bool {
+    arguments.iter().any(|word| {
+        word.find("$(").is_some_and(|at| !word[at..].contains(')'))
+            || (word.starts_with('-') && word.contains(char::is_whitespace))
+    })
+}
+
 /// The options among `arguments`, given to `git commit`, each short option of a cluster on
 /// its own, leaving out the values they take and everything after `--`. Git reads options
 /// after other arguments too.
@@ -209,20 +242,29 @@ fn commit_options(arguments: &[String]) -> Vec<CommitOption<'_>> {
 }
 
 /// The scripts a simple command runs: the argument of a shell's `-c`, and what `eval` is
-/// given. Each is shorter than the command, so looking into them ends.
-fn scripts(words: &[String]) -> Vec<String> {
+/// given. Each is shorter than the command, so looking into them ends. Each script's words,
+/// and one for the script, are taken from `words_left` before it is made.
+fn scripts(words: &[String], words_left: &mut usize) -> Result<Vec<String>, TooManyScriptWords> {
     let mut scripts = Vec::new();
     for (at, word) in words.iter().enumerate() {
         let rest = &words[at + 1..];
         if word == "eval" {
+            take_words(words_left, rest.len())?;
             scripts.push(rest.join(" "));
         } else if SHELLS.contains(&base_name(word))
             && let Some(script) = shell_script(rest)
         {
+            take_words(words_left, script.split_whitespace().count())?;
             scripts.push(script.clone());
         }
     }
-    scripts
+    Ok(scripts)
+}
+
+/// Takes a script of `words` words, and one for the script itself, from `words_left`.
+fn take_words(words_left: &mut usize, words: usize) -> Result<(), TooManyScriptWords> {
+    *words_left = words_left.checked_sub(words.saturating_add(1)).ok_or(TooManyScriptWords)?;
+    Ok(())
 }
 
 /// The word after `-c`, or after a cluster of short options that includes it such as
@@ -266,7 +308,7 @@ fn subcommand_at(args: &[String]) -> Option<usize> {
 fn simple_commands(command: &str) -> Vec<Vec<String>> {
     let mut commands = vec![Vec::new()];
     let mut word: Option<String> = None;
-    let mut chars = command.chars();
+    let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             ';' | '&' | '|' | '(' | ')' | '`' | '\n' => {
@@ -275,22 +317,159 @@ fn simple_commands(command: &str) -> Vec<Vec<String>> {
             }
             c if c.is_whitespace() => end_word(&mut commands, &mut word),
             '\'' => word.get_or_insert_default().extend(chars.by_ref().take_while(|&c| c != '\'')),
-            '"' => {
-                let word = word.get_or_insert_default();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' => word.extend(chars.next()),
-                        c => word.push(c),
-                    }
-                }
-            }
+            '"' => read_double_quoted(&mut chars, word.get_or_insert_default()),
             '\\' => word.get_or_insert_default().extend(chars.next()),
             c => word.get_or_insert_default().push(c),
         }
     }
     end_word(&mut commands, &mut word);
     commands
+}
+
+/// What is open while reading a double-quoted string, innermost last.
+enum Nesting {
+    /// A double-quoted string, which ends at its `"`.
+    Quoted,
+    /// A command substitution, `$(`, with how many of its parentheses are open.
+    Substitution { parens: usize },
+}
+
+/// A here-document whose body starts on the next line.
+struct HereDocument {
+    delimiter: String,
+    /// `<<-`, whose body and delimiter lines may start with tabs.
+    strip_tabs: bool,
+}
+
+/// Reads the rest of a double-quoted string, after its `"`, into `word` without that quote
+/// or its closing one. A `$( )` in it is read whole, with the quotes, parentheses and
+/// here-documents inside it, as the shell reads it, so that a `"` in a commit message does
+/// not end the string. It keeps what is open on a stack, so no command nests it too deep.
+fn read_double_quoted(chars: &mut Peekable<Chars<'_>>, word: &mut String) {
+    let mut open = vec![Nesting::Quoted];
+    let mut here_documents = Vec::new();
+    while let Some(c) = chars.next() {
+        match open.last_mut() {
+            None => return,
+            Some(Nesting::Quoted) => match c {
+                '"' => {
+                    open.pop();
+                    if open.is_empty() {
+                        return;
+                    }
+                    word.push(c);
+                }
+                '\\' => word.extend(chars.next()),
+                '$' if chars.next_if_eq(&'(').is_some() => {
+                    word.push_str("$(");
+                    open.push(Nesting::Substitution { parens: 1 });
+                }
+                c => word.push(c),
+            },
+            Some(Nesting::Substitution { parens }) => {
+                word.push(c);
+                match c {
+                    '\\' => word.extend(chars.next()),
+                    '\'' => {
+                        for c in chars.by_ref() {
+                            word.push(c);
+                            if c == '\'' {
+                                break;
+                            }
+                        }
+                    }
+                    '"' => open.push(Nesting::Quoted),
+                    '(' => *parens += 1,
+                    ')' => {
+                        *parens -= 1;
+                        if *parens == 0 {
+                            open.pop();
+                        }
+                    }
+                    '<' if chars.next_if_eq(&'<').is_some() => {
+                        word.push('<');
+                        here_documents.extend(read_here_document_start(chars, word));
+                    }
+                    '\n' => {
+                        for here_document in here_documents.drain(..) {
+                            read_here_document_body(chars, word, &here_document);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Reads what follows `<<` into `word`: a here-document's `-` and delimiter, unquoted, or
+/// nothing for a here-string, `<<<`, which has no body.
+fn read_here_document_start(
+    chars: &mut Peekable<Chars<'_>>,
+    word: &mut String,
+) -> Option<HereDocument> {
+    if chars.peek() == Some(&'<') {
+        return None;
+    }
+    let strip_tabs = chars.next_if_eq(&'-').is_some();
+    if strip_tabs {
+        word.push('-');
+    }
+    while let Some(c) = chars.next_if(|&c| c == ' ' || c == '\t') {
+        word.push(c);
+    }
+    let mut delimiter = String::new();
+    while let Some(c) = chars.next_if(|&c| !c.is_whitespace() && !";&|()<>".contains(c)) {
+        word.push(c);
+        match c {
+            '\'' | '"' => {
+                for inner in chars.by_ref() {
+                    word.push(inner);
+                    if inner == c {
+                        break;
+                    }
+                    delimiter.push(inner);
+                }
+            }
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    word.push(escaped);
+                    delimiter.push(escaped);
+                }
+            }
+            c => delimiter.push(c),
+        }
+    }
+    (!delimiter.is_empty()).then_some(HereDocument { delimiter, strip_tabs })
+}
+
+/// Reads the body of `here_document` into `word`, up to and including its delimiter's line,
+/// or to the end of the command when that line never comes.
+fn read_here_document_body(
+    chars: &mut Peekable<Chars<'_>>,
+    word: &mut String,
+    here_document: &HereDocument,
+) {
+    loop {
+        let mut line = String::new();
+        let mut ended = false;
+        for c in chars.by_ref() {
+            if c == '\n' {
+                ended = true;
+                break;
+            }
+            line.push(c);
+        }
+        word.push_str(&line);
+        if ended {
+            word.push('\n');
+        }
+        let unindented =
+            if here_document.strip_tabs { line.trim_start_matches('\t') } else { &line };
+        if !ended || unindented == here_document.delimiter {
+            return;
+        }
+    }
 }
 
 fn end_word(commands: &mut [Vec<String>], word: &mut Option<String>) {
@@ -301,6 +480,8 @@ fn end_word(commands: &mut [Vec<String>], word: &mut Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{CommitCommand, git_commit, summarises};
     use crate::git::CommitId;
 
@@ -413,6 +594,7 @@ mod tests {
             "git commit --long",
             "git commit -z",
             "git commit -az",
+            "git commit --null",
             "sh -c 'git commit --dry-run'",
         ] {
             assert_eq!(git_commit(command), None, "{command:?} was taken for a commit");
@@ -432,6 +614,57 @@ mod tests {
             "git commit -Sh",
         ] {
             assert_eq!(git_commit(command), Some(CommitCommand::Summarised), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_written_in_claude_codes_heredoc_form_is_read_as_one_word() {
+        for message in [
+            "Explain the \"foo -h\" output",
+            "Document the \"--dry-run\" flag",
+            "Say \"-z\" (or \"--null\") once",
+            "Close what ) opened -h",
+            "It's \"--help\" (",
+        ] {
+            let command = format!("git commit -m \"$(cat <<'EOF'\n{message}\nEOF\n)\"");
+            assert_eq!(git_commit(&command), Some(CommitCommand::Summarised), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_heredoc_inside_a_quoted_substitution_ends_only_at_its_delimiter() {
+        for command in [
+            "git commit -m \"$(cat <<EOF\nfoo -h\nEOF\n)\"",
+            "git commit -m \"$(cat <<\"END\"\nEOF\n\" -h\nEND\n)\"",
+            "git commit -m \"$(cat <<-'EOF'\n\t\" -h\n\tEOF\n)\"",
+            "git commit -m \"$(printf '%s' \"$(cat <<'EOF'\n\" --dry-run\nEOF\n)\")\"",
+            "git commit -m \"$(cat <<< ')' )\" && git log -h",
+        ] {
+            assert_eq!(git_commit(command), Some(CommitCommand::Summarised), "{command:?}");
+        }
+        assert_eq!(git_commit("git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\" --dry-run"), None);
+    }
+
+    #[test]
+    fn a_commit_whose_words_show_the_reading_lost_track_counts_as_one() {
+        for command in ["git commit -m '$(cat' -h", "git commit -m x '--dry-run now'"] {
+            assert_eq!(git_commit(command), Some(CommitCommand::Summarised), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_running_more_scripts_than_are_read_counts_as_a_commit_at_once() {
+        for command in [
+            format!("{}git commit -m x", "eval ".repeat(40)),
+            format!("{}git commit --dry-run", "eval ".repeat(40)),
+            format!("eval {}git commit --dry-run", "x ".repeat(20_000)),
+        ] {
+            let started = Instant::now();
+
+            let shown = git_commit(&command);
+
+            assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+            assert_eq!(shown, Some(CommitCommand::Summarised));
         }
     }
 

@@ -127,8 +127,9 @@ impl manifest::Record for Change {
     type Now = HooksDir;
 
     /// The records of version 1, with the hooks directory git uses now for a git hook's
-    /// that names none, and `installed`, since any record made a repository count as one
-    /// where Archer is installed.
+    /// that names none, and `installed` when one of them is a git hook or Claude Code's
+    /// hooks that `init` wrote, so that what `uninstall` most often has to leave, a line in
+    /// `info/exclude` or an MCP server it could not check, does not count as installed.
     fn upgrade(
         v1: Vec<ChangeV1>,
         mut now: impl FnMut() -> Result<HooksDir, InstallError>,
@@ -139,6 +140,9 @@ impl manifest::Record for Change {
             (None, Some(current)) => Ok(HooksDir::clone(current)),
             (None, None) => now().inspect(|dir| current = Some(dir.clone())),
         };
+        let installed = v1
+            .iter()
+            .any(|change| matches!(change, ChangeV1::Wrote { .. } | ChangeV1::ClaudeHooks { .. }));
         let mut changes = Vec::with_capacity(v1.len() + 1);
         for change in v1 {
             changes.push(match change {
@@ -158,7 +162,7 @@ impl manifest::Record for Change {
                 }
             });
         }
-        if !changes.is_empty() {
+        if installed {
             changes.push(Self::Installed);
         }
         Ok(changes)
@@ -2263,24 +2267,33 @@ fn remove_archers_hook(path: &Path, blake3: &ContentHash) -> Result<Undo<()>, In
     Ok(Undo::Done(()))
 }
 
-/// The hooks directory of `repo`, canonical, so that where it is can be told. When it is
-/// the repository's own and missing, as after `git init --template=`, it is created: an
-/// empty hooks directory is git's own default.
+/// The repository's own hooks directory, in its git common directory: git's default.
+const OWN_HOOKS_DIR: &str = "hooks";
+
 /// The hooks directory git uses now, as the manifest names it, without creating it: what
-/// Archer used for every git hook before its records named their hooks directory.
+/// Archer used for every git hook before its records named their hooks directory. One
+/// outside the repository, as a global `core.hooksPath` set since names, cannot be it,
+/// because `init` refused those then too, so the repository's own `hooks` is: removing a
+/// hook there still requires Archer's header and the hash of what it wrote.
 fn current_hooks_dir(repo: &Repo) -> Result<HooksDir, InstallError> {
     let path = repo.hooks_dir()?;
     let path = fs::canonicalize(&path).unwrap_or(path);
+    if !path.starts_with(repo.common_dir()) && !path.starts_with(repo.worktree()) {
+        return Ok(HooksDir::GitCommonDir { path: RelativeDir(OWN_HOOKS_DIR.to_owned()) });
+    }
     HooksDir::of(repo, &path)
 }
 
+/// The hooks directory of `repo`, canonical, so that where it is can be told. When it is
+/// the repository's own and missing, as after `git init --template=`, it is created: an
+/// empty hooks directory is git's own default.
 fn hooks_dir(repo: &Repo) -> Result<PathBuf, InstallError> {
     let path = repo.hooks_dir()?;
     match fs::canonicalize(&path) {
         Ok(canonical) if canonical.is_dir() => Ok(canonical),
         Ok(_) => Err(InstallError::NoHooksDir { path }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let own = repo.common_dir().join("hooks");
+            let own = repo.common_dir().join(OWN_HOOKS_DIR);
             let is_own = path.file_name() == own.file_name()
                 && path
                     .parent()
@@ -3778,6 +3791,37 @@ esac
         fs::write(&manifest, r#"{"v":1,"changes":[]}"#).unwrap();
 
         assert!(!is_installed(&fixture.repo()).unwrap());
+    }
+
+    #[test]
+    fn a_manifest_of_version_1_holding_only_what_uninstall_left_does_not_count_as_installed() {
+        let fixture = Fixture::new();
+        let manifest = paths::install_manifest(&fixture.worktree().join(".git"));
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(
+            &manifest,
+            r#"{"v":1,"changes":[{"kind":"excluded","line":"/.claude/settings.local.json","created":"nothing"},{"kind":"mcp_server","worktree":"main","command":"archer mcp"}]}"#,
+        )
+        .unwrap();
+
+        assert!(!is_installed(&fixture.repo()).unwrap());
+    }
+
+    #[test]
+    fn a_manifest_of_version_1_is_read_and_undone_after_the_hooks_moved_outside_the_repository() {
+        let fixture = Fixture::new();
+        fixture.init();
+        write_as_version_1(&fixture);
+        let shared = fixture.root().join("shared-hooks");
+        fs::create_dir(&shared).unwrap();
+        fixture.git(&["config", "core.hooksPath", shared.to_str().unwrap()]);
+
+        let installed = is_installed(&fixture.repo()).unwrap();
+        fixture.uninstall();
+
+        assert!(installed);
+        assert!(!fixture.hooks().join("post-commit").exists());
+        assert_eq!(fixture.manifest(), None);
     }
 
     #[test]

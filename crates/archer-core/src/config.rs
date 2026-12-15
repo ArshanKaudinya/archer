@@ -11,11 +11,13 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::context::analyzers::Analyzer;
+use crate::context::governing_revision;
 use crate::escape;
 use crate::finding::{MinConfidence, Severity, Threshold};
-use crate::git::{Blob, BlobError, Repo};
+use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::Glob;
 use crate::paths::{DEFAULT_NOTES_DIR, Paths, REPO_CONFIG, repo_config};
+use crate::queue::Target;
 
 const DEFAULT_MODEL_NAME: &str = "qwen2.5-coder:14b";
 const DEFAULT_MODEL_URL: &str = "http://127.0.0.1:11434";
@@ -389,18 +391,43 @@ impl Config {
     }
 
     /// Builds the configuration as [`Config::load`] does for the worktree of `repo`, but
-    /// reads the repository file as `revision`, a commit or tree id, records it, so that a
-    /// review reads it from the commit before the change, which the change cannot edit.
+    /// reads the repository file as the commit before the change `target` records it, as
+    /// [`.archerignore`](crate::context) is, so that neither the change nor an edit not yet
+    /// committed sets how it is reviewed or how its findings are delivered.
     ///
     /// # Errors
     ///
-    /// As [`Config::load`].
-    pub(crate) fn load_at(
+    /// As [`Config::load`]. When git cannot say which commit is before the change, the
+    /// repository file is ignored with a [`ConfigWarning::RepoFileIgnored`].
+    pub fn load_for_change(
         paths: &Paths,
         repo: &Repo,
-        revision: &str,
+        target: &Target,
     ) -> Result<Loaded, ConfigError> {
-        load_at_revision(&paths.config_file(), repo, revision, process_env)
+        load_for_target(&paths.config_file(), repo, target, process_env)
+    }
+
+    /// Builds the configuration as [`Config::load`] does for the worktree of `repo`, but
+    /// reads the repository file as `HEAD` records it, or none before the first commit, so
+    /// that an edit not yet committed cannot set it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Config::load`]. When git cannot read `HEAD`, the repository file is ignored with
+    /// a [`ConfigWarning::RepoFileIgnored`].
+    pub fn load_committed(paths: &Paths, repo: &Repo) -> Result<Loaded, ConfigError> {
+        load_at_resolved(&paths.config_file(), repo, head_revision(repo), process_env)
+    }
+}
+
+/// `HEAD`'s commit, or the empty tree before the first commit.
+fn head_revision(repo: &Repo) -> Result<String, GitError> {
+    match repo.resolve_commit("HEAD") {
+        Ok(head) => Ok(head.as_str().to_owned()),
+        Err(GitError::UnknownRevision { .. }) => {
+            repo.empty_tree().map(|tree| tree.as_str().to_owned())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -421,14 +448,31 @@ fn load_from(
     load_with(global_file, repo, env)
 }
 
-fn load_at_revision(
+fn load_for_target(
     global_file: &Path,
     repo: &Repo,
-    revision: &str,
+    target: &Target,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Loaded, ConfigError> {
+    load_at_resolved(global_file, repo, governing_revision(repo, target), env)
+}
+
+/// The configuration with the repository file as `revision`, a commit or tree id, records
+/// it. A `revision` git failed to find leaves the repository file out with a warning, as a
+/// file git cannot read does.
+fn load_at_resolved(
+    global_file: &Path,
+    repo: &Repo,
+    revision: Result<String, GitError>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Loaded, ConfigError> {
     let file = repo_config(repo.worktree());
-    let text = read_committed_file(repo, revision, &file);
+    let text = match revision {
+        Ok(revision) => read_committed_file(repo, &revision, &file),
+        Err(error) => {
+            Err(ConfigError::Read { file: file.clone(), source: io::Error::other(error) })
+        }
+    };
     load_with(global_file, Some(RepoLayer { worktree: repo.worktree(), file, text }), env)
 }
 
@@ -1232,12 +1276,13 @@ mod tests {
     use super::{
         AnalyzersConfig, Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig,
         InstructionsConfig, Loaded, LoweredMinimum, ModelConfig, NotesConfig, Origin, ReviewConfig,
-        UserOnlyReason, load_at_revision, load_from, resolve,
+        UserOnlyReason, head_revision, load_at_resolved, load_for_target, load_from, resolve,
     };
     use crate::context::analyzers::Analyzer;
     use crate::finding::{MinConfidence, Severity, Threshold};
     use crate::git::Repo;
     use crate::glob::Glob;
+    use crate::queue::Target;
     use std::collections::{BTreeSet, HashMap};
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -2489,22 +2534,62 @@ mod tests {
         (dir, repo)
     }
 
+    /// Commits what is staged and in tracked files of `repo` as a new commit, and gives it.
+    fn commit_all(repo: &Repo, message: &str) -> Target {
+        git(repo.worktree(), &["commit", "-q", "-a", "--allow-empty", "-m", message]);
+        Target::Commit(repo.resolve_commit("HEAD").unwrap())
+    }
+
     #[test]
-    fn a_revisions_repository_file_is_read_as_committed_never_from_the_worktree() {
+    fn a_changes_repository_file_is_read_as_the_commit_before_it_records_it() {
         let (dir, repo) = repo_committing("[delivery]\nmax_findings_per_commit = 3\n");
-        fs::write(
-            dir.path().join(".archer/config.toml"),
-            "[delivery]\nmax_findings_per_commit = 1\n",
-        )
-        .unwrap();
+        let first = Target::Commit(repo.resolve_commit("HEAD").unwrap());
+        let file = dir.path().join(".archer/config.toml");
+        fs::write(&file, "[delivery]\nmax_findings_per_commit = 1\n").unwrap();
+        let lowering = commit_all(&repo, "Lower the limit");
+        fs::write(&file, "[delivery]\nmax_findings_per_commit = 2\n").unwrap();
         let global = dir.path().join("global.toml");
 
-        let committed = load_at_revision(&global, &repo, "HEAD", env(&[])).unwrap();
-        let empty = repo.empty_tree().unwrap();
-        let none = load_at_revision(&global, &repo, empty.as_str(), env(&[])).unwrap();
+        let after_first = load_for_target(&global, &repo, &lowering, env(&[])).unwrap();
+        let root = load_for_target(&global, &repo, &first, env(&[])).unwrap();
+
+        assert_eq!(after_first.config.delivery.max_findings_per_commit, 3);
+        assert_eq!(root, Loaded { config: defaults(), warnings: vec![] });
+    }
+
+    #[test]
+    fn heads_repository_file_is_read_as_committed_and_before_the_first_commit_none_is() {
+        let (dir, repo) = repo_committing("[delivery]\nmax_findings_per_commit = 3\n");
+        let uncommitted = "[delivery]\nmax_findings_per_commit = 1\n";
+        fs::write(dir.path().join(".archer/config.toml"), uncommitted).unwrap();
+        let unborn = tempfile::tempdir().unwrap();
+        git(unborn.path(), &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(unborn.path().join(".archer")).unwrap();
+        fs::write(unborn.path().join(".archer/config.toml"), uncommitted).unwrap();
+        let unborn_repo = Repo::discover(unborn.path()).unwrap();
+        let global = dir.path().join("global.toml");
+
+        let committed = load_at_resolved(&global, &repo, head_revision(&repo), env(&[])).unwrap();
+        let none =
+            load_at_resolved(&global, &unborn_repo, head_revision(&unborn_repo), env(&[])).unwrap();
 
         assert_eq!(committed.config.delivery.max_findings_per_commit, 3);
         assert_eq!(none, Loaded { config: defaults(), warnings: vec![] });
+    }
+
+    #[test]
+    fn a_change_git_cannot_read_leaves_the_repository_file_out_with_a_warning() {
+        let (dir, repo) = repo_committing("[delivery]\nmax_findings_per_commit = 3\n");
+        let global = dir.path().join("global.toml");
+        let missing = Target::Commit("9fceb02d0ae598e95dc970b74767f19372d61af8".parse().unwrap());
+
+        let loaded = load_for_target(&global, &repo, &missing, env(&[])).unwrap();
+
+        assert_eq!(loaded.config, defaults());
+        let [ConfigWarning::RepoFileIgnored { detail, .. }] = &loaded.warnings[..] else {
+            panic!("{:?}", loaded.warnings);
+        };
+        assert!(detail.contains("could not read"), "{detail}");
     }
 
     #[test]
@@ -2513,9 +2598,10 @@ mod tests {
             [("[colour]\n", "unknown field"), (&*"#".repeat(64 * 1024 + 1), "larger than")]
         {
             let (dir, repo) = repo_committing(committed);
+            let change = commit_all(&repo, "Fix the refund");
             let global = dir.path().join("global.toml");
 
-            let loaded = load_at_revision(&global, &repo, "HEAD", env(&[])).unwrap();
+            let loaded = load_for_target(&global, &repo, &change, env(&[])).unwrap();
 
             assert_eq!(loaded.config, defaults());
             let [ConfigWarning::RepoFileIgnored { detail, .. }] = &loaded.warnings[..] else {

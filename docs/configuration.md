@@ -15,8 +15,20 @@ A missing file is not an error. A file must be a regular file of at most 64 KiB 
 text. A review reads the repository file as the commit before its change records it, as it
 reads `.archerignore` (see [context.md](context.md#leaving-files-out)), so neither the
 change nor an edit you have not committed can set how the change is reviewed, and a change
-with nothing before it has no repository file. Every other command, `archer context`
-included, reads the file in your worktree. Both files use the same TOML format:
+with nothing before it has no repository file. The agents' hooks read the file from git
+too, so that an agent cannot change what is pushed to it by editing the file:
+
+- A commit's findings, which wake Claude Code, follow `delivery.max_findings_per_commit`
+  and `delivery.max_rounds` as the commit before the reviewed change records them, as its
+  review does, and so does how long Claude Code's commit hook and Codex's `Stop` hook wait
+  for that review, `delivery.wait_secs`.
+- Findings a session has not seen, which the hooks bring with your prompt, when a session
+  starts and when a turn ends, follow `delivery.max_findings_per_commit` and
+  `delivery.max_rounds` as `HEAD` records them, and before the first commit, no
+  repository file.
+
+Every other command, `archer context` included, reads the file in your worktree. Both
+files use the same TOML format:
 
 ```toml
 [model]

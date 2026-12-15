@@ -44,6 +44,9 @@ What a session is sent:
   `archer findings` shows some. A commit's findings and a range's are filtered alike.
 - At most `delivery.max_rounds` rounds of findings, 2 by default, between two of your
   prompts (see [Rounds](#rounds)).
+- A repository's `.archer/config.toml` can lower these limits, but the hooks read it from
+  git, never from the worktree, so an agent cannot change what is pushed to it by
+  editing the file (see [configuration.md](configuration.md#files)).
 - A finding is sent once. It then becomes `delivered`, so no session is sent it again.
   Each finding is claimed for the session before it is printed, so two hooks running at
   once never both send it. A hook killed between the claim and the print loses that
@@ -240,10 +243,16 @@ settings file `uninstall` cannot change safely is left as it is and reported.
 - **A commit.** A command counts as a commit when it runs `git commit` anywhere: after
   `&&`, `;` or `|`, as `git -C dir commit`, or inside a script run by `sh -c` (or `bash`,
   `zsh`, `dash`) or `eval`. Other quoted text is not looked into, so `echo "git commit"`
-  is not a commit; an unquoted `echo git commit` still counts. A `git commit` given
-  `--dry-run`, `-h`, `--help`, or `--short`, `--porcelain`, `--long` or `-z`, which imply a
-  dry run, commits nothing and never counts, whatever it printed; an option is recognised
-  written in full, not as the value of another such as `-m`, and not after `--`. Because
+  is not a commit; an unquoted `echo git commit` still counts. A `$( )` inside double
+  quotes is read whole, with the quotes and here-documents inside it, so the message of
+  Claude Code's `git commit -m "$(cat <<'EOF' … EOF\n)"` is one word whatever it says. A
+  `git commit` given `--dry-run`, `-h`, `--help`, or `--short`, `--porcelain`, `--long`,
+  `-z` or `--null`, which imply a dry run, commits nothing and never counts, whatever it
+  printed; an option is recognised written in full, not as the value of another such as
+  `-m`, and not after `--`. When the words show that this reading lost track of the
+  quoting, a `$(` without its `)` or an option holding whitespace, the options are not
+  trusted and the command counts as a commit, as does a command whose scripts, run by
+  `sh -c` or `eval`, hold more than 10,000 words, which are not read further. Because
   the command may still not have committed, `HEAD` must also have been committed while it
   ran: at or after its start, taken from the input's `duration_ms`, less 5 seconds. That
   window alone decides, so `git commit -m x 2>&1 | tail -3` and
