@@ -105,7 +105,8 @@ pub(in crate::install) fn register(
 
 /// Removes the server Archer registered in the worktree at `dir`, while it still runs
 /// `command`, the `archer` Archer registered. Anything that keeps Archer from knowing that
-/// it does keeps the server, and its record.
+/// it does keeps the server, and its record, and so does a `.mcp.json` that may define a
+/// server named `archer`, which `claude mcp get` would start.
 pub(in crate::install) fn unregister(
     repo: &Repo,
     dir: &Path,
@@ -113,29 +114,35 @@ pub(in crate::install) fn unregister(
     claude: AgentCli<'_>,
 ) -> Undo<()> {
     let remove = remove_arguments();
-    let by_hand = |trouble: Trouble| {
-        let because = match trouble {
-            Trouble::NotFound => Unverified::NoClaude,
-            Trouble::TimedOut => Unverified::TimedOut,
-            Trouble::Failed(detail) => Unverified::ClaudeFailed { detail },
-        };
+    let unverified = |because: Unverified| {
         Undo::Kept(Notice::McpServerUnverified {
             dir: dir.to_owned(),
             command: by_hand(&remove),
             because,
         })
     };
+    let trouble = |trouble: Trouble| {
+        unverified(match trouble {
+            Trouble::NotFound => Unverified::NoClaude,
+            Trouble::TimedOut => Unverified::TimedOut,
+            Trouble::Failed(detail) => Unverified::ClaudeFailed { detail },
+        })
+    };
+    let project = dir.join(PROJECT_SERVERS);
+    if may_define_archer(&project) {
+        return unverified(Unverified::ServerInProject { path: project });
+    }
     let Some(program) = find(repo, dir, claude) else {
-        return by_hand(Trouble::NotFound);
+        return trouble(Trouble::NotFound);
     };
     match get(&program, dir) {
-        Err(trouble) => by_hand(trouble),
+        Err(failure) => trouble(failure),
         Ok(server) if !server.runs_archer(command) => {
             Undo::Kept(Notice::McpServerChanged { dir: dir.to_owned(), command: server.shown() })
         }
         Ok(_) => match program.change(dir, &remove) {
             Ok(()) => Undo::Done(()),
-            Err(trouble) => by_hand(trouble),
+            Err(failure) => trouble(failure),
         },
     }
 }

@@ -17,7 +17,11 @@ use super::file::Written;
 use super::{Change, ContentHash, InstallError};
 use crate::paths;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+
+/// The version Archer wrote before git hooks' records named their hooks directory and
+/// Codex's named Codex's folder, and before the `installed` record existed.
+const VERSION_1: u8 = 1;
 
 /// How a new file Archer writes in its folder before moving it into place is named, after
 /// which comes what makes the name its own.
@@ -37,6 +41,25 @@ struct Stored<T> {
     changes: T,
 }
 
+/// A record of a manifest, and how a manifest of version 1 is read: as what its records
+/// stand for now, which [`Manifest::save`] then writes as the current version.
+pub(super) trait Record: Clone + Serialize + DeserializeOwned {
+    /// A record as version 1 wrote it.
+    type V1: DeserializeOwned;
+    /// What version 1 left out and reading it needs: what Archer then always used.
+    type Now;
+
+    /// The records `v1` stand for now, with `now` asked only when one needs it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `now` fails with.
+    fn upgrade(
+        v1: Vec<Self::V1>,
+        now: impl FnMut() -> Result<Self::Now, InstallError>,
+    ) -> Result<Vec<Self>, InstallError>;
+}
+
 /// The manifest, read while holding an exclusive lock that is released when this is
 /// dropped. Every change to it is saved at once.
 #[derive(Debug)]
@@ -47,20 +70,24 @@ pub(super) struct Manifest<C> {
     changes: Vec<C>,
 }
 
-impl<C: Clone + Serialize + DeserializeOwned> Manifest<C> {
+impl<C: Record> Manifest<C> {
     /// Takes the install lock in `dir`, a repository's folder in its git directory or the
     /// user's in Archer's state directory, waiting for another run to finish, and then reads
-    /// the manifest beside it. A missing one has no changes.
+    /// the manifest beside it, a manifest of version 1 with `now` as [`load`] does. A
+    /// missing one has no changes.
     ///
     /// # Errors
     ///
     /// [`InstallError::BadManifest`] when it is not a regular file, is too large, or does not
     /// parse, and [`InstallError::Io`] when it cannot be read or the lock cannot be taken.
-    pub(super) fn open(dir: &Path) -> Result<Self, InstallError> {
+    pub(super) fn open(
+        dir: &Path,
+        now: impl FnMut() -> Result<C::Now, InstallError>,
+    ) -> Result<Self, InstallError> {
         let lock_path = paths::lock_in(dir);
         let lock = lock(&lock_path)?;
         let path = paths::manifest_in(dir);
-        let changes = load(&path)?;
+        let changes = load(&path, now)?;
         Ok(Self { path, lock_path, _lock: lock, changes })
     }
 
@@ -267,13 +294,19 @@ fn lock(path: &Path) -> Result<File, InstallError> {
     Err(io_error(io::Error::other("another Archer kept removing it; try again")))
 }
 
-/// The changes the manifest at `path` records, none when it is missing. It is read without
-/// the lock: it is only ever replaced whole, so a reader sees one complete version of it.
+/// The changes the manifest at `path` records, none when it is missing. A manifest of
+/// version 1 is read as what its records stand for now, from what `now` gives when one
+/// needs it, and is left as it is. It is read without the lock: it is only ever replaced
+/// whole, so a reader sees one complete version of it.
 ///
 /// # Errors
 ///
-/// As for [`Manifest::open`], when it cannot be read or used.
-pub(super) fn load<C: DeserializeOwned>(path: &Path) -> Result<Vec<C>, InstallError> {
+/// As for [`Manifest::open`], when it cannot be read or used, and whatever `now` fails
+/// with.
+pub(super) fn load<C: Record>(
+    path: &Path,
+    now: impl FnMut() -> Result<C::Now, InstallError>,
+) -> Result<Vec<C>, InstallError> {
     let bad = |detail: String| InstallError::BadManifest { path: path.to_owned(), detail };
     let io_error = |source| InstallError::Io { action: "read", path: path.to_owned(), source };
     let metadata = match fs::symlink_metadata(path) {
@@ -293,8 +326,16 @@ pub(super) fn load<C: DeserializeOwned>(path: &Path) -> Result<Vec<C>, InstallEr
     }
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|error| bad(error.to_string()))?;
-    if value.get("v") != Some(&serde_json::Value::from(VERSION)) {
-        return Err(bad(format!("its version is not {VERSION}; it may come from a newer Archer")));
+    let version = value.get("v").and_then(serde_json::Value::as_u64);
+    if version == Some(VERSION_1.into()) {
+        let stored: Stored<Vec<C::V1>> =
+            serde_json::from_value(value).map_err(|error| bad(error.to_string()))?;
+        return C::upgrade(stored.changes, now);
+    }
+    if version != Some(VERSION.into()) {
+        return Err(bad(format!(
+            "its version is not {VERSION_1} or {VERSION}; it may come from a newer Archer"
+        )));
     }
     let stored: Stored<Vec<C>> =
         serde_json::from_value(value).map_err(|error| bad(error.to_string()))?;

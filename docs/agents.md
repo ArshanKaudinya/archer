@@ -216,11 +216,13 @@ every project. Run `init` in each worktree where you use Claude Code.
   would run a program named `archer` that a repository commits. Archer itself never runs
   git or an analyzer from such an entry (see [context.md](context.md#analyzers)), but it
   cannot change how the hooks are started: keep relative entries out of `PATH`.
-- **Only where Archer is installed.** A hook does nothing unless the repository Claude is
-  working in has an install manifest that records Archer's git hooks or Claude Code hooks,
-  so a session that moves into another repository does not enrol it. What `uninstall`
-  leaves behind, such as a line in `info/exclude` or an MCP server it could not check,
-  does not count.
+- **Only where Archer is installed.** A hook does nothing unless `archer init` has
+  finished in the repository Claude is working in, and `archer uninstall` has not run
+  there since, as its install manifest records, so a session that moves into another
+  repository does not enrol it. A repository where `init` could only print the hooks to
+  add, as for a settings file git tracks or husky's hooks, counts, so the hooks you add
+  by hand act. What an `init` stopped part way did, and what `uninstall` leaves behind,
+  such as a line in `info/exclude` or an MCP server it could not check, do not count.
 
 `archer uninstall` removes Archer's hooks from this worktree's settings and from those of
 every other worktree `init` ran in that still exists, even after the repository moved.
@@ -238,22 +240,18 @@ settings file `uninstall` cannot change safely is left as it is and reported.
 - **A commit.** A command counts as a commit when it runs `git commit` anywhere: after
   `&&`, `;` or `|`, as `git -C dir commit`, or inside a script run by `sh -c` (or `bash`,
   `zsh`, `dash`) or `eval`. Other quoted text is not looked into, so `echo "git commit"`
-  is not a commit; an unquoted `echo git commit` still counts. Because the command may
-  not have committed, what it printed must show that it did: git's summary of `HEAD`,
-  such as `[main 3c697c4] Fix the refund`, at the start of a line of the input's
-  `tool_response`, or of its `error` after a failure, after any other output such as a
-  pre-commit hook's. Either may be a text or an object, of which `stdout` and `stderr`
-  are read. So `git commit --dry-run`, `git commit -h`, `echo git commit` and a commit a
-  hook refused are not taken for one. A commit run with `-q` or `--quiet` prints no
-  summary, so for it, as for a command that printed nothing at all, there is nothing to
-  look for. A result in any other shape counts as printing nothing, so that a change in
-  what an agent sends never hides a commit. A commit whose summary went
-  elsewhere while the command printed something else, as in
-  `git commit -m x > /dev/null && cargo test`, is not tagged as Claude's; it is still
-  reviewed as yours are. In every case `HEAD` must also have been committed while the
-  command ran: at or after its start, taken from the input's `duration_ms`, less
-  5 seconds. Without `duration_ms`, the window is 10 minutes, the longest a Bash command
-  may run.
+  is not a commit; an unquoted `echo git commit` still counts. A `git commit` given
+  `--dry-run`, `-h`, `--help`, or `--short`, `--porcelain`, `--long` or `-z`, which imply a
+  dry run, commits nothing and never counts, whatever it printed; an option is recognised
+  written in full, not as the value of another such as `-m`, and not after `--`. Because
+  the command may still not have committed, `HEAD` must also have been committed while it
+  ran: at or after its start, taken from the input's `duration_ms`, less 5 seconds. That
+  window alone decides, so `git commit -m x 2>&1 | tail -3` and
+  `git commit -m x && git pull --rebase` are tagged. A commit a hook refused leaves
+  `HEAD` as it was, which then counts only if it was made in the window anyway. Without `duration_ms`, as
+  from Codex, the window is 10 minutes, the longest a Bash command may run, and what the
+  command printed must also show that it committed: see
+  [What Codex is sent](#what-codex-is-sent).
 - **Waiting.** The hook runs in the background (`async`), so Claude carries on while the
   review runs. It checks that the engine is running by connecting to its socket, and
   stops waiting as soon as the engine stops. When the review has findings, the hook prints
@@ -453,7 +451,8 @@ that changes Codex everywhere, it happens only with `--codex`.
   hard links is left alone, with a notice. `$CODEX_HOME` itself may be a link to a folder
   of yours, and is never removed, even if Archer created the folder before it became a
   link. A `CODEX_HOME` that is not an absolute path, or a link to a folder that does not
-  exist, stops `init --codex` before it changes anything.
+  exist, stops `init --codex` before it changes anything, and so does a Codex folder whose
+  path is not valid UTF-8, which the user-level manifest could not record.
 - **Trust.** Codex runs a hook from `hooks.json` only after you trust it in `/hooks`, and
   trust is kept per hook, by its hash, so a changed hook needs trusting again. Each time
   `init --codex` adds or changes a hook, it says so. The commands name `archer` without a
@@ -495,9 +494,22 @@ with `--agent codex` in its commands.
   `UserPromptSubmit` decision rejects the prompt, and its `additionalContext` is not
   documented. The findings come at the end of the turn instead.
 - **A new session** gets the findings as plain text, which Codex adds as context.
-- **A commit** counts as Claude's commits do, with git's summary looked for in what
-  `tool_response` holds. Codex does not say how long a command ran, so `HEAD` must have
-  been committed in the last 10 minutes.
+- **A commit** counts as Claude's commits do, but Codex does not say how long a command
+  ran, so `HEAD` must have been committed in the last 10 minutes, and what the command
+  printed must show that it made `HEAD`. Codex's `tool_response` is not published: its
+  schema allows any JSON value, and its documentation says only that a tool normally
+  sends the output its model reads, even after a failure. So the hook reads it
+  tolerantly: every text at any depth, and every text inside a text that is itself JSON.
+  The command made `HEAD` when one of them holds git's summary of `HEAD`, such as
+  `[main 3c697c4] Fix the refund`, at its start or after a line break, an escaped `\n`, a
+  quote or whitespace, after any other output such as a pre-commit hook's; when the
+  commit was run with `-q` or `--quiet`, which prints no summary; or when none of them
+  holds any text, so that a result with nothing to read leaves the window to decide. Text
+  without git's summary of `HEAD`, such as `nothing to commit` or a pre-commit hook's
+  refusal, means the command did not make it. A commit whose summary went elsewhere while
+  the command printed something else, as in `git commit -m x > /dev/null && cargo test`,
+  is not tagged as Codex's; it is still reviewed as yours are. Claude Code's input is read
+  the same way, `error` included after a failure, if it ever comes without `duration_ms`.
 
 ### Archer's MCP server in Codex
 
@@ -716,7 +728,10 @@ the server's tools after it: `mcp__archer__list_findings` and so on.
   worktree's `.mcp.json`, which the repository controls, is the one it would find. So
   when `.mcp.json` defines one, or is not a regular file Archer can read as JSON, `init`
   runs no `claude` at all, registers nothing, and prints the `claude mcp add` command
-  above, which you can run to use Archer's server in its place, for you alone.
+  above, which you can run to use Archer's server in its place, for you alone. `uninstall`
+  runs no `claude` then either: it keeps the server Archer registered and its record, and
+  prints, naming the project's file, the `claude mcp remove` command below to run
+  yourself.
 - **Asked first.** `init` runs `claude mcp get archer` before it adds anything. A server
   named `archer` that runs this `archer mcp --agent claude` is left as it is, so running
   `init` again changes nothing. One that runs the `archer` Archer recorded, which has

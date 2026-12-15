@@ -1164,7 +1164,7 @@ fn a_user_manifest_of_an_unknown_version_stops_both_commands_before_the_reposito
     let manifest = sandbox.manifest();
     let user_manifest = sandbox.root.join("s/archer/install/manifest.json");
     fs::create_dir_all(user_manifest.parent().unwrap()).unwrap();
-    fs::write(&user_manifest, r#"{"v": 2, "changes": []}"#).unwrap();
+    fs::write(&user_manifest, r#"{"v": 3, "changes": []}"#).unwrap();
 
     for command in [&["uninstall", "--codex"][..], &["init", "--codex", "--no-instructions"]] {
         let output = sandbox.archer(command);

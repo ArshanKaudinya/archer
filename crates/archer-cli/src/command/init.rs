@@ -188,7 +188,7 @@ fn print_repository(
     let mut ready = false;
     for entry in entries {
         match entry {
-            Entry::Change(Change::Moved { .. }) => {}
+            Entry::Change(Change::Moved { .. } | Change::Installed) => {}
             Entry::Change(Change::Wrote { hook, hooks_dir, .. }) => {
                 ready = true;
                 let moved =

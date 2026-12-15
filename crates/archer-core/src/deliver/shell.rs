@@ -11,6 +11,34 @@ const GIT_OPTIONS_WITH_VALUE: [&str; 7] =
 /// `-qam` is when it follows one.
 const COMMIT_OPTIONS_WITH_VALUE: [char; 7] = ['m', 'F', 'C', 'c', 't', 'S', 'u'];
 
+/// The short options of `git commit` whose value, when the cluster ends with them, is the
+/// next word. `-S` and `-u` take theirs only within the cluster.
+const COMMIT_OPTIONS_WITH_NEXT_WORD_VALUE: [char; 5] = ['m', 'F', 'C', 'c', 't'];
+
+/// The long options of `git commit` whose value, without `=`, is the next word.
+const COMMIT_LONG_OPTIONS_WITH_VALUE: [&str; 12] = [
+    "message",
+    "file",
+    "author",
+    "date",
+    "reuse-message",
+    "reedit-message",
+    "fixup",
+    "squash",
+    "template",
+    "cleanup",
+    "trailer",
+    "pathspec-from-file",
+];
+
+/// The long options of `git commit` that make it print help or a status instead of
+/// committing: `--short`, `--porcelain` and `--long` imply `--dry-run`.
+const NO_COMMIT_LONG_OPTIONS: [&str; 5] = ["dry-run", "help", "short", "porcelain", "long"];
+
+/// The short options of `git commit` that make it print help or a status instead of
+/// committing: `-z` implies `--porcelain`.
+const NO_COMMIT_SHORT_OPTIONS: [char; 2] = ['h', 'z'];
+
 /// Shells whose `-c` argument is a script, which may run `git commit` in turn.
 const SHELLS: [&str; 4] = ["sh", "bash", "zsh", "dash"];
 
@@ -20,17 +48,19 @@ const MIN_ABBREV: usize = 4;
 /// How a command that runs `git commit` shows the commit it makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitCommand {
-    /// Every `git commit` in it prints git's summary of the commit it makes,
+    /// Every `git commit` in it that commits prints git's summary of the commit it makes,
     /// `[<branch> <abbrev>] <subject>`, unless its output goes elsewhere.
     Summarised,
-    /// A `git commit` in it is given `-q` or `--quiet`, so it prints no summary.
+    /// A `git commit` in it that commits is given `-q` or `--quiet`, so it prints no summary.
     Quiet,
 }
 
-/// Whether `command` runs `git commit` anywhere, and how it shows the commit: after `&&`,
-/// `;` or `|`, inside `$( )`, with git's own options before `commit`, such as
+/// Whether `command` runs a `git commit` that commits, and how it shows the commit: after
+/// `&&`, `;` or `|`, inside `$( )`, with git's own options before `commit`, such as
 /// `git -C dir commit`, and inside a script run by `sh -c` (or `bash`, `zsh`, `dash`) or
 /// `eval`. Other quoted text is never looked into, so `echo "git commit"` does not match.
+/// A `git commit` given `--dry-run`, `-h`, `--help`, `--short`, `--porcelain`, `--long` or
+/// `-z`, written in full, commits nothing and does not count.
 ///
 /// This is a cheap filter, not a shell parser, and it errs towards yes: unquoted `git` and
 /// `commit` given to another program, as in `echo git commit`, match too. A caller confirms
@@ -38,33 +68,62 @@ pub enum CommitCommand {
 #[must_use]
 pub fn git_commit(command: &str) -> Option<CommitCommand> {
     let invocations = commit_invocations(command);
-    if invocations.is_empty() {
+    let committing: Vec<Vec<CommitOption<'_>>> = invocations
+        .iter()
+        .map(|arguments| commit_options(arguments))
+        .filter(|options| !options.iter().any(CommitOption::makes_no_commit))
+        .collect();
+    if committing.is_empty() {
         None
-    } else if invocations.iter().any(|arguments| is_quiet(arguments)) {
+    } else if committing.iter().flatten().any(CommitOption::is_quiet) {
         Some(CommitCommand::Quiet)
     } else {
         Some(CommitCommand::Summarised)
     }
 }
 
-/// Whether `output`, text a command printed, holds git's summary of `commit` at the start of
-/// a line, `[<branch> <abbrev>] <subject>`, as `git commit` prints it for the commit it
-/// made, `[detached HEAD <abbrev>]` and `[<branch> (root-commit) <abbrev>]` included.
+/// Whether `output`, text a command printed, holds git's summary of `commit`,
+/// `[<branch> <abbrev>] <subject>`, as `git commit` prints it for the commit it made,
+/// `[detached HEAD <abbrev>]` and `[<branch> (root-commit) <abbrev>]` included. The summary
+/// may start the text or follow whitespace, a quote or an escaped `\n`, so that it is
+/// found in output an agent wrapped in JSON.
 #[must_use]
 pub fn summarises(output: &str, commit: &CommitId) -> bool {
-    let names_commit = |inside: &str| {
-        let mut words = inside.split_whitespace();
-        let abbrev = words.next_back().unwrap_or_default();
-        words.next().is_some()
-            && abbrev.len() >= MIN_ABBREV
-            && abbrev.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && commit.as_str().starts_with(abbrev)
-    };
-    output.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix('[')
-            .is_some_and(|rest| rest.match_indices(']').any(|(end, _)| names_commit(&rest[..end])))
-    })
+    let mut open = None;
+    for (at, byte) in output.bytes().enumerate() {
+        match byte {
+            b'[' => open = may_start_summary(&output[..at]).then_some(at + 1),
+            b']' => {
+                if open.is_some_and(|start| names_commit(&output[start..at], commit)) {
+                    return true;
+                }
+            }
+            b'\n' | b'\\' => open = None,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a summary may start right after `before`. A branch name holds no `[`, newline or
+/// backslash, so only the last `[` of a line can open a summary.
+fn may_start_summary(before: &str) -> bool {
+    before.is_empty()
+        || before.ends_with(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        || before.ends_with("\\n")
+}
+
+/// Whether `inside`, the text between a summary's brackets, ends with a word naming
+/// `commit` after at least one other word. Only as many characters as an id has are read
+/// back, so that output full of brackets is still read in linear time.
+fn names_commit(inside: &str, commit: &CommitId) -> bool {
+    let id = commit.as_str();
+    let hex = inside.bytes().rev().take_while(u8::is_ascii_hexdigit).take(id.len() + 1).count();
+    let (before, abbrev) = inside.split_at(inside.len() - hex);
+    (MIN_ABBREV..=id.len()).contains(&hex)
+        && id.starts_with(abbrev)
+        && before.ends_with(' ')
+        && !before.trim_end().is_empty()
 }
 
 /// The arguments after `commit` of each `git commit` that `command` runs, those of the
@@ -94,19 +153,59 @@ fn commit_arguments(words: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Whether `arguments`, given to `git commit`, make it quiet: `--quiet`, or `-q` alone or in
-/// a cluster of short options before one that takes a value, as in `-qam`.
-fn is_quiet(arguments: &[String]) -> bool {
-    arguments.iter().any(|argument| {
-        argument == "--quiet"
-            || argument.strip_prefix('-').is_some_and(|flags| {
-                !flags.starts_with('-')
-                    && flags
-                        .chars()
-                        .take_while(|flag| !COMMIT_OPTIONS_WITH_VALUE.contains(flag))
-                        .any(|flag| flag == 'q')
-            })
-    })
+/// An option given to `git commit`, without its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitOption<'a> {
+    /// `--name` or `--name=value`, by its name.
+    Long(&'a str),
+    /// One option of a cluster such as `-qam`.
+    Short(char),
+}
+
+impl CommitOption<'_> {
+    fn is_quiet(&self) -> bool {
+        matches!(self, Self::Long("quiet") | Self::Short('q'))
+    }
+
+    fn makes_no_commit(&self) -> bool {
+        match self {
+            Self::Long(name) => NO_COMMIT_LONG_OPTIONS.contains(name),
+            Self::Short(flag) => NO_COMMIT_SHORT_OPTIONS.contains(flag),
+        }
+    }
+}
+
+/// The options among `arguments`, given to `git commit`, each short option of a cluster on
+/// its own, leaving out the values they take and everything after `--`. Git reads options
+/// after other arguments too.
+fn commit_options(arguments: &[String]) -> Vec<CommitOption<'_>> {
+    let mut options = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            break;
+        }
+        if let Some(long) = argument.strip_prefix("--") {
+            let (name, value) = long.split_once('=').unzip();
+            let name = name.unwrap_or(long);
+            options.push(CommitOption::Long(name));
+            if value.is_none() && COMMIT_LONG_OPTIONS_WITH_VALUE.contains(&name) {
+                arguments.next();
+            }
+        } else if let Some(flags) = argument.strip_prefix('-') {
+            for (at, flag) in flags.char_indices() {
+                options.push(CommitOption::Short(flag));
+                if COMMIT_OPTIONS_WITH_VALUE.contains(&flag) {
+                    let ends_cluster = at + flag.len_utf8() == flags.len();
+                    if ends_cluster && COMMIT_OPTIONS_WITH_NEXT_WORD_VALUE.contains(&flag) {
+                        arguments.next();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    options
 }
 
 /// The scripts a simple command runs: the argument of a shell's `-c`, and what `eval` is
@@ -292,11 +391,60 @@ mod tests {
             "git commit -am 'quiet please'",
             "git commit -S -m x",
             "git -q commit -m x",
-            "git commit --dry-run",
             "git commit -m x && grep -q done log",
+            "git commit -m -q",
+            "git commit --message -q",
+            "git commit -m x -- -q",
         ] {
             assert_eq!(git_commit(command), Some(CommitCommand::Summarised), "{command:?}");
         }
+    }
+
+    #[test]
+    fn a_commit_given_an_option_that_makes_no_commit_is_not_one() {
+        for command in [
+            "git commit --dry-run",
+            "git commit -a --dry-run -m x",
+            "git commit -h",
+            "git commit -ah",
+            "git commit --help",
+            "git commit --short",
+            "git commit --porcelain",
+            "git commit --long",
+            "git commit -z",
+            "git commit -az",
+            "sh -c 'git commit --dry-run'",
+        ] {
+            assert_eq!(git_commit(command), None, "{command:?} was taken for a commit");
+        }
+    }
+
+    #[test]
+    fn an_option_that_makes_no_commit_counts_only_as_an_option() {
+        for command in [
+            "git commit -m --dry-run",
+            "git commit -m -h",
+            "git commit -mh",
+            "git commit -F --porcelain",
+            "git commit --message --dry-run",
+            "git commit --author -z -m x",
+            "git commit -m x -- --dry-run",
+            "git commit -Sh",
+        ] {
+            assert_eq!(git_commit(command), Some(CommitCommand::Summarised), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_with_a_dry_run_and_a_real_commit_commits() {
+        assert_eq!(
+            git_commit("git commit --dry-run && git commit -q -m x"),
+            Some(CommitCommand::Quiet)
+        );
+        assert_eq!(
+            git_commit("git commit -q --dry-run && git commit -m x"),
+            Some(CommitCommand::Summarised)
+        );
     }
 
     fn commit() -> CommitId {
@@ -304,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn gits_summary_of_the_commit_is_found_on_a_line_of_its_own() {
+    fn gits_summary_of_the_commit_is_found_after_a_line_start_a_quote_or_whitespace() {
         for output in [
             "[main 3c697c4] Fix the refund\n 1 file changed, 2 insertions(+)\n",
             "[main (root-commit) 3c697c4] First\n",
@@ -312,6 +460,12 @@ mod tests {
             "[feature/a]b 3c697c4b19ec] Fix [ci skip]\n",
             "Running the pre-commit hook\nok\n[main 3c697c4] Fix\n",
             "  [main 3c697c4] Fix",
+            "Fixed in [main 3c697c4] earlier\n",
+            "{\"output\":\"[main 3c697c4] Fix\\n\"}",
+            "ok\\n[main 3c697c4] Fix",
+            "'[main 3c697c4] Fix'",
+            "\t[main 3c697c4] Fix",
+            "[main [3c697c4] Fix\n[main 3c697c4] Fix",
         ] {
             assert!(summarises(output, &commit()), "{output:?}");
         }
@@ -327,8 +481,13 @@ mod tests {
             "[main 9fceb02] Someone else's commit\n",
             "[main 3c6] Too short to name it\n",
             "[3c697c4] No branch\n",
-            "Fixed in [main 3c697c4] earlier\n",
+            "[ 3c697c4] No branch\n",
+            "[main\n3c697c4] Across lines\n",
+            "[main\\n3c697c4] Across an escaped line\n",
             "[main 3C697C4] Not how git prints it\n",
+            "[main 3c697c4b19ecc7206f4cb0844a344912f78fba250] Longer than the id\n",
+            "[main x3c697c4] Not a word of its own\n",
+            "Fixed in x[main 3c697c4] earlier\n",
         ] {
             assert!(!summarises(output, &commit()), "{output:?}");
         }

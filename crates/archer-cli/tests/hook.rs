@@ -41,13 +41,11 @@ impl Sandbox {
         let manifest = sandbox.repo().join(".git/archer/manifest.json");
         fs::create_dir_all(manifest.parent().unwrap()).unwrap();
         let record = json!({
-            "v": 1,
-            "changes": [{
-                "kind": "claude_hooks",
-                "worktree": "main",
-                "created": "nothing",
-                "added_keys": [],
-            }],
+            "v": 2,
+            "changes": [
+                { "kind": "claude_hooks", "worktree": "main", "created": "nothing", "added_keys": [] },
+                { "kind": "installed" },
+            ],
         });
         fs::write(manifest, record.to_string()).unwrap();
         sandbox
@@ -897,40 +895,138 @@ fn gits_summary_after_other_output_is_found_in_stdout_or_stderr() {
 }
 
 #[test]
-fn a_result_in_a_shape_the_hook_cannot_read_leaves_when_the_commit_was_made_to_decide() {
+fn with_its_running_time_known_a_claude_commit_is_tagged_whatever_it_printed() {
     let sandbox = Sandbox::new();
-    let unreadable = [
-        json!(7),
-        json!(["[main 9fceb02] Someone else's commit"]),
-        json!({ "output": "nothing to commit, working tree clean" }),
-        json!({ "stdout": { "text": "nothing to commit, working tree clean" } }),
+    let head = sandbox.commit("Fix");
+    let commands = [
+        ("git commit -m Fix 2>&1 | tail -3", " 1 file changed, 2 insertions(+)\n"),
+        (
+            "git commit -m Fix && git pull --rebase",
+            "Successfully rebased and updated refs/heads/main.\n",
+        ),
+        ("git commit -m Fix", "Running the pre-commit hook\n[cut by the hook's output limit]"),
     ];
-    let inputs = |sandbox: &Sandbox| -> Vec<(&str, String)> {
-        let mut inputs = Vec::new();
-        for result in &unreadable {
-            let fields = json!({
-                "tool_name": "Bash",
-                "tool_input": { "command": "git commit -m Fix" },
-                "tool_response": result,
-            });
-            inputs.push(("claude", with(common(sandbox, "PostToolUse"), fields.clone())));
-            inputs.push(("codex", with(codex_common(sandbox, "PostToolUse"), fields)));
-        }
-        inputs
-    };
 
-    sandbox.commit_at("Old", Some(&seconds_ago(11 * 60)));
-    for (agent, input) in inputs(&sandbox) {
-        assert_silent_success(&sandbox.hook_args(&[agent, "post-tool-use"], &input));
-    }
-    assert_eq!(sandbox.spooled(), [], "a commit older than any command is not its commit");
-    let head = sandbox.commit_at("Fix", Some(&seconds_ago(60)));
-    for (agent, input) in inputs(&sandbox) {
-        assert_silent_success(&sandbox.hook_args(&[agent, "post-tool-use"], &input));
+    for (command, printed) in commands {
+        let input =
+            printing_bash_input(&sandbox, "PostToolUse", command, printed, Some(LONG_RUN_MS));
+        assert_silent_success(&sandbox.hook("post-tool-use", &input));
     }
 
     let events = sandbox.spooled();
-    assert_eq!(events.len(), 2 * unreadable.len(), "{events:?}");
+    assert_eq!(events.len(), commands.len(), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head))
+    );
+}
+
+#[test]
+fn a_dry_run_or_a_help_page_is_never_tagged_for_either_agent() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("Your own");
+    let summary = sandbox.head_summary("Your own");
+    let commands = ["git commit --dry-run", "git commit -h", "git commit -a --porcelain"];
+
+    for command in commands {
+        for printed in ["", summary.as_str()] {
+            let claude =
+                printing_bash_input(&sandbox, "PostToolUse", command, printed, Some(LONG_RUN_MS));
+            assert_silent_success(&sandbox.hook("post-tool-use", &claude));
+            let codex = codex_printing_bash_input(&sandbox, command, printed);
+            assert_silent_success(&codex_hook(&sandbox, "post-tool-use", &codex));
+        }
+    }
+
+    assert_eq!(sandbox.spooled(), []);
+    assert_eq!(sandbox.log(), "");
+}
+
+/// Codex's input after its Bash tool ran `git commit -m Fix` and gave back `result`.
+fn codex_result_input(sandbox: &Sandbox, result: &Value) -> String {
+    with(
+        codex_common(sandbox, "PostToolUse"),
+        json!({
+            "turn_id": "turn-7",
+            "tool_name": "Bash",
+            "tool_use_id": "call_1",
+            "tool_input": { "command": "git commit -m Fix" },
+            "tool_response": result,
+        }),
+    )
+}
+
+#[test]
+fn gits_summary_is_found_in_a_codex_result_of_any_shape() {
+    let sandbox = Sandbox::new();
+    let head = sandbox.commit("Fix");
+    let summary = sandbox.head_summary("Fix");
+    let output = format!("Running the pre-commit hook\n{summary}\n 1 file changed\n");
+    let with_metadata =
+        json!({ "output": output, "metadata": { "exit_code": 0, "duration_seconds": 0.4 } });
+    let results = [
+        json!(with_metadata.to_string()),
+        with_metadata,
+        json!({ "result": { "content": [{ "type": "text", "text": output }] } }),
+        json!({ "content": [{ "type": "text", "text": json!({ "stdout": output }).to_string() }] }),
+        json!(format!("Exit code: 0\nOutput:\n{summary}")),
+    ];
+
+    for result in &results {
+        let input = codex_result_input(&sandbox, result);
+        assert_silent_success(&codex_hook(&sandbox, "post-tool-use", &input));
+    }
+
+    let events = sandbox.spooled();
+    assert_eq!(events.len(), results.len(), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event.kind(), EventKind::Commit(id) if id.as_str() == head))
+    );
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_codex_result_whose_text_does_not_name_head_leaves_a_recent_commit_alone() {
+    let sandbox = Sandbox::new();
+    sandbox.commit_at("Your own", Some(&seconds_ago(60)));
+    let results = [
+        json!(["[main 9fceb02] Someone else's commit"]),
+        json!({ "output": "nothing to commit, working tree clean" }),
+        json!({ "stdout": { "text": "nothing to commit, working tree clean" } }),
+        json!(json!({ "output": "pre-commit: trailing whitespace" }).to_string()),
+    ];
+
+    for result in &results {
+        let input = codex_result_input(&sandbox, result);
+        assert_silent_success(&codex_hook(&sandbox, "post-tool-use", &input));
+    }
+
+    assert_eq!(sandbox.spooled(), []);
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_codex_result_with_no_text_leaves_when_the_commit_was_made_to_decide() {
+    let sandbox = Sandbox::new();
+    let results = [json!(null), json!(7), json!({ "output": "", "exit_code": 0 }), json!([" \n"])];
+
+    sandbox.commit_at("Old", Some(&seconds_ago(11 * 60)));
+    for result in &results {
+        let input = codex_result_input(&sandbox, result);
+        assert_silent_success(&codex_hook(&sandbox, "post-tool-use", &input));
+    }
+    assert_eq!(sandbox.spooled(), [], "a commit older than any command is not its commit");
+    let head = sandbox.commit_at("Fix", Some(&seconds_ago(60)));
+    for result in &results {
+        let input = codex_result_input(&sandbox, result);
+        assert_silent_success(&codex_hook(&sandbox, "post-tool-use", &input));
+    }
+
+    let events = sandbox.spooled();
+    assert_eq!(events.len(), results.len(), "{events:?}");
     assert!(
         events
             .iter()

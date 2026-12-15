@@ -29,8 +29,9 @@ your shell prompt, desktop notifications and git notes.
   creates out of git for as long as the file is there.
 - `archer init` registers Archer's MCP server with Claude Code for the worktree, through
   `claude mcp add --scope local`, and leaves a server named `archer` that is not this
-  Archer's alone, and runs no `claude` at all when the repository's `.mcp.json` defines
-  one, which `claude mcp get` would start. It runs only a `claude` from outside the
+  Archer's alone. Neither `init` nor `uninstall` runs `claude` at all while the
+  repository's `.mcp.json` defines one, which `claude mcp get` would start; `uninstall`
+  then keeps Archer's server and prints the command that removes it. It runs only a `claude` from outside the
   repository, with only those folders on its `PATH`. Without `claude`, or when it fails or
   hangs, it prints the command to run by hand. A server Archer registered for an `archer`
   that has moved is registered again. `--no-mcp` skips the registration. `archer
@@ -43,13 +44,14 @@ your shell prompt, desktop notifications and git notes.
   terminal; `--instructions` and `--no-instructions` answer for scripts. `archer uninstall`
   removes only a block Archer wrote, and keeps the file out of git while it is there.
 - Claude Code integration. Claude's own commits are reviewed first, and their findings wake
-  Claude as soon as the review is done. A command counts as Claude's commit only when what
-  it printed holds git's summary of the commit, or, for `git commit -q` or a command that
-  printed nothing, when the commit was made while it ran, so a dry run, `git commit -h` or
-  a commit a hook refused never claims your own. Findings Claude has not seen arrive at the
+  Claude as soon as the review is done. A command counts as Claude's commit when the
+  commit was made while it ran, unless its `git commit` was given `--dry-run`, `-h`,
+  `--help` or an option that implies a dry run, so a dry run or a help page never claims
+  your own. Findings Claude has not seen arrive at the
   end of its turn and with your next prompt. Claude records its verdicts with `archer
-  resolve --agent claude`. The hooks act only in repositories where Archer is installed,
-  which what `archer uninstall` had to leave behind does not make one.
+  resolve --agent claude`. The hooks act only in repositories where `archer init` has
+  finished and `archer uninstall` has not run since, including one where `init` could only
+  print the hooks to add by hand.
 - Archer pushes at most 2 rounds of findings on an agent session's own changes into it
   between two of your prompts, so it never keeps an agent fixing and committing without end.
   After that, a commit's review no longer wakes Claude and the Stop hook lets it stop; the
@@ -62,7 +64,9 @@ your shell prompt, desktop notifications and git notes.
   `codex mcp add` when Codex's `config.toml`, which Archer only reads, has no server named
   `archer`, and offers Archer's instructions in Codex's own `AGENTS.md` unless Codex reads
   `AGENTS.override.md` instead. It notices hooks set in `config.toml` and hooks turned off
-  there. Codex's commits are tagged as Codex's, by the rule for Claude's, its `Stop` hook
+  there. Codex's commits are tagged as Codex's, by the rule for Claude's; Codex does not
+  say how long a command ran, so its output, read in any shape, must also hold git's
+  summary of the commit, unless the commit was quiet or nothing was printed. Its `Stop` hook
   waits up to 20 seconds for the review of the session's last commit and keeps Codex
   working on findings it has not seen, within the same rounds limit, and a new session
   gets them as context. Each time a hook is added or changed, `init` reminds you to trust
@@ -71,7 +75,8 @@ your shell prompt, desktop notifications and git notes.
   `config.toml` holds Archer's server, says how to remove it, which Codex has no command
   for; plain `archer uninstall` leaves them, with a notice. What `init --codex` adds is
   recorded in a user-level install manifest in Archer's state directory, with Codex's
-  folder, and both commands refuse a `CODEX_HOME` that names another. `archer hook codex
+  folder, and both commands refuse a `CODEX_HOME` that names another, or whose path is
+  not valid UTF-8, before anything changes. `archer hook codex
   <event>` is the command the hooks run.
 - `archer uninstall` removes exactly what `archer init` added and keeps anything you have
   changed since. It finds Archer's git hooks in the directory `init` put them in, even

@@ -91,28 +91,43 @@ impl CodexHome {
         Self::from_vars(|name| std::env::var_os(name))
     }
 
+    /// Codex's folder from the variables `var` gives. It must be valid UTF-8, because the
+    /// user-level manifest, which is JSON, records it.
     fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, InstallError> {
+        let no_home = |detail| Err(InstallError::NoCodexHome { detail });
+        let shown = |value: &OsString| escape::for_display(&value.to_string_lossy()).into_owned();
         if let Some(home) = var("CODEX_HOME") {
             let path = PathBuf::from(&home);
-            return if path.is_absolute() {
-                Ok(Self(path))
+            return if !path.is_absolute() {
+                no_home(format!(
+                    "CODEX_HOME is `{}`, which is not an absolute path; set it to one, or unset \
+                     it for ~/.codex",
+                    shown(&home)
+                ))
+            } else if home.to_str().is_none() {
+                no_home(format!(
+                    "CODEX_HOME is `{}`, which is not valid UTF-8, so Archer could not record \
+                     what it adds there; set it to a path that is, or unset it for ~/.codex",
+                    shown(&home)
+                ))
             } else {
-                Err(InstallError::NoCodexHome {
-                    detail: format!(
-                        "CODEX_HOME is `{}`, which is not an absolute path; set it to one, or \
-                         unset it for ~/.codex",
-                        escape::for_display(&home.to_string_lossy())
-                    ),
-                })
+                Ok(Self(path))
             };
         }
-        match var("HOME").map(PathBuf::from) {
-            Some(home) if home.is_absolute() => Ok(Self(home.join(".codex"))),
-            _ => Err(InstallError::NoCodexHome {
-                detail: "HOME is not set to an absolute path, so ~/.codex cannot be found; set \
-                         HOME, or CODEX_HOME to Codex's folder"
+        match var("HOME") {
+            Some(home) if home.to_str().is_none() => no_home(format!(
+                "HOME is `{}`, which is not valid UTF-8, so Archer could not record what it adds \
+                 to ~/.codex; set CODEX_HOME to Codex's folder by a path that is",
+                shown(&home)
+            )),
+            Some(home) if Path::new(&home).is_absolute() => {
+                Ok(Self(PathBuf::from(home).join(".codex")))
+            }
+            _ => no_home(
+                "HOME is not set to an absolute path, so ~/.codex cannot be found; set HOME, or \
+                 CODEX_HOME to Codex's folder"
                     .to_owned(),
-            }),
+            ),
         }
     }
 
@@ -154,7 +169,8 @@ pub(super) fn init(
     check(paths, home)?;
     paths.create_state_dir()?;
     let staging = paths.user_install_dir();
-    let mut manifest = Manifest::open(&staging).map_err(user_manifest_error)?;
+    let mut manifest =
+        Manifest::open(&staging, || Ok(home.path().to_owned())).map_err(user_manifest_error)?;
     let installed = install_all(&mut manifest, &staging, home, outside, archer, cli, instructions);
     let closed = manifest.close();
     let report = installed?;
@@ -206,7 +222,8 @@ pub(super) fn uninstall_all(
     if metadata_if_exists(&paths::manifest_in(&staging))?.is_none() {
         return Ok(Report::default());
     }
-    let mut manifest = Manifest::open(&staging).map_err(user_manifest_error)?;
+    let mut manifest =
+        Manifest::open(&staging, || Ok(home.path().to_owned())).map_err(user_manifest_error)?;
     let mut report = Report::default();
     let undone = undo_all(&mut manifest, &staging, home, forget_mcp, &mut report);
     let closed = manifest.close();
@@ -258,9 +275,11 @@ fn undo_all(
 /// Whether the user-level manifest in `paths`' state directory records anything. It only
 /// reads, and takes no lock.
 pub(super) fn installed(paths: &Paths) -> Result<bool, InstallError> {
-    manifest::load::<UserChange>(&paths::manifest_in(&paths.user_install_dir()))
-        .map(|changes| !changes.is_empty())
-        .map_err(user_manifest_error)
+    manifest::load::<UserChange>(&paths::manifest_in(&paths.user_install_dir()), || {
+        CodexHome::from_env().map(|home| home.0)
+    })
+    .map(|changes| !changes.is_empty())
+    .map_err(user_manifest_error)
 }
 
 /// The error for a user-level manifest Archer cannot use, which names what undoes it.
@@ -295,7 +314,10 @@ pub(super) fn check(paths: &Paths, home: &CodexHome) -> Result<(), InstallError>
 /// [`InstallError::BadUserManifest`] or [`InstallError::OtherCodexHome`] when it does not,
 /// and [`InstallError::Io`] when it cannot be read.
 pub(super) fn check_home(paths: &Paths, home: &CodexHome) -> Result<(), InstallError> {
-    let changes = manifest::load::<UserChange>(&paths::manifest_in(&paths.user_install_dir()))
+    let changes =
+        manifest::load::<UserChange>(&paths::manifest_in(&paths.user_install_dir()), || {
+            Ok(home.path().to_owned())
+        })
         .map_err(user_manifest_error)?;
     same_home(&changes, home)
 }
@@ -1224,13 +1246,68 @@ esac
         let fixture = Fixture::new();
         let manifest = fixture.root().join("state/archer/install/manifest.json");
         fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-        fs::write(&manifest, "{\"v\": 2, \"changes\": []}").unwrap();
+        fs::write(&manifest, "{\"v\": 3, \"changes\": []}").unwrap();
 
         let refused = super::check(&fixture.paths(), &fixture.home()).unwrap_err();
 
         assert!(matches!(refused, InstallError::BadUserManifest { .. }), "{refused:?}");
         assert!(refused.to_string().contains("`archer init --codex`"), "{refused}");
         assert!(!fixture.home().path().exists());
+    }
+
+    /// The user-level manifest at `path` as Archer wrote it before version 2: `v` 1, and no
+    /// record naming Codex's folder.
+    fn write_as_version_1(path: &Path) -> String {
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        manifest["v"] = 1.into();
+        for change in manifest["changes"].as_array_mut().unwrap() {
+            change.as_object_mut().unwrap().remove("codex_home");
+        }
+        let v1 = manifest.to_string();
+        fs::write(path, &v1).unwrap();
+        v1
+    }
+
+    #[test]
+    fn a_user_manifest_of_version_1_is_read_for_codexs_folder_now_and_written_again_as_version_2() {
+        let fixture = Fixture::new();
+        fixture.init(Instructions::Add);
+        let manifest = fixture.root().join("state/archer/install/manifest.json");
+        let v1 = write_as_version_1(&manifest);
+
+        super::check(&fixture.paths(), &fixture.home()).unwrap();
+        assert!(super::installed(&fixture.paths()).unwrap());
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), v1, "reading writes nothing");
+        fixture.init(Instructions::Add);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), v1, "nothing changed, so nothing saved");
+        fs::remove_file(fixture.hooks()).unwrap();
+        fixture.init(Instructions::Add);
+
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(written["v"], 2);
+        let homes: Vec<_> = written["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| &change["codex_home"])
+            .collect();
+        assert_eq!(homes.len(), 3, "{written}");
+        assert!(homes.iter().all(|home| *home == &serde_json::json!(fixture.home().path())));
+    }
+
+    #[test]
+    fn uninstall_undoes_what_a_user_manifest_of_version_1_records() {
+        let fixture = Fixture::new();
+        fixture.init_with(None, Instructions::Add).unwrap();
+        write_as_version_1(&fixture.root().join("state/archer/install/manifest.json"));
+
+        fixture.uninstall();
+
+        assert_eq!(fixture.recorded(), Vec::<String>::new());
+        assert!(!fixture.hooks().exists());
+        assert!(!fixture.home().instructions_file().exists());
     }
 
     #[test]
@@ -1337,6 +1414,37 @@ esac
             Err(InstallError::NoCodexHome { .. })
         ));
         assert!(matches!(vars(None, None), Err(InstallError::NoCodexHome { .. })));
+    }
+
+    #[test]
+    fn a_codex_home_that_is_not_utf8_is_refused_before_anything_is_recorded() {
+        use std::os::unix::ffi::OsStringExt;
+        let not_utf8 = || OsString::from_vec(b"/srv/co\xffdex".to_vec());
+        let vars = |codex: Option<OsString>, home: Option<OsString>| {
+            CodexHome::from_vars(|name| match name {
+                "CODEX_HOME" => codex.clone(),
+                "HOME" => home.clone(),
+                _ => None,
+            })
+        };
+
+        let codex = vars(Some(not_utf8()), Some(OsString::from("/home/ana"))).unwrap_err();
+        let home = vars(None, Some(not_utf8())).unwrap_err();
+
+        assert!(matches!(codex, InstallError::NoCodexHome { .. }), "{codex:?}");
+        assert_eq!(
+            codex.to_string(),
+            "Archer cannot tell where Codex keeps its files: CODEX_HOME is `/srv/co\u{fffd}dex`, \
+             which is not valid UTF-8, so Archer could not record what it adds there; set it to \
+             a path that is, or unset it for ~/.codex"
+        );
+        assert!(matches!(home, InstallError::NoCodexHome { .. }), "{home:?}");
+        assert_eq!(
+            home.to_string(),
+            "Archer cannot tell where Codex keeps its files: HOME is `/srv/co\u{fffd}dex`, \
+             which is not valid UTF-8, so Archer could not record what it adds to ~/.codex; set \
+             CODEX_HOME to Codex's folder by a path that is"
+        );
     }
 
     #[test]

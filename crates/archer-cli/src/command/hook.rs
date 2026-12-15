@@ -109,12 +109,13 @@ struct ToolUse {
     #[serde(default)]
     tool_input: Value,
     /// What the tool gave back after a success, read leniently: Claude Code's Bash gives
-    /// an object of its `stdout` and `stderr`, Codex's an undocumented shape.
+    /// an object of its `stdout` and `stderr`, Codex's a shape it does not publish.
     #[serde(default)]
     tool_response: Value,
-    /// Claude Code's account of a failure, read for the output of the command it holds.
+    /// Claude Code's account of a failure, which holds what the command printed.
     #[serde(default)]
     error: Value,
+    /// How long the tool ran, which Claude Code says and Codex does not.
     duration_ms: Option<u64>,
 }
 
@@ -240,10 +241,9 @@ fn handle(
 }
 
 /// After a Bash command that ran `git commit`, whether it then succeeded or failed: tags
-/// the new commit as `agent`'s, once what the command printed and when `HEAD` was made
-/// show it made `HEAD`. Claude Code can be woken later, so for Claude the hook then
-/// waits for the commit's review while the engine runs, and wakes Claude with what the
-/// review found.
+/// the new commit as `agent`'s once [`made_by_command`] says the command made `HEAD`.
+/// Claude Code can be woken later, so for Claude the hook then waits for the commit's
+/// review while the engine runs, and wakes Claude with what the review found.
 fn tool_use(hook: &Hook<'_>, agent: Agent, input: &ToolUse) -> Result<Outcome, Failure> {
     let paths = hook.paths;
     let command = input.tool_input.get("command").and_then(Value::as_str);
@@ -255,13 +255,9 @@ fn tool_use(hook: &Hook<'_>, agent: Agent, input: &ToolUse) -> Result<Outcome, F
     let Some((repo, head)) = worktree_and_head(&session.cwd)? else {
         return Ok(Outcome::Done);
     };
-    let mut printed = printed_texts(&input.tool_response);
-    printed.extend(printed_texts(&input.error));
     let now = Timestamp::now();
     let committed = repo.commit_info(&head)?.committer_time_ms;
-    if !may_have_made(shown, &printed, &head)
-        || !made_during(committed, now, input.duration_ms.map(Duration::from_millis))
-    {
+    if !made_by_command(input, shown, &head, committed, now) {
         return Ok(Outcome::Done);
     }
 
@@ -311,33 +307,60 @@ fn wakes_later(agent: Agent) -> bool {
     agent == Agent::Claude
 }
 
-/// What a command printed, from a tool's result in either shape the hook knows: a text,
-/// or an object of `stdout` and `stderr` texts. Any other shape yields nothing, as if the
-/// command printed nothing, so that a shape an agent changes never hides a commit.
-fn printed_texts(value: &Value) -> Vec<&str> {
+/// Whether the command of `input`, which runs a `git commit` that commits and shows it as
+/// `shown`, made `head`, committed at `committed_ms`. When the command's running time is
+/// known, `head` made while it ran is enough. Otherwise any Bash command's running time
+/// applies, and what the command printed must not contradict it: git's summary names
+/// `head`, or the command printed no summary to look for, because its commit is quiet or
+/// it printed no text at all.
+fn made_by_command(
+    input: &ToolUse,
+    shown: CommitCommand,
+    head: &CommitId,
+    committed_ms: i64,
+    now: Timestamp,
+) -> bool {
+    let Some(ran_ms) = input.duration_ms else {
+        return made_during(committed_ms, now, MAX_BASH_DURATION)
+            && (shown == CommitCommand::Quiet
+                || printed_no_text_or_summarises(&[&input.tool_response, &input.error], head));
+    };
+    made_during(committed_ms, now, Duration::from_millis(ran_ms))
+}
+
+/// Whether the texts of `results` are all blank, or one holds git's summary of `head`.
+fn printed_no_text_or_summarises(results: &[&Value], head: &CommitId) -> bool {
+    let mut printed = false;
+    let mut summarised = false;
+    for result in results {
+        each_text(result, &mut |text| {
+            printed |= !text.trim().is_empty();
+            summarised |= deliver::summarises(text, head);
+        });
+    }
+    summarised || !printed
+}
+
+/// Calls `visit` with every text in `value`, at any depth, and every text in a text that
+/// is itself JSON, because an agent's tool result may be either and its shape may change.
+fn each_text(value: &Value, visit: &mut impl FnMut(&str)) {
     match value {
-        Value::String(text) => vec![text],
-        Value::Object(fields) => ["stdout", "stderr"]
-            .into_iter()
-            .filter_map(|stream| fields.get(stream).and_then(Value::as_str))
-            .collect(),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => Vec::new(),
+        Value::String(text) => {
+            visit(text);
+            if let Ok(inner) = serde_json::from_str::<Value>(text) {
+                each_text(&inner, visit);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| each_text(item, visit)),
+        Value::Object(fields) => fields.values().for_each(|field| each_text(field, visit)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
-/// Whether a command that runs `git commit` and showed it as `shown` may have made `head`,
-/// given the texts it `printed`: git's summary names `head`, or the command printed no
-/// summary to look for, because its commit is quiet or it printed nothing at all.
-fn may_have_made(shown: CommitCommand, printed: &[&str], head: &CommitId) -> bool {
-    printed.iter().any(|text| deliver::summarises(text, head))
-        || shown == CommitCommand::Quiet
-        || printed.iter().all(|text| text.trim().is_empty())
-}
-
 /// Whether a commit made at `committed_ms` was made by a command that ran for `duration`
-/// and has just finished, or, when its running time is unknown, by any Bash command.
-fn made_during(committed_ms: i64, now: Timestamp, duration: Option<Duration>) -> bool {
-    let window = duration.unwrap_or(MAX_BASH_DURATION).saturating_add(CLOCK_SLACK);
+/// and has just finished.
+fn made_during(committed_ms: i64, now: Timestamp, duration: Duration) -> bool {
+    let window = duration.saturating_add(CLOCK_SLACK);
     let window_ms = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
     committed_ms >= now.as_millis().saturating_sub(window_ms)
 }
@@ -685,7 +708,9 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Stop, ToolUse, engine_runs, made_during, parse, printed_texts, usage};
+    use super::{
+        MAX_BASH_DURATION, Stop, ToolUse, each_text, engine_runs, made_during, parse, usage,
+    };
 
     #[test]
     fn an_engine_too_busy_to_answer_the_wake_up_still_counts_as_running() {
@@ -786,48 +811,40 @@ mod tests {
         assert!(serde_json::from_str::<Stop>(r#"{"session_id":"s1"}"#).is_err());
     }
 
-    #[test]
-    fn what_a_command_printed_is_read_from_a_text_or_from_both_stdout_and_stderr() {
-        let claude = json!({
-            "stdout": "[main 3c697c4] Fix\n",
-            "stderr": "Running the pre-commit hook\n",
-            "interrupted": false,
-            "isImage": false,
-        });
-
-        assert_eq!(printed_texts(&json!("[main 3c697c4] Fix\n")), ["[main 3c697c4] Fix\n"]);
-        assert_eq!(
-            printed_texts(&claude),
-            ["[main 3c697c4] Fix\n", "Running the pre-commit hook\n"]
-        );
-        assert_eq!(printed_texts(&json!({ "stderr": "fatal: no" })), ["fatal: no"]);
+    fn texts(value: &serde_json::Value) -> Vec<String> {
+        let mut texts = Vec::new();
+        each_text(value, &mut |text| texts.push(text.to_owned()));
+        texts
     }
 
     #[test]
-    fn a_result_in_any_other_shape_reads_as_printing_nothing() {
-        for result in [
-            json!(null),
-            json!(7),
-            json!(["[main 3c697c4] Fix"]),
-            json!({ "output": "nothing to commit" }),
-            json!({ "stdout": { "text": "nothing to commit" }, "stderr": null }),
-        ] {
-            assert!(printed_texts(&result).is_empty(), "{result}");
-        }
+    fn every_text_of_a_result_is_read_at_any_depth_and_inside_json_text() {
+        let encoded = json!({ "output": "[main 3c697c4] Fix" }).to_string();
+
+        assert_eq!(texts(&json!("ok")), ["ok"]);
+        assert_eq!(
+            texts(&json!({ "stdout": "a", "stderr": "b", "interrupted": false })),
+            ["a", "b"]
+        );
+        assert_eq!(texts(&json!({ "result": [{ "text": "a" }, 7, null] })), ["a"]);
+        assert_eq!(texts(&json!(encoded)), [encoded.as_str(), "[main 3c697c4] Fix"]);
+        assert_eq!(texts(&json!("\"a\"")), ["\"a\"", "a"]);
+        assert!(texts(&json!(7)).is_empty());
+        assert!(texts(&json!(null)).is_empty());
     }
 
     #[test]
     fn a_commit_counts_if_made_while_the_command_ran_give_or_take_5_seconds() {
         let now = Timestamp::from_millis(1_000_000_000);
         let ago = |secs: i64| now.as_millis() - secs * 1000;
-        let ran = |secs| Some(Duration::from_secs(secs));
+        let ran = Duration::from_secs;
 
         assert!(made_during(ago(0), now, ran(1)));
         assert!(made_during(ago(6), now, ran(1)));
         assert!(!made_during(ago(7), now, ran(1)));
         assert!(made_during(ago(150), now, ran(150)));
-        assert!(made_during(ago(605), now, None));
-        assert!(!made_during(ago(606), now, None));
+        assert!(made_during(ago(605), now, MAX_BASH_DURATION));
+        assert!(!made_during(ago(606), now, MAX_BASH_DURATION));
         assert!(made_during(now.as_millis() + 3_000, now, ran(1)), "a clock a little behind");
     }
 }

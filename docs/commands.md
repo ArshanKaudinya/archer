@@ -130,7 +130,8 @@ repository where Archer is installed: it adds Archer's hooks to `$CODEX_HOME/hoo
 archer -- <this archer> mcp --agent codex` unless `--no-mcp` is given, and offers Archer's
 instructions for Codex in `$CODEX_HOME/AGENTS.md`, asking a second question on a terminal,
 which `--instructions` and `--no-instructions` answer too. A `hooks.json` or user-level
-manifest it cannot use, a `CODEX_HOME` that is not an absolute path, or one other than the
+manifest it cannot use, a `CODEX_HOME` that is not an absolute path or not valid UTF-8,
+which the manifest could not record, or one other than the
 Codex folder the user-level manifest records changes to, stops `init` before it changes
 anything; if Codex's part still fails, `init` prints what it did in the repository before
 the error. Each time it adds or changes a hook, it reminds you that Codex runs it only
@@ -273,7 +274,7 @@ still applies after you move the repository, and `uninstall` finds Archer's hook
 {"v": 1, "changes": [{"kind": "moved", "hook": "post-rewrite", "hooks_dir": {"in": "git_common_dir", "path": "hooks"}}, {"kind": "wrote", "hook": "post-rewrite", "hooks_dir": {"in": "git_common_dir", "path": "hooks"}, "blake3": "13ca…"}], "notices": [{"kind": "already_installed", "path": "/Users/ana/src/shop/.git/hooks/post-commit"}]}
 ```
 
-- `changes` are what this run did, in order. The manifest, `{"v": 1, "changes": […]}`,
+- `changes` are what this run did, in order. The manifest, `{"v": 2, "changes": […]}`,
   records the same objects:
   - `wrote` Archer's `hook` (`post-commit` or `post-rewrite`) in `hooks_dir`, whose
     content has the BLAKE3 hash `blake3`. `hooks_dir` is `{"in": "git_common_dir",
@@ -297,6 +298,12 @@ still applies after you move the repository, and `uninstall` finds Archer's hook
   - `claude_instructions`, once for each worktree `init` added Archer's instructions to,
     with the `worktree` and what Archer `created` for them, `nothing` or the `file`:
     `{"kind": "claude_instructions", "worktree": "main", "created": "file"}`.
+
+  The manifest also holds `{"kind": "installed"}` once `init` has finished in the
+  repository, which no report lists, since it changes no file. While it is there, the
+  repository is one where Archer is installed, even when `init` could only print what to
+  add, as for husky or a tracked settings file, so that the hooks you add by hand act.
+  `uninstall` removes it first.
 - `notices` are everything else: `already_installed`, `updated` and `not_runnable`, each
   with the hook's `path`; `hooks_dir_tracked` with the hook's `path` and the `line` to
   add; `managed_hook` with the hook's `path`, the `manager` (`husky`, `husky_legacy`,
@@ -1228,7 +1235,11 @@ It never removes anything Archer did not create:
   installed in the old directory no longer run, and `uninstall` removes them, and puts
   back a hook it moved aside, there, never touching the directory git uses now.
 - An MCP server named `archer` that now runs something else is kept and reported, and
-  stays in the manifest. When `claude` is missing, fails or runs past 10 seconds,
+  stays in the manifest. While the worktree's `.mcp.json` defines a server named
+  `archer`, or cannot be read to tell, `uninstall` runs no `claude`, which would start
+  that server to check it: the server Archer registered stays, with its record, and
+  `uninstall` names the file and prints the command to run yourself. When `claude` is
+  missing, fails or runs past 10 seconds,
   including when `claude mcp get archer` fails for any reason, the server stays too, with
   its record, and `uninstall` prints the command to run yourself, and the other way out,
   `--forget-mcp`: Claude Code also fails `get` for a server it does not have, as after the
@@ -1296,7 +1307,8 @@ or the `file_and_directory` (`.claude/` or `info/`) too:
 `notices` are what it kept: `edited` with the file's `path`, `original_taken` with `from`
 and `to`, `claude_hooks_kept` with the settings file's `path` and the `detail` of what is
 wrong with it, `mcp_server_changed` with the worktree's `dir` and the `command` its server
-runs now, `mcp_server_unverified` with the `dir`, the remove `command` and `because`: `no_claude`,
+runs now, `mcp_server_unverified` with the `dir`, the remove `command` and `because`:
+`server_in_project` with the `path` of the project's `.mcp.json`, `no_claude`,
 `timed_out`, or `claude_failed` with the `detail` of what `claude` said,
 `instructions_kept` with the instructions file's `path` and the `problem`, as for `init`,
 `exclude_kept` with the `line` and the `path` of the file it keeps out of git,
@@ -1499,9 +1511,10 @@ It never disrupts Claude. Whatever its arguments or input, any failure prints no
 exits 0 and writes one line to `archer.log`, as `notify` does. That includes an unknown
 event and an agent Archer has no hooks for. Working outside a git repository, or in
 one where Archer is not installed, is not a failure: the hook does nothing, exits 0 and
-logs nothing. Archer counts as installed while the repository's install manifest records
-Archer's git hooks or Claude Code hooks; what `uninstall` left, such as an exclude line or
-an MCP server it could not check, does not count. Arguments after the event are ignored.
+logs nothing. Archer counts as installed once `init` has finished in the repository, until
+`uninstall` runs, as its [install manifest](#the-install-manifest) records; what an `init`
+stopped part way did, or what `uninstall` left, such as an exclude line or an MCP server
+it could not check, does not count. Arguments after the event are ignored.
 
 **Exit status:** 2 only to wake Claude with a commit's findings, as the table shows;
 otherwise 0.

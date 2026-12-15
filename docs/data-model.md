@@ -1108,7 +1108,7 @@ shortened here:
 
 ```json
 {
-  "v": 1,
+  "v": 2,
   "changes": [
     {
       "kind": "wrote",
@@ -1132,31 +1132,43 @@ shortened here:
     },
     {"kind": "mcp_server", "worktree": "main", "command": "/Users/ana/.cargo/bin/archer"},
     {"kind": "excluded", "line": "/CLAUDE.local.md", "created": "nothing"},
-    {"kind": "claude_instructions", "worktree": "main", "created": "file"}
+    {"kind": "claude_instructions", "worktree": "main", "created": "file"},
+    {"kind": "installed"}
   ]
 }
 ```
 
 - `changes` holds one record per change, in the order they were made. Its kinds are
-  `wrote`, `moved`, `excluded`, `claude_hooks`, `mcp_server` and `claude_instructions`. Their fields are described once, with
-  the JSON `init` prints, in [commands.md](commands.md#the-install-manifest).
+  `wrote`, `moved`, `excluded`, `claude_hooks`, `mcp_server` and `claude_instructions`,
+  and `installed`, which records no change to a file. Their fields are described once,
+  with the JSON `init` prints, in [commands.md](commands.md#the-install-manifest).
 - Each change is recorded before it is made, and the file is saved after every change, so
   a run that stops part way leaves a manifest `uninstall` can still use.
 - The file is written to a temporary file beside it and renamed into place, so a reader
   sees one whole version. Once it records nothing, it is removed, with the lock file and
   the `archer/` directory.
 - A reader refuses a manifest that is not a regular file, is over 1 MiB, does not parse,
-  has an unknown field, or has a `v` other than `1`.
+  has an unknown field, or has a `v` other than `1` or `2`.
+- `v` is `2`. A manifest of version `1`, which Archer wrote before git hooks' records
+  named their `hooks_dir` and before the `installed` record existed, is read as what it
+  stands for now: a `wrote` or `moved` record without `hooks_dir` gets the hooks
+  directory git uses now, where Archer then always put its hooks, and a manifest with any
+  record gets `installed`, since any record then made the repository count as one where
+  Archer is installed. Reading it changes nothing: it is written as version `2` the next
+  time `init` or `uninstall` saves it.
 - `install.lock` beside it is an exclusive lock that `init` and `uninstall` hold while they
   run, so two runs take turns.
 - `new.<process id>.<n>` beside it is a file `init` or `uninstall` is about to rename over
   a file of the worktree, such as `CLAUDE.local.md`, written here because git never shows
   it. One a killed run left goes with the `archer/` directory.
-- A repository counts as one where Archer is installed while its manifest records a
-  `wrote` or a `claude_hooks` change: Archer's git hooks or Claude Code hooks, through which
-  it acts there. Records `uninstall` had to leave, such as an `excluded` line or an
-  `mcp_server` it could not check, do not count. The Claude Code and Codex hooks act only
-  in such a repository (see [agents.md](agents.md#where-the-hooks-go)).
+- A repository counts as one where Archer is installed while its manifest holds the
+  `installed` record, which `init` adds once it has finished, and which `uninstall`
+  removes before it undoes anything else. So a repository where `init` could only print
+  what to add, as for husky or a settings file git tracks, counts, and the hooks you add
+  by hand act; an `init` stopped part way, and the records `uninstall` had to leave, such
+  as an `excluded` line or an `mcp_server` it could not check, do not count. The Claude
+  Code and Codex hooks act only in such a repository (see
+  [agents.md](agents.md#where-the-hooks-go)).
 
 What `archer init --codex` adds to Codex is not in any repository, so it is recorded in
 the user-level manifest, `install/manifest.json` in the state directory, with its own
@@ -1165,11 +1177,14 @@ Its kinds are `codex_hooks`, with `created` and `added_keys` as for `claude_hook
 `codex_mcp_server`, with the `command` the server runs, and `codex_instructions`, with
 `created`, and each names the `codex_home` it was made in, Codex's folder. Every record
 names the same one: `init --codex` and `uninstall --codex` refuse, before they change
-anything, to run with a `CODEX_HOME` that names another.
+anything, to run with a `CODEX_HOME` that names another. A user-level manifest of
+version `1` may have records without `codex_home`; each is read as made in the Codex
+folder `CODEX_HOME` names now, where Archer then always made its changes, and written
+with it the next time the manifest is saved.
 
 ```json
 {
-  "v": 1,
+  "v": 2,
   "changes": [
     {
       "kind": "codex_hooks",
