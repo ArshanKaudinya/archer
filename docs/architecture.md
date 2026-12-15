@@ -53,7 +53,9 @@ git hooks / agent hooks / CLI
 - Commits that queue up while a review runs are joined into one range when the worker
   takes the first of them, so reviews keep up with an agent that commits faster than they
   finish. A job for a commit that was amended or rebased away is cancelled.
-- One worker thread runs one job at a time, so one model call runs at a time. While the
+- One worker thread runs one job at a time, so one model call runs at a time. It looks up
+  the model's exact digest before each job, so a model pulled again under its tag while
+  Archer runs reviews, and is cached and recorded, as the new one. While the
   model server is unreachable, or the global config cannot be read or is invalid, jobs
   wait in the queue without spending an attempt: the worker puts the job back unrun, says
   why once, and checks again after a growing delay. A repository's config that cannot be
@@ -108,7 +110,7 @@ embedding search is used only for prose.
 
 A job has a time budget, 4 minutes by default. The calls of the plan are asked riskiest
 first, and no model call outlives the budget but the riskiest call's correctness pass, which
-always runs; what it leaves no time for is skipped and reported, and the job is done with
+always runs, once; what it leaves no time for is skipped and reported, and the job is done with
 what it found.
 
 ### Findings store
@@ -239,8 +241,9 @@ above:
   The gate stores each finding as `deliver` or `report` by `delivery.min_severity` and
   `delivery.min_confidence` (0.9), after merging, and a merged finding holds the severity
   and confidence of one pass's claim, so it is delivered only when one claim passes alone;
-  only `deliver` findings reach an agent; a finding whose title the diff or a context
-  item already holds word for word, as a planted instruction would dictate, is only
+  only `deliver` findings reach an agent; a finding whose title, or a run of 40 characters
+  of whose body outside code spans, the diff or a context item already holds word for
+  word, as a planted instruction would dictate, is only
   reported, then and on every later review while the finding reads as that claim; the
   titles of past findings count only when they were dictated. With `review.refute` on,
   which it is not by default, each finding that would be
@@ -250,7 +253,8 @@ above:
   gated again.
   The job's time budget, `review.time_budget_secs`, counts from when it starts, on a
   monotonic clock: the calls are asked riskiest file first, then most changed lines, and
-  recorded in the plan's order. The riskiest call's correctness pass always runs; every
+  recorded in the plan's order. The riskiest call's correctness pass always runs, but
+  within the budget on the smaller calls that replace it when its prompt is cut; every
   other model call may take only the time left, and none starts with under 10 seconds left
   unless the call cache answers it. A timeout is a cut only when the clock shows the
   deadline came. What the budget cuts is recorded as skipped for time and counted in the

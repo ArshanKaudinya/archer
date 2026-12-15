@@ -53,7 +53,8 @@ const SPOOL_LOCKED_RETRY: Duration = Duration::from_millis(50);
 /// [`Stop`] again.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Connects to the model. Called on the worker thread whenever it has no backend.
+/// Connects to the model. Called on the worker thread whenever it has no backend, and before
+/// each job, which reviews with the model it then finds.
 pub type Connect = Box<dyn Fn() -> Result<Box<dyn Backend>, ModelError> + Send>;
 
 /// What the engine reviews with, besides each job's repository and Archer's own files. Each
@@ -1081,7 +1082,7 @@ mod tests {
             panic!("{seen:?}");
         };
         assert!(detail.contains("cannot connect to the model server"), "{detail}");
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4, "two failed, then one before the job");
         let job = job_of(seen.last().unwrap());
         assert!(found_the_bug(seen.last().unwrap(), job, &commit), "{seen:?}");
         engine.stop();
@@ -1143,6 +1144,51 @@ mod tests {
         assert_eq!(indexed_blobs(&paths), 1);
     }
 
+    /// `replay`, answering as the model `model_id`.
+    struct Renamed {
+        replay: Replay,
+        model_id: &'static str,
+    }
+
+    impl Backend for Renamed {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            self.replay.chat(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.model_id
+        }
+    }
+
+    #[test]
+    fn a_model_pulled_again_while_the_engine_runs_reviews_the_next_job_under_its_new_digest() {
+        const PULLED: &str = "qwen2.5-coder:14b@sha256:pulled";
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let replay = finds_the_bug(&paths, dir.path(), &commit);
+        let connects = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connects);
+        let connect: Connect = Box::new(move || {
+            let model_id = if counted.fetch_add(1, Ordering::SeqCst) == 0 { MODEL } else { PULLED };
+            Ok(Box::new(Renamed { replay: replay.clone(), model_id }) as Box<dyn Backend>)
+        });
+        let mut engine = Running::new(started(&paths, connect));
+        engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+
+        send_patiently(&paths, commit_event(dir.path(), &commit));
+        let reviewed = engine.until(is_job_finished);
+        engine.stop();
+
+        let ready: Vec<&Activity> = reviewed
+            .iter()
+            .filter(|activity| matches!(activity, Activity::ModelReady { .. }))
+            .collect();
+        assert_eq!(ready, [&Activity::ModelReady { model: PULLED.to_owned() }]);
+        let [finding] = open_findings(&paths).try_into().unwrap();
+        assert_eq!(finding.model, PULLED);
+    }
+
     #[test]
     fn a_model_lost_during_a_job_is_reconnected_and_the_job_runs_again() {
         let home = TempDir::new().unwrap();
@@ -1154,8 +1200,8 @@ mod tests {
         let connects = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connects);
         let connect: Connect = Box::new(move || match counted.fetch_add(1, Ordering::SeqCst) {
-            0 => Ok(Box::new(Gone)),
-            1 => Err(unreachable()),
+            1 => Ok(Box::new(Gone)),
+            2 => Err(unreachable()),
             _ => Ok(Box::new(replay.clone())),
         });
         let mut engine = started(&paths, connect);
@@ -1183,7 +1229,7 @@ mod tests {
             ["ready", "started", "retry", "unavailable", "ready", "started", "done"],
             "{seen:?}"
         );
-        assert_eq!(connects.load(Ordering::SeqCst), 3);
+        assert_eq!(connects.load(Ordering::SeqCst), 5, "once at each start, and before each job");
         let job = job_of(seen.last().unwrap());
         engine.stop();
         assert_eq!(attempts_of(&paths, job), 2);

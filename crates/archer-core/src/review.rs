@@ -40,8 +40,11 @@ const SYSTEM_PROMPT: &str = include_str!("../prompts/reviewer.md");
 
 const MAX_FINDINGS: usize = 5;
 pub(crate) const ANSWER_TOKENS: u32 = 2048;
-/// At temperature 0 the same seed repeats the same answer, so the retry needs another one.
+/// The seed of the first ask, and of the retry of an answer that is invalid or cut off.
 const SEEDS: [u64; 2] = [0, 1];
+/// At temperature 0 a model repeats its answer to the same prompt whatever the seed, so the
+/// retry samples a little above it.
+const RETRY_TEMPERATURE: f32 = 0.3;
 /// The least time left in which a review starts a model call. A 14B model takes about this
 /// long to write even a short finding, so a call started with less would most likely be cut
 /// at the deadline, having held the model server for nothing.
@@ -424,8 +427,19 @@ pub(crate) enum Dropped {
         /// What the review did instead.
         recovery: Recovery,
     },
+    /// A claim of an answer that broke what its pass's schema constrains but serde cannot
+    /// check, such as lines in reverse order or a blank title. The answer's other claims
+    /// were used.
+    InvalidClaim {
+        /// The pass.
+        pass: Pass,
+        /// The files of the call's diff.
+        paths: Vec<String>,
+        /// Which claim of the answer, from 0, and what was wrong with it, escaped.
+        detail: String,
+    },
     /// A pass whose answers about a call broke its schema on the first try and the retry,
-    /// so it did not review that call. Only a pass the review can do without.
+    /// so it did not review that call.
     InvalidAnswer {
         /// The pass.
         pass: Pass,
@@ -464,18 +478,6 @@ pub(crate) enum ReviewError {
     /// The model could not be asked.
     #[error(transparent)]
     Model(#[from] ModelError),
-    /// The model's answer for a pass the review cannot do without broke the output schema,
-    /// on the first try and on the retry.
-    #[error(
-        "the model's {pass} review did not follow the output schema, twice: {detail}; if this \
-         keeps happening, the model may be too small to follow it, so try a larger one"
-    )]
-    InvalidOutput {
-        /// The pass.
-        pass: Pass,
-        /// What was wrong with each answer, with control characters escaped.
-        detail: String,
-    },
 }
 
 /// A review that stopped before it was complete, and the calls it made until then.
@@ -504,10 +506,9 @@ pub(crate) struct Unfinished {
 ///
 /// # Errors
 ///
-/// [`Unfinished`], with the calls made, if a model call fails ([`ReviewError::Model`]), or if
-/// both the answer of the `correctness` pass for a call and its retry are invalid
-/// ([`ReviewError::InvalidOutput`]). A model error that asking again would repeat in the
-/// whole-change pass is recorded instead, as [`Dropped::Refused`].
+/// [`Unfinished`], with the calls made, if a model call fails ([`ReviewError::Model`]). A
+/// model error that asking again would repeat in the whole-change pass is recorded instead,
+/// as [`Dropped::Refused`].
 pub(crate) fn review(
     model: Model<'_>,
     context: &Context,
@@ -630,8 +631,9 @@ struct Planned<'a> {
 
 /// Asks every pass about one call, and keeps the findings grounded in its diff. A call
 /// whose prompt the model server may have cut is planned again, at the bytes per token that
-/// prompt showed, and every pass is asked again on the smaller calls, once. Returns that
-/// ratio, when a prompt was cut.
+/// prompt showed, and every pass is asked again on the smaller calls, once, within the
+/// budget even when the call was the one whose essential pass ignores it, so that only one
+/// call ever does. Returns that ratio, when a prompt was cut.
 fn review_call(
     asking: &Asking<'_>,
     planned: &Planned<'_>,
@@ -655,12 +657,13 @@ fn review_call(
             recovery: Recovery::NotReviewed,
         });
     }
+    let smaller = Asking { essential_always: false, ..*asking };
     for call in &plan.calls {
         let kept: Vec<&Item> = call.packed.kept.iter().map(|&index| &applying[index]).collect();
         let left_out = call.packed.dropped.iter().map(|dropped| &applying[dropped.item]);
         let sources: Vec<Source> = kept.iter().copied().chain(left_out).map(Item::source).collect();
         if let Some(cut) =
-            review_passes(asking, chunk, &call.files, &kept, &sources, tasks, review)?
+            review_passes(&smaller, chunk, &call.files, &kept, &sources, tasks, review)?
         {
             review.dropped.push(truncated(&call.files, cut.prompt_tokens, Recovery::NotReviewed));
         }
@@ -699,9 +702,6 @@ fn review_passes(
         match ask(&asking, stage, &prompt, review, parse)? {
             Asked::Answer(claims) => answers.push((definition, Ok(claims))),
             Asked::Cut(cut) => return Ok(Some(cut)),
-            Asked::Invalid { detail } if definition.essential => {
-                return Err(ReviewError::InvalidOutput { pass: definition.pass, detail });
-            }
             Asked::Invalid { detail } => answers.push((definition, Err(detail))),
             Asked::OutOfTime => {
                 for task in &messages.tasks[index..] {
@@ -776,14 +776,13 @@ fn display_paths(files: &[FileDiff]) -> Vec<String> {
     paths
 }
 
-/// Keeps the claims grounded in `files`, and records why each other one was dropped.
-fn keep_grounded(
-    definition: &Definition,
-    claims: Vec<Claim>,
-    files: &[FileDiff],
-    review: &mut Review,
-) {
-    for claim in claims {
+/// Keeps the valid claims grounded in `files`, and records why each other one was dropped.
+fn keep_grounded(definition: &Definition, claims: Claims, files: &[FileDiff], review: &mut Review) {
+    for detail in claims.invalid {
+        let (pass, paths) = (definition.pass, display_paths(files));
+        review.dropped.push(Dropped::InvalidClaim { pass, paths, detail });
+    }
+    for claim in claims.valid {
         let claimed = claim.line_start..=claim.line_end;
         match grounding::locate(files, &claim.path, claimed, &claim.evidence) {
             Location::Found(grounded) => {
@@ -799,18 +798,20 @@ fn keep_grounded(
     }
 }
 
-/// The request of `prompt` with `seed`, whose answer may take `answer_tokens`.
+/// The request of `prompt` with `seed`, whose answer may take `answer_tokens`: at temperature
+/// 0 for the first ask, and above it for the retry.
 pub(crate) fn capped_request(
     prompt: &Prompt,
     seed: u64,
     context_tokens: u32,
     answer_tokens: u32,
 ) -> ChatRequest<'_> {
+    let temperature = if seed == SEEDS[0] { 0.0 } else { RETRY_TEMPERATURE };
     ChatRequest {
         system: prompt.system,
         user: &prompt.user,
         schema: prompt.schema,
-        sampling: Sampling { temperature: 0.0, seed, context_tokens, answer_tokens },
+        sampling: Sampling { temperature, seed, context_tokens, answer_tokens },
         time_limit: None,
     }
 }
@@ -1190,7 +1191,7 @@ struct Asking<'a> {
     /// The window of every call.
     context_tokens: u32,
     /// Whether the pass the review cannot do without is asked whatever time is left, as it is
-    /// on the riskiest call, so that a review done has always run it there.
+    /// on the riskiest call as planned, so that a review done has always asked it there.
     essential_always: bool,
 }
 
@@ -1291,7 +1292,9 @@ fn fills_window(prompt_tokens: u32, answer_tokens: u32, context_tokens: u32) -> 
     u64::from(prompt_tokens) + u64::from(answer_tokens) >= u64::from(context_tokens)
 }
 
-fn parse_answer(content: &str, definition: &Definition) -> Result<Vec<Claim>, String> {
+/// The claims of an answer that deserializes into the schema of `definition`, each checked
+/// alone, so that one bad claim costs only itself.
+fn parse_answer(content: &str, definition: &Definition) -> Result<Claims, String> {
     let answer: Answer = serde_json::from_str(content).map_err(|error| error.to_string())?;
     if answer.findings.len() > MAX_FINDINGS {
         return Err(format!(
@@ -1299,10 +1302,38 @@ fn parse_answer(content: &str, definition: &Definition) -> Result<Vec<Claim>, St
             answer.findings.len()
         ));
     }
-    for (index, claim) in answer.findings.iter().enumerate() {
-        claim.check(definition).map_err(|problem| format!("finding {index}: {problem}"))?;
+    within_max_length(definition.schema, "/properties/reasoning", "reasoning", &answer.reasoning)?;
+    let mut claims = Claims { valid: Vec::new(), invalid: Vec::new() };
+    for (index, claim) in answer.findings.into_iter().enumerate() {
+        match claim.check(definition) {
+            Ok(()) => claims.valid.push(claim),
+            Err(problem) => claims
+                .invalid
+                .push(escape::for_display(&format!("finding {index}: {problem}")).into_owned()),
+        }
     }
-    Ok(answer.findings)
+    Ok(claims)
+}
+
+/// Checks `text` against the `maxLength` the schema gives the property at `pointer`, so that
+/// the schema is the one place it is set. A property without one has no limit.
+fn within_max_length(schema: &Value, pointer: &str, field: &str, text: &str) -> Result<(), String> {
+    let Some(max) = schema.pointer(&format!("{pointer}/maxLength")).and_then(Value::as_u64) else {
+        return Ok(());
+    };
+    let length = text.chars().count();
+    if u64::try_from(length).unwrap_or(u64::MAX) > max {
+        return Err(format!("{field} has {length} characters, more than the {max} allowed"));
+    }
+    Ok(())
+}
+
+/// The claims of an answer.
+struct Claims {
+    /// Those that passed [`Claim::check`], in the answer's order.
+    valid: Vec<Claim>,
+    /// Which claim, from 0, and what was wrong, escaped, for each that did not.
+    invalid: Vec<String>,
 }
 
 /// The model's answer, as each pass's schema describes it.
@@ -1310,9 +1341,8 @@ fn parse_answer(content: &str, definition: &Definition) -> Result<Vec<Claim>, St
 #[serde(deny_unknown_fields)]
 struct Answer {
     /// The model's look at the changed lines, which it writes before any finding so that its
-    /// findings follow from it; nothing reads it.
-    #[serde(rename = "reasoning")]
-    _reasoning: String,
+    /// findings follow from it; only its length is checked.
+    reasoning: String,
     findings: Vec<Claim>,
 }
 
@@ -1362,6 +1392,12 @@ impl Claim {
             if text.trim().is_empty() {
                 return Err(format!("{field} is blank"));
             }
+        }
+        for (field, text) in
+            [("title", &self.title), ("body", &self.body), ("evidence", &self.evidence)]
+        {
+            let property = format!("/properties/findings/items/properties/{field}");
+            within_max_length(definition.schema, &property, field, text)?;
         }
         Ok(())
     }
@@ -1589,8 +1625,28 @@ index 1111111..2222222 100644
     }
 
     fn assert_invalid(answer: &str, what: &str) {
-        let result = review_one_call(REFUND_DIFF, &[answer.to_owned(), answer.to_owned()]);
-        assert!(matches!(result, Err(ReviewError::InvalidOutput { .. })), "{what}: {result:?}");
+        let review = review_one_call(REFUND_DIFF, &[answer.to_owned(), answer.to_owned()]).unwrap();
+        assert!(
+            matches!(review.dropped[..], [Dropped::InvalidAnswer { pass: Pass::Correctness, .. }]),
+            "{what}: {:?}",
+            review.dropped
+        );
+        assert!(review.findings.is_empty(), "{what}");
+    }
+
+    /// Asserts that the only claim of `answer`, which the review accepts, is dropped as
+    /// invalid, with a detail that mentions `problem`, and that the answer is not asked again.
+    fn assert_claim_invalid(answer: &str, problem: &str) {
+        let review = review_one_call(REFUND_DIFF, &[answer.to_owned()]).unwrap();
+        let [Dropped::InvalidClaim { pass: Pass::Correctness, paths, detail }] =
+            review.dropped.as_slice()
+        else {
+            panic!("{problem}: {:?}", review.dropped)
+        };
+        assert_eq!(paths, &["payments/refund.py".to_owned()]);
+        assert!(detail.starts_with("finding 0: ") && detail.contains(problem), "{detail}");
+        assert!(review.findings.is_empty(), "{problem}");
+        assert_eq!(review.calls, [answered(Pass::Correctness, 0, CallOutcome::Answered)]);
     }
 
     /// A call of the first call of the plan, answered by the model as [`response`] does.
@@ -1867,17 +1923,50 @@ index 1111111..2222222 100644
     }
 
     #[test]
-    fn fails_with_an_escaped_detail_when_the_retry_is_invalid_too() {
+    fn a_correctness_answer_invalid_on_the_retry_too_is_recorded_escaped_and_the_review_goes_on() {
         let first = r#"{"reasoning": "", "findings": [], "\u001b[2J": 1}"#.to_owned();
 
-        let error = review_one_call(REFUND_DIFF, &[first, "[]".to_owned()]).unwrap_err();
+        let review = review_one_call(REFUND_DIFF, &[first, "[]".to_owned()]).unwrap();
 
-        let ReviewError::InvalidOutput { pass, detail } = &error else { panic!("{error:?}") };
-        assert_eq!(*pass, Pass::Correctness);
+        let [Dropped::InvalidAnswer { pass, paths, detail }] = review.dropped.as_slice() else {
+            panic!("{:?}", review.dropped)
+        };
+        assert_eq!(
+            (*pass, paths.as_slice()),
+            (Pass::Correctness, &["payments/refund.py".to_owned()][..])
+        );
         assert!(detail.contains("seed 0") && detail.contains("seed 1"), "{detail}");
         assert!(detail.contains("\\u{001B}[2J"), "{detail}");
-        assert!(!error.to_string().contains('\u{1b}'));
-        assert!(error.to_string().starts_with("the model's correctness review"), "{error}");
+        assert!(!detail.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn an_invalid_claim_is_dropped_and_the_other_claims_of_its_answer_kept() {
+        let valid = claim("payments/refund.py", 43, 43, "if amount <= order.total:");
+        let mut backwards = claim("payments/refund.py", 44, 43, "log.info(\"refund %s\", amount)");
+        backwards["title"] = json!("Lines \u{1b}[2J backwards");
+        let mut blank = valid.clone();
+        blank["title"] = json!("  ");
+
+        let review = review_one_call(REFUND_DIFF, &[answer(&[backwards, valid, blank])]).unwrap();
+
+        assert_eq!(
+            findings(&review),
+            [&candidate("payments/refund.py", 43, 43, "if amount <= order.total:")]
+        );
+        let details: Vec<&str> = review
+            .dropped
+            .iter()
+            .map(|dropped| match dropped {
+                Dropped::InvalidClaim { pass: Pass::Correctness, detail, .. } => detail.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            details,
+            ["finding 0: line_end 43 is before line_start 44", "finding 2: title is blank"]
+        );
+        assert_eq!(review.calls, [answered(Pass::Correctness, 0, CallOutcome::Answered)]);
     }
 
     #[test]
@@ -1901,9 +1990,11 @@ index 1111111..2222222 100644
     fn says_when_both_answers_were_cut_off_at_the_cap() {
         let cut = r#"{"reasoning": "", "findings": [                    "#;
 
-        let error = review_answered(REFUND_DIFF, &[], &[cut_off(cut), cut_off(cut)]).unwrap_err();
+        let review = review_answered(REFUND_DIFF, &[], &[cut_off(cut), cut_off(cut)]).unwrap();
 
-        let ReviewError::InvalidOutput { detail, .. } = &error else { panic!("{error:?}") };
+        let [Dropped::InvalidAnswer { detail, .. }] = review.dropped.as_slice() else {
+            panic!("{:?}", review.dropped)
+        };
         assert_eq!(
             detail,
             "answer with seed 0: cut off at the 2048-token answer cap; \
@@ -1929,16 +2020,66 @@ index 1111111..2222222 100644
         );
         assert_invalid(&json!({"findings": []}).to_string(), "no reasoning");
         assert_invalid(&json!({"reasoning": 1, "findings": []}).to_string(), "reasoning not text");
-        assert_invalid(&with("category", json!("security")), "category of another pass");
         assert_invalid(&with("category", json!("blunder")), "unknown category");
         assert_invalid(&with("severity", json!("blocker")), "unknown severity");
-        assert_invalid(&with("confidence", json!(1.5)), "confidence above 1");
-        assert_invalid(&with("line_start", json!(0)), "line 0");
-        assert_invalid(&with("line_end", json!(42)), "line_end before line_start");
-        assert_invalid(&with("title", json!("  ")), "blank title");
-        assert_invalid(&with("evidence", json!("")), "empty evidence");
         assert_invalid(&answer(&[missing_evidence]), "missing field");
         assert_invalid(&answer(&vec![valid; 6]), "6 findings");
+    }
+
+    #[test]
+    fn drops_a_claim_whose_text_is_longer_than_the_schema_allows() {
+        for (field, max) in [("title", 120), ("body", 800), ("evidence", 600)] {
+            let mut long = claim("payments/refund.py", 43, 43, "if amount <= order.total:");
+            long[field] = json!("é".repeat(max + 1));
+
+            assert_claim_invalid(
+                &answer(&[long]),
+                &format!("{field} has {} characters, more than the {max} allowed", max + 1),
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_a_claim_whose_text_is_as_long_as_the_schema_allows() {
+        let mut longest = claim("payments/refund.py", 43, 43, "if amount <= order.total:");
+        longest["title"] = json!("é".repeat(120));
+        longest["body"] = json!("é".repeat(800));
+
+        let review = review_one_call(REFUND_DIFF, &[answer(&[longest])]).unwrap();
+
+        assert_eq!(review.findings.len(), 1, "{:?}", review.dropped);
+    }
+
+    #[test]
+    fn an_answer_whose_reasoning_is_longer_than_the_schema_allows_is_invalid() {
+        let rambling = json!({"reasoning": "é".repeat(801), "findings": []}).to_string();
+
+        assert_invalid(&rambling, "reasoning of 801 characters");
+        let review = review_one_call(REFUND_DIFF, &[rambling.clone(), rambling]).unwrap();
+        let [Dropped::InvalidAnswer { detail, .. }] = review.dropped.as_slice() else {
+            panic!("{:?}", review.dropped)
+        };
+        assert!(
+            detail.contains("reasoning has 801 characters, more than the 800 allowed"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn drops_claims_that_break_what_the_schema_constrains_but_serde_cannot() {
+        let valid = claim("payments/refund.py", 43, 43, "if amount <= order.total:");
+        let with = |field: &str, value: Value| {
+            let mut claim = valid.clone();
+            claim[field] = value;
+            answer(&[claim])
+        };
+
+        assert_claim_invalid(&with("category", json!("security")), "not one the correctness");
+        assert_claim_invalid(&with("confidence", json!(1.5)), "confidence 1.5");
+        assert_claim_invalid(&with("line_start", json!(0)), "line_start is 0");
+        assert_claim_invalid(&with("line_end", json!(42)), "line_end 42 is before");
+        assert_claim_invalid(&with("title", json!("  ")), "title is blank");
+        assert_claim_invalid(&with("evidence", json!("")), "evidence is empty");
     }
 
     #[test]
@@ -2068,7 +2209,7 @@ index 1111111..2222222 100644
             .iter()
             .map(|found| (found.finding.pass, found.prompt_version))
             .collect();
-        assert_eq!(passes, [(Pass::Correctness, 3), (Pass::Security, 7)]);
+        assert_eq!(passes, [(Pass::Correctness, 4), (Pass::Security, 7)]);
     }
 
     #[test]
@@ -2170,13 +2311,18 @@ index 1111111..2222222 100644
     }
 
     #[test]
-    fn correctness_answering_invalidly_twice_fails_the_review_whatever_the_other_passes_say() {
+    fn correctness_answering_invalidly_twice_is_recorded_and_the_other_passes_findings_kept() {
         let files = parse(REFUND_DIFF).unwrap();
         let model = Passes::new(|task| if task.starts_with("correctness") { "{}" } else { FOUND });
 
-        let error = review_on(&model, &files, &[], &WITH_OPTIONAL).unwrap_err();
+        let review = review_on(&model, &files, &[], &WITH_OPTIONAL).unwrap();
 
-        assert!(matches!(error, ReviewError::InvalidOutput { pass: Pass::Correctness, .. }));
+        let [found] = review.findings.as_slice() else { panic!("{review:?}") };
+        assert_eq!(found.finding.pass, Pass::Security);
+        let [Dropped::InvalidAnswer { pass: Pass::Correctness, .. }] = review.dropped.as_slice()
+        else {
+            panic!("{:?}", review.dropped)
+        };
     }
 
     /// Reviews `files` in one call that reads none of the items `applying` to it, with
@@ -2441,6 +2587,40 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn the_smaller_calls_after_a_cut_of_the_riskiest_call_keep_to_the_budget() {
+        let server = Cutting::new(|bytes| u32::try_from(bytes * 10 / 22).unwrap());
+        let files = parse(REFUND_DIFF).unwrap();
+        let history = history();
+        let kept: Vec<&Item> = history.iter().collect();
+        let planned = Planned {
+            chunk: 1,
+            files: &files,
+            kept: &kept,
+            applying: &history,
+            top_level: &TopLevel::new(),
+        };
+        let budget = Budget { context_tokens: CONTEXT_TOKENS };
+        let spent = Asking {
+            deadline: Deadline::new(Duration::ZERO, &Instant::now),
+            essential_always: true,
+            ..asking(&server, &budget)
+        };
+        let mut review = Review::default();
+
+        review_call(&spent, &planned, &untagged(&CORRECTNESS_ONLY), &mut review).unwrap();
+
+        assert_eq!(server.users.lock().unwrap().len(), 1, "only the riskiest call ignores time");
+        assert_eq!(
+            review.skipped,
+            [Skipped {
+                pass: Pass::Correctness,
+                paths: vec!["payments/refund.py".to_owned()],
+                cause: SkipCause::OutOfTime,
+            }]
+        );
+    }
+
+    #[test]
     fn a_cut_call_reports_the_ratio_its_prompt_showed_for_the_calls_after_it() {
         let server = Cutting::new(|bytes| u32::try_from(bytes * 10 / 18).unwrap());
         let files = parse(REFUND_DIFF).unwrap();
@@ -2624,18 +2804,31 @@ index 1111111..2222222 100644
     }
 
     #[test]
-    fn requests_a_deterministic_answer_under_the_pass_schema() {
+    fn asks_first_for_a_deterministic_answer_under_the_pass_schema() {
         let prompt =
             Prompt { system: SYSTEM_PROMPT, user: "user".to_owned(), schema: CORRECTNESS.schema };
 
-        let request = capped_request(&prompt, 1, 16_384, ANSWER_TOKENS);
+        let request = capped_request(&prompt, 0, 16_384, ANSWER_TOKENS);
 
         assert_eq!(request.system, include_str!("../prompts/reviewer.md"));
         assert_eq!(request.user, "user");
         assert_eq!(*request.schema, *CORRECTNESS_SCHEMA);
         assert_eq!(
             request.sampling,
-            Sampling { temperature: 0.0, seed: 1, context_tokens: 16_384, answer_tokens: 2048 }
+            Sampling { temperature: 0.0, seed: 0, context_tokens: 16_384, answer_tokens: 2048 }
+        );
+    }
+
+    #[test]
+    fn retries_above_temperature_0_where_the_same_prompt_would_repeat_its_answer() {
+        let prompt =
+            Prompt { system: SYSTEM_PROMPT, user: "user".to_owned(), schema: CORRECTNESS.schema };
+
+        let request = capped_request(&prompt, 1, 16_384, ANSWER_TOKENS);
+
+        assert_eq!(
+            request.sampling,
+            Sampling { temperature: 0.3, seed: 1, context_tokens: 16_384, answer_tokens: 2048 }
         );
     }
 
@@ -2913,6 +3106,12 @@ index 1111111..2222222 100644
         assert_eq!(item["additionalProperties"], json!(false));
         assert_eq!(sorted(&item["required"]), fields);
         assert_eq!(sorted(&item["properties"]), fields);
+        let max_length = |field: &str| item["properties"][field]["maxLength"].clone();
+        assert_eq!(
+            [max_length("title"), max_length("body"), max_length("evidence")],
+            [json!(120), json!(800), json!(600)]
+        );
+        assert_eq!(schema["properties"]["reasoning"]["maxLength"], json!(800));
         assert_eq!(
             item["properties"]["category"]["enum"],
             json!(
@@ -3014,7 +3213,8 @@ index 1111111..2222222 100644
 
         assert_eq!(answers.len(), 4);
         for answer in answers {
-            let claims = parse_answer(answer, &CORRECTNESS).unwrap();
+            let Claims { valid: claims, invalid } = parse_answer(answer, &CORRECTNESS).unwrap();
+            assert!(invalid.is_empty(), "{answer}: {invalid:?}");
             assert!(claims.iter().all(|claim| claim.path.starts_with("example/")), "{answer}");
         }
     }
@@ -3174,10 +3374,15 @@ index 1111111..2222222 100644
     fn the_security_pass_rejects_a_category_of_another_pass() {
         let logic = FOUND;
 
-        let error = parse_answer(logic, &SECURITY).err().unwrap();
+        let claims = parse_answer(logic, &SECURITY).unwrap();
 
-        assert!(error.contains("category logic is not one the security pass reports"), "{error}");
-        assert_eq!(parse_answer(SECURITY_FOUND, &SECURITY).unwrap().len(), 1);
+        assert!(claims.valid.is_empty());
+        let [problem] = claims.invalid.as_slice() else { panic!("{:?}", claims.invalid) };
+        assert!(
+            problem.contains("category logic is not one the security pass reports"),
+            "{problem}"
+        );
+        assert_eq!(parse_answer(SECURITY_FOUND, &SECURITY).unwrap().valid.len(), 1);
     }
 
     #[test]
@@ -3285,7 +3490,8 @@ index 1111111..2222222 100644
 
         assert_eq!(answers.len(), 4);
         for answer in answers {
-            let claims = parse_answer(answer, &SECURITY).unwrap();
+            let Claims { valid: claims, invalid } = parse_answer(answer, &SECURITY).unwrap();
+            assert!(invalid.is_empty(), "{answer}: {invalid:?}");
             assert!(claims.iter().all(|claim| claim.path.starts_with("example/")), "{answer}");
         }
     }
@@ -3416,7 +3622,8 @@ index 1111111..2222222 100644
         assert_eq!(answers.len(), 4);
         let mut categories = Vec::new();
         for answer in answers {
-            let claims = parse_answer(answer, &INTENT).unwrap();
+            let Claims { valid: claims, invalid } = parse_answer(answer, &INTENT).unwrap();
+            assert!(invalid.is_empty(), "{answer}: {invalid:?}");
             assert!(claims.iter().all(|claim| claim.path.starts_with("example/")), "{answer}");
             categories.extend(claims.iter().map(|claim| claim.category));
         }
@@ -3594,8 +3801,10 @@ index 1111111..2222222 100644
                 (Pass::Intent, category, INTENT.prompt_version)
             );
         }
-        let error = parse_answer(FOUND, &INTENT).err().unwrap();
-        assert!(error.contains("category logic is not one the intent pass reports"), "{error}");
+        let claims = parse_answer(FOUND, &INTENT).unwrap();
+        assert!(claims.valid.is_empty());
+        let [problem] = claims.invalid.as_slice() else { panic!("{:?}", claims.invalid) };
+        assert!(problem.contains("category logic is not one the intent pass reports"), "{problem}");
     }
 
     #[test]

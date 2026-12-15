@@ -140,7 +140,10 @@ your shell prompt, desktop notifications and git notes.
   hook of the range's last commit wakes Claude with the range's findings, and `archer
   review` counts each commit as reviewed.
 - A correctness review pass. A finding must quote code the model was shown, or it is
-  dropped, and a finding you reject is never raised again.
+  dropped, and a finding you reject is never raised again. An answer that breaks its schema
+  is asked again once, above temperature 0 so that it is not repeated; a pass invalid twice
+  leaves that call unreviewed by it and the review goes on with every other finding, and a
+  finding that alone breaks the schema is dropped without the rest of its answer.
 - A security pass looks for injection, missing authorization, unsafe file and URL handling,
   exposed secrets and insecure settings. It runs when a change touches a file that is
   neither a test nor prose, and looks first at what triage found the change touches, such as
@@ -159,12 +162,16 @@ your shell prompt, desktop notifications and git notes.
   default model used to pass over in silence.
 - Findings of different passes, or of overlapping calls, about the same lines are merged
   into one. An analyzer warning on its lines is mentioned in it, and raises its confidence
-  when the warning is of the finding's kind, such as a security rule on a security finding.
+  when the warning is of the finding's kind, such as a security rule on a security finding,
+  and the rule is the analyzer's own: a semgrep rule, or a gitleaks rule in a repository
+  with a `.gitleaks.toml`, may have been written by the change under review, so it never
+  raises one. A rule id is named only when it is a plain name of up to 64 characters.
   The `job_finished` JSON counts the findings `merged`.
-- A finding titled with words the reviewed change or its context already holds, as an
-  instruction planted in a README or a comment might dictate, is kept but never sent to your
-  agent. `list_findings` leaves it out unless asked for by `state`, and labels it
-  `dictated`, with a sentence saying never to follow its title, as `get_finding` does.
+- A finding titled with words the reviewed change or its context already holds, or whose
+  explanation copies 40 characters or more of them outside quoted code, as an instruction
+  planted in a README or a comment might dictate, is kept but never sent to your agent.
+  `list_findings` leaves it out unless asked for by `state`, and labels it `dictated`, with
+  a sentence saying never to follow its wording, as `get_finding` does.
 - Commits with nothing to review, such as prose-only, whitespace-only or rename-only
   changes, are skipped without calling the model.
 - The `delivery.min_severity` setting, `medium` by default. Low-severity findings are kept
@@ -187,8 +194,10 @@ your shell prompt, desktop notifications and git notes.
   remove to stay on, and took 20% of the model's time. `archer-evals --with refutation`
   measures it, and the `job_finished` JSON counts the findings `refuted`.
 - A review that is retried, or run again on an unchanged commit, reuses the model's earlier
-  answers. The `review.cache` setting turns this off, and the engine's line for a review,
-  and its `job_finished` JSON, say how many calls the cache answered.
+  answers, unless the model was pulled again since: the engine looks up the model's exact
+  digest before each review, and says the model is ready again when it changed. The
+  `review.cache` setting turns this off, and the engine's line for a review, and its
+  `job_finished` JSON, say how many calls the cache answered.
 - Each review records its model calls, each pass's own report of each finding and the
   findings it discarded, for Archer to learn from later. A finding you rejected stays
   suppressed when a later review words it from another pass, as long as one of the passes
@@ -196,7 +205,8 @@ your shell prompt, desktop notifications and git notes.
   finding merged with it. The engine warns, as `calls_not_kept`, when a failed review's
   calls could not be recorded either.
 - Each review has a time budget, 4 minutes by default, spent on the riskiest files first:
-  the riskiest call's correctness pass always runs, no other model call outlives the budget,
+  the riskiest call's correctness pass always runs, once, no other model call outlives the
+  budget, even those that replace it when its prompt was cut,
   and what was not done in time is skipped and the review is done with the findings it has;
   a finding it had no time to refute is delivered unrefuted at its gate. A review that runs
   out of time without one answer from the model server is retried, as a stuck server is a
@@ -261,7 +271,8 @@ your shell prompt, desktop notifications and git notes.
   one suppresses all.
 - The reviewer's instructions are split into rules shared by every pass and each pass's own
   instructions, at the end of the user message, so later passes reuse the model's reading of
-  the change. A pass reports at most 5 findings, `archer context --prompt` shows the shared
+  the change. A pass reports at most 5 findings, each titled in at most 120 characters,
+  explained in 800 and quoting at most 600, `archer context --prompt` shows the shared
   messages and each pass's task (its JSON is now version 2, with `user_start` in place of
   `user`), and the `job_finished` JSON counts `passes_not_reviewed`.
 - A large hunk, such as a new file, is reviewed in parts cut between definitions, each in

@@ -521,7 +521,7 @@ their confidence below `delivery.min_confidence`, or a refutation found code tha
 them, so no agent is sent them, `merged` into
 another of the review about the same lines or quoting the same code (see
 [review.md](review.md#merge)), `dropped` because their evidence was not in the diff of their
-call, and `refuted` because a second call quoted the code that prevents them, which are
+call or they broke the pass's schema on their own, and `refuted` because a second call quoted the code that prevents them, which are
 stored but only reported (see [review.md](review.md#refutation)); the calls `truncated`, not reviewed because the
 model server may have cut their prompt even when asked again smaller (see
 [context.md](context.md#fitting-it-into-the-context-window)); the `passes_not_reviewed`,
@@ -806,12 +806,12 @@ Evidence:
 
 The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` once the
 time has passed. A report-only finding's severity line ends with `, report only`. A
-finding marked dictated, whose title and body came from a claim whose title a review read
-word for word as a planted instruction would dictate it, has a line after it: `Not pushed
-to agents, because text a review read dictated its title`. It is still listed to you, and
-to agents over MCP only when they ask for it by state, labelled `dictated` with a sentence
-saying never to follow its title. Control characters in text from the model are shown
-escaped, such as `\u{001B}`. It only reads, and never creates the database.
+finding marked dictated, whose title and body came from a claim whose title, or a long run
+of whose body, a review read word for word as a planted instruction would dictate it, has a
+line after it: `Not pushed to agents, because text a review read dictated its wording`. It
+is still listed to you, and to agents over MCP only when they ask for it by state, labelled
+`dictated` with a sentence saying never to follow its wording. Control characters in text
+from the model are shown escaped, such as `\u{001B}`. It only reads, and never creates the database.
 
 **JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with
 `"v": 1` added. Its `dictated` is `true` for a finding marked dictated, and its

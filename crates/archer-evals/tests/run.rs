@@ -302,9 +302,9 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
     assert!(totals["p50_ms"].is_u64(), "{report}");
     assert_eq!(
         totals["calls_per_job"],
-        json!(4.0),
-        "correctness once, security twice, since the stub answers it with a category it does \
-         not report, and the refutation of the finding once: {report}"
+        json!(3.0),
+        "correctness once, security once, whose claim of a category it does not report is \
+         dropped alone, and the refutation of the finding once: {report}"
     );
     assert_eq!(report["model"], json!({ "name": MODEL, "url": model.url }));
     let first = &report["results"][0];
@@ -317,7 +317,7 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
         "{report}"
     );
     assert!(first["job_ms"].is_u64(), "{report}");
-    assert_eq!(first["calls"], json!(4), "{report}");
+    assert_eq!(first["calls"], json!(3), "{report}");
     assert_eq!(first["out_of_time"], json!(false), "{report}");
     assert_eq!(first["found"], json!([true]));
     assert_eq!(first["findings"][0]["path"], FILE);

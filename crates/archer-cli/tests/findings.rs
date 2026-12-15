@@ -408,11 +408,11 @@ fn a_dictated_finding_is_shown_as_not_pushed_and_marked_in_json() {
     assert_eq!(json(&honest)["dictated"], json!(false));
     assert!(
         shown.contains(
-            "report only\nNot pushed to agents, because text a review read dictated its title\n"
+            "report only\nNot pushed to agents, because text a review read dictated its wording\n"
         ),
         "{shown}"
     );
-    assert!(!shown_honest.contains("dictated its title"), "{shown_honest}");
+    assert!(!shown_honest.contains("dictated its wording"), "{shown_honest}");
 }
 
 #[test]

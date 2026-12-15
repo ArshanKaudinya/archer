@@ -62,8 +62,9 @@ pub(super) fn describe(finding: &Finding, now: Timestamp) -> Vec<String> {
         ),
     ];
     if finding.dictated {
-        lines
-            .push("Not pushed to agents, because text a review read dictated its title".to_owned());
+        lines.push(
+            "Not pushed to agents, because text a review read dictated its wording".to_owned(),
+        );
     }
     if let (State::Snoozed, Some(until)) = (finding.state, finding.snoozed_until) {
         let verb = if is_snooze_running(finding, now) { "Snoozed until" } else { "Snooze ended" };

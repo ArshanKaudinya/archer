@@ -34,7 +34,7 @@ pub(super) static ANSWER: Definition = Definition {
     instructions: include_str!("../../prompts/whole_change.md"),
     schema: &ANSWER_SCHEMA,
     categories: &[Category::Contract, Category::Logic, Category::Security, Category::Rule],
-    prompt_version: 1,
+    prompt_version: 2,
     requires: &[],
     essential: false,
     runs_on: Changes::Any,
@@ -916,7 +916,9 @@ mod tests {
             let (shown, rest) = example.split_once("Answer: ").unwrap();
             let (answer, _) = rest.split_once('\n').unwrap();
             let diff = &shown[shown.find("<diff>").unwrap()..shown.find("</diff>").unwrap()];
-            for claim in parse_answer(answer, &ANSWER).unwrap() {
+            let claims = parse_answer(answer, &ANSWER).unwrap();
+            assert!(claims.invalid.is_empty(), "{answer}: {:?}", claims.invalid);
+            for claim in claims.valid {
                 assert!(claim.path.starts_with("example/"), "{answer}");
                 assert!(diff.contains(&claim.evidence), "{answer}");
             }

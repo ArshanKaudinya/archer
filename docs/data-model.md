@@ -489,7 +489,8 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   version 3, because each was already delivered under the rules of its time.
 - **Answers are kept by request.** `call_cache.key` is the blake3 of `model::request_key`
   followed by the exact model, so a model pulled again under the same tag, with another
-  digest, never reuses another's answers. `stop` keeps why the model stopped, so an answer
+  digest, never reuses another's answers. The engine looks up the digest before each job,
+  so a model pulled while it runs is the new one from the next job on. `stop` keeps why the model stopped, so an answer
   cut off at its cap is cut off again when it is replayed. A hit sets `used_at` at most once a
   day, and the engine deletes the answers unused for 30 days with the code index, when it
   starts and then once a day. [review.md](review.md#the-call-cache) says how it is used.
@@ -541,7 +542,9 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   [the call cache](review.md#the-call-cache).
 - `discarded` holds candidates that passed validation, so its lines, severity and
   confidence have the same `CHECK`s as `findings`. An invalid answer has no candidates to
-  keep: its `model_calls` row says `invalid`, and `call_cache` holds its raw text.
+  keep: its `model_calls` row says `invalid`, and `call_cache` holds its raw text. Nor is
+  an invalid claim of a valid answer a candidate: it is counted in the summary's `dropped`,
+  and `call_cache` holds the answer it came in.
 - `stage`, `pass` and `category` have no `CHECK`, for the same reason as in `findings`.
 - **Nothing is deleted on cascade.** No command deletes jobs or findings, so the new
   foreign keys have no `ON DELETE` rule: a delete that would leave a report, refutation or
@@ -576,7 +579,7 @@ INSERT INTO agent_sessions (agent, session, prompted_at)
 
 ### Schema version 5
 
-Records which findings read as a claim the [dictated-title guard](review.md#gate) caught.
+Records which findings read as a claim the [dictation guard](review.md#gate) caught.
 
 ```sql
 -- 1 while the finding's title and body came from a dictated claim; older rows read 0.
@@ -584,7 +587,8 @@ ALTER TABLE findings ADD COLUMN dictated INTEGER NOT NULL DEFAULT 0 CHECK (dicta
 ```
 
 - **Dictation follows the wording.** `dictated` is 1 while the finding's title and body
-  came from a claim whose title its review read word for word. Such a finding is
+  came from a claim whose title, or a long run of whose body, its review read word for
+  word. Such a finding is
   report-only on every later review, even one that no longer reads the planted text, until
   a claim that is not dictated takes its wording. See
   [Storing a finding](#storing-a-finding).
@@ -820,8 +824,9 @@ normalize(s) = s with every run of whitespace replaced by one space, then trimme
 A fingerprint has at most one *live* row: one whose state is anything but `fixed` or
 `stale`. The partial unique index enforces this.
 
-- **No live row:** insert a new row as `open`, marked `dictated` when its title is
-  dictated: found word for word in what the review read (see [review.md](review.md#gate)).
+- **No live row:** insert a new row as `open`, marked `dictated` when it is dictated: its
+  title, or a run of 40 characters of its body outside code spans, found word for word in
+  what the review read (see [review.md](review.md#gate)).
   If earlier rows exist, they are all `fixed` or `stale`. This is a regression, and the new
   row keeps the old ones as history.
 - **Live row that is open, delivered, accepted or snoozed:** keep it. Update its location,
@@ -829,8 +834,8 @@ A fingerprint has at most one *live* row: one whose state is anything but `fixed
   from the new severity and confidence, except that a finding already sent to a session
   stays `deliver`: the [gate](review.md#gate) decides what is pushed, and never takes back
   what was. The row keeps its wording, so its `dictated` stays as it was, and a `dictated`
-  row is `report` whatever its severity and confidence. A finding whose title is dictated
-  only moves the row: its location, `job_id` and commit. Its severity, confidence and gate
+  row is `report` whatever its severity and confidence. A dictated finding only moves the
+  row: its location, `job_id` and commit. Its severity, confidence and gate
   stay the row's, since they go with the wording the row keeps, not with a claim an
   instruction chose.
 - **Live row that is rejected:** drop the new finding. A rejected finding never comes back.
@@ -853,7 +858,7 @@ a finding worded by another pass than last time is still the same.
   reports, and keeps one of the two claims, so that it reads as that one claim: its
   severity, confidence, pass, category, title, body and prompt version. It keeps one the
   [gate](review.md#gate) delivers on its own before one it does not, then one that is not
-  report-only, such as one refuted `not_real` or one whose title is dictated, then the more
+  report-only, such as one refuted `not_real` or one dictated, then the more
   severe, then the more confident. The row is delivered only when the claim it keeps is, and
   never goes from `deliver` to `report`, so a report-only finding never hides one the
   review delivers, nor lends it its severity or confidence. It is `dictated` when the claim
@@ -944,10 +949,10 @@ finding opens again, and `null` unless `state` is `snoozed`. Times are Unix mill
 
 `gate` is `deliver` when the finding is pushed into agents' sessions, and `report` when
 it is only listed, because its severity is below `delivery.min_severity` or its confidence
-below `delivery.min_confidence`, or its title was dictated (see
+below `delivery.min_confidence`, or its wording was dictated (see
 [review.md](review.md#gate)). `dictated` is `true` while the finding's title and body came
-from a claim whose title its review read word for word, as a planted instruction would
-dictate it; such a finding is always `report`.
+from a claim whose title, or a long run of whose body, its review read word for word, as a
+planted instruction would dictate it; such a finding is always `report`.
 
 A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
 object lets later versions add fields without breaking readers. `archer show --json` prints

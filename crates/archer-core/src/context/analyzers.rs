@@ -150,6 +150,33 @@ pub(crate) struct Hint {
     /// What the analyzer said: untrusted, at most 300 bytes, so escape it to print. A
     /// secret scanner's message describes the rule, never the secret.
     pub(crate) message: String,
+    /// Who wrote the rule.
+    pub(crate) author: RuleAuthor,
+}
+
+/// Who wrote the rule behind a hint, which decides whether the hint may vouch for a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleAuthor {
+    /// The analyzer's own rules, which the repository may turn off but cannot write.
+    Analyzer,
+    /// Rules from the repository's own configuration, which the change under review may
+    /// have written to say anything.
+    Repository,
+}
+
+impl RuleAuthor {
+    /// Who wrote the rules `analyzer` runs with in `worktree`. eslint, tsc and clippy run
+    /// only in a repository you trust, whose code already runs as you, so their rules count
+    /// as the analyzer's.
+    fn of(analyzer: Analyzer, worktree: &Path) -> RuleAuthor {
+        match analyzer {
+            Analyzer::Semgrep => RuleAuthor::Repository,
+            Analyzer::Gitleaks => gitleaks::rule_author(worktree),
+            Analyzer::Ruff | Analyzer::Eslint | Analyzer::Tsc | Analyzer::Clippy => {
+                RuleAuthor::Analyzer
+            }
+        }
+    }
 }
 
 /// How many of an analyzer's hints were left out, beyond the 50 kept.
@@ -307,8 +334,9 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Report, BlobError> {
             limit: request.time_limit,
             deadline: Instant::now().checked_add(request.time_limit),
         };
+        let author = RuleAuthor::of(analyzer, request.repo.worktree());
         match (checker.check)(&job, &targets) {
-            Ok(warnings) => keep(analyzer, warnings, request.changed, &mut report),
+            Ok(warnings) => keep(analyzer, author, warnings, request.changed, &mut report),
             Err(reason) => report.unavailable.push(Unavailable { analyzer, reason }),
         }
     }
@@ -678,7 +706,13 @@ fn unparsable(error: &serde_json::Error) -> Reason {
 
 /// Matches `warnings` to the changed lines and adds those on them to `report`, once each, the
 /// most severe first, then by path and line, at most [`MAX_HINTS`] of them.
-fn keep(analyzer: Analyzer, warnings: Vec<Warning>, changed: &[ChangedFile], report: &mut Report) {
+fn keep(
+    analyzer: Analyzer,
+    author: RuleAuthor,
+    warnings: Vec<Warning>,
+    changed: &[ChangedFile],
+    report: &mut Report,
+) {
     let mut kept: Vec<(Severity, Hint)> = warnings
         .into_iter()
         .filter_map(|warning| {
@@ -690,6 +724,7 @@ fn keep(analyzer: Analyzer, warnings: Vec<Warning>, changed: &[ChangedFile], rep
                 line,
                 rule: cut_to(&warning.rule, MAX_TEXT_BYTES).to_owned(),
                 message: cut_to(&warning.message, MAX_TEXT_BYTES).to_owned(),
+                author,
             };
             Some((warning.severity, hint))
         })
@@ -1057,6 +1092,7 @@ EOF"#,
                 line: 1,
                 rule: "F401".to_owned(),
                 message: "F401 here".to_owned(),
+                author: RuleAuthor::Analyzer,
             }]
         );
     }
@@ -1283,6 +1319,7 @@ EOF"#
                 line: 2,
                 rule: "generic-api-key".to_owned(),
                 message: "Detected a Generic API Key".to_owned(),
+                author: RuleAuthor::Analyzer,
             }]
         );
         assert!(!format!("{report:?}").contains(secret));
@@ -1327,6 +1364,16 @@ echo '[{"RuleID": "generic-api-key", "Description": "A key", "StartLine": 1, "En
             );
             assert_eq!(report.hints, []);
         }
+    }
+
+    #[test]
+    fn gitleaks_rules_are_the_repositorys_when_it_has_a_configuration() {
+        let (fixture, changed) = gitleaks_with_config("[extend]\nuseDefault = true\n");
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        let authors: Vec<RuleAuthor> = report.hints.iter().map(|hint| hint.author).collect();
+        assert_eq!(authors, [RuleAuthor::Repository]);
     }
 
     #[test]
@@ -1457,6 +1504,7 @@ EOF"#,
         );
         let kept: Vec<_> = report.hints.iter().map(|h| (h.rule.as_str(), h.line)).collect();
         assert_eq!(kept, [("high", 2), ("low", 1)]);
+        assert!(report.hints.iter().all(|hint| hint.author == RuleAuthor::Repository));
     }
 
     #[test]
@@ -1741,6 +1789,7 @@ EOF"#,
                 line: 2,
                 rule: "clippy::let_and_return".to_owned(),
                 message: "clippy::let_and_return here".to_owned(),
+                author: RuleAuthor::Analyzer,
             }]
         );
         let target_dir =

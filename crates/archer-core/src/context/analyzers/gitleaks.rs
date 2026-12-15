@@ -3,9 +3,14 @@
 //! A hint about a secret must never carry the secret. gitleaks is asked to redact it, and
 //! the `Secret` and `Match` fields that would hold it are never read.
 
+use std::io::ErrorKind;
+use std::path::Path;
+
 use serde::Deserialize;
 
-use super::{ExtendBase, Job, Reason, Severity, Target, Warning, check_extends, unparsable};
+use super::{
+    ExtendBase, Job, Reason, RuleAuthor, Severity, Target, Warning, check_extends, unparsable,
+};
 
 /// The repository's own configuration, which gitleaks reads from the folder it runs in.
 const CONFIG: &str = ".gitleaks.toml";
@@ -36,6 +41,16 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
         warnings.extend(parse(&stdout, target.path)?);
     }
     Ok(warnings)
+}
+
+/// The repository wrote gitleaks' rules whenever it has a configuration, which may add rules
+/// of any name, even with `useDefault`. Anything at that path but nothing, even what Archer
+/// cannot read, counts as one.
+pub(super) fn rule_author(worktree: &Path) -> RuleAuthor {
+    match worktree.join(CONFIG).symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => RuleAuthor::Analyzer,
+        _ => RuleAuthor::Repository,
+    }
 }
 
 /// The file `[extend] path` names, which gitleaks reads from the folder it runs in. Its other

@@ -31,8 +31,8 @@ pub(crate) struct Definition {
     /// intent counts only when it holds a request from the agent's user or a linked issue,
     /// because commit messages and a branch name rarely say anything code can contradict.
     pub(crate) requires: &'static [Source],
-    /// Whether a review is worth nothing without it, so that its answers about a call being
-    /// invalid twice fail the review, rather than only leave that call unreviewed by it.
+    /// Whether a review is worth nothing without it, so that on the riskiest call it is asked
+    /// whatever time is left.
     pub(crate) essential: bool,
     /// The changes it reviews.
     pub(crate) runs_on: Changes,
@@ -71,7 +71,7 @@ pub(super) static CORRECTNESS: Definition = Definition {
     instructions: include_str!("../../prompts/correctness.md"),
     schema: &CORRECTNESS_SCHEMA,
     categories: &[Category::Logic, Category::ErrorHandling],
-    prompt_version: 3,
+    prompt_version: 4,
     requires: &[],
     essential: true,
     runs_on: Changes::Any,
@@ -91,7 +91,7 @@ pub(super) static SECURITY: Definition = Definition {
     instructions: include_str!("../../prompts/security.md"),
     schema: &SECURITY_SCHEMA,
     categories: &[Category::Security],
-    prompt_version: 1,
+    prompt_version: 2,
     requires: &[],
     essential: false,
     runs_on: Changes::OutsideTests,
@@ -141,7 +141,7 @@ pub(super) static INTENT: Definition = Definition {
     instructions: include_str!("../../prompts/intent.md"),
     schema: &INTENT_SCHEMA,
     categories: &[Category::Intent, Category::Rule],
-    prompt_version: 1,
+    prompt_version: 2,
     requires: &[Source::Intent, Source::Notes],
     essential: false,
     runs_on: Changes::Any,
@@ -163,9 +163,9 @@ mod tests {
     /// Each pass, the version of its prompt, and the hash of that prompt: `reviewer.md`, its
     /// instructions, its schema and its focus lines.
     const PINNED: [(Pass, u32, &str); 3] = [
-        (Pass::Correctness, 3, "10bcfee2008371cdc1e66d5c9ed5a14b2446949a6bb8c530ff486534e7e65688"),
-        (Pass::Security, 1, "f2da151bdf1f1628da9385aa29dbcea6b8e21669c34a33203031a40cd81f5962"),
-        (Pass::Intent, 1, "3848e31acb7f7661cba73bcffc0745ed29fb950c8aab1fc093723c7b332ac982"),
+        (Pass::Correctness, 4, "26ba247bf12102e791af712da14a36c734bbca1d49ca4acd91ee942ed07ae897"),
+        (Pass::Security, 2, "dba7b68e306b7308835932a1f37882e0f7909042eebbed63d7880d8a8bbccbc1"),
+        (Pass::Intent, 2, "da065f87bf6918a681a1b3914bb76223c4ebdee1ed13bbab4042b914fe682639"),
     ];
 
     /// The version of the refutation prompt, which is no pass, and the hash of its prompt:
@@ -219,7 +219,7 @@ mod tests {
     /// The version and hash of the whole-change pass's answer, whose version its findings
     /// store.
     const ANSWER_PINNED: (u32, &str) =
-        (1, "acf250f50e03fcb1c884144b18715505178631277a196bd72d4aab8f106f97a1");
+        (2, "b85a9c12250a7a8041461f01fe7747780605105530bd33144abe25b3b05df341");
 
     #[test]
     fn a_whole_change_call_whose_prompt_changes_gets_a_new_prompt_version() {

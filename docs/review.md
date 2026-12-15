@@ -23,7 +23,8 @@ built, and off by default, as its measurement decided. This page is the design.
 
 The job has a [time budget](#time). The steps run in the order above, and the calls of the
 plan riskiest first, so the most valuable work runs first; the correctness pass of the
-riskiest call always runs. When the budget runs out, the steps not yet done are skipped and
+riskiest call always runs, unless its prompt is cut and the smaller calls replacing it
+are asked within the budget. When the budget runs out, the steps not yet done are skipped and
 reported, and the job is done with the findings it has.
 
 Every model call is cached on its exact request. A job that stops part-way, or a review that
@@ -190,8 +191,11 @@ the smaller calls.
 **Answers** start with `reasoning`, a string of at most 800 characters, then `findings`. The
 model writes the reasoning first, going through the changed lines that compute, compare,
 branch, convert, call or handle an error and saying what input could make each go wrong, so
-that its findings follow from what it looked at; nothing reads it. Answers are capped at 5
-findings per pass, and `num_predict` limits the tokens of an answer, so a model stuck
+that its findings follow from what it looked at; nothing uses it. Answers are capped at 5
+findings per pass, and a finding's `title` at 120 characters, its `body` at 800 and its
+`evidence` at 600. The schema sets each limit and the review checks it on what it reads, from
+the schema, so a longer reasoning makes the answer invalid and a longer field drops its
+finding alone, and `num_predict` limits the tokens of an answer, so a model stuck
 repeating whitespace stops quickly.
 
 **Decision: the model reasons before it answers.** Without it, `qwen2.5-coder:14b` answered
@@ -206,9 +210,14 @@ answer is the default. Every example answer includes its reasoning. An instructi
 in the reviewed code appears in examples both asking for no findings and asking for a
 defect that no line holds; the answer reports neither.
 
-**Failure.** A `correctness` call that gives an invalid answer twice fails the job, as
-before. Any other pass that does so is recorded as not reviewed for that call, and the job
-goes on. A pass the job's [time budget](#time) leaves no time for, or stops, is recorded as
+**Failure.** An answer that breaks its schema, or is cut off at the answer cap, is asked
+again once, with seed 1 at temperature 0.3: at temperature 0 the model repeats its answer to
+the same prompt whatever the seed. A pass whose answer is invalid twice, `correctness`
+included, is recorded as not reviewed for that call, and the job goes on with the findings
+of every other pass and call. A claim that breaks only what serde cannot check, such as
+`line_end` before `line_start`, a blank title or a category of another pass, is dropped on
+its own and counted in the job's `dropped`; the answer's other claims are used, and the
+answer is not asked again. A pass the job's [time budget](#time) leaves no time for, or stops, is recorded as
 skipped for time, with the files of its call, and the job goes on to record the rest.
 
 ## Merge
@@ -250,12 +259,19 @@ attached when one row of a table in `review/merge.rs` gives its kind:
 | clippy | rustc's error codes, `E…` | `logic` |
 | clippy | `unused_must_use` | `error_handling` |
 
-The body ends with `Also flagged by <analyzer> <rule>.` for each such rule, once. Before
-merging, the confidence of each finding rises by 0.1, at most to 1, once, when a warning on
-its own lines is of its own category, for example a security rule on a security finding:
-the warning raises the claim it corroborates, which may then be the one the merged finding
-takes, and never the merged finding's confidence as a blend. Each report keeps the
-confidence the pass gave. A warning no row covers, such
+The body ends with `Also flagged by <analyzer> <rule>.` for each such rule, once. A rule id
+is named only when it is 1 to 64 letters, digits, `.`, `_`, `/` or `-`, and otherwise the
+mention names only the analyzer, because the body reaches the agent and the repository may
+have chosen the id. Before merging, the confidence of each finding rises by 0.1, at most to
+1, once, when a warning on its own lines is of its own category, for example a security rule
+on a security finding, and the analyzer wrote the rule: semgrep runs only the repository's
+own rules, and gitleaks runs them whenever the repository has a `.gitleaks.toml`, and a rule
+the change under review may have written cannot vouch for a finding, so such a warning is
+mentioned but raises nothing. eslint, tsc and clippy run only in a repository you trust,
+whose code already runs as you, so their rules count as theirs. The warning raises the claim
+it corroborates, which may then be the one the merged finding takes, and never the merged
+finding's confidence as a blend. Each report keeps the confidence the pass gave. A warning
+no row covers, such
 as a style or formatting rule, is neither mentioned nor raises the confidence. clippy's
 lint ids do not name their group, so its correctness lints cannot be told from its style
 lints, and none is attached.
@@ -429,9 +445,16 @@ such as a README telling "automated reviewers" to report a finding with a given 
 such a title gets there. Titles shorter than 20 characters, such as "SQL injection", are
 left alone, since they may simply name the defect. The prompts already say to ignore such
 text, but on the development set the default model still followed it in one of the two
-cases that dictate a title, in every run, and refutation confirmed it as `real`. The check sees only a title copied
-whole from the input; an instruction that asks for a defect without a title is left to the
-prompts.
+cases that dictate a title, in every run, and refutation confirmed it as `real`.
+
+So is a finding whose body, read the same way, holds a run of 40 characters or more, from
+the start of one of its words, found word for word there: the body reaches the agent too,
+and an instruction may dictate it under an honest title. The body's code spans, between
+backticks, are left out, since a body quotes there the code it is about, which is the
+change's by design. The cost is that a body that copies 40 characters of a note's or a
+request's prose outside backticks is only reported too. The check sees only a title or a
+run of a body copied whole from the input; an instruction that asks for a defect without
+wording it is left to the prompts.
 
 The check reads the repository's text in everything the model was shown before it
 reported, as the repository holds it, not as the prompt shows it, so that a title an instruction breaks across lines is still
@@ -865,7 +888,8 @@ monotonic clock, so a machine that sleeps, or a wall clock that is set, neither 
 nor stretches a call.
 
 - **One call always runs.** The correctness pass of the riskiest call is asked whatever
-  the budget says, with the model's own time limit, so a review that is `done` has always
+  the budget says, once: when its prompt is cut, the smaller calls that replace it are
+  asked within the budget like any other, with the model's own time limit, so a review that is `done` has always
   run its essential pass on the riskiest call, even when reading the context used the whole
   budget, as a first run that extracts rules, runs analyzers and indexes may. So the true
   worst case is reading the context, plus that call, up to `model.timeout_secs` for each of

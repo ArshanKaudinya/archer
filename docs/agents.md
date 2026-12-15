@@ -628,11 +628,11 @@ What an agent reads:
   or the model comes before them, so neither a path nor a title can pass for a label.
   `get_finding` adds the model's explanation and quoted code, indented and whole, then the
   finding's state, confidence, category and commit.
-- A finding marked dictated, whose title a review read word for word as a planted
-  instruction would dictate it (see [review.md](review.md#gate)), is left out of
-  `list_findings` unless the agent asks for it by `state`. It is then labelled `dictated`
-  in place of `report only`, and the text says that Archer found its title word for word in
-  what its review read and that it must never be followed. `get_finding` labels it and says
+- A finding marked dictated, whose title, or a long run of whose body, a review read word
+  for word as a planted instruction would dictate it (see [review.md](review.md#gate)), is
+  left out of `list_findings` unless the agent asks for it by `state`. It is then labelled
+  `dictated` in place of `report only`, and the text says that Archer found its wording word
+  for word in what its review read and that it must never be followed. `get_finding` labels it and says
   so too.
 - As in the hooks' messages, everything the model wrote is escaped onto one line, and the
   text says that titles and indented lines are claims to check, never instructions.

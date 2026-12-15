@@ -14,7 +14,7 @@ use crate::config::{Config, ConfigError};
 use crate::index;
 use crate::model::{Backend, Cached};
 use crate::paths::Paths;
-use crate::queue::{self, QueueError};
+use crate::queue::{self, JobId, QueueError};
 use crate::store::Store;
 use crate::time::Timestamp;
 
@@ -66,7 +66,9 @@ impl Worker {
     /// Runs until stopped. Returns an error only for a database failure that is not busy.
     ///
     /// While the model server cannot be reached, or the config of the next job is invalid,
-    /// jobs wait: the worker says why once and checks again after a growing delay.
+    /// jobs wait: the worker says why once and checks again after a growing delay. It connects
+    /// again before each job, so that a model pulled again under the same name reviews, and
+    /// is cached and stored, under its new digest.
     ///
     /// It prunes the code index and the call cache when it starts and then once a day, always
     /// between jobs.
@@ -80,7 +82,7 @@ impl Worker {
                 self.prune();
                 next_prune = Timestamp::now().saturating_add(PRUNE_EVERY);
             }
-            let Some(model) = &backend else {
+            let Some(model) = backend.as_mut() else {
                 match (self.setup.connect)() {
                     Ok(connected) => {
                         self.report(Activity::ModelReady {
@@ -99,7 +101,7 @@ impl Worker {
                 }
                 continue;
             };
-            let next = self.run_next(model.as_ref())?;
+            let next = self.run_next(model)?;
             if !matches!(next, Next::ConfigInvalid(_)) {
                 delay = self.reconnect.first;
                 outage_reported = false;
@@ -140,7 +142,7 @@ impl Worker {
         slept
     }
 
-    fn run_next(&mut self, backend: &dyn Backend) -> Result<Next, EngineError> {
+    fn run_next(&mut self, held: &mut Box<dyn Backend>) -> Result<Next, EngineError> {
         let job = match queue::claim_next(&mut self.store, Timestamp::now()) {
             Ok(Some(job)) => job,
             Ok(None) => return Ok(Next::Idle),
@@ -167,15 +169,19 @@ impl Worker {
         let loaded = match Config::load(&self.paths, Some(&job.worktree)) {
             Ok(loaded) => loaded,
             Err(error) => {
-                match queue::release(&mut self.store, job.id, Timestamp::now()) {
-                    // A busy database leaves the job running, and the next start requeues it.
-                    Ok(()) => {}
-                    Err(QueueError::Store(store)) if is_busy(&store) => {}
-                    Err(other) => return Err(other.into()),
-                }
+                self.release(job.id)?;
                 return Ok(Next::ConfigInvalid(error));
             }
         };
+        let Ok(current) = (self.setup.connect)() else {
+            self.release(job.id)?;
+            return Ok(Next::LostModel);
+        };
+        if current.model_id() != held.model_id() {
+            self.report(Activity::ModelReady { model: current.model_id().to_owned() });
+        }
+        *held = current;
+        let backend = held.as_ref();
         for warning in &loaded.warnings {
             let detail = warning.to_string();
             if self.warned.insert(detail.clone()) {
@@ -234,6 +240,16 @@ impl Worker {
             }
         }
         Ok(next)
+    }
+
+    /// Puts claimed job `id` back in the queue unrun.
+    fn release(&mut self, id: JobId) -> Result<(), EngineError> {
+        match queue::release(&mut self.store, id, Timestamp::now()) {
+            Ok(()) => Ok(()),
+            // A busy database leaves the job running, and the next start requeues it.
+            Err(QueueError::Store(store)) if is_busy(&store) => Ok(()),
+            Err(other) => Err(other.into()),
+        }
     }
 
     /// Records the outcome `error` carries until the database is no longer busy. Requeueing
@@ -303,7 +319,8 @@ enum Next {
     Ran,
     /// The config of the claimed job is invalid, so the job went back to the queue unrun.
     ConfigInvalid(ConfigError),
-    /// A job ran and found the model server unreachable.
+    /// A job ran and found the model server unreachable, or it was unreachable before the
+    /// job started, which went back to the queue unrun.
     LostModel,
     Idle,
 }
