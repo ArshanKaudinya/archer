@@ -610,7 +610,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -752,10 +752,13 @@ esac
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Runs `program` once, with no arguments.
+    /// Runs `program` once, with no arguments, through Archer's own start, which waits out
+    /// Linux's "Text file busy" while a thread's fork still holds the new file open.
     fn warm_up(program: &Path) {
         // macOS can hold a new program's first run for seconds, past Archer's time limit.
-        Command::new(program).output().unwrap();
+        let mut command = Command::new(program);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::process::spawn(&mut command).unwrap().wait().unwrap();
     }
 
     fn with_system_tools(folder: &Path) -> OsString {

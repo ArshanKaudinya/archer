@@ -2361,7 +2361,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
@@ -2574,10 +2574,13 @@ esac
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// Runs `program` once, with no arguments.
+    /// Runs `program` once, with no arguments, through Archer's own start, which waits out
+    /// Linux's "Text file busy" while a thread's fork still holds the new file open.
     fn warm_up(program: &Path) {
         // macOS can hold a new program's first run for seconds, past Archer's time limit.
-        Command::new(program).output().unwrap();
+        let mut command = Command::new(program);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::process::spawn(&mut command).unwrap().wait().unwrap();
     }
 
     fn mode(path: &Path) -> u32 {
@@ -4750,7 +4753,8 @@ esac
         );
         let lingering = claude_in(&fixture, "lingering-bin", &script);
         // macOS may hold a new program back the first time it runs, while it checks it.
-        Command::new(lingering.join("claude")).arg("ready").status().unwrap();
+        let mut ready = Command::new(lingering.join("claude"));
+        crate::process::spawn(ready.arg("ready")).unwrap().wait().unwrap();
         let claude = super::AgentCli {
             search_path: &with_system_tools(&lingering),
             time_limit: Duration::from_secs(3),

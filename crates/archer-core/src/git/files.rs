@@ -9,6 +9,7 @@ use std::str::FromStr;
 use super::{
     GitError, InvalidObjectId, ObjectId, Repo, parse_id, spawn_failed, stdout_naming, unexpected,
 };
+use crate::process;
 
 /// Longer than any header `git cat-file --batch` prints: a SHA-256 id, a type and a size.
 const HEADER_LIMIT: u64 = 128;
@@ -282,7 +283,8 @@ impl CatFile {
         let mut command = repo.git(&["cat-file", "--batch"])?;
         // Nothing reads stderr while blobs stream, so a pipe there could fill and stall git.
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut child = command.spawn().map_err(|source| spawn_failed(&command, source))?;
+        let mut child =
+            process::spawn(&mut command).map_err(|source| spawn_failed(&command, source))?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             // Nothing useful can be done if git cannot be stopped; it has no input to wait for.
             let _ = child.kill();

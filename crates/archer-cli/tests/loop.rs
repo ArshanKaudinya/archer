@@ -353,7 +353,25 @@ fn write_fake_agent(path: &Path, script: &str) {
     fs::write(path, script).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     // macOS can hold a new program's first run for seconds, past Archer's time limit.
-    Command::new(path).output().unwrap();
+    run_once_written(path);
+}
+
+/// Runs a program this test process has just written. On Linux another test's thread may
+/// fork while the file is still open for writing, and the child holds that descriptor until
+/// it execs, so running the file can fail with "Text file busy" for a moment.
+fn run_once_written(program: &Path) {
+    for _ in 0..100 {
+        match Command::new(program).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                result.unwrap();
+                return;
+            }
+        }
+    }
+    panic!("{} stayed busy for a second", program.display());
 }
 
 /// A running engine, killed and reaped when dropped so that no test leaves one behind.

@@ -1387,14 +1387,20 @@ fn git(program: &Path, cwd: &Path, args: &[&str]) -> Command {
 }
 
 fn output(command: &mut Command) -> Result<Output, GitError> {
-    command.output().map_err(|source| spawn_failed(command, source))
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = process::spawn(command).map_err(|source| spawn_failed(command, source))?;
+    child.wait_with_output().map_err(|source| GitError::Io {
+        action: "read the output of git in",
+        path: command.get_current_dir().unwrap_or(Path::new(".")).to_owned(),
+        source,
+    })
 }
 
 /// Like [`output`], but feeds `input` to git's stdin. A separate thread writes it, because
 /// git may fill its output pipe before it has read all of its input.
 fn output_with_input(command: &mut Command, input: &[u8]) -> Result<Output, GitError> {
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|source| spawn_failed(command, source))?;
+    let mut child = process::spawn(command).map_err(|source| spawn_failed(command, source))?;
     let stdin = child.stdin.take();
     let (written, output) = thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut stdin| stdin.write_all(input)));
@@ -1468,7 +1474,7 @@ fn stdout_within(
     limit: usize,
 ) -> Result<(Vec<u8>, bool), GitError> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|source| spawn_failed(command, source))?;
+    let mut child = process::spawn(command).map_err(|source| spawn_failed(command, source))?;
     let cwd = command.get_current_dir().unwrap_or(Path::new(".")).to_owned();
     let read_failed =
         |source| GitError::Io { action: "read the output of git in", path: cwd.clone(), source };

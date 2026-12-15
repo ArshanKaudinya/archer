@@ -69,6 +69,39 @@ pub(crate) struct Streamed<S> {
 /// printed before the time limit is kept.
 const GRACE_AFTER_KILL: Duration = Duration::from_millis(200);
 
+/// How long a program that Linux will not start because it is open for writing ("Text file
+/// busy") is tried again for. Something writing it, such as an installer, or a process
+/// forked while it was written that has not yet started its own program, is about to close
+/// it.
+const BUSY_FOR_AT_MOST: Duration = Duration::from_millis(100);
+
+/// The pause between tries to start a program that is busy.
+const BUSY_PAUSE: Duration = Duration::from_millis(5);
+
+/// Starts `command`, trying again for up to [`BUSY_FOR_AT_MOST`] while the program is open
+/// for writing. Every program Archer runs is started here.
+pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
+    spawn_with(command, Command::spawn)
+}
+
+fn spawn_with(
+    command: &mut Command,
+    mut start: impl FnMut(&mut Command) -> io::Result<Child>,
+) -> io::Result<Child> {
+    let first_try = Instant::now();
+    loop {
+        match start(command) {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && first_try.elapsed() < BUSY_FOR_AT_MOST =>
+            {
+                thread::sleep(BUSY_PAUSE);
+            }
+            started => return started,
+        }
+    }
+}
+
 /// Runs `command`, feeding it `input` on stdin when given, and kills it once it has run for
 /// `limits.time`. Threads drain both output pipes, reading and discarding past each limit,
 /// so the program never stalls on a full pipe. A process the program left behind that keeps
@@ -144,7 +177,7 @@ fn stream_stopping<S: Sink>(
         std::os::unix::process::CommandExt::process_group(command, 0);
     }
     let deadline = Instant::now().checked_add(time);
-    let mut child = command.spawn().map_err(Failure::Spawn)?;
+    let mut child = spawn(command).map_err(Failure::Spawn)?;
     let group = (stop == Stop::Group).then(|| child.id());
     collect(&mut child, input, deadline, stdout, stderr_bytes, group)
 }
@@ -535,6 +568,72 @@ mod tests {
         assert!(matches!(failure, Failure::TimedOut), "{failure:?}");
         thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "a process the program left behind outlived the deadline");
+    }
+
+    #[test]
+    fn a_program_busy_for_a_moment_is_started_once_it_is_free() {
+        let mut tries = 0;
+
+        let child = spawn_with(sh("printf ran").stdout(Stdio::piped()), |command| {
+            tries += 1;
+            if tries < 3 { Err(io::ErrorKind::ExecutableFileBusy.into()) } else { command.spawn() }
+        })
+        .expect("starts once it is free");
+
+        assert_eq!(child.wait_with_output().unwrap().stdout, b"ran");
+        assert_eq!(tries, 3);
+    }
+
+    #[test]
+    fn a_program_still_open_for_writing_is_run_once_it_is_closed() {
+        let bin = TempDir::new().unwrap();
+        let program = bin.path().join("tool");
+        let mut writing = fs::File::create(&program).unwrap();
+        writing.write_all(b"#!/bin/sh\nprintf ran\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut writing = Some(writing);
+        let mut first_try = None;
+
+        let child = spawn_with(Command::new(&program).stdout(Stdio::piped()), |command| {
+            let started = command.spawn();
+            first_try.get_or_insert_with(|| started.as_ref().map_err(io::Error::kind).err());
+            drop(writing.take());
+            started
+        })
+        .expect("runs once it is closed");
+
+        assert_eq!(child.wait_with_output().unwrap().stdout, b"ran");
+        if cfg!(target_os = "linux") {
+            assert_eq!(first_try, Some(Some(io::ErrorKind::ExecutableFileBusy)));
+        }
+    }
+
+    #[test]
+    fn a_program_busy_for_longer_is_a_spawn_failure_that_says_so() {
+        let mut tries = 0;
+
+        let error = spawn_with(&mut sh("exit 0"), |_| {
+            tries += 1;
+            Err(io::ErrorKind::ExecutableFileBusy.into())
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert!(tries > 1, "it was tried {tries} time");
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_for_another_reason_is_tried_once() {
+        let mut tries = 0;
+
+        let error = spawn_with(&mut sh("exit 0"), |_| {
+            tries += 1;
+            Err(io::ErrorKind::NotFound.into())
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(tries, 1);
     }
 
     #[test]
