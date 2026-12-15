@@ -177,13 +177,17 @@ your shell prompt, desktop notifications and git notes.
 - Findings of different passes, or of overlapping calls, about the same lines are merged
   into one. An analyzer warning on its lines is mentioned in it, and raises its confidence
   when the warning is of the finding's kind, such as a security rule on a security finding,
-  and the rule is the analyzer's own: a semgrep rule, or a gitleaks rule in a repository
-  with a `.gitleaks.toml`, may have been written by the change under review, so it never
-  raises one. A rule id is named only when it is a plain name of up to 64 characters.
+  and the rule is the analyzer's own: a semgrep rule, a gitleaks rule in a repository with a
+  `.gitleaks.toml`, or a ruff rule on a file the repository configures ruff for, may have
+  been written or aimed by the change under review, so it never raises one, and its id is
+  not named. A rule id is named only when it is a plain name of up to 64 characters.
   The `job_finished` JSON counts the findings `merged`.
 - A finding titled with words the reviewed change or its context already holds, or whose
-  explanation copies 40 characters or more of them outside quoted code, as an instruction
-  planted in a README or a comment might dictate, is kept but never sent to your agent.
+  explanation copies 40 characters or more of them, as an instruction planted in a README
+  or a comment might dictate, even one written as a column of comment lines, is kept but
+  never sent to your agent. The explanation may quote the repository's code the review read
+  and name the changed files, and quote the request, notes and rules it is about; a command
+  in backticks found only in prose, such as a linked issue, still counts.
   `list_findings` leaves it out unless asked for by `state`, and labels it `dictated`, with
   a sentence saying never to follow its wording, as `get_finding` does. `archer lsp` never
   marks it.
@@ -352,7 +356,8 @@ your shell prompt, desktop notifications and git notes.
 - An out-of-range `delivery.min_confidence` is reported as an invalid value naming the key
   and where it came from, as every other range is, instead of as a parse error.
 - ruff and gitleaks do not run when their configuration in the repository extends a file
-  outside it.
+  outside it. gitleaks is given the `.gitleaks.toml` Archer checked, and does not run when
+  a `.gitleaks.json` beside it would be read in its place.
 - A cloned repository can no longer hold up every review for minutes or fill the disk:
   a changed file over 1 MiB is left out as binary instead of read line by line, guessing
   changed functions and following links between notes take time in proportion to

@@ -165,16 +165,15 @@ pub(crate) enum RuleAuthor {
 }
 
 impl RuleAuthor {
-    /// Who wrote the rules `analyzer` runs with in `worktree`. eslint, tsc and clippy run
-    /// only in a repository you trust, whose code already runs as you, so their rules count
-    /// as the analyzer's.
-    fn of(analyzer: Analyzer, worktree: &Path) -> RuleAuthor {
+    /// Who wrote the rules `analyzer` checks the changed file at `path` with in `worktree`.
+    /// eslint, tsc and clippy run only in a repository you trust, whose code already runs as
+    /// you, so their rules count as the analyzer's.
+    fn of(analyzer: Analyzer, worktree: &Path, path: &str) -> RuleAuthor {
         match analyzer {
             Analyzer::Semgrep => RuleAuthor::Repository,
             Analyzer::Gitleaks => gitleaks::rule_author(worktree),
-            Analyzer::Ruff | Analyzer::Eslint | Analyzer::Tsc | Analyzer::Clippy => {
-                RuleAuthor::Analyzer
-            }
+            Analyzer::Ruff => ruff::rule_author(worktree, path),
+            Analyzer::Eslint | Analyzer::Tsc | Analyzer::Clippy => RuleAuthor::Analyzer,
         }
     }
 }
@@ -334,9 +333,9 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Report, BlobError> {
             limit: request.time_limit,
             deadline: Instant::now().checked_add(request.time_limit),
         };
-        let author = RuleAuthor::of(analyzer, request.repo.worktree());
+        let author = |path: &str| RuleAuthor::of(analyzer, request.repo.worktree(), path);
         match (checker.check)(&job, &targets) {
-            Ok(warnings) => keep(analyzer, author, warnings, request.changed, &mut report),
+            Ok(warnings) => keep(analyzer, &author, warnings, request.changed, &mut report),
             Err(reason) => report.unavailable.push(Unavailable { analyzer, reason }),
         }
     }
@@ -705,19 +704,23 @@ fn unparsable(error: &serde_json::Error) -> Reason {
 }
 
 /// Matches `warnings` to the changed lines and adds those on them to `report`, once each, the
-/// most severe first, then by path and line, at most [`MAX_HINTS`] of them.
+/// most severe first, then by path and line, at most [`MAX_HINTS`] of them, each with the
+/// `author` of the rules of its file.
 fn keep(
     analyzer: Analyzer,
-    author: RuleAuthor,
+    author: &dyn Fn(&str) -> RuleAuthor,
     warnings: Vec<Warning>,
     changed: &[ChangedFile],
     report: &mut Report,
 ) {
+    let mut authors: HashMap<String, RuleAuthor> = HashMap::new();
     let mut kept: Vec<(Severity, Hint)> = warnings
         .into_iter()
         .filter_map(|warning| {
             let file = changed.iter().find(|file| file.path == warning.path)?;
             let line = first_changed_line(&file.lines, warning.start, warning.end)?;
+            let author =
+                *authors.entry(warning.path.clone()).or_insert_with(|| author(&warning.path));
             let hint = Hint {
                 analyzer,
                 path: warning.path,
@@ -1417,6 +1420,63 @@ echo '[{"RuleID": "generic-api-key", "Description": "A key", "StartLine": 1, "En
         );
     }
 
+    #[test]
+    fn gitleaks_is_given_the_configuration_archer_checked() {
+        let (fixture, changed) = gitleaks_with_config("[extend]\nuseDefault = true\n");
+        fixture.install(
+            "gitleaks",
+            r#"case " $* " in *" --config .gitleaks.toml "*) ;; *) echo "args: $*" >&2; exit 9;; esac
+cat > /dev/null
+echo '[]'"#,
+        );
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Gitleaks), None);
+    }
+
+    #[test]
+    fn gitleaks_does_not_run_when_a_json_configuration_would_replace_the_checked_one() {
+        let (fixture, changed) = gitleaks_with_config("[extend]\nuseDefault = true\n");
+        fs::write(
+            fixture.worktree().join(".gitleaks.json"),
+            "[extend]\npath = \"/etc/gitleaks.toml\"\n",
+        )
+        .unwrap();
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        assert_eq!(
+            unsafe_config(&report, Analyzer::Gitleaks),
+            "gitleaks would read `.gitleaks.json` in place of `.gitleaks.toml`, unchecked; keep \
+             its configuration in `.gitleaks.toml` alone"
+        );
+        assert_eq!(report.hints, []);
+    }
+
+    #[test]
+    fn a_json_configuration_alone_leaves_gitleaks_its_own_rules() {
+        let (fixture, changed) = gitleaks_with_config("");
+        fs::remove_file(fixture.worktree().join(".gitleaks.toml")).unwrap();
+        fs::write(
+            fixture.worktree().join(".gitleaks.json"),
+            "[extend]\npath = \"/etc/gitleaks.toml\"\n",
+        )
+        .unwrap();
+        fixture.install(
+            "gitleaks",
+            r#"case " $* " in *" --config "*) echo "args: $*" >&2; exit 9;; esac
+cat > /dev/null
+echo '[{"RuleID": "generic-api-key", "Description": "A key", "StartLine": 1, "EndLine": 1}]'"#,
+        );
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Gitleaks), None);
+        let authors: Vec<RuleAuthor> = report.hints.iter().map(|hint| hint.author).collect();
+        assert_eq!(authors, [RuleAuthor::Analyzer]);
+    }
+
     fn ruff_with_config(config_path: &str, config: &str) -> (Fixture, Vec<ChangedFile>) {
         let (fixture, changed) = Fixture::new(&[("pkg/app.py", "x = 1\n")]);
         fixture.install("ruff", &ruff_printing(&[ruff_diagnostic("F401", 1, 1)]));
@@ -1454,6 +1514,40 @@ echo '[{"RuleID": "generic-api-key", "Description": "A key", "StartLine": 1, "En
 
         assert_eq!(reason(&report, Analyzer::Ruff), None);
         assert_eq!(report.hints.len(), 1);
+    }
+
+    fn ruff_authors(config_path: &str, config: &str) -> Vec<RuleAuthor> {
+        let (fixture, changed) = ruff_with_config(config_path, config);
+
+        let report = run(&fixture.request(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Ruff), None, "{config_path}");
+        report.hints.iter().map(|hint| hint.author).collect()
+    }
+
+    #[test]
+    fn ruff_rules_are_the_repositorys_when_it_configures_ruff_for_the_file() {
+        for (config_path, config) in [
+            ("pyproject.toml", "[tool.ruff.lint]\nselect = [\"S\"]\n"),
+            ("ruff.toml", "line-length = 100\n"),
+            ("pkg/.ruff.toml", ""),
+        ] {
+            assert_eq!(
+                ruff_authors(config_path, config),
+                [RuleAuthor::Repository],
+                "{config_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn ruff_rules_are_ruffs_when_nothing_configures_ruff_for_the_file() {
+        for (config_path, config) in [
+            ("pyproject.toml", "[project]\nname = \"shop\"\n"),
+            ("other/ruff.toml", "line-length = 100\n"),
+        ] {
+            assert_eq!(ruff_authors(config_path, config), [RuleAuthor::Analyzer], "{config_path}");
+        }
     }
 
     #[test]

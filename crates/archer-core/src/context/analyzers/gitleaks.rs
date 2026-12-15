@@ -3,6 +3,7 @@
 //! A hint about a secret must never carry the secret. gitleaks is asked to redact it, and
 //! the `Secret` and `Match` fields that would hold it are never read.
 
+use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -15,11 +16,20 @@ use super::{
 /// The repository's own configuration, which gitleaks reads from the folder it runs in.
 const CONFIG: &str = ".gitleaks.toml";
 
+/// The file gitleaks 8.30 reads as TOML in place of [`CONFIG`] when both exist: it looks for
+/// a configuration only when [`CONFIG`] exists, and then through viper 1.19, which tries the
+/// extension `json` before `toml`.
+const PRECEDING_CONFIG: &str = ".gitleaks.json";
+
 /// Runs `gitleaks stdin` once per file, in the worktree so that gitleaks finds the
-/// repository's `.gitleaks.toml` and `.gitleaksignore`, unless that configuration extends
-/// a file outside the repository. Flags as in gitleaks 8.30.
+/// repository's `.gitleaksignore`, and with the repository's `.gitleaks.toml` given by
+/// `--config` once Archer has checked that it extends no file outside the repository. Flags
+/// as in gitleaks 8.30.
 pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning>, Reason> {
-    check_extends(job.worktree, CONFIG, ExtendBase::Worktree, extended)?;
+    let config = config(job.worktree)?;
+    if let Some(config) = config {
+        check_extends(job.worktree, config, ExtendBase::Worktree, extended)?;
+    }
     let mut warnings = Vec::new();
     for target in targets {
         let mut command = job.command()?;
@@ -37,20 +47,44 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
             "--report-path",
             "-",
         ]);
+        if let Some(config) = config {
+            command.args(["--config", config]);
+        }
         let stdout = job.stdout(&mut command, Some(target.content))?;
         warnings.extend(parse(&stdout, target.path)?);
     }
     Ok(warnings)
 }
 
-/// The repository wrote gitleaks' rules whenever it has a configuration, which may add rules
-/// of any name, even with `useDefault`. Anything at that path but nothing, even what Archer
-/// cannot read, counts as one.
-pub(super) fn rule_author(worktree: &Path) -> RuleAuthor {
-    match worktree.join(CONFIG).symlink_metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => RuleAuthor::Analyzer,
-        _ => RuleAuthor::Repository,
+/// The configuration gitleaks would read in `worktree`, or `None` for its own rules. Archer
+/// runs it only with [`CONFIG`], so that the file it checks is the one gitleaks reads.
+fn config(worktree: &Path) -> Result<Option<&'static str>, Reason> {
+    if !has_config(worktree) {
+        return Ok(None);
     }
+    if fs::metadata(worktree.join(PRECEDING_CONFIG)).is_ok_and(|metadata| !metadata.is_dir()) {
+        return Err(Reason::UnsafeConfig {
+            detail: format!(
+                "gitleaks would read `{PRECEDING_CONFIG}` in place of `{CONFIG}`, unchecked; \
+                 keep its configuration in `{CONFIG}` alone"
+            ),
+        });
+    }
+    Ok(Some(CONFIG))
+}
+
+/// The repository wrote gitleaks' rules whenever it has a configuration, which may add rules
+/// of any name, even with `useDefault`.
+pub(super) fn rule_author(worktree: &Path) -> RuleAuthor {
+    if has_config(worktree) { RuleAuthor::Repository } else { RuleAuthor::Analyzer }
+}
+
+/// Whether anything is at [`CONFIG`], even what Archer cannot read or a link to nothing.
+fn has_config(worktree: &Path) -> bool {
+    !matches!(
+        worktree.join(CONFIG).symlink_metadata(),
+        Err(error) if error.kind() == ErrorKind::NotFound
+    )
 }
 
 /// The file `[extend] path` names, which gitleaks reads from the folder it runs in. Its other

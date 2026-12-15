@@ -1,12 +1,14 @@
 //! ruff, the Python linter, run on each changed file's content through stdin.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::path::Path;
 
 use serde::Deserialize;
 
 use super::{
-    ExtendBase, Job, Reason, Severity, Target, Warning, check_extends, folders_containing,
-    unparsable,
+    ExtendBase, Job, Reason, RuleAuthor, Severity, Target, Warning, check_extends,
+    folders_containing, read_config, unparsable,
 };
 
 /// The rule id given to a syntax error, for which ruff reports no code.
@@ -24,15 +26,8 @@ pub(super) fn reads(path: &str) -> bool {
 /// when a configuration file it could use for one of them extends a file outside the
 /// repository.
 pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning>, Reason> {
-    let configs: BTreeSet<String> = targets
-        .iter()
-        .flat_map(|target| folders_containing(target.path))
-        .flat_map(|folder| {
-            CONFIGS.map(|name| {
-                if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") }
-            })
-        })
-        .collect();
+    let configs: BTreeSet<String> =
+        targets.iter().flat_map(|target| configs_for(target.path)).collect();
     for config in &configs {
         check_extends(job.worktree, config, ExtendBase::ConfigFolder, extended)?;
     }
@@ -47,10 +42,49 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
     Ok(warnings)
 }
 
+/// The paths of the files ruff may take the configuration of the file at `path` from.
+fn configs_for(path: &str) -> impl Iterator<Item = String> + '_ {
+    folders_containing(path).flat_map(|folder| {
+        CONFIGS.map(
+            |name| if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") },
+        )
+    })
+}
+
+/// The repository wrote the rules ruff checks the file at `path` with when it configures ruff
+/// in the file's folder or one above it: its settings choose which rules run, and where, under
+/// ruff's own rule ids. Anything at a `.ruff.toml` or `ruff.toml` counts, and a
+/// `pyproject.toml` with a `[tool.ruff]` table, or that Archer cannot read.
+pub(super) fn rule_author(worktree: &Path, path: &str) -> RuleAuthor {
+    let configures_ruff = |config: &str| {
+        if is_pyproject(config) {
+            read_config(worktree, config).map_or(true, |table| {
+                table.is_some_and(|table| {
+                    table.get("tool").and_then(|tool| tool.get("ruff")).is_some()
+                })
+            })
+        } else {
+            !matches!(
+                worktree.join(config).symlink_metadata(),
+                Err(error) if error.kind() == ErrorKind::NotFound
+            )
+        }
+    };
+    if configs_for(path).any(|config| configures_ruff(&config)) {
+        RuleAuthor::Repository
+    } else {
+        RuleAuthor::Analyzer
+    }
+}
+
+fn is_pyproject(config: &str) -> bool {
+    config.rsplit('/').next() == Some("pyproject.toml")
+}
+
 /// The file a ruff configuration's `extend` names: under `[tool.ruff]` in a
 /// `pyproject.toml`, and at the top of any other.
 fn extended<'t>(path: &str, config: &'t toml::Table) -> Option<&'t toml::Value> {
-    if path.rsplit('/').next() == Some("pyproject.toml") {
+    if is_pyproject(path) {
         config.get("tool")?.get("ruff")?.get("extend")
     } else {
         config.get("extend")

@@ -266,6 +266,12 @@ impl Found {
             refutation: None,
         }
     }
+
+    /// The finding as the pass whose wording it uses reported it: its title and body as the
+    /// model wrote them, before the analyzers' warnings on its lines were mentioned.
+    pub(crate) fn worded(&self) -> &NewFinding {
+        self.reports.first().map_or(&self.finding, |report| &report.finding)
+    }
 }
 
 /// Merges `reports` into findings as `context`'s review merges the reports of its passes. A

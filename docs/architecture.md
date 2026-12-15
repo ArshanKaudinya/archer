@@ -243,8 +243,9 @@ above:
   `delivery.min_confidence` (0.9), after merging, and a merged finding holds the severity
   and confidence of one pass's claim, so it is delivered only when one claim passes alone;
   only `deliver` findings reach an agent; a finding whose title, or a run of 40 characters
-  of whose body outside code spans, the diff or a context item already holds word for
-  word, as a planted instruction would dictate, is only
+  of whose body outside its quotes of code it read and of changed paths, the diff or a context
+  item already holds word for word, as a planted instruction would dictate, the intent,
+  notes and rules aside for a body's prose, is only
   reported, then and on every later review while the finding reads as that claim; the
   titles of past findings count only when they were dictated. With `review.refute` on,
   which it is not by default, each finding that would be

@@ -826,8 +826,8 @@ A fingerprint has at most one *live* row: one whose state is anything but `fixed
 `stale`. The partial unique index enforces this.
 
 - **No live row:** insert a new row as `open`, marked `dictated` when it is dictated: its
-  title, or a run of 40 characters of its body outside code spans, found word for word in
-  what the review read (see [review.md](review.md#gate)).
+  title, or a run of 40 characters of its body outside its quotes of code the review read
+  and of changed paths, found word for word in what the review read (see [review.md](review.md#gate)).
   If earlier rows exist, they are all `fixed` or `stale`. This is a regression, and the new
   row keeps the old ones as history.
 - **Live row that is open, delivered, accepted or snoozed:** keep it. Update its location,

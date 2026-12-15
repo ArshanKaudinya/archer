@@ -60,15 +60,26 @@ pub(crate) enum Lookup {
     LineHistory { path: String, start: u32, end: u32 },
 }
 
+/// How the title of a `read_file` lookup's answer starts.
+const READ_FILE: &str = "read_file ";
+/// How the title of a `find_references` lookup's answer starts.
+const FIND_REFERENCES: &str = "find_references ";
+
+/// Whether `answer`, a lookup's answer, is the repository's code: lines of a file, or the
+/// places that use a name, rather than notes or the history of lines.
+pub(crate) fn answers_with_code(answer: &Item) -> bool {
+    [READ_FILE, FIND_REFERENCES].iter().any(|start| answer.title().starts_with(start))
+}
+
 impl Lookup {
     /// What it asks for, as an item's title, escaped for the prompt.
     fn title(&self) -> String {
         let title = match self {
             Lookup::ReadFile { path, start, end } => {
-                format!("read_file {}, lines {start} to {end}", escape_path(path))
+                format!("{READ_FILE}{}, lines {start} to {end}", escape_path(path))
             }
             Lookup::FindReferences { name } => {
-                format!("find_references {}", escape_for_prompt(name))
+                format!("{FIND_REFERENCES}{}", escape_for_prompt(name))
             }
             Lookup::SearchNotes { query } => format!("search_notes {}", escape_for_prompt(query)),
             Lookup::LineHistory { path, start, end } => {

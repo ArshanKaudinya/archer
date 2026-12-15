@@ -206,15 +206,19 @@ fn corroborate(finding: &mut NewFinding, warnings: &[Hint]) {
 }
 
 /// Mentions at the end of the body each analyzer and rule that warned on the finding's lines
-/// about a kind of defect, once. The body reaches the agent, so a rule id the repository may
-/// have chosen is named only when it is a short plain name, and otherwise only its analyzer.
+/// about a kind of defect, once. The body reaches the agent, so a rule is named only when the
+/// analyzer wrote it and its id is a short plain name, and otherwise only its analyzer.
 fn mention(finding: &mut NewFinding, warnings: &[Hint]) {
     let mut flagged: Vec<(Analyzer, Option<&str>)> = Vec::new();
     for hint in on_lines(finding, warnings) {
         if kind(hint).is_none() {
             continue;
         }
-        let named = (hint.analyzer, plain_name(&hint.rule));
+        let rule = match hint.author {
+            RuleAuthor::Analyzer => plain_name(&hint.rule),
+            RuleAuthor::Repository => None,
+        };
+        let named = (hint.analyzer, rule);
         if !flagged.contains(&named) {
             flagged.push(named);
         }
@@ -606,9 +610,22 @@ mod tests {
             Gate::decide(finding.severity, finding.confidence, default_gate()),
             Gate::Report
         );
+        assert!(finding.body.contains("Also flagged by semgrep"), "{}", finding.body);
+    }
+
+    #[test]
+    fn a_warning_from_rules_the_repository_wrote_names_only_its_analyzer() {
+        let warnings = [
+            written_by_the_repository(hint(Analyzer::Semgrep, 43, "rules.sql-injection")),
+            written_by_the_repository(hint(Analyzer::Ruff, 43, "S108")),
+            hint(Analyzer::Gitleaks, 44, "generic-api-key"),
+        ];
+
+        let finding = with_warnings(&security((43, 44), "if amount <= order.total:"), &warnings);
+
         assert!(
             finding.body.ends_with(
-                "Also flagged by semgrep rules.sql-injection. Also flagged by gitleaks \
+                "\n\nAlso flagged by semgrep. Also flagged by ruff. Also flagged by gitleaks \
                  generic-api-key."
             ),
             "{}",

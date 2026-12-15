@@ -641,8 +641,8 @@ pub(crate) struct Reported<'a> {
     pub(crate) threshold: Threshold,
     /// Whether a refutation found code that prevents it, so that this review only reports it.
     pub(crate) refuted: bool,
-    /// Whether its title is word for word in what the review read, so that it is only
-    /// reported, on this review and every later one.
+    /// Whether what the review read dictated its wording, its title or a long run of its
+    /// body, so that it is only reported, on this review and every later one.
     pub(crate) dictated: bool,
     pub(crate) now: Timestamp,
 }

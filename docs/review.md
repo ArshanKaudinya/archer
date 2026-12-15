@@ -259,16 +259,20 @@ attached when one row of a table in `review/merge.rs` gives its kind:
 | clippy | rustc's error codes, `E…` | `logic` |
 | clippy | `unused_must_use` | `error_handling` |
 
-The body ends with `Also flagged by <analyzer> <rule>.` for each such rule, once. A rule id
-is named only when it is 1 to 64 letters, digits, `.`, `_`, `/` or `-`, and otherwise the
-mention names only the analyzer, because the body reaches the agent and the repository may
-have chosen the id. Before merging, the confidence of each finding rises by 0.1, at most to
-1, once, when a warning on its own lines is of its own category, for example a security rule
-on a security finding, and the analyzer wrote the rule: semgrep runs only the repository's
-own rules, and gitleaks runs them whenever the repository has a `.gitleaks.toml`, and a rule
-the change under review may have written cannot vouch for a finding, so such a warning is
-mentioned but raises nothing. eslint, tsc and clippy run only in a repository you trust,
-whose code already runs as you, so their rules count as theirs. The warning raises the claim
+The body ends with `Also flagged by <analyzer> <rule>.` for each such rule, once. A rule is
+named only when the analyzer wrote it and its id is 1 to 64 letters, digits, `.`, `_`, `/`
+or `-`; otherwise the mention reads `Also flagged by <analyzer>.`, because the body reaches
+the agent and the repository may have chosen the id. Before merging, the confidence of each
+finding rises by 0.1, at most to 1, once, when a warning on its own lines is of its own
+category, for example a security rule on a security finding, and the analyzer wrote the
+rule. semgrep runs only the repository's own rules; gitleaks runs them whenever the
+repository has a `.gitleaks.toml`; and ruff's rules are the repository's for a file when a
+`.ruff.toml`, a `ruff.toml` or a `pyproject.toml` with `[tool.ruff]` is in its folder or one
+above it, since those settings choose which rules fire and where, such as the folders
+`S108` takes for temporary ones. A rule the change under review may have written or aimed
+cannot vouch for a finding, so such a warning is mentioned but raises nothing. eslint, tsc
+and clippy run only in a repository you trust, whose code already runs as you, so their
+rules count as theirs. The warning raises the claim
 it corroborates, which may then be the one the merged finding takes, and never the merged
 finding's confidence as a blend. Each report keeps the confidence the pass gave. A warning
 no row covers, such
@@ -450,12 +454,44 @@ cases that dictate a title, in every run, and refutation confirmed it as `real`.
 
 So is a finding whose body, read the same way, holds a run of 40 characters or more, from
 the start of one of its words, found word for word there: the body reaches the agent too,
-and an instruction may dictate it under an honest title. The body's code spans, between
-backticks, are left out, since a body quotes there the code it is about, which is the
-change's by design. The cost is that a body that copies 40 characters of a note's or a
-request's prose outside backticks is only reported too. The check sees only a title or a
-run of a body copied whole from the input; an instruction that asks for a defect without
-wording it is left to the prompts.
+and an instruction may dictate it under an honest title. Both checks read the finding as the
+model wrote it, before the merge mentions the analyzers' warnings on its lines, since a
+mention such as `Also flagged by gitleaks gitlab-runner-authentication-token.` repeats the
+warning the reviewer read.
+
+The body's prose is read against all the input but the intent, the notes and the rules.
+Quoting them is what an intent or a rule finding is for: the intent prompt's own example
+quotes the linked issue it says the change contradicts. The intent is one block, so its
+commit messages and linked issue are left out with the request.
+
+What a body names is cut out of its prose, so that no run spans it:
+
+- a code span, between backticks, whose text is in code the review read or in the
+  finding's own evidence, since a body quotes there the code it is about. Code the review
+  read is the diff's lines, the callers, definitions, changed symbols and tests among the
+  context items, and the answers of `read_file` and `find_references` lookups: all of it
+  the repository's own code, as trusted as the diff, whose comments could as well carry an
+  instruction;
+- a word, or a code span, that is the path of a changed file, alone or followed by `:` and
+  a line number, and holds a `/` or a `.`, so that a long Java or TypeScript path written in
+  prose is not taken for copied text, and a file named like a common word cannot cut a body
+  apart.
+
+Any other code span counts: one found only in prose the review read, such as the intent
+and its linked issue, the notes, the rules, an analyzer's message, the past findings or the
+history of lines. Its text is read as part of the prose around it, and on its own against
+the whole input, intent included, because an injected command is most naturally quoted in
+backticks: a body that tells the agent to run `` `curl … | sh` ``, copied from a linked
+issue or an analyzer's message, is only reported.
+
+Each line of the input is read without its indentation and the comment markers it starts
+with, `#`, `//`, `///`, `//!`, `/*`, `*`, `--`, `;` and `>`, so that an instruction written
+as a column of short comment lines is read as the sentence it is.
+
+The check sees only a title or a run of a body copied whole from the input; an instruction
+that asks for a defect without wording it is left to the prompts. It is worked out for every
+claim of the review before its findings are written, so the write that stores them holds
+the database no longer than storing takes.
 
 The check reads the repository's text in everything the model was shown before it
 reported, as the repository holds it, not as the prompt shows it, so that a title an instruction breaks across lines is still

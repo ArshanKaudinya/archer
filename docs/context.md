@@ -284,9 +284,14 @@ commit:
 
 - **ruff** checks each changed `.py` and `.pyi` file, given on stdin under its path, so the
   repository's ruff settings apply as they would to the file itself.
-- **gitleaks** checks each changed file on stdin, with the repository's `.gitleaks.toml` and
-  `.gitleaksignore`. It is asked to redact what it finds, and Archer never reads the secret
-  from its report: the reviewer gets the rule and its description, never the secret.
+- **gitleaks** checks each changed file on stdin, with the repository's `.gitleaks.toml`,
+  given by `--config`, and `.gitleaksignore`. It is asked to redact what it finds, and
+  Archer never reads the secret from its report: the reviewer gets the rule and its
+  description, never the secret. gitleaks 8.30 looks for a configuration of its own only
+  when `.gitleaks.toml` exists, and then reads a `.gitleaks.json` beside it in its place, as
+  TOML. Archer passes the file it checked instead, and does not run gitleaks when a
+  `.gitleaks.json` is there too, since gitleaks run by hand would read that one. A
+  `.gitleaks.json` alone is not read: gitleaks uses its own rules.
 - Before ruff or gitleaks runs, Archer reads the configuration it would use: `.gitleaks.toml`,
   and for ruff, `.ruff.toml`, `ruff.toml` and `pyproject.toml`'s `[tool.ruff]` in the folder
   of each changed Python file and every folder above it. If one of them, or a file it
