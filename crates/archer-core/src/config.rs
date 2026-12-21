@@ -1900,8 +1900,8 @@ mod tests {
     }
 
     #[test]
-    fn the_minimum_confidence_is_0_9_unless_your_global_file_sets_it() {
-        assert_eq!(defaults().delivery.threshold.min_confidence, confidence(0.9));
+    fn the_minimum_confidence_is_0_5_unless_your_global_file_sets_it() {
+        assert_eq!(defaults().delivery.threshold.min_confidence, confidence(0.5));
         for (set, expected) in [("0", 0.0), ("0.75", 0.75), ("1.0", 1.0), ("1", 1.0)] {
             let text = format!("[delivery]\nmin_confidence = {set}\n");
             let config = global_only(&text).unwrap().config;

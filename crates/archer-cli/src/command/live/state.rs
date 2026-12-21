@@ -652,7 +652,7 @@ mod tests {
         let later = start + Duration::from_secs(3);
         let stage = Activity::StageStarted {
             job,
-            stage: ReviewStage::Security,
+            stage: ReviewStage::Investigation,
             model_calls: 2,
             time_left: Some(left),
         };
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(
             review.stage,
             Some(StageNow {
-                stage: ReviewStage::Security,
+                stage: ReviewStage::Investigation,
                 model_calls: 2,
                 time_left: Some((left, later)),
             })

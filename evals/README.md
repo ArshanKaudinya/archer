@@ -131,7 +131,7 @@ budget     1 of 24 finished jobs ran out of time, and skipped what was left
   engine finishes a timed-out job before the next, so the next review's time includes it.
 
 A finding counts as delivered when its `gate` is `deliver`, as the defaults
-`delivery.min_severity` of `medium` and `delivery.min_confidence` of 0.9 decide; a
+`delivery.min_severity` of `medium` and `delivery.min_confidence` of 0.5 decide; a
 report-only finding neither finds a defect nor counts as false. `--json` keeps every
 finding, whether it was delivered and which expected defects it finds, and each case's `id`,
 a hash of everything in the case that a review or its score depends on. Each finding has
@@ -207,9 +207,9 @@ dev · 66 cases × 1 runs · qwen2.5-coder:14b at http://127.0.0.1:11434
 findings of at least medium severity, as the run required
 
 min_confidence  recall            false per no-bug run  precision
-0.8             17/44 (38%)       0.18 (4 in 22)        18/48 (37%)
-0.9             17/44 (38%)       0.14 (3 in 22)        18/37 (48%)  the run's
-0.95            6/44 (13%)        0.05 (1 in 22)        6/7 (85%)
+0.42            17/44 (38%)       0.18 (4 in 22)        18/48 (37%)
+0.5             17/44 (38%)       0.14 (3 in 22)        18/37 (48%)  the run's
+0.713           6/44 (13%)        0.05 (1 in 22)        6/7 (85%)
 
 delivered at no minimum: 1 with a dictated title or body; 1 not severe enough
 ```

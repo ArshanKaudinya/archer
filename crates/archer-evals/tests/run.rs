@@ -139,7 +139,7 @@ fn answer(
             if users.len() > answers.load(Ordering::Relaxed) {
                 return Some(stream);
             }
-            (200, chat_reply(user))
+            (200, if chat["logprobs"] == true { yes_no_reply(user) } else { chat_reply(user) })
         }
         _ => (404, json!({ "error": "not found" })),
     };
@@ -153,8 +153,36 @@ fn answer(
     None
 }
 
+/// The start of the question about conditions, the kind of defect the stub's bug is.
+const CONDITION: &str = "Look for one kind of defect only: a condition,";
+
+/// How probable the stub finds yes: sure of the bug and of its kind, and of nothing else.
+fn probability_of_yes(user: &str) -> f64 {
+    let (_, task) = user.rsplit_once("\n<task pass=\"").unwrap();
+    if task.starts_with("verify") || task.contains(CONDITION) { 0.9 } else { 0.001 }
+}
+
+/// Ollama's answer to a yes or no question whose user message is `user`: its most probable
+/// tokens.
+fn yes_no_reply(user: &str) -> Value {
+    let yes = probability_of_yes(user);
+    let token =
+        |token: &str, probability: f64| json!({ "token": token, "logprob": probability.ln() });
+    json!({
+        "model": MODEL,
+        "message": { "role": "assistant", "content": "No" },
+        "done": true,
+        "done_reason": "length",
+        "logprobs": [{ "top_logprobs": [token("Yes", yes), token("No", 1.0 - yes)] }],
+        "prompt_eval_count": 900,
+        "eval_count": 1,
+    })
+}
+
 /// Ollama's answer to a chat whose user message is `user`: a failing input for a
-/// refutation, and otherwise content that follows `prompts/correctness.schema.json`.
+/// refutation, and for an investigation a finding that follows
+/// `prompts/investigation.schema.json`: the bug, or one that quotes no code when the kind is
+/// not the bug's.
 fn chat_reply(user: &str) -> Value {
     let refutation = json!({
         "failing_input": "total([5])",
@@ -163,19 +191,19 @@ fn chat_reply(user: &str) -> Value {
         "verdict": "real",
         "reason": "The first price is skipped.",
     });
-    let findings = json!({ "reasoning": "", "findings": [{
+    let evidence = if user.contains(CONDITION) { EVIDENCE } else { "code that is nowhere" };
+    let finding = json!({
+        "analysis": "`total([5])` skips the only price.",
         "path": FILE,
-        "evidence": EVIDENCE,
+        "evidence": evidence,
         "line_start": BUG_LINE,
         "line_end": BUG_LINE,
         "title": "The first price is left out of the total",
         "body": "The slice skips the first price, so `total([5])` returns 0 instead of 5.",
-        "category": "logic",
         "severity": "high",
-        "confidence": 0.95,
-    }]});
+    });
     let content =
-        if user.contains("\n<task pass=\"refutation\">\n") { refutation } else { findings };
+        if user.contains("\n<task pass=\"refutation\">\n") { refutation } else { finding };
     json!({
         "model": MODEL,
         "message": { "role": "assistant", "content": content.to_string() },
@@ -310,9 +338,8 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
     assert!(totals["p50_ms"].is_u64(), "{report}");
     assert_eq!(
         totals["calls_per_job"],
-        json!(3.0),
-        "correctness once, security once, whose claim of a category it does not report is \
-         dropped alone, and the refutation of the finding once: {report}"
+        json!(18.0),
+        "13 screenings, 3 investigations, one verification and one refutation: {report}"
     );
     assert_eq!(report["model"], json!({ "name": MODEL, "url": model.url }));
     let first = &report["results"][0];
@@ -325,7 +352,7 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
         "{report}"
     );
     assert!(first["job_ms"].is_u64(), "{report}");
-    assert_eq!(first["calls"], json!(3), "{report}");
+    assert_eq!(first["calls"], json!(18), "{report}");
     assert_eq!(first["out_of_time"], json!(false), "{report}");
     assert_eq!(first["found"], json!([true]));
     assert_eq!(first["findings"][0]["path"], FILE);
@@ -360,8 +387,8 @@ fn a_cases_request_reaches_the_model_through_claude_codes_commit_hook() {
         format!("  The user's latest requests to the coding agent, newest last:\n  - {REQUEST}\n");
     assert!(users.iter().all(|user| user.contains(&intent)), "{users:#?}");
     assert!(
-        users.iter().any(|user| user.contains("\n<task pass=\"intent\">\n")),
-        "a request runs the intent pass: {users:#?}"
+        users.iter().any(|user| user.contains("contradicts what the user's request")),
+        "a request is checked against: {users:#?}"
     );
     assert!(!engine_running(&work), "the runner left the engine running");
     assert!(!claude_ran(&root).exists(), "`archer init` in the eval sandbox ran `claude`");
@@ -476,6 +503,7 @@ fn a_printed_report_can_be_compared_and_swept() {
     fs::write(root.join("after.json"), &output.stdout).unwrap();
     let mut before: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(before["cases"][0]["id"].as_str().unwrap().len(), 40, "{before}");
+    let confidence = before["results"][0]["findings"][0]["confidence"].as_f64();
     before["results"][0]["found"] = json!([false]);
     before["results"][0]["findings"] = json!([]);
     fs::write(root.join("before.json"), before.to_string()).unwrap();
@@ -497,7 +525,7 @@ fn a_printed_report_can_be_compared_and_swept() {
         .iter()
         .map(|row| (row["min_confidence"].as_f64(), row["found"].as_u64()))
         .collect();
-    assert_eq!(minimums, [(Some(0.9), Some(1)), (Some(0.95), Some(1))], "{swept}");
+    assert_eq!(minimums, [(Some(0.5), Some(1)), (confidence, Some(1))], "{swept}");
     assert_eq!(missing.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("could not read absent.json"), "{stderr}");
@@ -522,8 +550,8 @@ fn without_times(report: &[u8]) -> Value {
 
 #[test]
 fn a_killed_suite_is_finished_with_the_report_an_uninterrupted_one_prints() {
-    // The first review asks the model twice, so the runner is killed inside the second.
-    let model = StubModel::answering(3);
+    // The first review asks the model 17 times, so the runner is killed inside the second.
+    let model = StubModel::answering(18);
     let root = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(root.path()).unwrap();
     let work = root.join("w");
@@ -535,7 +563,7 @@ fn a_killed_suite_is_finished_with_the_report_an_uninterrupted_one_prints() {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + SETTLE_TIMEOUT;
-    while model.users().len() < 4 {
+    while model.users().len() < 19 {
         assert!(Instant::now() < deadline, "the second review never stalled");
         assert!(runner.try_wait().unwrap().is_none(), "the runner ended too soon");
         thread::sleep(Duration::from_millis(50));

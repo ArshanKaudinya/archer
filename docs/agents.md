@@ -43,7 +43,7 @@ What a session is sent:
   and at most `delivery.max_findings_per_commit` at a time (see
   [configuration.md](configuration.md)).
 - Only findings at least as severe as `delivery.min_severity`, `medium` by default, and at
-  least as confident as `delivery.min_confidence`, 0.9 by default. Others are kept as
+  least as confident as `delivery.min_confidence`, 0.5 by default. Others are kept as
   report-only: `archer findings` lists them, marked
   `report only`, but no session is sent them, so the agent may hear of no finding where
   `archer findings` shows some. A commit's findings and a range's are filtered alike.

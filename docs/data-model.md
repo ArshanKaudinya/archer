@@ -505,7 +505,8 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   stays so when a hook reports the same target again.
 - `model_calls.chunk` is the number of the call in the job's plan, from 1; a call planned
   again smaller, because its prompt was cut, keeps the number of the call it replaces. It is
-  null for `whole_change_plan` and `whole_change`, which read the whole job, not one chunk;
+  null for `whole_change_plan`, `whole_change` and the `verification` of the whole-change
+  pass's findings, which read the whole job, not one chunk;
   a `refutation`'s is the call whose prompt it reuses.
   Its token counts are null when the call failed before the server answered, and its times
   when the cache answered or the server did not say. `detail` is null for an `answered`
@@ -534,19 +535,21 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   suppressed. A pass that reported the finding twice in one run keeps its stronger report,
   by severity then confidence: a later report replaces it only when it ranks higher.
 - `discarded` keeps a candidate as the model stated it: an ungrounded one with the lines it
-  claimed, one about a file its call did not show with the path it gave. A run keeps each
+  claimed, one about a file its call did not show with the path it gave, and since
+  [schema version 8](#schema-version-8) one that could not be verified, with the lines
+  grounding gave it. A run keeps each
   distinct candidate once, since two seeds or two overlapping calls may drop the same one;
   the `dropped` count of the job's summary counts every one, so it may exceed the rows.
 - `refutations` holds, for each finding a job stored, the refutation of the finding of its
   review whose severity the row took: the one it was stored as, or one folded
-  into it with a higher severity. Its text is as the model wrote it; `preventing_code` is
+  into it that the row kept instead. Its text is as the model wrote it; `preventing_code` is
   empty when it quoted none. A `not_real` finding is stored with `gate = 'report'`.
 - `jobs.token_ratio` is the bytes per token the job planned with, kept the first time it is
   planned and used by every later run of it, so it plans the same calls. A forced review
   clears it, whether the job ended `done`, `failed` or `cancelled`; see
   [the call cache](review.md#the-call-cache).
-- `discarded` holds candidates that passed validation, so its lines, severity and
-  confidence have the same `CHECK`s as `findings`. An invalid answer has no candidates to
+- `discarded` holds candidates that passed validation, so its lines and severity have the
+  same `CHECK`s as `findings`. An invalid answer has no candidates to
   keep: its `model_calls` row says `invalid`, and `call_cache` holds its raw text. Nor is
   an invalid claim of a valid answer a candidate: it is counted in the summary's `dropped`,
   and `call_cache` holds the answer it came in.
@@ -640,6 +643,55 @@ ALTER TABLE jobs ADD COLUMN model_failures INTEGER NOT NULL DEFAULT 0;
 
 `attempts` cannot tell: it also counts runs cut off by a stop, and those that lost the server.
 See [States](#states).
+
+### Schema version 8
+
+Records what each model call of a review asked about, now that a review asks about one kind of
+defect at a time and judges each claim with a question of its own.
+
+```sql
+-- What a call asked about and how probable the model found yes, so that the usual answers and
+-- the confidence of a verification can be measured again.
+ALTER TABLE model_calls ADD COLUMN kind TEXT;         -- the kind of defect; null when it asked about none
+ALTER TABLE model_calls ADD COLUMN probability REAL   -- of yes, for an answered screening or verification
+    CHECK (probability BETWEEN 0 AND 1);
+
+-- A claim is discarded before anything judged it, or because nothing could, so it has no
+-- confidence of its own any more, and `unverified` is a new reason.
+CREATE TABLE discarded_claims (
+    id         INTEGER PRIMARY KEY,
+    job_id     INTEGER NOT NULL REFERENCES jobs (id),
+    pass       TEXT    NOT NULL,
+    kind       TEXT,                                          -- null for the whole-change pass, and before this version
+    path       TEXT    NOT NULL,
+    line_start INTEGER NOT NULL CHECK (line_start >= 1),
+    line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
+    category   TEXT    NOT NULL,
+    severity   TEXT    NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    confidence REAL    CHECK (confidence BETWEEN 0 AND 1),    -- only on rows from before this version
+    title      TEXT    NOT NULL,
+    body       TEXT    NOT NULL,
+    evidence   TEXT    NOT NULL,
+    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path', 'unverified')),
+    created_at INTEGER NOT NULL
+);
+INSERT INTO discarded_claims (id, job_id, pass, path, line_start, line_end, category, severity,
+                              confidence, title, body, evidence, reason, created_at)
+    SELECT id, job_id, pass, path, line_start, line_end, category, severity,
+           confidence, title, body, evidence, reason, created_at
+    FROM discarded;
+DROP TABLE discarded;
+ALTER TABLE discarded_claims RENAME TO discarded;
+CREATE INDEX discarded_by_job ON discarded (job_id);
+```
+
+- `model_calls.stage` is now one of `screening`, `investigation`, `verification`,
+  `whole_change_plan`, `whole_change` and `refutation`. Rows of a job reviewed before this
+  version keep the stages `correctness`, `security` and `intent`. A `verification` of the
+  whole-change pass has neither `chunk` nor `kind`.
+- `probability` is the model's own answer, before any number measured by Archer is applied to
+  it, so the suspicion and the confidence can be computed again with other numbers.
+  [review.md](review.md#tuning) has the queries.
 
 ## Repositories
 
@@ -863,33 +915,30 @@ migration. The `summary` of a `job_finished` line carries the same object.
 
 ## Findings
 
-### What a review pass returns
+### What an investigation returns
 
-Model output must match this shape exactly. An unknown field, a missing field, a value
-out of range, more than 5 findings or a category the pass does not report rejects the whole
-response, and the pass is retried once. Each pass has its own schema
-(`prompts/<pass>.schema.json`); `correctness` reports `logic` and `error_handling`.
-`reasoning`, at most 800 characters, comes first so that the model looks before it decides;
-it is checked to be text and then dropped.
+Model output must match this shape exactly. An unknown field, a missing field or a value out
+of range rejects the response, and it is asked for once more. The schema is
+`prompts/investigation.schema.json`. `analysis`, at most 400 characters, comes first so that
+the model looks before it decides; it is checked to be text and then dropped.
 
 ```json
 {
-  "reasoning": "Line 88 compares amount with order.total; a partly captured order passes it with more than was captured.",
-  "findings": [
-    {
-      "path": "payments/refund.py",
-      "line_start": 88,
-      "line_end": 91,
-      "category": "logic",
-      "severity": "high",
-      "confidence": 0.82,
-      "title": "Refund can exceed the captured amount",
-      "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
-      "evidence": "if amount <= order.total:"
-    }
-  ]
+  "analysis": "Line 88 compares amount with order.total; a partly captured order passes it with more than was captured.",
+  "path": "payments/refund.py",
+  "evidence": "if amount <= order.total:",
+  "line_start": 88,
+  "line_end": 91,
+  "title": "Refund can exceed the captured amount",
+  "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
+  "severity": "high"
 }
 ```
+
+The category comes from the [kind of defect](review.md#kinds-of-defect) asked about, and the
+confidence from the [verification](review.md#verification). The whole-change pass answers
+with `reasoning` and up to 5 such findings, each with its category
+(`prompts/whole_change.schema.json`).
 
 Categories in version 1: `logic`, `error_handling`, `resource_leak`, `contract`,
 `security`, `intent`, `test_gap`, `rule`.
@@ -1192,14 +1241,14 @@ and validated like a review pass's output:
   "worktree": "/home/ana/src/shop",
   "target": {"commit": "9fceb02d0ae598e95dc970b74767f19372d61af8"},
   "model": "qwen2.5-coder:14b",
-  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "ratio": "default"},
+  "budget": {"context_tokens": 16384, "answer_tokens": 1920, "bytes_per_token": 3.0, "ratio": "default"},
   "items": [
     {"id": 1, "source": "diff", "title": "payments/refund.py", "paths": ["payments/refund.py"], "tokens": 812, "text": "…"},
     {"id": 2, "source": "callers", "title": "Callers of refund (payments/refund.py)", "paths": ["payments/refund.py"], "tokens": 240, "text": "…"},
     {"id": 3, "source": "line_history", "title": "History of the changed lines in payments/refund.py", "paths": ["payments/refund.py"], "tokens": 45, "text": "…"}
   ],
   "chunks": [
-    {"items": [1, 2], "tokens": 3349, "dropped": [{"item": 3, "reason": "over_budget"}]}
+    {"items": [1, 2], "tokens": 3473, "dropped": [{"item": 3, "reason": "over_budget"}]}
   ],
   "skipped_files": [{"path": "package-lock.json", "reason": "lockfile"}],
   "unavailable": [{"source": "static_analysis", "detail": "eslint was left out, because it runs code from this repository, which is not trusted; run `archer trust` to allow it"}],
@@ -1226,8 +1275,8 @@ and validated like a review pass's output:
 - `chunks` are the model calls the review makes: the items each one reads, and the items
   left out of it and why (`over_budget`). A chunk's `tokens` are those of its largest
   prompt: exactly the messages `archer context --prompt` prints for it, the system prompt
-  included, with the longest task of its passes, so they are more than its items add up
-  to: here about 2,297 tokens of instructions and delimiters, plus 812 and 240.
+  included, with the longest of its tasks, so they are more than its items add up
+  to: here about 2,421 tokens of instructions and delimiters, plus 812 and 240.
 - `skipped_files` are changed files that are never reviewed, and why: `lockfile`,
   `vendored`, `binary`, `generated`, `ignored` (by `.archerignore`) or `over_diff_limit`
   (past the 8 MiB of diff a review reads, or the 1 MiB of changes to `.archerignore` and

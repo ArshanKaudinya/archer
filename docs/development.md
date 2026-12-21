@@ -43,7 +43,7 @@ database, repositories or agents.
 | Path | Contents |
 | --- | --- |
 | `crates/archer-core/` | The engine: queue, context, code index, review, findings, delivery and install; its modules are listed in [architecture.md](architecture.md#what-is-built) |
-| `crates/archer-core/prompts/` | The review prompts (`reviewer.md`, shared by every pass, and each pass's own instructions), the prompt that extracts rules from instruction files, and the JSON schema each answer must match |
+| `crates/archer-core/prompts/` | The review prompts (`reviewer.md`, the system message of every question, and one task each for screening, investigation, verification, the whole-change pass and refutation), the prompt that extracts rules from instruction files, and the JSON schema each answer must match |
 | `crates/archer-core/src/store/migrations/` | Numbered SQL migrations of the database |
 | `crates/archer-cli/` | The `archer` binary: one module per command in `src/command/` |
 | `crates/archer-cli/tests/` | End-to-end tests that run the compiled binary |

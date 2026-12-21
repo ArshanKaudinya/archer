@@ -379,17 +379,20 @@ archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 10:35:02Z model    qwen2.5-coder:14b@sha256:0a8c2669… is ready
 10:35:04Z commit   shop: 1 queued
 10:35:04Z review   3c697c4  shop
-10:35:09Z found    1 new  in 3c697c4 (1 call) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
+10:35:09Z found    1 new  in 3c697c4 (17 calls) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
 ```
 
 A finished review says what it stored, how many of the findings it stored are only listed
 because they are below `delivery.min_severity` or `delivery.min_confidence`
 (`2 new (1 report only)`; see
 [review.md](review.md#gate)), how many model calls it made, how many of them the
-call cache answered (`2 calls, 2 cached`) and how many reads or writes of that cache failed
+call cache answered (`17 calls, 17 cached`) and how many reads or writes of that cache failed
 (`1 cache error`), how many context items it read, the diff included, and how many it left
-out of every call for lack of room. When the review ran out of its
-[time budget](review.md#time), `; out of time:` follows with what it did not do:
+out of every call for lack of room. `; not reviewed:` follows with what the model could not
+review: `1 call too long for the model`, counting each piece of a call that was still too long
+when asked again smaller, and `2 passes`, one per pass and call that did not finish, because
+the call left out a source the pass requires or the model gave no usable answer. When the
+review ran out of its [time budget](review.md#time), `; out of time:` follows with what it did not do:
 `3 calls cut`, the calls not made and those the deadline stopped, counting one per pass
 and call of the plan however many pieces the call was planned again in,
 `whole-change pass skipped`, and `2 findings not refuted`, which are delivered at the gate
@@ -398,7 +401,7 @@ a `;` comes the first source it could not build, as `archer context` lists it un
 "Unavailable", cut to 120 characters; `archer context` shows the rest.
 
 ```text
-10:41:02Z found    1 new  in 4abc2bb (6 calls) with 31 items; out of time: 3 calls cut, whole-change pass skipped, 1 finding not refuted
+10:41:02Z found    1 new  in 4abc2bb (41 calls) with 31 items; out of time: 3 calls cut, whole-change pass skipped, 1 finding not refuted
 ```
 
 A review that fails is never called finished. When the reason may pass, its line says when it
@@ -441,7 +444,7 @@ instead of a log that scrolls away:
 Reviewing · 0 queued · model qwen2.5-coder:14b ready · archer 0.0.0
 Now
 shop  3c697c4  Skip the header row
-correctness pass · 1m 12s · 1 model call · 2m 48s left
+investigating a suspicion · 1m 12s · 14 model calls · 2m 48s left
 2 findings to act on · 1 high · 1 med                                        1/2
 > high  #43    Refund can exceed the captured amount  shop  payments/refund.py:88
   med   #39  → New endpoint has no rate limit         blog  api/routes.py:142-150
@@ -462,9 +465,10 @@ a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
   config names and whether its server answers (`connecting`, `ready` or `unavailable`), and
   Archer's version.
 - **Now** is the review in progress: its repository, the commit or range with the commit's
-  subject line, the stage it is in (`triage`, `gathering context`, each pass by name, the
-  whole-change pass, `refuting findings`), how long it has run, the model calls its passes,
-  lookup planning and refutation have made, cached answers and retries included (the calls that
+  subject line, the stage it is in (`triage`, `gathering context`, `screening for kinds of
+  defect`, `investigating a suspicion`, `verifying a finding`, the whole-change pass,
+  `refuting findings`), how long it has run, the model calls it has
+  made, cached answers and retries included (the calls that
   read rules out of instruction files while it gathers context are not counted), and what
   is left of its
   [time budget](review.md#time). Between reviews it says `Watching for commits.` and when
@@ -550,32 +554,33 @@ range's review starts:
 ```
 
 A `job_finished` line has the job's `outcome`, and for a finished review a `summary`: the
-changed `files` reviewed and `skipped`, the model `calls`, of which the
-[call cache](review.md#the-call-cache) answered `cached`, the reads and writes of that cache
-that failed as `cache_errors` (the review goes on without it), the findings `inserted`,
+changed `files` reviewed and `skipped`, the model `calls`, of which the [call
+cache](review.md#the-call-cache) answered `cached`, the reads and writes of that cache that
+failed as `cache_errors` (the review goes on without it), the findings `inserted`,
 `updated`, `suppressed` as rejected before (a merged finding some of whose passes quote a
 rejected one counts here once, and is stored from its other passes), `report_only` of those
 stored with `gate = 'report'`, because their severity is below `delivery.min_severity`,
 their confidence below `delivery.min_confidence`, or a refutation found code that prevents
-them, so no agent is sent them, `merged` into
-another of the review about the same lines or quoting the same code (see
-[review.md](review.md#merge)), `dropped` because their evidence was not in the diff of their
-call or they broke the pass's schema on their own, and `refuted` because a second call quoted the code that prevents them, which are
-stored but only reported (see [review.md](review.md#refutation)); the calls `truncated`, not reviewed because the
-model server may have cut their prompt even when asked again smaller (see
-[context.md](context.md#fitting-it-into-the-context-window)); the `passes_not_reviewed`,
-once per pass and call, because the call left out a source the pass requires or the pass
-answered invalidly twice (see [review.md](review.md#passes)), and once for the
-[whole-change pass](review.md#whole-change-pass) when its plan or answer was invalid twice, the
-model server refused it in a way asking again would repeat, or the window had no room for its
+them, so no agent is sent them, `merged` into another of the review about the same lines or
+quoting the same code (see [review.md](review.md#merge)), `dropped` because their evidence
+was not in the diff of their call, they broke the schema on their own, or they could not be
+verified, and `refuted` because a second call quoted the code that prevents them, which are
+stored but only reported (see [review.md](review.md#refutation)); the calls `truncated`, not
+reviewed because the model server may have cut their prompt even when asked again smaller
+(see [context.md](context.md#fitting-it-into-the-context-window)); the
+`passes_not_reviewed`, once per pass and call, because the call left out a source the pass
+requires or a kind of defect of the pass got no usable answer (see
+[review.md](review.md#one-call-of-the-plan)), and once for the [whole-change
+pass](review.md#whole-change-pass) when its plan or answer was invalid twice, the model
+server refused it in a way asking again would repeat, or the window had no room for its
 diff; `out_of_time`, only when the review's [time budget](review.md#time) ran out, with the
-pass `calls` it did not make or that the deadline stopped, once per pass and call, and
-whether the `whole_change` pass was skipped, and the findings `not_refuted`, as
-`"out_of_time": {"calls": 3, "whole_change": true, "not_refuted": 1}`;
-the `context` the review read; and its `triage`:
+`calls` it did not make or that the deadline stopped, once per pass and call, and whether
+the `whole_change` pass was skipped, and the findings `not_refuted`, as `"out_of_time":
+{"calls": 3, "whole_change": true, "not_refuted": 1}`; the `context` the review read; and
+its `triage`:
 
 ```json
-{"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
+{"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 17, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and
@@ -1177,13 +1182,15 @@ it prints `Nothing to review: no uncommitted changes.`
 
 - `--full` also prints every item in full.
 - `--prompt` prints exactly the system and user messages of each call, in place of the
-  summary: the messages the review of the same target sends. Every pass of a call shares
-  the system message and the start of the user message (`--- user, every pass`); then
-  comes the task that ends the user message of each pass (`--- user ends, correctness
-  pass`, then `--- user ends, security pass` when a changed file is neither a test nor
-  prose). See [context.md](context.md#seeing-the-context) for what can change between the
-  two. The [whole-change pass](review.md#whole-change-pass)'s two calls are not shown: they
-  read the passes' findings and the lookups the model asks for, which only a review has.
+  summary: the messages the review of the same target sends. Every prompt of a call shares
+  the system message and the start of the user message (`--- user, every prompt`); then
+  comes each task that may end the user message: `--- user ends, screening of condition` and
+  so on for every [kind of defect](review.md#kinds-of-defect) the call is asked about,
+  `--- user ends, investigation of condition` and so on, of which a review sends the 3 most
+  suspicious, and `--- user ends, verification of a claim`, which holds `{claim}` where the
+  claim goes. See [context.md](context.md#seeing-the-context) for what can change between the
+  two. The [whole-change pass](review.md#whole-change-pass)'s calls are not shown: they
+  read the findings so far and the lookups the model asks for, which only a review has.
 
 It reviews nothing and needs no running engine. It writes Archer's caches, and for your
 uncommitted changes, git objects: like a review, it reads them through a temporary index
@@ -1199,14 +1206,13 @@ worktree `worktree` where version 1 named it `repo`. With `--prompt`, the messag
 each call instead:
 
 ```json
-{"v": 2, "calls": [{"system": "You are a reviewer in Archer…", "user_start": "<diff>\n…", "tasks": [{"pass": "correctness", "text": "<task pass=\"correctness\">\n…</task>\n"}, {"pass": "security", "text": "<task pass=\"security\">\n…</task>\n"}]}]}
+{"v": 3, "calls": [{"system": "You are a reviewer in Archer…", "user_start": "<diff>\n…", "tasks": [{"stage": "screening", "kind": "condition", "pass": "correctness", "text": "<task pass=\"question\">\n…</task>\n"}, {"stage": "investigation", "kind": "condition", "pass": "correctness", "text": "<task pass=\"finding\">\n…</task>\n"}, {"stage": "verification", "kind": null, "pass": null, "text": "<task pass=\"verify\">\n…</task>\n"}]}]}
 ```
 
-`user_start` is the start of the user message every pass shares. The user message of a pass
-is `user_start` followed by its task's `text`. Version 1 had one `user` per call, the whole
-user message of its only pass. `tasks` lists the passes the call runs, in the order
-it runs them. The security task ends with a line for each thing
-[triage](review.md#triage) found the change touches, such as auth or SQL.
+`user_start` is the start of the user message every prompt shares. The user message of a
+prompt is `user_start` followed by its task's `text`. `tasks` lists the screening of every
+kind of defect, then the investigation of every kind, then the verification, whose `kind` and
+`pass` are `null` because it is the same for all. Version 2 had one task per pass.
 
 With nothing to review, `{"v": 1, "target": {"worktree": null}, "nothing_to_review": true}`.
 

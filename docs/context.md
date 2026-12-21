@@ -138,10 +138,10 @@ The reviewer is told what the change was meant to do, so it can tell a bug from 
 The intent is never left out for room. It takes at most a quarter of the window and at most
 12 KiB; past that, the oldest requests and then the oldest messages are left out first.
 
-A request or a linked issue is what the [intent pass](review.md#passes) checks the code
-against, along with the scoped notes. Commit messages and the branch alone do not run it.
-Because `archer context` reads no transcript, it shows the intent pass only when the
-review would run it without your requests: for a linked issue or a scoped note.
+A request, a commit message or a linked issue is what the
+[intent pass](review.md#kinds-of-defect) checks the code against, along with the scoped notes.
+The branch alone does not run it. Because `archer context` reads no transcript, it may leave
+the intent pass out for uncommitted changes that a review with your requests would check.
 
 ## The code index
 
@@ -453,7 +453,7 @@ and a rejected one stays suppressed.
 
 The model's context window (`model.context_tokens`) holds the reviewer's instructions,
 the context and the answer. The instructions are the system prompt, shared by every
-[pass](review.md#one-prompt-several-passes), and the pass's own task at the end of the user
+[question](review.md#one-prompt-prefix), and the question's own task at the end of the user
 message; each call keeps room for the longest task. Archer measures how many bytes of prompt make a token for each model, kept
 by the model's name and tag, and assumes 3 bytes per token until it has measured 2,000
 tokens. After every review, it
@@ -468,7 +468,7 @@ Ollama cuts a prompt too long for the window from its start, where the instructi
 or drops its system message, without saying so. Either way the prompt it reads reaches into
 the room kept for the answer. So when a call's prompt does, its findings are not used and
 its prompt is not measured: the call is planned again, at the bytes per token that prompt
-showed, and asked once more in smaller calls, with every pass. If one of those is cut too,
+showed, and asked once more in smaller calls, with every question. If one of those is cut too,
 that part of the change is not reviewed.
 
 A review is split into model calls, each with its own piece of the diff and the context
@@ -527,9 +527,9 @@ sources left out to stay within their limits. Here, Ollama was not running, so t
 instruction file's rules could not be extracted:
 
 ```text
-Context of 31857f4 for qwen2.5-coder:14b: a 16,384-token window, 2,048 of them kept for the answer, at 3.0 bytes per token (the default until measured).
+Context of 31857f4 for qwen2.5-coder:14b: a 16,384-token window, 1,920 of them kept for the answer, at 3.0 bytes per token (the default until measured).
 
-Call 1 of 1: 2,719 of 16,384 tokens
+Call 1 of 1: 2,843 of 16,384 tokens
   #1   diff             src/refund.rs  (87 tokens)
   #2   intent           Intent  (53 tokens)
   #3   notes            Note .archer/notes/refunds.md  (56 tokens)
@@ -547,7 +547,7 @@ Unavailable:
 ```
 
 A call's tokens are those of its largest prompt: exactly the messages `--prompt` prints for
-it, the system prompt included, with the longest task of its passes, which is why they are
+it, the system prompt included, with the longest of its tasks, which is why they are
 more than its items add up to. An item's tokens
 include its delimiters.
 
@@ -564,9 +564,9 @@ Left out to stay within limits:
 
 `--full` also prints every item in full, and `--prompt` prints exactly the messages the
 model would receive in each call: the system message and the start of the user message,
-which every pass shares, then the task that ends the user message of each pass. The
-security pass's task names what [triage](review.md#triage) found the change touches, such
-as auth or SQL, under "This change touches:".
+which every prompt shares, then each task that may end the user message: the screening of
+every kind of defect, the investigation of each, and the verification, with `{claim}` where the
+claim goes. A review sends the investigations of only the 3 most suspicious kinds.
 
 A review uses exactly this context: the engine assembles it the same way, from the same
 sources, settings and caches, and sends each call's messages as `--prompt` prints them.
@@ -575,8 +575,8 @@ a verdict given since, a token ratio measured by another review, a worktree that
 for tsc and clippy, the rules of instruction files a review had no time to read, or an
 agent's transcript, which only the review of an agent's work reads, because
 `archer context` does not know the session. The
-[whole-change pass](review.md#whole-change-pass)'s two calls are not shown at all: they
-read the passes' findings and the lookups the model asks for, which only a review has.
+[whole-change pass](review.md#whole-change-pass)'s calls are not shown at all: they
+read the findings so far and the lookups the model asks for, which only a review has.
 `--json` prints the
 [Context JSON](data-model.md#context-json). A step that takes more than a second, such as
 indexing a large repository for the first time, says what it is doing on stderr.

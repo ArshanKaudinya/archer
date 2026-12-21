@@ -22,6 +22,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration { sql: include_str!("store/migrations/0005_dictated.sql"), backfill: None },
     Migration { sql: include_str!("store/migrations/0006_rule_pieces.sql"), backfill: None },
     Migration { sql: include_str!("store/migrations/0007_model_failures.sql"), backfill: None },
+    Migration { sql: include_str!("store/migrations/0008_kinds.sql"), backfill: None },
 ];
 
 struct Migration {
@@ -600,11 +601,20 @@ mod tests {
     }
 
     #[test]
+    fn the_eighth_migration_is_the_schema_in_the_data_model_doc() {
+        assert_eq!(
+            doc_schema("### Schema version 8"),
+            MIGRATIONS[7].sql,
+            "update docs/data-model.md and 0008_kinds.sql together"
+        );
+    }
+
+    #[test]
     fn a_fresh_database_reaches_the_current_schema() {
         let (_dir, path) = temp_db();
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         assert_eq!(
             names(&store, "table"),
             BTreeSet::from(
@@ -665,7 +675,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         assert_eq!(count_repos(&store), 1);
     }
 
@@ -690,7 +700,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         migration.commit().unwrap();
 
-        assert_eq!(opener.join().unwrap().unwrap(), 7);
+        assert_eq!(opener.join().unwrap().unwrap(), 8);
     }
 
     #[test]
@@ -703,7 +713,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::SchemaTooNew { path: p, found: 99, supported: 7 } if *p == path
+                StoreError::SchemaTooNew { path: p, found: 99, supported: 8 } if *p == path
             ),
             "{error:?}"
         );
@@ -743,7 +753,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::SchemaTooOld { path: p, found: 4, current: 7 } if *p == path
+                StoreError::SchemaTooOld { path: p, found: 4, current: 8 } if *p == path
             ),
             "{error:?}"
         );
@@ -1041,7 +1051,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         for (table, old) in tables.into_iter().zip(expected) {
             assert_eq!(old.len(), 1, "{table}");
             let kept: Vec<_> = rows(&store.conn, table)
@@ -1148,8 +1158,90 @@ mod tests {
                     .collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         assert_eq!(dictated, [0, 0]);
+    }
+
+    #[test]
+    fn version_8_keeps_every_model_call_and_discarded_claim_stored_before_it() {
+        let (_dir, path) = temp_db();
+        let conn = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..7] {
+            conn.execute_batch(step.sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        let repo = insert_repo(&conn, "/src/shop/.git");
+        let job = insert_job(&conn, repo, "abc", "done").unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO model_calls (id, job_id, stage, chunk, seed, cached, outcome, at)
+             VALUES (4, {job}, 'correctness', 1, 0, 0, 'answered', 200);
+             INSERT INTO discarded (id, job_id, pass, path, line_start, line_end, category,
+                 severity, confidence, title, body, evidence, reason, created_at)
+             VALUES (9, {job}, 'security', 'a.py', 2, 3, 'security', 'high', 0.75, 'Title',
+                 'Body', 'return 1', 'ungrounded', 200);"
+        ))
+        .unwrap();
+        drop(conn);
+
+        let mut store = Store::open(&path).unwrap();
+
+        assert_eq!(store.schema_version().unwrap(), 8);
+        let old = |table: &str, columns: &str| -> Vec<Value> {
+            let query = format!("SELECT {columns} FROM {table}");
+            store
+                .read(|conn| {
+                    let mut statement = conn.prepare(&query)?;
+                    let width = statement.column_count();
+                    Ok(statement.query_row([], |row| (0..width).map(|i| row.get(i)).collect())?)
+                })
+                .unwrap()
+        };
+        let text = |text: &str| Value::Text(text.to_owned());
+        assert_eq!(
+            old("model_calls", "id, stage, chunk, outcome, kind, probability"),
+            [
+                Value::Integer(4),
+                text("correctness"),
+                Value::Integer(1),
+                text("answered"),
+                Value::Null,
+                Value::Null
+            ]
+        );
+        assert_eq!(
+            old(
+                "discarded",
+                "id, job_id, pass, kind, path, line_start, line_end, category, severity,
+                 confidence, title, body, evidence, reason, created_at"
+            ),
+            [
+                Value::Integer(9),
+                Value::Integer(job),
+                text("security"),
+                Value::Null,
+                text("a.py"),
+                Value::Integer(2),
+                Value::Integer(3),
+                text("security"),
+                text("high"),
+                Value::Real(0.75),
+                text("Title"),
+                text("Body"),
+                text("return 1"),
+                text("ungrounded"),
+                Value::Integer(200)
+            ]
+        );
+        let unverified = store.write(|tx| {
+            Ok(tx.execute(
+                "INSERT INTO discarded (job_id, pass, kind, path, line_start, line_end, category,
+                     severity, title, body, evidence, reason, created_at)
+                 VALUES (?1, 'correctness', 'units', 'a.py', 2, 2, 'logic', 'low', 't', 'b', 'e',
+                     'unverified', 300)",
+                [job],
+            )?)
+        });
+        assert_eq!(unverified.unwrap(), 1);
     }
 
     #[test]
@@ -1162,7 +1254,7 @@ mod tests {
 
         migrate(&mut store.conn, &path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         assert_eq!(schema(&store.conn), schema_before);
         assert_eq!(
             ["repos", "jobs", "findings"].map(|table| rows(&store.conn, table)),

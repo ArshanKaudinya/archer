@@ -97,22 +97,27 @@ embedding search is used only for prose.
 
 1. **Triage.** Rules skip changes with nothing to review, and tag what a change touches.
    No model.
-2. **Passes.** Correctness, security and intent, each a narrow prompt. A call's passes share
-   one prompt prefix, so the model reads the context once.
-3. **Grounding.** The quoted evidence must exist in the diff the model was shown. Context
+2. **Screening.** For each of 13 kinds of defect, one yes or no question, answered with a
+   probability. Compared with what the kind is usually answered, it says how suspicious the
+   change is of it. All questions about a call share one prompt prefix, so the model reads the
+   context once.
+3. **Investigation.** The 3 most suspicious kinds get one call each, which writes one finding.
+4. **Grounding.** The quoted evidence must exist in the diff the model was shown. Context
    is reference material, so a finding about a line shown only as context is dropped.
-4. **Merge.** Findings of different passes about the same lines become one.
-5. **Whole-change pass.** For risky or cross-file changes: the model plans up to 4 lookups,
+5. **Verification.** One yes or no question about each grounded finding gives its confidence.
+   A finding that was not verified is never delivered.
+6. **Merge.** Findings about the same lines become one.
+7. **Whole-change pass.** For risky or cross-file changes: the model plans up to 4 lookups,
    then answers, unless it planned none and one call already read the whole diff.
-6. **Gate.** Per-repository minimums of severity and confidence decide what is delivered
+8. **Gate.** Per-repository minimums of severity and confidence decide what is delivered
    and what only goes in the report.
-7. **Refutation**, off by default. A second call must show a failing input, or quote the
+9. **Refutation**, off by default. A second call must show a failing input, or quote the
    code that prevents the defect, before a deliverable finding is kept or dropped.
 
 A job has a time budget, 4 minutes by default. The calls of the plan are asked riskiest
-first, and no model call outlives the budget but the riskiest call's correctness pass, which
-always runs, once; what it leaves no time for is skipped and reported, and the job is done with
-what it found.
+first, and no model call outlives the budget but the riskiest call's essential work, its
+screening and its most suspicious kind; what the budget leaves no time for is skipped and
+reported, and the job is done with what it found.
 
 ### Findings store
 
@@ -166,11 +171,12 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   of yes (`ask_yes_no`). The second is refused by default, for a backend that cannot see
   probabilities.
 - **Model output is checked by deserializing it** into strict types: unknown fields are
-  rejected and values are range-checked. Each pass also sends its JSON schema to the model.
+  rejected and values are range-checked. A call that asks for JSON also sends its schema to the
+  model.
 - **Dependencies for the core loop:** `clap`, `rusqlite` (bundled SQLite), `serde` and
   `serde_json`, `toml`, `ureq` (blocking HTTP to Ollama, without TLS, since Archer speaks
   only to the model server), `thiserror`, `blake3` (fingerprints and content hashes), and
-  `tempfile` for tests only. `serde_json`'s `preserve_order` feature sends each pass's JSON
+  `tempfile` for tests only. `serde_json`'s `preserve_order` feature sends each JSON
   schema to the model with its properties in the order written, so the model quotes its
   evidence before it judges. `archer-cli`'s tests also read Archer's database with
   `rusqlite` directly.
@@ -222,55 +228,54 @@ above:
   are read from the commit before the change, or from nothing for a change with nothing
   before it, so no change decides its own review. The budgeter's
   split and order are in [context.md](context.md#fitting-it-into-the-context-window).
-- **Review engine:** a correctness, a security and an intent pass, defined as data in one
-  list of passes. A job loads its repository's config as the commit before its change records
-  it, assembles its target's context exactly
-  as `archer context` does, and makes one model call per pass for each planned call, with
-  that call's messages: a system message and a start of the user message every pass shares,
-  and the pass's task at the end. The model's output is validated strictly, each
-  finding is grounded in the diff of its own call, and the call's prompt bytes and token
-  count refine the model's bytes-per-token ratio. Every review call's answer is cached on
-  its exact request, so a retried review makes no call twice. A source that fails, such as an analyzer
-  out of time or the model unable to extract rules, is reported and the review goes on.
-  Triage skips a change with nothing to review before its context is assembled, and
-  records the tags and risk of the others; each tag adds a focus line to the security
-  pass's task. The security pass runs only when a changed file is neither a test nor prose.
-  The intent pass runs only when the intent holds a request from the agent's user or a
-  linked issue, or on a call that reads a scoped note.
-  A risky or cross-file change then gets the whole-change pass: the model reads the whole
-  diff and plans up to 4 lookups, which Archer answers from the reviewed commit, the code
-  index, the notes and the line history, and a second call reports what the change breaks
-  elsewhere, grounded in the whole diff. With no lookup to answer, and the whole diff read
-  by one call of the passes, the second call is not made. The lookups borrow the job's database connection
-  from the call cache between model calls.
-  The findings of every call and pass about the same lines are merged into one, which
-  mentions the analyzers' warnings on its lines. A job records every model call it made,
-  even when it fails, each pass's own report of each finding it stored, and the candidates
-  it discarded, and plans a run of it again with the bytes per token it planned with first.
-  The gate stores each finding as `deliver` or `report` by `delivery.min_severity` and
-  `delivery.min_confidence` (0.9), after merging, and a merged finding holds the severity
-  and confidence of one pass's claim, so it is delivered only when one claim passes alone;
-  only `deliver` findings reach an agent; a finding whose title, or a run of 40 characters
-  of whose body outside its quotes of the change's code and of changed paths, or of 60 for
-  the commit message, branch and linked issue, the diff or a context item already holds
-  word for word, as a planted instruction would dictate, the
-  user's requests, notes and rules aside for a body's prose, is only
-  reported, then and on every later review while the finding reads as that claim; the
-  titles of past findings count only when they were dictated. With `review.refute` on,
-  which it is not by default, each finding that would be
-  delivered, at most 5 per job, then gets one more call that must show how it fails or
-  quote the code after the change that prevents it: a refuted finding is stored but only
-  reported, with the quote, and one the model cannot settle is kept one severity lower and
-  gated again.
-  The job's time budget, `review.time_budget_secs`, counts from when it starts, on a
-  monotonic clock: the calls are asked riskiest file first, then most changed lines, and
-  recorded in the plan's order. The riskiest call's correctness pass always runs, but
-  within the budget on the smaller calls that replace it when its prompt is cut; every
-  other model call may take only the time left, and none starts with under 10 seconds left
-  unless the call cache answers it. A timeout is a cut only when the clock shows the
-  deadline came. What the budget cuts is recorded as skipped for time and counted in the
-  job's summary, and the job is done, unless the model server answered none of its calls,
-  which is retried. A finding the budget leaves unrefuted keeps its gate.
+- **Review engine:** 13 kinds of defect, defined as data in `review/kinds.rs`, each of a
+  correctness, a security or an intent pass, which says when it is asked about. A job loads
+  its repository's config as the commit before its change records it, assembles its target's
+  context exactly as `archer context` does, and for each planned call screens for every
+  kind, investigates the 3 most suspicious and verifies what they find. Every prompt of a
+  planned call shares a system message and the start of the user message, and has its own
+  task at the end. The model's output is validated strictly, each finding is grounded in the
+  diff of its own call before it is verified, and the call's prompt bytes and token count
+  refine the model's bytes-per-token ratio. Every review call's answer is cached on its
+  exact request, so a retried review makes no call twice. A source that fails, such as an
+  analyzer out of time or the model unable to extract rules, is reported and the review goes
+  on. Triage skips a change with nothing to review before its context is assembled, and
+  records the tags and risk of the others. The security pass runs only when a changed file
+  is neither a test nor prose. The intent pass runs only when the intent holds a request
+  from the agent's user, a commit message or a linked issue, or on a call that reads a
+  scoped note. A risky or cross-file change then gets the whole-change pass: the model reads
+  the whole diff and plans up to 4 lookups, which Archer answers from the reviewed commit,
+  the code index, the notes and the line history, and a second call reports what the change
+  breaks elsewhere, grounded in the whole diff. With no lookup to answer, and the whole diff
+  read by one call of the plan, the second call is not made. Its findings are verified as
+  any other. The lookups borrow the job's database connection from the call cache between
+  model calls. The findings of every call and pass about the same lines are merged into one,
+  which mentions the analyzers' warnings on its lines. A job records every model call it
+  made, even when it fails, with the kind it asked about and the probability it was
+  answered, each pass's own report of each finding it stored, and the claims it discarded,
+  and plans a run of it again with the bytes per token it planned with first. The gate
+  stores each finding as `deliver` or `report` by `delivery.min_severity` and
+  `delivery.min_confidence` (0.5), after merging, and a merged finding holds the severity
+  and confidence of one claim, so it is delivered only when one claim passes alone; only
+  `deliver` findings reach an agent; a finding whose title, or a run of 40 characters of
+  whose body outside its quotes of the change's code and of changed paths, or of 60 for the
+  commit message, branch and linked issue, the diff or a context item already holds word for
+  word, as a planted instruction would dictate, the user's requests, notes and rules aside
+  for a body's prose, is only reported, then and on every later review while the finding
+  reads as that claim; the titles of past findings count only when they were dictated. With `review.refute` on, which it is not by default,
+  each finding that would be delivered, at most 5 per job, then gets one more call that must
+  show how it fails or quote the code after the change that prevents it: a refuted finding
+  is stored but only reported, with the quote, and one the model cannot settle is kept one
+  severity lower and gated again. The job's time budget, `review.time_budget_secs`, counts
+  from when it starts, on a monotonic clock: the calls are asked riskiest file first, then
+  most changed lines, and recorded in the plan's order. The riskiest call is always screened
+  and its most suspicious kind investigated and verified, but within the budget on the
+  smaller calls that replace it when its prompt is cut; every other model call may take only
+  the time left, and none starts with under 10 seconds left unless the call cache answers
+  it. A timeout is a cut only when the clock shows the deadline came. What the budget cuts
+  is recorded as skipped for time and counted in the job's summary, and the job is done,
+  unless the model server answered none of its calls, which is retried. A finding the budget
+  leaves unrefuted keeps its gate.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
   manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
 - **Delivery:** Claude Code's and Codex's hooks, the CLI, SARIF export with `archer export`, the MCP
@@ -326,7 +331,7 @@ above:
   hooks review their commits.
 - **Learning:** not built, and next. What exists for it: a rejected finding is not raised
   again, and each review records its model calls, each pass's report of each finding and
-  the candidates it discarded, for learning to read.
+  the claims it discarded, for learning to read.
 
 The modules of `archer-core`, as `crates/archer-core/src/lib.rs` declares them. The crate
 exports only what `archer-cli` and `archer-evals` use, and the types those items' signatures

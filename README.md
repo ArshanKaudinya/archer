@@ -25,12 +25,14 @@ fix the real ones. Your code never leaves your computer.
   code, its line history, why the change was made, your project's `CLAUDE.md` and
   `AGENTS.md` rules, your own notes, and warnings from linters. `archer context` shows
   exactly what a review reads.
-- Triage skips changes with nothing to review. Correctness, security and intent passes
-  each ask a narrow question, and a whole-change pass looks up callers, notes and history
-  for what a risky change breaks elsewhere; see [docs/review.md](docs/review.md).
-- Each finding must quote the code it is about, and is dropped when its quote is not in
-  the diff. Only severe and confident findings are pushed to an agent; the rest are listed
-  for you as report-only.
+- Triage skips changes with nothing to review. Archer then asks the model how likely the
+  change has each of 13 kinds of defect, and looks into the 3 most suspicious. A whole-change
+  pass looks up callers, notes and history for what a risky change breaks elsewhere; see
+  [docs/review.md](docs/review.md).
+- Each finding must quote the code it is about, and is dropped when its quote is not in the
+  diff. A second question, whether it is real, gives its confidence: how likely it is to be
+  a real defect. Only severe and confident findings are pushed to an agent; the rest are
+  listed for you as report-only.
 - A rejected finding is never raised again: its fingerprint survives line changes.
 - Hooks save events to a spool, so commits made while Archer is stopped are reviewed when
   it next starts.
@@ -79,7 +81,7 @@ git hooks / agent hooks / CLI
 The diagram shows the whole design. Phase 1 built the path from the git and Claude Code
 hooks, through the job queue, one review pass and the findings store, back to Claude Code
 and to you. Phase 2 built the context engine, with its notes and code index. Phase 3 built
-the review engine: triage, correctness, security and intent passes, a whole-change pass for
+the review engine: triage, a question for each kind of defect, a whole-change pass for
 risky changes, merging, a delivery gate, refutation and a time budget per review. Phase 4
 built delivery: the MCP server, the Claude Code and Codex adapters, the language server,
 `archer ui`, SARIF export, desktop notifications and git notes. Learning comes next.
@@ -93,7 +95,8 @@ built delivery: the MCP server, the Claude Code and Codex adapters, the language
 - **git 2.34 or newer.**
 - **Rust 1.89 or newer**, to build from source. [rustup](https://rustup.rs) is the easiest
   way to get it.
-- **[Ollama](https://ollama.com)** and the default model, `qwen2.5-coder:14b`. The model is
+- **[Ollama](https://ollama.com)**, 0.12.11 or later, which reports the token probabilities
+  a review is built on, and the default model, `qwen2.5-coder:14b`. The model is
   about a 9 GB download and needs roughly 12 GB of free memory with Archer's default
   context window, so plan on a Mac with at least 16 GB of memory.
 - **A coding agent**, for findings to reach one:
@@ -388,9 +391,9 @@ archer context HEAD
 ```
 
 ```text
-Context of 3c697c4 for qwen2.5-coder:14b: a 16,384-token window, 2,048 of them kept for the answer, at 3.0 bytes per token (the default until measured).
+Context of 3c697c4 for qwen2.5-coder:14b: a 16,384-token window, 1,920 of them kept for the answer, at 3.0 bytes per token (the default until measured).
 
-Call 1 of 1: 3,674 of 16,384 tokens
+Call 1 of 1: 3,038 of 16,384 tokens
   #1   diff             payments/refund.py  (91 tokens)
   #2   intent           Intent  (51 tokens)
   #3   notes            Note .archer/notes/refunds.md  (56 tokens)
@@ -454,7 +457,7 @@ Findings, the queue and logs stay in local files that only you can read;
 | --- | --- | --- |
 | M1 · Core loop | Engine, job queue, git hooks, findings store, Claude Code adapter | Done |
 | M2 · Context engine | Symbols, callers, tests, static analysis, notes, context budgeting | Done |
-| M3 · Review engine | Triage, specialist passes, refutation, caching | Built; being measured |
+| M3 · Review engine | Triage, questions by kind of defect, verification, caching | Built; being measured |
 | M4 · Delivery | MCP server, Claude Code and Codex adapters, LSP, live terminal, SARIF, notes | Built |
 | M5 · Learning | Finding lifecycle, suppressions, stats, self-tuning, bug memory | Next |
 | M6 · v0.1 | `archer doctor`, packaging, docs | Planned |

@@ -464,6 +464,21 @@ struct StubModel {
 
 impl StubModel {
     fn start() -> Self {
+        Self::serving(answer)
+    }
+
+    /// Like an Ollama from before it reported logprobs.
+    fn older() -> Self {
+        Self::serving(|stream, chats| {
+            answer_with(stream, chats, |chat| {
+                let mut reply = chat_reply(chat);
+                reply.as_object_mut().unwrap().remove("logprobs");
+                reply
+            });
+        })
+    }
+
+    fn serving(answer: fn(TcpStream, &Mutex<Vec<Value>>)) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -510,6 +525,10 @@ impl Drop for StubModel {
 /// Reads one request from `stream` and answers it as Ollama would, then closes it. The body of
 /// a chat is added to `chats`.
 fn answer(stream: TcpStream, chats: &Mutex<Vec<Value>>) {
+    answer_with(stream, chats, chat_reply);
+}
+
+fn answer_with(stream: TcpStream, chats: &Mutex<Vec<Value>>, chat_reply: fn(&Value) -> Value) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let Ok(clone) = stream.try_clone() else { return };
     let mut reader = BufReader::new(clone);
@@ -558,24 +577,61 @@ fn answer(stream: TcpStream, chats: &Mutex<Vec<Value>>) {
     );
 }
 
-/// Ollama's answer to `chat`: the bug for the correctness pass, following
-/// `prompts/correctness.schema.json`, a failing input for a refutation, and no finding for any
-/// other pass.
+/// The start of the question about conditions, the kind of defect the stub's bug is.
+const CONDITION: &str = "Look for one kind of defect only: a condition,";
+
+/// How probable the stub finds yes: sure of the bug and of its kind, and of nothing else.
+fn probability_of_yes(user: &str) -> f64 {
+    let (_, task) = user.rsplit_once("\n<task pass=\"").unwrap();
+    if task.starts_with("verify") || task.contains(CONDITION) { 0.9 } else { 0.001 }
+}
+
+/// Ollama's answer to a yes or no question whose user message is `user`: its most probable
+/// tokens.
+fn yes_no_reply(user: &str) -> Value {
+    let yes = probability_of_yes(user);
+    let token =
+        |token: &str, probability: f64| json!({ "token": token, "logprob": probability.ln() });
+    json!({
+        "model": MODEL,
+        "message": { "role": "assistant", "content": "No" },
+        "done": true,
+        "done_reason": "length",
+        "logprobs": [{ "top_logprobs": [token("Yes", yes), token("No", 1.0 - yes)] }],
+        "prompt_eval_count": 900,
+        "eval_count": 1,
+    })
+}
+
+/// Ollama's answer to `chat`: a probability for a yes or no question, a failing input for a
+/// refutation, and for an investigation a finding that follows
+/// `prompts/investigation.schema.json`: the bug, or one that quotes no code when the kind is
+/// not the bug's.
 fn chat_reply(chat: &Value) -> Value {
-    let task = chat["messages"][1]["content"].as_str().and_then(|user| {
-        let (_, task) = user.rsplit_once("\n<task pass=\"")?;
-        task.split_once('"').map(|(pass, _)| pass)
-    });
-    let answer = match task {
-        Some("refutation") => json!({
+    let user = chat["messages"][1]["content"].as_str().unwrap_or_default();
+    if chat["logprobs"] == true {
+        return yes_no_reply(user);
+    }
+    let answer = if user.contains("\n<task pass=\"refutation\">\n") {
+        json!({
             "failing_input": "total([5])",
             "trace": "The slice starts at 1, so the only price is skipped and 0 is returned.",
             "preventing_code": "",
             "verdict": "real",
             "reason": "The first price is never added.",
-        }),
-        Some(pass) if pass != "correctness" => json!({ "reasoning": "", "findings": [] }),
-        _ => bug(),
+        })
+    } else {
+        let evidence = if user.contains(CONDITION) { EVIDENCE } else { "code that is nowhere" };
+        json!({
+            "analysis": "`total([5])` skips the only price.",
+            "path": FILE,
+            "evidence": evidence,
+            "line_start": BUG_LINE,
+            "line_end": BUG_LINE,
+            "title": TITLE,
+            "body": "The slice skips the first price, so `total([5])` returns 0 instead of 5. Iterate over all of `prices`.",
+            "severity": "high",
+        })
     };
     json!({
         "model": MODEL,
@@ -585,20 +641,6 @@ fn chat_reply(chat: &Value) -> Value {
         "prompt_eval_count": 900,
         "eval_count": 120,
     })
-}
-
-fn bug() -> Value {
-    json!({ "reasoning": "", "findings": [{
-        "path": FILE,
-        "evidence": EVIDENCE,
-        "line_start": BUG_LINE,
-        "line_end": BUG_LINE,
-        "title": TITLE,
-        "body": "The slice skips the first price, so `total([5])` returns 0 instead of 5. Iterate over all of `prices`.",
-        "category": "logic",
-        "severity": "high",
-        "confidence": 0.95,
-    }]})
 }
 
 fn stdout(output: &Output) -> String {
@@ -680,10 +722,13 @@ fn an_agent_commit_is_reviewed_and_its_finding_reaches_claude() {
     assert_eq!(sandbox.log(), "");
 }
 
-/// Whether `chat` asks for `pass` with [`REQUEST`] in its prompt.
-fn asks_with_the_request(chat: &Value, pass: &str) -> bool {
+/// The start of the question whether the change contradicts what was asked for.
+const CONTRADICTION: &str = "Look for one kind of defect only: code that contradicts";
+
+/// Whether `chat` asks `question` with [`REQUEST`] in its prompt.
+fn asks_with_the_request(chat: &Value, question: &str) -> bool {
     let user = chat["messages"][1]["content"].as_str().unwrap();
-    user.contains(REQUEST) && user.contains(&format!("\n<task pass=\"{pass}\">\n"))
+    user.contains(REQUEST) && user.contains(question)
 }
 
 #[test]
@@ -711,10 +756,10 @@ fn a_claude_commit_waits_for_claudes_report_and_is_reviewed_against_the_request(
 
     assert_eq!(hook.status.code(), Some(2), "{}\n{}", stderr(&hook), engine.output());
     let reviews = model.reviews();
-    for pass in ["correctness", "intent"] {
+    for question in [CONDITION, CONTRADICTION] {
         assert!(
-            reviews.iter().any(|chat| asks_with_the_request(chat, pass)),
-            "{pass}: {reviews:?}"
+            reviews.iter().any(|chat| asks_with_the_request(chat, question)),
+            "{question}: {reviews:?}"
         );
     }
     assert_eq!(sandbox.log(), "");
@@ -746,7 +791,7 @@ fn commits_of_one_claude_command_are_reviewed_as_one_range_against_the_request()
         line["kind"] == "commits_joined" && line["target"] == range && line["commits"] == 2
     });
     let reviews = model.reviews();
-    assert!(reviews.iter().any(|chat| asks_with_the_request(chat, "intent")), "{reviews:?}");
+    assert!(reviews.iter().any(|chat| asks_with_the_request(chat, CONTRADICTION)), "{reviews:?}");
     assert_eq!(sandbox.log(), "");
 }
 
@@ -1051,6 +1096,25 @@ fn a_commit_made_while_the_engine_is_down_is_reviewed_when_it_starts() {
     assert_eq!(sandbox.log(), "");
 }
 
+#[test]
+fn a_model_server_without_logprobs_fails_the_review_and_status_says_to_update_ollama() {
+    let model = StubModel::older();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let mut engine = sandbox.start_engine();
+
+    let head = sandbox.commit_bug();
+
+    let finished = engine.wait_for("end of the commit's review", |line| {
+        line["kind"] == "job_finished" && line["target"] == head
+    });
+    assert_eq!(finished["outcome"]["state"], "failed", "{finished}");
+    assert_eq!(model.reviews().len(), 1, "nothing more is asked of it");
+    assert!(sandbox.findings().is_empty());
+    let status = sandbox.archer(&["status"], "");
+    assert!(stdout(&status).contains("update Ollama to"), "{}", stdout(&status));
+}
+
 /// A new Python file of `functions` functions of 20 lines each.
 fn long_functions(functions: u32) -> String {
     let mut file = String::new();
@@ -1088,69 +1152,81 @@ fn archer_context_shows_the_very_requests_the_review_sends() {
 
     assert_eq!(shown.status.code(), Some(0), "archer context: {}", stderr(&shown));
     let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
-    let schema = |pass: &Value| -> Value {
-        let text = match pass.as_str() {
-            Some("correctness") => {
-                include_str!("../../archer-core/prompts/correctness.schema.json")
-            }
-            Some("security") => include_str!("../../archer-core/prompts/security.schema.json"),
-            other => panic!("no schema for the pass {other:?}"),
+    let schema: Value =
+        serde_json::from_str(include_str!("../../archer-core/prompts/investigation.schema.json"))
+            .unwrap();
+    let request = |call: &Value, task: &Value| -> Value {
+        let user =
+            format!("{}{}", call["user_start"].as_str().unwrap(), task["text"].as_str().unwrap());
+        let mut request = json!({
+            "model": MODEL,
+            "messages": [
+                { "role": "system", "content": call["system"] },
+                { "role": "user", "content": user },
+            ],
+            "stream": false,
+        });
+        let answer_tokens = if task["stage"] == "investigation" {
+            request["format"] = schema.clone();
+            700
+        } else {
+            request["logprobs"] = json!(true);
+            request["top_logprobs"] = json!(20);
+            1
         };
-        serde_json::from_str(text).unwrap()
+        request["options"] = json!({
+            "temperature": 0.0,
+            "seed": 0,
+            "num_ctx": CONTEXT_TOKENS,
+            "num_predict": answer_tokens,
+        });
+        request["keep_alive"] = json!("15m");
+        request
     };
-    let expected: Vec<Value> = shown["calls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|call| {
-            let tasks = call["tasks"].as_array().unwrap();
-            tasks.iter().map(move |task| (call, task))
-        })
-        .map(|(call, task)| {
-            let user = format!(
-                "{}{}",
-                call["user_start"].as_str().unwrap(),
-                task["text"].as_str().unwrap()
-            );
-            json!({
-                "model": MODEL,
-                "messages": [
-                    { "role": "system", "content": call["system"] },
-                    { "role": "user", "content": user },
-                ],
-                "stream": false,
-                "format": schema(&task["pass"]),
-                "options": {
-                    "temperature": 0.0,
-                    "seed": 0,
-                    "num_ctx": CONTEXT_TOKENS,
-                    "num_predict": 2048,
-                },
-                "keep_alive": "15m",
-            })
-        })
-        .collect();
-    assert!(expected.len() >= 2, "{shown}");
-    let is_refutation = |chat: &Value| {
-        let user = chat["messages"][1]["content"].as_str().unwrap();
-        user.contains("\n<task pass=\"refutation\">\n")
+    let calls = shown["calls"].as_array().unwrap();
+    let shown_as = |stage: &str| -> Vec<Value> {
+        calls
+            .iter()
+            .flat_map(|call| call["tasks"].as_array().unwrap().iter().map(move |task| (call, task)))
+            .filter(|(_, task)| task["stage"] == stage)
+            .map(|(call, task)| request(call, task))
+            .collect()
     };
-    let (refutations, reviews): (Vec<Value>, Vec<Value>) =
-        model.reviews().into_iter().partition(is_refutation);
+    let reviews = model.reviews();
+    let asked = |pass: &str| -> Vec<Value> {
+        let task = format!("\n<task pass=\"{pass}\">\n");
+        let user = |chat: &Value| chat["messages"][1]["content"].as_str().unwrap().contains(&task);
+        reviews.iter().filter(|chat| user(chat)).cloned().collect()
+    };
     // The review asks the calls riskiest first, and `archer context` lists them in diff order.
     let in_any_order = |requests: &[Value]| {
         let mut requests: Vec<String> = requests.iter().map(Value::to_string).collect();
         requests.sort_unstable();
         requests
     };
-    assert_eq!(in_any_order(&reviews), in_any_order(&expected));
-    let [refutation] = refutations.as_slice() else { panic!("{refutations:?}") };
-    let user_start = shown["calls"][0]["user_start"].as_str().unwrap();
+    let screenings = shown_as("screening");
+    assert!(calls.len() >= 2, "{shown}");
+    assert_eq!(screenings.len(), 13 * calls.len());
+    assert_eq!(in_any_order(&asked("question")), in_any_order(&screenings));
+    let investigations = asked("finding");
+    assert_eq!(investigations.len(), 3 * calls.len());
+    let shown_investigations = shown_as("investigation");
+    assert!(investigations.iter().all(|asked| shown_investigations.contains(asked)));
+    let [verification] = asked("verify").try_into().unwrap();
+    let user = verification["messages"][1]["content"].as_str().unwrap().to_owned();
+    let is_shown = |template: &Value| {
+        let shown = template["messages"][1]["content"].as_str().unwrap();
+        let (before, after) = shown.split_once("{claim}").unwrap();
+        user.starts_with(before) && user.ends_with(after)
+    };
+    assert!(shown_as("verification").iter().any(is_shown), "{user}");
+    let [refutation] = asked("refutation").try_into().unwrap();
+    let user_start = calls[0]["user_start"].as_str().unwrap();
     assert!(refutation["messages"][1]["content"].as_str().unwrap().starts_with(user_start));
-    assert_eq!(refutation["messages"][0], expected[0]["messages"][0]);
+    assert_eq!(refutation["messages"][0], screenings[0]["messages"][0]);
     assert_eq!(refutation["options"]["num_ctx"], CONTEXT_TOKENS);
-    assert_eq!(finished["summary"]["calls"], expected.len() + 1, "{finished}");
-    let first_user = expected[0]["messages"][1]["content"].as_str().unwrap();
+    assert_eq!(finished["summary"]["calls"], reviews.len(), "{finished}");
+    let first_user = screenings[0]["messages"][1]["content"].as_str().unwrap();
     assert!(first_user.contains("<context source=\"intent\" title=\"Intent\">"), "{first_user}");
     let context = &finished["summary"]["context"];
     assert!(context["items"].as_u64().unwrap() > 1, "{finished}");

@@ -214,7 +214,7 @@ fn refute_sent(
         while let Some(refutation) = next.take() {
             let stage = Stage::Refutation { chunk: sent[refutation.sent].chunk };
             let prompt = &refutation.prompt;
-            match ask(&refuter.asking, stage, prompt, review, parse_answer) {
+            match ask(&refuter.asking, stage, prompt, ANSWER_TOKENS, review, parse_answer) {
                 Ok(Asked::Answer(answer)) => {
                     let decision = decide(answer, &refutation.code, &evidence);
                     decided.insert(refutation.index, decision);
@@ -1105,9 +1105,8 @@ mod tests {
             "Carts always hold items.".to_owned(),
         );
         let files = parse(DIFF).unwrap();
-        let tasks = super::super::tasks(&files, &std::collections::BTreeSet::default(), &[], false);
-        let messages = super::super::call_messages(&files, &[&note], &tasks);
-        let pass_prompt = &messages.prompts()[0];
+        let passes = super::super::passes_for(&files, &[], false);
+        let messages = super::super::call_messages(&files, &[&note], &passes);
         let backend = Scripted::new(&[answer("cart.items = []", "", "real")]);
 
         refute_with(
@@ -1122,12 +1121,8 @@ mod tests {
         let [(system, user, seed, answer_tokens)] = requests.as_slice() else {
             panic!("{requests:?}")
         };
-        assert_eq!(
-            (system.as_str(), *seed, *answer_tokens),
-            (pass_prompt.system, 0, ANSWER_TOKENS)
-        );
+        assert_eq!((system.as_str(), *seed, *answer_tokens), (messages.system, 0, ANSWER_TOKENS));
         let prefix = |user: &str| user[..user.find("<task").unwrap()].to_owned();
-        assert_eq!(prefix(user), prefix(&pass_prompt.user));
         assert_eq!(prefix(user), messages.user_start);
         assert!(user[prefix(user).len()..].starts_with("<task pass=\"refutation\">\n"));
         assert!(user.ends_with("</task>\n"));
@@ -1216,8 +1211,8 @@ mod tests {
         let sent = vec![sent_call(diff.clone(), &[])];
         let mut review = Review { findings, sent, ..Review::default() };
         let read = |_: &str| Some(cart_file().into_bytes());
-        let threshold =
-            Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT };
+        let at_0_9 = MinConfidence::try_from(0.9).unwrap();
+        let threshold = Threshold { min_severity: Severity::Medium, min_confidence: at_0_9 };
         let refutable = Refutable { threshold, suppressed: &|_| false };
 
         refute(
@@ -1716,7 +1711,7 @@ mod tests {
         let files = parse(DIFF).unwrap();
         let window = Window {
             context_tokens,
-            answer_tokens: crate::review::ANSWER_TOKENS,
+            answer_tokens: crate::review::ANSWER_ROOM,
             ratio: TokenRatio::DEFAULT,
         };
         let prompt_tokens = u32::try_from(window.prompt_capacity()).unwrap();

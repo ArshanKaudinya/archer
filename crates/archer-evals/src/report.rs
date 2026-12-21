@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(json["results"][0]["findings"][0]["dictated"], false);
         assert_eq!(
             json["gate"],
-            serde_json::json!({ "min_severity": "medium", "min_confidence": 0.9 })
+            serde_json::json!({ "min_severity": "medium", "min_confidence": 0.5 })
         );
         assert_eq!(json["results"][2]["state"], "timed_out");
         assert_eq!(json["cases"][1]["totals"]["no_bug_false"], 1);

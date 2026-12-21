@@ -219,9 +219,9 @@ impl MinConfidence {
     /// Every value it may take.
     const RANGE: RangeInclusive<f64> = 0.0..=1.0;
 
-    /// `delivery.min_confidence` by default. On the development set it delivered every true
-    /// finding a lower minimum did, and the fewest false ones.
-    pub(crate) const DEFAULT: MinConfidence = MinConfidence(0.9);
+    /// `delivery.min_confidence` by default: a finding more likely to be real than not, as a
+    /// confidence is calibrated to say, is delivered.
+    pub(crate) const DEFAULT: MinConfidence = MinConfidence(0.5);
 
     /// The confidence itself.
     #[must_use]
@@ -2090,7 +2090,7 @@ mod tests {
             MinConfidence::try_from(50.0).unwrap_err().to_string(),
             "50 is not a minimum confidence; it must be between 0 and 1"
         );
-        assert_eq!(MinConfidence::DEFAULT.to_string(), "0.9");
+        assert_eq!(MinConfidence::DEFAULT.to_string(), "0.5");
     }
 
     #[test]

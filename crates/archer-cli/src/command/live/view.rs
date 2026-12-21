@@ -268,9 +268,9 @@ fn stage_label(stage: ReviewStage) -> &'static str {
     match stage {
         ReviewStage::Triage => "triage",
         ReviewStage::Context => "gathering context",
-        ReviewStage::Correctness => "correctness pass",
-        ReviewStage::Security => "security pass",
-        ReviewStage::Intent => "intent pass",
+        ReviewStage::Screening => "screening for kinds of defect",
+        ReviewStage::Investigation => "investigating a suspicion",
+        ReviewStage::Verification => "verifying a finding",
         ReviewStage::WholeChangePlan => "whole-change pass, planning lookups",
         ReviewStage::WholeChange => "whole-change pass",
         ReviewStage::Refutation => "refuting findings",
@@ -393,7 +393,7 @@ mod tests {
         live.on_activity(&started, at(1), start);
         let stage = Activity::StageStarted {
             job,
-            stage: ReviewStage::Correctness,
+            stage: ReviewStage::Screening,
             model_calls: 1,
             time_left: Some(Duration::from_secs(240)),
         };
@@ -418,7 +418,7 @@ mod tests {
                 ),
                 "Now".to_owned(),
                 "shop  9fceb02  Fix refund \\u{001B}[2Jrounding".to_owned(),
-                "correctness pass · 1m 12s · 1 model call · 2m 48s left".to_owned(),
+                "screening for kinds of defect · 1m 12s · 1 model call · 2m 48s left".to_owned(),
                 format!("2 findings to act on · 1 high · 1 low{}1/2", " ".repeat(60)),
                 "> high  #1  Refund can exceed the captured amount  payments/refund.py:88"
                     .to_owned(),
@@ -460,7 +460,7 @@ mod tests {
             drawn(&live, 80, 12, start)[2..4],
             [
                 "shop  9fceb02  Fix refund \\u{001B}[2Jrounding",
-                "correctness pass · 0s · 1 model call · 4m 00s left"
+                "screening for kinds of defect · 0s · 1 model call · 4m 00s left"
             ]
         );
         let job = fixture.job(COMMIT);

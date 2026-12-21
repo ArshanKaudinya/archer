@@ -45,7 +45,7 @@ pub(crate) struct Args {
 const CONTEXT_VERSION: u32 = 2;
 
 /// The version of what `--prompt --json` prints: the messages of each call.
-const PROMPTS_VERSION: u32 = 2;
+const PROMPTS_VERSION: u32 = 3;
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let paths = Paths::from_env()?;
@@ -107,9 +107,16 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
                 .map(|call| {
                     let messages = context.messages(call);
                     let tasks: Vec<_> = messages
-                        .tasks
+                        .tasks()
                         .iter()
-                        .map(|task| json!({ "pass": task.pass(), "text": task.text() }))
+                        .map(|task| {
+                            json!({
+                                "stage": task.stage(),
+                                "kind": task.kind(),
+                                "pass": task.pass(),
+                                "text": task.text(),
+                            })
+                        })
                         .collect();
                     json!({ "system": messages.system, "user_start": messages.user_start, "tasks": tasks })
                 })
@@ -297,9 +304,13 @@ fn print_prompts(out: &mut Output, context: &Context) -> io::Result<()> {
         }
         out.line(format_args!("Call {} of {count}", index + 1))?;
         print_message(out, "system", messages.system)?;
-        print_message(out, "user, every pass", &messages.user_start)?;
-        for task in &messages.tasks {
-            print_message(out, &format!("user ends, {} pass", task.pass()), task.text())?;
+        print_message(out, "user, every prompt", &messages.user_start)?;
+        for task in messages.tasks() {
+            let role = match task.kind() {
+                Some(kind) => format!("user ends, {} of {kind}", task.stage()),
+                None => format!("user ends, {} of a claim", task.stage()),
+            };
+            print_message(out, &role, task.text())?;
         }
     }
     Ok(())

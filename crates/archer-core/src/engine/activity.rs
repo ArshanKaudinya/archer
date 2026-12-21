@@ -12,7 +12,6 @@ use crate::context::Unavailable;
 use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventType;
 use crate::finding::FindingId;
-use crate::finding::Pass;
 use crate::model::ModelError;
 use crate::number::grouped;
 use crate::queue::{JobId, Target};
@@ -32,12 +31,12 @@ closed_set! {
         Triage = "triage",
         /// Gathering what the review reads besides the diff.
         Context = "context",
-        /// A call of the correctness pass.
-        Correctness = "correctness",
-        /// A call of the security pass.
-        Security = "security",
-        /// A call of the intent pass.
-        Intent = "intent",
+        /// Asking whether a call has each kind of defect.
+        Screening = "screening",
+        /// Asking for the finding of a suspicious kind of defect.
+        Investigation = "investigation",
+        /// Asking whether a finding is real.
+        Verification = "verification",
         /// The whole-change pass asking which lookups to run.
         WholeChangePlan = "whole_change_plan",
         /// The whole-change pass answering with its findings.
@@ -50,13 +49,13 @@ closed_set! {
 impl From<Stage> for ReviewStage {
     fn from(stage: Stage) -> ReviewStage {
         match stage {
-            Stage::Pass { pass: Pass::Correctness, .. } => ReviewStage::Correctness,
-            Stage::Pass { pass: Pass::Security, .. } => ReviewStage::Security,
-            Stage::Pass { pass: Pass::Intent, .. } => ReviewStage::Intent,
-            Stage::WholeChangePlan => ReviewStage::WholeChangePlan,
-            Stage::Pass { pass: Pass::WholeChange, .. } | Stage::WholeChange => {
-                ReviewStage::WholeChange
+            Stage::Screening { .. } => ReviewStage::Screening,
+            Stage::Investigation { .. } => ReviewStage::Investigation,
+            Stage::Verification { .. } | Stage::WholeChangeVerification => {
+                ReviewStage::Verification
             }
+            Stage::WholeChangePlan => ReviewStage::WholeChangePlan,
+            Stage::WholeChange => ReviewStage::WholeChange,
             Stage::Refutation { .. } => ReviewStage::Refutation,
         }
     }
@@ -482,8 +481,26 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
             write!(f, " ({} left out)", context.dropped)?;
         }
     }
+    not_reviewed(f, summary)?;
     cut_by_time(f, &summary.out_of_time)?;
     first_unavailable(f, &context.unavailable)
+}
+
+/// Writes `; not reviewed: ` and what the model could not review, if there is any.
+fn not_reviewed(f: &mut fmt::Formatter<'_>, summary: &ReviewSummary) -> fmt::Result {
+    let (calls, passes) = (summary.truncated, summary.passes_not_reviewed);
+    let missed: Vec<String> = [
+        (calls > 0)
+            .then(|| format!("{calls} {} too long for the model", plural(calls, "call", "calls"))),
+        (passes > 0).then(|| format!("{passes} {}", plural(passes, "pass", "passes"))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if missed.is_empty() {
+        return Ok(());
+    }
+    write!(f, "; not reviewed: {}", missed.join(", "))
 }
 
 /// Writes `; out of time: ` and what the time budget cut, if it cut anything.
@@ -530,7 +547,7 @@ fn name(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::context::item::Source;
-    use crate::review::ContextSummary;
+    use crate::review::{ContextSummary, Kind};
     use crate::time::Timestamp;
 
     const SHA_A: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
@@ -543,11 +560,12 @@ mod tests {
     #[test]
     fn a_model_call_s_stage_is_named_as_the_review_records_it() {
         let stages = [
-            Stage::Pass { pass: Pass::Correctness, chunk: 1 },
-            Stage::Pass { pass: Pass::Security, chunk: 2 },
-            Stage::Pass { pass: Pass::Intent, chunk: 1 },
+            Stage::Screening { kind: Kind::Condition, chunk: 1 },
+            Stage::Investigation { kind: Kind::Access, chunk: 2 },
+            Stage::Verification { kind: Kind::Intent, chunk: 1 },
             Stage::WholeChangePlan,
             Stage::WholeChange,
+            Stage::WholeChangeVerification,
             Stage::Refutation { chunk: 1 },
         ];
 
@@ -560,7 +578,7 @@ mod tests {
     fn only_a_stage_started_marks_progress() {
         let stage = Activity::StageStarted {
             job: JobId(3),
-            stage: ReviewStage::Correctness,
+            stage: ReviewStage::Screening,
             model_calls: 1,
             time_left: Some(std::time::Duration::from_secs(240)),
         };
@@ -569,7 +587,7 @@ mod tests {
 
         assert!(stage.is_progress());
         assert!(!started.is_progress());
-        assert_eq!(stage.to_string(), "stage    correctness of job 3");
+        assert_eq!(stage.to_string(), "stage    screening of job 3");
     }
 
     #[test]
@@ -735,6 +753,22 @@ mod tests {
         assert_eq!(
             finished_with(summary_with_context(1, 0, &[])),
             "found    nothing  in 9fceb02 (1 call) with 1 item"
+        );
+    }
+
+    #[test]
+    fn a_finished_review_says_what_was_not_reviewed() {
+        let passes = ReviewSummary { calls: 13, passes_not_reviewed: 2, ..Default::default() };
+        let both = ReviewSummary { truncated: 1, passes_not_reviewed: 1, ..passes.clone() };
+
+        assert_eq!(
+            finished_with(passes),
+            "found    nothing  in 9fceb02 (13 calls); not reviewed: 2 passes"
+        );
+        assert_eq!(
+            finished_with(both),
+            "found    nothing  in 9fceb02 (13 calls); not reviewed: 1 call too long for the \
+             model, 1 pass"
         );
     }
 

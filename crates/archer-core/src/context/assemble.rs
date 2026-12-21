@@ -47,7 +47,7 @@ use crate::glob::Glob;
 use crate::index;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Target};
-use crate::review::{self, Budget, Deadline, Messages, Risk, Task, TopLevel, Triage, triage};
+use crate::review::{self, Budget, Deadline, Messages, ReviewPass, Risk, TopLevel, Triage, triage};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 use crate::trust;
@@ -172,9 +172,9 @@ pub struct Context {
     /// What the change touches and how risky it is.
     #[serde(skip)]
     pub(crate) triage: Triage,
-    /// The passes each call runs, with their tasks, as the triage chose them.
+    /// The passes the review runs, as the triage and the items chose them.
     #[serde(skip)]
-    pub(crate) tasks: Vec<Task>,
+    pub(crate) passes: Vec<ReviewPass>,
     /// The analyzers' warnings on the changed lines, which a finding on the same line
     /// gathers when the review merges its findings.
     #[serde(skip)]
@@ -186,10 +186,10 @@ pub struct Context {
 }
 
 impl Context {
-    /// The messages the model receives in `call`, for each pass it runs.
+    /// The messages the model receives in `call`.
     #[must_use]
     pub fn messages(&self, call: &Call) -> Messages {
-        review::call_messages(&call.files, &self.kept(call), &self.tasks)
+        review::call_messages(&call.files, &self.kept(call), &self.passes)
     }
 
     /// The items besides the diff that `call` reads, in prompt order.
@@ -281,8 +281,8 @@ impl Serialize for NumberedItem {
 pub struct Call {
     /// The ids of the items it reads, in prompt order: its diff first.
     pub items: Vec<usize>,
-    /// The tokens of its largest prompt: exactly the messages [`Context::messages`] gives for
-    /// it, system message included, with the longest task of its passes.
+    /// The tokens of its largest prompt: the messages [`Context::messages`] gives for it, system
+    /// message included, with the longest of its tasks and room for the claim it verifies.
     pub tokens: u64,
     /// The items that apply to it but were left out.
     pub dropped: Vec<DroppedItem>,
@@ -513,7 +513,7 @@ fn assemble_within(
         code: CodeItems::default(),
         top_level: TopLevel::new(),
         triage: Triage::default(),
-        tasks: Vec::new(),
+        passes: Vec::new(),
         warnings: Vec::new(),
         notes: Vec::new(),
     };
@@ -538,7 +538,7 @@ fn assemble_within(
     };
     let mut items = Vec::new();
     progress(Step::Intent);
-    let (intent_text, intent_has_request) = sources.intent(&mut items, &mut missing);
+    let (intent_text, intent_states_purpose) = sources.intent(&mut items, &mut missing);
     progress(Step::Notes);
     let loaded = notes::load_at(repo, change.governing(), &request.config.notes.dir);
     let found = sources.notes(&loaded, &mut items, &mut missing);
@@ -567,17 +567,17 @@ fn assemble_within(
     progress(Step::Packing);
     items.sort_by_key(Item::source);
     let triage = triage::assess(&files, &code.touched);
-    let tasks = review::tasks(&files, &triage.tags, &items, intent_has_request);
-    let plan = review::plan_calls(&files, &items, &code.items, &window, &code.top_level, &tasks);
+    let passes = review::passes_for(&files, &items, intent_states_purpose);
+    let plan = review::plan_calls(&files, &items, &code.items, &window, &code.top_level, &passes);
     record_unplanned(&plan, &code.items, &mut missing);
-    let (numbered, mut calls) = numbered(&files, plan, &tasks, window.ratio);
+    let (numbered, mut calls) = numbered(&files, plan, &passes, window.ratio);
     score_risks(&mut calls, &files, &code.touched);
     context.items = numbered;
     context.calls = calls;
     context.code = code.items;
     context.top_level = code.top_level;
     context.triage = triage;
-    context.tasks = tasks;
+    context.passes = passes;
     context.warnings = warnings;
     context.notes = loaded.notes;
     (context.unavailable, context.left_out) = missing.sorted();
@@ -950,7 +950,7 @@ impl Sources<'_> {
                 }
                 let text = intent.item.text().to_owned();
                 items.push(intent.item);
-                (text, intent.has_request)
+                (text, intent.states_purpose)
             }
             Err(error) => {
                 missing.unavailable(Source::Intent, format_args!("it could not be read: {error}"));
@@ -1660,7 +1660,7 @@ fn record_unplanned(plan: &review::CallPlan, code: &CodeItems, missing: &mut Mis
 fn numbered(
     files: &[FileDiff],
     plan: review::CallPlan,
-    tasks: &[Task],
+    passes: &[ReviewPass],
     ratio: TokenRatio,
 ) -> (Vec<NumberedItem>, Vec<Call>) {
     let pieces: Vec<&FileDiff> = plan.calls.iter().flat_map(|call| &call.files).collect();
@@ -1693,7 +1693,7 @@ fn numbered(
             let kept = call.packed.kept.iter().map(|&planned| id_of_planned[planned]);
             ids.extend(kept.clone());
             let context: Vec<&Item> = kept.map(|id| &numbered[id - 1].item).collect();
-            let messages = review::call_messages(&call.files, &context, tasks);
+            let messages = review::call_messages(&call.files, &context, passes);
             Call {
                 items: ids,
                 tokens: ratio.tokens(messages.largest_prompt_bytes()),
@@ -2363,7 +2363,7 @@ mod tests {
                 context.budget.answer_tokens,
                 context.budget.ratio_source
             ),
-            (WINDOW, 2048, RatioSource::Default)
+            (WINDOW, 1920, RatioSource::Default)
         );
     }
 
@@ -2406,7 +2406,7 @@ mod tests {
         // Room for everything but the line history and the related note, the last two to go.
         let prompt = all - roomy.items[9].tokens - roomy.items[8].tokens;
         let window = (0..=u64::from(u32::MAX))
-            .find(|&window: &u64| (window - window.div_ceil(20)).saturating_sub(2048) >= prompt)
+            .find(|&window: &u64| (window - window.div_ceil(20)).saturating_sub(1920) >= prompt)
             .unwrap();
         fixture.config.model.context_tokens = u32::try_from(window).unwrap();
 
@@ -2513,7 +2513,7 @@ mod tests {
     #[test]
     fn every_item_is_one_that_a_call_reads_or_dropped() {
         let mut fixture = Fixture::new();
-        fixture.config.model.context_tokens = 10_240;
+        fixture.config.model.context_tokens = 8192;
         let body = |first: &str, value: u32| {
             let lines: Vec<String> = (0..60).map(|at| format!("    x{at} = {value}\n")).collect();
             format!("{first}{}", lines.concat())
@@ -2528,9 +2528,9 @@ mod tests {
             write(fixture.dir.path(), path, &content);
         }
         write(fixture.dir.path(), "z.py", "def gamma():\n    alpha()\n");
-        // The diffs of both files fit one call, but not with the notes of both.
+        // The diffs of both files fit one call, but not with the message and the notes of both.
         for folder in ["p", "q"] {
-            let note = "Keep it right. ".repeat(240);
+            let note = "Keep it right. ".repeat(190);
             let note = format!("---\nscope: {folder}/**\ntype: invariant\n---\n{note}\n");
             write(fixture.dir.path(), &format!(".archer/notes/{folder}.md"), &note);
         }
@@ -2538,7 +2538,10 @@ mod tests {
         for (path, content) in files(2) {
             write(fixture.dir.path(), path, &content);
         }
-        fixture.head = commit(fixture.dir.path(), "Change two functions");
+        fixture.head = commit(
+            fixture.dir.path(),
+            &format!("Change two functions\n\n{}", "Both count from two. ".repeat(90)),
+        );
         let model = rule_extractor();
 
         let context = fixture.assemble(Ok(&model));
@@ -2837,7 +2840,7 @@ mod tests {
         for call in &context.calls {
             let messages = context.messages(call);
             assert_eq!(call.tokens, TokenRatio::DEFAULT.tokens(messages.largest_prompt_bytes()));
-            assert!(call.tokens <= 8192 - 410 - 2048, "{}", call.tokens);
+            assert!(call.tokens <= 8192 - 410 - 1920, "{}", call.tokens);
         }
     }
 

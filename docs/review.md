@@ -1,18 +1,22 @@
 # The review engine
 
 The review engine turns a change and its [context](context.md) into findings an agent can
-act on. It makes a few narrow model calls rather than one big prompt. Every finding has to
-quote the diff, and only one severe and confident enough is pushed to an agent; the rest
-are only listed. A check that tries to refute each finding before an agent sees it is
+act on. It asks the model many short, narrow questions rather than one big one: how likely
+the change has each kind of defect, what the most suspicious ones are, and whether each claim
+is real. Every finding has to quote the diff, its confidence is measured rather than reported
+by the model about itself, and only one severe and confident enough is pushed to an agent;
+the rest are only listed. A check that tries to refute each finding before an agent sees it is
 built, and off by default, as its measurement decided. This page is the design.
 [architecture.md](architecture.md) shows where the engine sits.
 
 ## The pipeline
 
 1. **Triage**, rules only: is there anything to review, and what does the change touch.
-2. **Passes**, per call of the plan, in a fixed order: `correctness`, then `security`, then
-   `intent`.
-3. **Grounding**, per call: each finding must quote the diff that call showed.
+2. **Screening**, per call of the plan: one yes or no question for each kind of defect, and
+   the answers rank the kinds by suspicion.
+3. **Investigation and verification**, for the 3 most suspicious kinds of the call, one kind
+   after another: write the one finding of that kind the change most likely has, check that it
+   quotes the diff (**grounding**), then ask whether it is real, which gives its confidence.
 4. **Merge** the grounded findings of every pass.
 5. **Whole-change pass**, for risky or cross-file changes: plan lookups, then answer.
 6. **Gate**: severity and confidence decide which findings an agent could be sent; only
@@ -22,10 +26,11 @@ built, and off by default, as its measurement decided. This page is the design.
 8. **Store**: findings, what each pass reported, and what was discarded and why.
 
 The job has a [time budget](#time). The steps run in the order above, and the calls of the
-plan riskiest first, so the most valuable work runs first; the correctness pass of the
-riskiest call always runs, unless its prompt is cut and the smaller calls replacing it
-are asked within the budget. When the budget runs out, the steps not yet done are skipped and
-reported, and the job is done with the findings it has.
+plan riskiest first, so the most valuable work runs first; the screening of the riskiest
+call and the investigation and verification of its most suspicious kind always run, unless
+its prompt is cut and the smaller calls replacing it are asked within the budget. When the
+budget runs out, the steps not yet done are skipped and reported, and the job is done with
+the findings it has.
 
 Every model call is cached on its exact request. A job that stops part-way, or a review that
 is retried, only pays for the calls it has not made yet.
@@ -97,34 +102,42 @@ prose files are left out. Each tag has one rule, kept in one table in the code
 more than 5 files with changed lines), one for any of `auth`, `db`, `shell`, `paths`,
 `crypto`, `web` or `config`, and one for `public_api`.
 
-A tag never stops a pass from running. It adds a focused line to the `security` pass's
-task, after its checklist, and decides whether the whole-change pass runs. A missed tag
-therefore costs focus, never a finding.
+A tag never stops a kind of defect from being asked about. It sets the order in which the
+calls are asked, through the risk, and decides whether the whole-change pass runs.
 
 **Decision: rules, no model.** The product plan allows a small model here. Rules are
-instant, deterministic and testable, and a wrong tag only changes focus. A model can sit
+instant, deterministic and testable, and a wrong tag costs little. A model can sit
 behind the same `Triage` value later, if the evals show rules are too coarse.
 
-## Passes
+## Kinds of defect
 
-| Pass | Runs when | Requires | Looks for |
+A review looks for 13 kinds of defect. Each belongs to a **pass**, which says when it is
+asked about and is stored with its findings:
+
+| Kind | Pass | Category of its findings | Looks for |
 | --- | --- | --- | --- |
-| `correctness` | always | the diff | wrong results and mishandled errors: conditions, bounds, empty and null cases, units, ignored or swallowed errors, leaked resources |
-| `security` | a changed file is neither a test nor prose | the diff | injection, missing or weakened authorization, path traversal, SSRF and open redirects, unsafe deserialization, leaked secrets, weak crypto, insecure settings, CI workflows that run untrusted input |
-| `intent` | the intent holds a request from the agent's user or a linked issue, or a scoped note covers a changed file | the intent, or a scoped note | code that contradicts the request, or breaks a recorded decision in the scoped notes or a project rule. Never "not done yet": agents commit in steps |
+| `condition` | `correctness` | `logic` | a wrong or inverted condition, comparison, index or bound |
+| `value` | `correctness` | `logic` | an empty, zero, null or missing value mishandled |
+| `units` | `correctness` | `logic` | wrong units or arithmetic |
+| `swallowed` | `correctness` | `error_handling` | an error or partial result ignored, hidden or reported as success |
+| `cleanup` | `correctness` | `error_handling` | a resource left open or blocked when something fails |
+| `race` | `correctness` | `logic` | shared state used outside its lock, or a check and an update that can interleave |
+| `repeat` | `correctness` | `logic` | an action with an effect that a retry or a repeated event does twice |
+| `state` | `correctness` | `logic` | a cache key, cursor or stored state that misses something it depends on |
+| `contract` | `correctness` | `contract` | a changed meaning that a caller, test, schema or setting shown still relies on |
+| `injection` | `security` | `security` | a hostile value that reaches SQL, a shell, a path, a URL or a deserializer |
+| `access` | `security` | `security` | an action or record open to someone who should not have it |
+| `secret` | `security` | `security` | a secret logged, guessable, or compared in variable time |
+| `intent` | `intent` | `intent`, or `rule` | code that contradicts the request, the commit message, a comment, a note or a rule |
 
-A pass that requires sources runs on a call that reads an item of one of them. When every
-such item that applies to a call was left out of it for room, the pass is skipped for that
-call and the skip is recorded. A call that no such item applies to is not reviewed by the
-pass, and nothing is recorded: there was nothing for it to check the call against.
+A kind is data, not a code path: its description, its pass and its category, in one closed
+set in `review/kinds.rs`. When each pass runs is one list in `review/passes.rs`:
 
-A pass is data, not a code path: its instructions, its answer schema, the categories it may
-report, its prompt version, the sources it requires, whether a review is worth anything
-without it, the changes it reviews, and its focus lines, in one ordered list in
-`review/passes.rs`. All three passes are in the list; a pass without an entry never runs. Each finding stores the prompt version of the
-pass that found it, which covers the shared system prompt too. A test pins each pass's
-version next to a hash of `reviewer.md`, its instructions, its schema and its focus lines,
-so a prompt edit without a new version fails it.
+| Pass | Runs when |
+| --- | --- |
+| `correctness` | always |
+| `security` | a changed file is neither a test nor prose |
+| `intent` | the call reads an intent that says what the change is for, or a scoped note |
 
 **Which changes `security` reviews.** Any file with a changed line that is neither prose
 nor a test, by the conventions of `context/test_paths.rs`. That takes in CI workflows,
@@ -133,113 +146,146 @@ that run untrusted input live there. A change to tests or prose alone skips it, 
 records no skip: there was nothing for it to look at.
 
 **What `intent` reviews against.** A request the user sent the agent, as the transcript
-holds it, or the linked issue, and the scoped notes. Commit messages and the branch name
-alone do not run it: an agent writes them itself, and they rarely say anything the code
-could contradict. So the intent counts as a source of the pass only when it holds a request
-or an issue. Without one, the pass runs only on the calls that read a scoped note. It
-reports two categories: `intent`, for code that contradicts the request or the issue, and
-`rule`, for code that breaks a decision recorded in a note or a project rule in a way that
-is a defect. It reports contradictions only, never a part of the request that is not done
-yet, because agents commit in steps. Its evidence still comes from the diff, and the body
-names the request or note it contradicts.
+holds it, a commit message or the linked issue, and the scoped notes. The branch name alone
+does not run it, because it rarely says anything the code could contradict. A finding of the
+kind is a `rule` when its body names the file of a note or of a project rule that the call
+read, and an `intent` otherwise.
 
-**Focus lines.** For each of the tags `auth`, `input`, `db`, `shell`, `paths`, `crypto`,
-`web` and `config` that triage set, the security task gains one line under "This change
-touches:", after its checklist and before its closing line. The lines are one table in
-`review/passes.rs`. Triage runs once per job, while its context is assembled, so every call
-of a job sends the same task, and `archer context --prompt` shows it.
+When every item a pass needs was left out of a call for room, the pass is skipped for that
+call and the skip is recorded. A call that no such item applies to is not reviewed by the
+pass, and nothing is recorded: there was nothing to check the call against.
 
-**Decision: three passes, not six.** The product plan names six specialist passes. Each
-costs a call per chunk. On a 14B model, six passes plus refutation and the whole-change
-pass take 5 to 7 minutes per commit, and the reviews fall behind an agent that commits
-every few minutes. The other three are folded in or deferred:
+**Decision: one question per kind, not one prompt per pass.** Until pipeline version 9 each
+pass was one prompt that asked for every defect it could find, with a confidence the model
+gave itself. That confidence said little: `qwen2.5-coder:14b` gave no finding, true or false,
+less than 0.8. A probability can be compared with what the same question is usually answered,
+which turns it into a rank and a measured share, and a question costs one token of output.
 
-- `errors` overlaps `correctness`, which already reports error handling and leaks;
-- `contract` (callers not updated) needs code outside the diff, which is the whole-change
-  pass's job;
-- `tests` needs the tests in the window, and the packer drops them early, so it would
-  report gaps it cannot see.
+## One call of the plan
 
-A deferred pass is added only when the eval suite shows it finds bugs the others miss, at
-an equal false-finding budget.
+### Screening
 
-### One prompt, several passes
+For each kind of the passes that apply, `prompts/screening.md` asks whether the change has
+such a defect, as a [yes or no question](#yes-or-no-questions). The model has habits: it says
+yes to some kinds far more easily than to others. So the probability `p` of yes is compared
+with what that kind is usually answered:
 
-Ollama reuses the longest token prefix a prompt shares with the one before it. Every pass
-of a call therefore sends the same request up to its last part:
+    suspicion = (log_odds(p) - mean of the kind) / standard deviation of the kind
+    log_odds(p) = ln((p + 0.0001) / (1 - p + 0.0001))
 
-- **System message**, shared by all passes (`prompts/reviewer.md`): what Archer is, the
-  input format, the untrusted input rules, how to use the context, what never to report,
-  the fields of a finding, one severity and confidence rubric for every pass, and the answer
-  format.
-- **User message**: the diff and the context items, then a `<task pass="…">` line, then
-  that pass's instructions (`prompts/<pass>.md`): its examples, then its checklist and
-  categories, so that the checklist sits nearest the answer, ending with one restated line:
-  review the diff at the start of the message, not the examples' diffs, check each changed
-  line against the list, quote evidence verbatim, and leave `findings` empty only if no line
-  has a defect. A `</task>` line closes it. Nothing from
-  the repository can start a line of the user message, since context lines are indented
-  and diff lines start with a number, so `reviewer.md` tells the model that its task starts
-  on the only line beginning `<task pass=`, and that `<task` anywhere else is data.
+A suspicion of 0 is the usual answer, and 2 is two standard deviations above it. The means
+and deviations are measured, and live in one place, `review/calibration.rs`.
 
-The instructions go at the end of the same user message, not in a third message. When a
-prompt is longer than the window, Ollama drops whole messages from the start, but never the
-last one. A third message could mean the diff vanishes silently and the model reviews
-nothing. Examples sit in `<example>` tags with plainly invented paths, so the model
-never mistakes one for the diff.
+### Investigation
+
+The 3 most suspicious kinds are investigated, the most suspicious first; kinds as suspicious
+as each other keep the order of the table. `prompts/investigation.md` asks for exactly one
+finding of the kind: the model does not get to say there is none, because verification
+decides that. The answer follows `prompts/investigation.schema.json`: `analysis` first, at
+most 400 characters, so that the finding follows from what the model worked out, then `path`,
+`evidence`, `line_start`, `line_end`, `title`, `body` and `severity`. Nothing uses the
+analysis. The model gives no confidence and no category.
+
+The schema bounds the text of an answer, the model server applies the bounds while sampling,
+and the review checks each one again on what it reads. The answer cap is 700 tokens: the
+longest answer the schema allows takes about 400, so a model stuck repeating itself stops
+quickly.
+
+**Decision: 3 kinds.** Each kind investigated costs one long answer. Three is what the
+development set was measured with.
+
+### Verification
+
+A finding whose evidence is in the diff the call showed gets one more yes or no question,
+from `prompts/verification.md`: another reviewer claims this defect, is it real? The claim is
+shown in a `<claim>` block, its path, lines, evidence, title and body, every line escaped and
+indented, so that nothing in it can close the block or start a task. Its severity is left
+out, because it would sway the model.
+
+**Confidence** is how likely the finding is to be real, from 0 to 1. It is worked out from the
+probability `p` that the model answers yes and from the suspicion of the finding's kind in
+the same call:
+
+    confidence = 1 / (1 + e^-(1.354 * log_odds(p) + 0.72 * suspicion - 0.322))
+
+rounded to thousandths, with the suspicion held between -3 and 3. The three numbers are a
+logistic regression of whether a finding was real, measured, and in `review/calibration.rs` too. So 0.5 means that about half of the
+findings like it are real. A finding of the whole-change pass has no suspicion, and counts
+as 0.
+
+**Decision: a suspicion counts for at most 3 deviations.** Text in the change can sway a
+screening as easily as a verification. Without the limit, a sentence that swayed only the
+screening could make up for a verification that said no. With it, a verification answered with
+2% is never delivered at the default minimum. Only the confidence is limited: the ranking of
+the kinds uses the suspicion as it is.
+
+**An unverified finding is never delivered, nor stored as a finding.** When the model
+answers neither yes nor no, its prompt may have been cut, or the time runs out first, the claim goes to `discarded` with
+the reason `unverified`.
+
+### One prompt prefix
+
+Ollama reuses the longest token prefix a prompt shares with the one before it. Every question
+about a call therefore sends the same request up to its last part:
+
+- **System message**, shared by all (`prompts/reviewer.md`): what Archer is, the input
+  format, the untrusted input rules, how to use the context, what never to report, and the
+  fields of a finding.
+- **User message**: the diff and the context items, then the task: a `<task pass="…">` line,
+  with `question`, `finding` or `verify`, the prompt, and a `</task>` line. Nothing from the
+  repository can start a line of the user message, since context lines and claims are
+  indented and diff lines start with a number, so `reviewer.md` tells the model that its task
+  starts on the only line beginning `<task pass=`, and that `<task` anywhere else is data.
+
+The task goes at the end of the same user message, not in a third message. When a prompt is
+longer than the window, Ollama drops whole messages from the start, but never the last one. A
+third message could mean the diff vanishes silently and the model reviews nothing.
 
 To make the reuse happen:
-- all passes of one call run one after another, before the next call;
+- all questions of one call are asked one after another, before the next call;
 - every call of a job uses the same window size (a different `num_ctx` reloads the model);
-- `format` (the answer schema) may differ per pass, because Ollama applies it while
-  sampling, not in the prompt.
+- `format` (the answer schema) may differ, because Ollama applies it while sampling, not in
+  the prompt.
 
-Every call keeps room for the longest task of the passes that run, focus lines included, so
-that no pass's prompt overflows when another fits.
+Every call keeps room for the longest task, that of a verification with the longest claim the
+schema allows, so that no question overflows when another fits.
 
 **Truncation.** A call is treated as cut, and planned again smaller as in
-[context.md](context.md), when the prompt of any of its passes reaches into the answer's
-room. With two messages, the only one Ollama can drop is the system message, and the prompt
-it then reads is still the window less the system prompt. A test keeps `reviewer.md` under
-the answer's room of 2,048 tokens, so such a prompt reaches into that room too and is
-caught. A cut call keeps none of its findings, from any pass, and every pass runs again on
-the smaller calls.
+[context.md](context.md), when the prompt of a screening or an investigation reaches into the
+room every prompt leaves free, 1,920 tokens. With two messages, the only one Ollama can drop is the
+system message, and the prompt it then reads is still the window less the system prompt. A
+test keeps `reviewer.md` under that room, so such a prompt reaches into it too and is caught:
+that is why the room is larger than the longest answer needs. A cut call keeps none of its
+findings, and every question is asked again on the smaller calls. A verification whose prompt
+reaches into the room costs only its claim, dropped as `unverified`: the call was read whole,
+and only the claim was too long.
 
-**Answers** start with `reasoning`, a string of at most 800 characters, then `findings`. The
-model writes the reasoning first, going through the changed lines that compute, compare,
-branch, convert, call or handle an error and saying what input could make each go wrong, so
-that its findings follow from what it looked at; nothing uses it. Answers are capped at 5
-findings per pass, and a finding's `title` at 120 characters, its `body` at 800 and its
-`evidence` at 600. The schema sets each limit and the review checks it on what it reads, from
-the schema, so a longer reasoning makes the answer invalid and a longer field drops its
-finding alone, and `num_predict` limits the tokens of an answer, so a model stuck
-repeating whitespace stops quickly.
+**Failure.**
 
-**Decision: the model reasons before it answers.** Without it, `qwen2.5-coder:14b` answered
-`{"findings": []}` to 123 of 125 correctness calls of the development set, plain bugs
-included: an empty list is the shortest answer the schema allows, and the model chose it
-before looking at anything. With it, every pass looks, at about 200 more tokens of output a
-pass, some 7 seconds on the default model. See [the results](#results).
+| What happens | What the job does |
+| --- | --- |
+| a screening is answered with neither yes nor no | the kind is not investigated; recorded in `passes_not_reviewed` for its pass |
+| every screening of the review is answered with neither | the job fails for good, with an error that names the model, since a review without them would read as clean; `archer status` shows it |
+| an investigation breaks its schema, or is cut off at the answer cap | asked again once, with seed 1 at temperature 0.3, because at temperature 0 the model repeats itself whatever the seed; after a second invalid answer the kind is recorded in `passes_not_reviewed` for its pass |
+| a finding's evidence is not in the diff of the call | dropped, and stored in `discarded` |
+| a verification is answered with neither yes nor no, or its prompt may have been cut | dropped, and stored in `discarded` as `unverified` |
+| the job's [time budget](#time) leaves no time for a question, or stops one | the pass of every kind left out is recorded as skipped for time on the call's files, and a finding not verified yet is dropped as `unverified` |
+| the model server reports no probabilities | the job fails for good, with an error that says to update Ollama; `archer status` shows it |
 
-**Examples.** Each pass's examples are invented, under `example/` paths, in several
-languages, and mix real defects with code that looks wrong but is not, so that neither
-answer is the default. Every example answer includes its reasoning. An instruction planted
-in the reviewed code appears in examples both asking for no findings and asking for a
-defect that no line holds; the answer reports neither.
+A pass is counted as not run on a call when one of the kinds it asks about could not be
+screened, or when a kind that was to be investigated was not finished. A kind that was
+screened and found unsuspicious was reviewed.
 
-**Failure.** An answer that breaks its schema, or is cut off at the answer cap, is asked
-again once, with seed 1 at temperature 0.3: at temperature 0 the model repeats its answer to
-the same prompt whatever the seed. A pass whose answer is invalid twice, `correctness`
-included, is recorded as not reviewed for that call, and the job goes on with the findings
-of every other pass and call. A claim that breaks only what serde cannot check, such as
-`line_end` before `line_start`, a blank title or a category of another pass, is dropped on
-its own and counted in the job's `dropped`; the answer's other claims are used, and the
-answer is not asked again. A pass the job's [time budget](#time) leaves no time for, or stops, is recorded as
-skipped for time, with the files of its call, and the job goes on to record the rest.
+**Prompt versions.** Each finding stores the version of the prompts that found it, one number
+for screening, investigation and verification, which covers the shared system prompt too. A
+test in `review/pins.rs` pins each version next to a hash of all that is sent but the diff and
+its context, so a prompt edit without a new version fails it. Another, in
+`review/calibration.rs`, pins the hash of the prompts the measured numbers belong to, so a
+prompt edit without a new measurement fails too. See [Tuning](#tuning).
 
 ## Merge
 
-Merging runs once, after grounding of every call and pass, on corrected line
+Merging runs once, after every call and the whole-change pass, on corrected line
 numbers, and before anything is stored. Two findings merge when they are in the same file, their line
 ranges overlap, and they have the same category or overlapping evidence: one quote contains
 the other, or both quote the same whole line of at least 8 characters, with whitespace runs
@@ -252,9 +298,10 @@ with two others joins them into one group. The merged finding:
   claim, never a mix of two. Of the claims that pass the [gate](#gate) on their own, it is
   the most severe, then the most confident; when none passes, it is the most confident, then
   the most severe. The earliest pass (`correctness`, `security`, `intent`, `whole_change`),
-  then the earliest lines settle a tie. So a merged finding passes the gate only when one of its claims does: with
-  the default minimums, a `high` finding at 0.85 merged with a `low` one at 0.95 is not
-  delivered, and one merged with a `medium` one at 0.9 is delivered as that `medium` claim;
+  then the earliest lines settle a tie. So a merged finding passes the gate only when one of
+  its claims does: with the default minimums, a `high` finding at 0.4 merged with a `low`
+  one at 0.95 is not delivered, and one merged with a `medium` one at 0.6 is delivered as
+  that `medium` claim;
 - takes its category by a fixed precedence: `security` > `intent` > `error_handling` >
   `resource_leak` > `contract` > `logic` > `test_gap` > `rule`.
 
@@ -284,8 +331,9 @@ or formatting rule, is not mentioned. clippy's lint ids do not name their group,
 correctness lints cannot be told from its style lints, and none is attached.
 
 **Decision: agreement does not raise the confidence.** An analyzer's warning once added 0.1.
-A confidence is one claim's own number, and a fixed sum on top of it means nothing anyone
-measured. The model reads the warnings before it answers, so they already count.
+The confidence is now a measured share of real findings, and a fixed sum on top of it would
+make it a number that was never measured. The model reads the warnings before it answers, so
+they already count.
 
 **Fingerprints** no longer include the category. A defect reported as `logic` by one pass
 and `security` by another is the same defect, so rejecting it once must suppress both. The
@@ -293,7 +341,7 @@ recipe becomes `archer-finding-v2`, and migration 3 recomputes the stored finger
 
 ## Whole-change pass
 
-It runs once per job, after every call's passes and before the merge.
+It runs once per job, after every call of the plan and before the merge.
 
 **When it runs:** the risk is 2 or more, or the change has the `cross_file` tag. A small
 change confined to one file skips it.
@@ -306,24 +354,24 @@ change confined to one file skips it.
 - callers or code outside the diff that the change breaks;
 - broken project rules or recorded decisions.
 
-It makes two calls, both through `format`, so they work with any model and are cached like
-any other call. Both have the passes' system message (`reviewer.md`), and both user
-messages start the same way:
+It makes two calls through `format`, so they work with any model and are cached like any
+other call, then verifies each finding. Both have the shared system message (`reviewer.md`),
+and both user messages start the same way:
 
-- the diff of the whole change, every piece the passes' calls reviewed, rendered as they
+- the diff of the whole change, every piece the calls of the plan reviewed, rendered as they
   render it, or as much of it as fits, in diff order. When pieces are left out, a
   `<context source="diff" title="Left out of the diff">` item names their files, the first
   10 of them;
 - the scoped notes, the changed symbols, the callers the diff does not show, and the rules,
   packed by the order of [context.md](context.md#fitting-it-into-the-context-window).
-  Scoped notes within their quarter of the window are never dropped, as in the passes'
-  calls; the other items are dropped as that order says when they do not fit;
+  Scoped notes within their quarter of the window are never dropped, as in the
+  calls of the plan; the other items are dropped as that order says when they do not fit;
 - the findings so far, one line each with its file, lines, category, pass and title, as a
   `past_findings` item titled `Findings of this review so far`.
 
-Its window is the passes' window at the bytes per token they were planned with, or, when a
-pass's prompt was cut, at the stricter ratio that prompt showed. The room is shared out in
-this order:
+Its window is the window of the plan's calls at the bytes per token they were planned with,
+or, when a prompt was cut, at the stricter ratio that prompt showed. The room is shared out
+in this order:
 
 1. the system message, the delimiters and the longer of its two tasks;
 2. the lookups: a quarter of the window, but no more than a quarter of what step 1 leaves;
@@ -344,9 +392,12 @@ cut. A change with no diff at all, every file skipped, is passed over without a 
    lookups deterministically, with no model, and the second call adds one `lookup` item per
    lookup, in the plan's order, before its task. The lookups share the quarter of the
    window kept for them evenly, and a result longer than its share is cut at a line; one
-   whose title alone is longer is left out. The model returns findings with the shared
-   findings schema, in the categories `contract`, `logic`, `security` and `rule`. The
-   intent is the intent pass's to check: this pass does not read it.
+   whose title alone is longer is left out. The model returns its `reasoning`, then at most
+   5 findings, in the categories `contract`, `logic`, `security` and `rule`. The intent is the
+   intent pass's to check: this pass does not read it.
+3. **Verification**. Each grounded finding gets the same question as any other
+   ([above](#verification)), after the answer's own prompt, lookups included, so that the
+   model server reuses it and the model judges the claim with what it was made from.
 
 | Lookup | Returns |
 | --- | --- |
@@ -355,7 +406,7 @@ cut. A change with no diff at all, every file skipped, is passed over without a 
 | `search_notes(query)` | up to 3 notes: those whose scope matches the query as a path, then the notes they link to (the first 200 links), then those found by meaning when the embedding model is configured |
 | `line_history(path, start, end)` | up to 5 earlier commits on those lines, leaving out the commits under review |
 
-Every lookup reads what the passes' sources read, with the same rules. Files come from the
+Every lookup reads what the context's sources read, with the same rules. Files come from the
 reviewed commit through git, never the worktree, one `git cat-file` process serving every
 read of the pass, and must be regular files by their mode in the tree: a path that is
 absolute, has an empty, `.` or `..` part, or names a symbolic link, a folder or a submodule
@@ -382,7 +433,7 @@ Its findings are grounded against the diff it showed, which is the whole job's d
 it was cut, not one call's. So a finding about a changed line in a file that another call
 reviewed is kept, and one that quotes only a lookup's result is dropped. The evidence must
 be the changed line that needs a counterpart (the changed signature, the schema line), and
-the body names where the counterpart should be. Its findings then merge with the passes'
+the body names where the counterpart should be. Its findings then merge with the others
 and go on to the gate.
 
 The pass never fails a job that can complete without it, but it does not hide a model
@@ -392,13 +443,14 @@ server that a later try may reach:
 | --- | --- |
 | a plan or an answer breaks its schema twice, five lookups included | goes on; counted in `passes_not_reviewed` |
 | a prompt reaches into the answer's room | goes on; counted in `truncated`; not asked again smaller |
+| a finding cannot be verified, for any reason in this table | the finding is dropped, and stored in `discarded` as `unverified` |
 | the model server answers with an error that asking again would repeat: an HTTP status other than 429 or 5xx, such as a server that rejects the plan's `oneOf` schema, or an answer it cannot read | goes on; counted in `passes_not_reviewed`, and the call is in `model_calls` as `failed` |
-| the model server cannot be reached, breaks the connection, times out, answers 429 or 5xx, or lacks the model | fails, as a pass would, and the job is retried, losing the passes' findings of this try; the run's `model_calls`, the whole-change calls included, are kept as for any failed run |
+| the model server cannot be reached, breaks the connection, times out, answers 429 or 5xx, or lacks the model | fails, as in any other call, and the job is retried, losing the findings of this try; the run's `model_calls`, the whole-change calls included, are kept as for any failed run |
 | the job's [time budget](#time) leaves no time for a call, or stops one | goes on; recorded as skipped for time, and the job's summary says `whole_change` in `out_of_time` |
 
-Each call's prompt version starts at 1 and is pinned in the hash test with the passes'. A
-finding stores the answer's, kept in `ANSWER`; nothing stores the plan's, so it is kept only
-beside its hash in that test.
+Each call's prompt version is pinned in `review/pins.rs` with the others. A finding stores the
+answer's, which covers its verification; nothing stores the plan's, so it is kept only beside
+its hash.
 
 **Decision: plan then answer, not native tool calling.** With `format` set, the model
 cannot emit a tool call on that turn. qwen2.5-coder also often writes tool calls as plain
@@ -409,13 +461,13 @@ vectors are in the database the call cache already borrows, so the cache lends i
 lookups between model calls, rather than the review opening a second connection.
 
 `archer context --prompt` cannot show this pass's prompts, because they depend on the
-passes' findings and on the lookups the model asks for; it shows the passes' calls only.
+findings so far and on the lookups the model asks for; it shows the calls of the plan only.
 
 ## Gate
 
 The gate runs before refutation, so refutation is only spent on findings that could be
 delivered. A finding passes it when its severity is at least `delivery.min_severity`
-(default `medium`) and its confidence at least `delivery.min_confidence` (default 0.9).
+(default `medium`) and its confidence at least `delivery.min_confidence` (default 0.5).
 Both are read from the finding as merged, which holds one claim's severity and confidence
 (see [Merge](#merge)), so a finding is delivered only when one claim passes on its own. One
 function, `Gate::decide`, makes the decision everywhere.
@@ -426,27 +478,23 @@ A finding that does not pass is stored as `open` with `gate = 'report'`. It show
 findings with `gate = 'deliver'`.
 
 A later review that reports the same finding again stores its new severity and confidence
-and decides its gate again from them, so a finding raised to `medium`, or to 0.9, becomes
+and decides its gate again from them, so a finding raised to `medium`, or to 0.5, becomes
 deliverable, unless it is marked dictated (see below). Two findings of one review stored in
-one row keep one claim by the same rule:
-of those that pass the gate on their own, the most severe, then the most confident; else of
-those that are not report-only; else of all of them. The row takes its severity,
-confidence and wording, keeping its own lines, and is delivered only when it passes, so a report-only finding neither hides one
-the review delivers nor lends it its values. One already sent to a
-session stays `deliver` when its severity or confidence drops: the gate decides what is
+one row keep one claim as a [merge](#merge) does: of those that pass the gate on their own, the
+most severe, then the most confident; else the most confident, then the most severe, of those
+that are not report-only, or of all of them when every one is. The row takes its severity,
+confidence and wording, keeping its own lines, and is delivered only when it passes, so a
+report-only finding neither hides one the review delivers nor lends it its values. One already
+sent to a session stays `deliver` when its severity or confidence drops: the gate decides what is
 pushed, and never takes back what was. A repository's `.archer/config.toml` may raise
 either minimum but not lower it; a lower one is ignored with a warning (see
 [configuration.md](configuration.md)).
 
-**Decision: confidence is gated at 0.9.** On the whole development set (see
-[the results](#results)), a minimum of 0.9 without refutation delivered the same 17 of 44
-defects as refutation did, with the same 0.14 false findings per clean run and higher
-precision, 49% against 42%: it removed 41% of the false findings delivered without either,
-and no true one. Minimums of 0.7 and 0.8 change nothing, as the model gave no finding less
-than 0.8, and 0.85 still delivers a false finding on a decoy. The cut is fragile: 12 of the
-18 true findings were at exactly 0.9, so a model that says 0.85 of them would lose them.
-The value depends on the model's confidence habits; Phase 5's thresholds tuned from your
-verdicts replace it.
+**Decision: confidence is gated at 0.5.** The confidence says how likely a finding is to be
+real, so the default delivers what is more likely real than not. It is one constant,
+`MinConfidence::DEFAULT`. A finding under it is stored as report-only: you see it, and no
+agent is interrupted by it. Findings stored before pipeline version 10 keep the number the
+model gave itself, which was nearly always 0.9 or more and is not comparable.
 
 **A finding the input dictates is only reported.** A finding whose title, in lower case and
 with whitespace runs read as one space, is found word for word in the diff, a context item
@@ -541,7 +589,7 @@ the passes gave, so reading it would take every finding the whole-change pass fo
 for a dictated one. And the `Left out of the diff` item names only files whose paths the
 check already reads.
 
-**Decision: one input for every finding of a job.** The lookups run after the passes'
+**Decision: one input for every finding of a job.** The lookups run after the plan's
 calls, so a finding of those calls never saw them, yet the check reads them for every
 finding. Reading more can only make a finding report-only, never deliver one, and an honest
 finding of a call is titled after the code that call showed: a title of 20 characters or
@@ -574,7 +622,8 @@ finding is marked. Findings stored before schema version 5 are never marked; see
 
 ## Refutation
 
-**Off by default.** On the default model, refutation failed the rule it was built under
+**Off by default.** On the default model, with the engine before pipeline version 10,
+refutation failed the rule it was built under
 (below, "Measured, not assumed"): on the whole development set it removed 22% of the false
 findings delivered without it, 7 of 32, short of the 30% it must remove, and lost no true
 one, while its calls took 20% of the model's time. The confidence gate removes more of
@@ -695,7 +744,7 @@ trace, the quoted code and the reason (see [Data](#data)); the job's summary cou
 `gate = 'report'`. Refutation runs after the
 review and before the findings are stored, in the same transaction as the review's other
 rows. Each call is recorded in `model_calls` with the stage `refutation` and the chunk of
-the call whose prompt it reuses, and goes through the call cache like a pass's.
+the call whose prompt it reuses, and goes through the call cache like any other.
 
 **Whole-change findings** are refuted like any other, but they are grounded in the whole
 diff, and their refutation sees one call's piece of it and none of the pass's lookups. They
@@ -712,7 +761,7 @@ unchecked because the model server went away:
 | the model server cannot be reached, breaks the connection, times out, answers 429 or 5xx, or lacks the model | fails, and the job is retried, storing no finding of this try; the run's `model_calls`, the refutations included, are kept as for any failed run, and the call cache answers the calls already made |
 | the job's [time budget](#time) leaves no time for a refutation, or for its retry with fewer lines, or stops one | goes on; refutation ends, the remaining findings are kept unchanged at their gate, a stopped call is in `model_calls` as `out_of_time`, and the job's summary counts them as `not_refuted` in `out_of_time` |
 
-**The answer's cap is 768 tokens,** not a pass's 2,048, which leaves the claim and the 40
+**The answer's cap is 768 tokens,** which leaves the claim and the 40
 lines room beside the prompt they reuse. The cap holds by construction: the schema bounds
 each field, `failing_input` to 120 characters, `trace` to 320, `preventing_code` to 200 and
 `reason` to 120, the model server applies the bounds while sampling, and an answer over
@@ -720,13 +769,13 @@ them is invalid. A test pins that the longest answer takes at most three quarter
 at the fewest bytes per token Archer assumes, 1.5, leaving the rest for escapes and spaces.
 The prompt asks for brevity too.
 
-**Its prompt version** is pinned beside the passes' in `review/passes.rs`, next to a hash of
+**Its prompt version** is pinned beside the others in `review/pins.rs`, next to a hash of
 `reviewer.md`, its instructions and its schema, so an edit without a new version fails the
 test. No row stores it.
 
 **Decision: no definitions of its own.** The design added the definitions the evidence
 calls. The prefix already holds the call's `definitions` and `callers` items, and a lookup
-of its own would make the prompt differ from the pass's before the task, so the model server
+of its own would make the prompt differ from the call's before the task, so the model server
 could not reuse its reading of the change.
 
 **Measured, not assumed.** The eval suite reports what share of planted bugs refutation
@@ -743,18 +792,20 @@ Commits already reviewed keep their findings and gates.
 ## Yes or no questions
 
 `Backend::ask_yes_no` asks a question whose answer is one word, and returns how probable the
-model found yes instead of the word. No pass uses it yet. Ollama is asked for one token at
-temperature 0, without `format`, and for the 20 most probable tokens with their logprobs.
-The probability of yes is the summed probability of every token that reads `yes`, ignoring
-case and surrounding space, divided by the same sum for `yes` and `no` together. An answer
-in which neither word appears (`Neither`) and a server that reports no logprobs
-(`NoLogprobs`) are answers of their own, never a made-up 0.5. A logprob that is not finite
-or is above 0 makes the reply unreadable, like any malformed one.
+model found yes instead of the word. Screening and verification ask such questions. Ollama
+is asked for one token at temperature 0, without `format`, and for the 20 most probable
+tokens with their logprobs. The probability of yes is the summed probability of every token
+that reads `yes`, ignoring case and surrounding space, divided by the same sum for `yes` and
+`no` together. An answer in which neither word appears (`Neither`) and a server that reports
+no logprobs (`NoLogprobs`) are answers of their own, never a made-up 0.5. A logprob that is
+not finite or is above 0 makes the reply unreadable, like any malformed one.
 
 - A question must use the job's window size, because another `num_ctx` reloads the model.
 - The reply always ends at its token limit, which here is not a cut answer, so it has no
   stop reason and is never `capped`.
-- A cut prompt is found as [above](#one-prompt-several-passes), from the prompt tokens of the
+- A server without logprobs is an error the review stops on, as Ollama had none in older
+  versions. A review without them would find nothing and look clean.
+- A cut prompt is found as [above](#one-prompt-prefix), from the prompt tokens of the
   reply, but compared with the full answer's room, not with the one token the answer takes:
   a prompt that lost its system message is shorter than the window by that message.
 
@@ -823,20 +874,23 @@ Schema version 3:
 
 - `call_cache`: one row per answered request.
 - `model_calls`: one row per call a job made or found in the cache. It records the stage
-  (a pass, `whole_change_plan` or `refutation`), the chunk (for a refutation, the call whose
-  prompt it reuses; none for the whole-change pass), the seed, whether the cache answered, tokens, the time Ollama reports for loading,
-  reading and writing, and the outcome: `answered`, `invalid`, `capped` (cut off at the
-  answer cap), `truncated` (the prompt reached into the answer's room), `failed` (a model
-  error) or `out_of_time` (the job's [time budget](#time) stopped it), with a short detail when it is not `answered`, stored raw and escaped when
-  printed. This is where "the pass did not run" and "the prompt was cut" show up. The
-  review collects them as it runs, and the job writes them after the model has answered,
-  in the transaction that stores the findings, or, when the review fails, in one of their
-  own, since that is when they matter most; if even that fails, the engine logs
-  `calls_not_kept`. A job's rows always describe one run: a run that reviews replaces the
-  job's `model_calls`, `discarded`, `finding_reports` and `refutations` rows, all or nothing; a run that
-  fails writes its `model_calls` only when no run of the job ended `done` before, and otherwise
-  leaves every table as it is, its error recorded on the job. A job forced again and
-  answered by the cache has rows with `cached = 1`.
+  (`screening`, `investigation`, `verification`, `whole_change_plan`, `whole_change` or
+  `refutation`), the kind of defect it asked about, the probability of yes it was answered
+  with, the chunk (for a refutation, the call whose prompt it reuses; none for the
+  whole-change pass and the verification of its findings), the seed, whether the cache
+  answered, tokens, the time Ollama reports for loading, reading and writing, and the
+  outcome: `answered`, `invalid`, `capped` (cut off at the answer cap), `truncated` (the
+  prompt reached into the answer's room), `failed` (a model error) or `out_of_time` (the
+  job's [time budget](#time) stopped it), with a short detail when it is not `answered`,
+  stored raw and escaped when printed. This is where "the pass did not run" and "the prompt
+  was cut" show up. The review collects them as it runs, and the job writes them after the
+  model has answered, in the transaction that stores the findings, or, when the review
+  fails, in one of their own, since that is when they matter most; if even that fails, the
+  engine logs `calls_not_kept`. A job's rows always describe one run: a run that reviews
+  replaces the job's `model_calls`, `discarded`, `finding_reports` and `refutations` rows,
+  all or nothing; a run that fails writes its `model_calls` only when no run of the job
+  ended `done` before, and otherwise leaves every table as it is, its error recorded on the
+  job. A job forced again and answered by the cache has rows with `cached = 1`.
 - `finding_reports`: one row per pass and job that reported a stored finding. It holds that
   pass's own category, severity, confidence, title and prompt version. A finding merged from
   two passes has two rows; a pass that reported it twice in one run, from two overlapping
@@ -851,9 +905,9 @@ Schema version 3:
   `not_real` or `unsure`), the failing input, the trace, the quoted code and the reason, as
   the model wrote them. A row two findings of a job were stored as keeps the refutation of
   the one whose severity it took, so the refutation always explains its severity.
-- `discarded`: each candidate that did not become a finding: ungrounded, or about a file
-  not in the diff. Each row keeps the whole candidate as the model stated it, its pass,
-  location, category, severity, confidence, title, body and evidence, and the reason. A run
+- `discarded`: each claim that did not become a finding: ungrounded, about a file not in the
+  diff, or not verified. Each row keeps the whole claim as the model stated it, its pass,
+  kind, location, category, severity, title, body and evidence, and the reason. A run
   keeps each distinct candidate once, so the job's `dropped` count
   may exceed its rows. Phase 5's miss diagnosis needs these. An invalid answer has no candidates;
   its `model_calls` row and cached raw text record it.
@@ -909,12 +963,42 @@ replays one report's findings at other confidence minimums, without the model.
 - tuning uses only the development set, and a change that wins there must also hold on the
   validation set;
 - real misses found while dogfooding go into the held-out set first;
-- a stage stays only if it beats the single correctness pass at an equal false-finding
-  budget. The runner can turn refutation on (`--with refutation`); it cannot yet turn
-  off the security, intent or whole-change pass, so those have not been measured against
-  correctness alone.
+- a stage stays only if it earns its time at an equal false-finding budget. The runner can
+  turn refutation on (`--with refutation`); it cannot turn off the whole-change pass, so that
+  has not been measured on its own.
 
 ### Results
+
+The development set, 66 cases with 44 expected defects, one run of each at the defaults,
+`qwen2.5-coder:14b`:
+
+| | recall | false per clean | precision | p50 | calls per job |
+|---|---|---|---|---|---|
+| previous engine, minimum 0.9 | 17/44 (39%) | 3/22 (0.14) | 18/37 (49%) | 51.8 s | not kept |
+| **this engine, minimum 0.5** | **19/44 (43%)** | **0/22 (0.00)** | **20/22 (91%)** | **44.0 s** | **19.3** |
+
+**The numbers in `review/calibration.rs` were tuned on these same cases**, so this says how well
+they fit, not how well the engine does on code it has not seen. Two more true findings were
+withheld as [dictated](#gate), by a guard that has been narrowed since.
+
+The confidence can be read as a share. In groups of rising confidence, on the same run:
+
+| confidence stated | share that were real |
+|---|---|
+| 0.05 | 0.11 |
+| 0.10 | 0.00 |
+| 0.16 | 0.17 |
+| 0.24 | 0.33 |
+| 0.41 | 0.28 |
+| 0.72 | 0.94 |
+| 0.96 | 1.00 |
+
+The two groups above 0.5 are nearly all real and those under it mostly not, which is why the
+default minimum is 0.5.
+
+**The rest of this section was measured with the previous engine**, up to pipeline version 9:
+three free-form passes, each finding with a confidence the model gave itself, gated at 0.9. It
+is kept for comparison and says nothing about the engine this page describes.
 
 The development set, 3 runs of each case, `qwen2.5-coder:14b` on a shared Apple M2 Max:
 
@@ -966,6 +1050,49 @@ The runner needs the local model, so it is run by hand, on every prompt change, 
 in tests. Its scoring is unit tested, and the runner is tested end to end against a stub
 model server.
 
+### Tuning
+
+`review/calibration.rs` holds every measured number: for each kind, the mean and the standard
+deviation of the log odds of yes to its screening question, how many kinds are investigated,
+and the three numbers of the confidence. They belong to one model and one wording of the
+prompts, so measure them again after any change to `reviewer.md`, a kind's description, or
+the prompt or schema of screening, investigation or verification. A test fails until you do.
+
+1. Run the development set with `--work <folder>`, as
+   [evals/README.md](../evals/README.md) says, and open the database it leaves there.
+2. Read what each kind was answered, and take the mean and the standard deviation of
+   `ln((p + 0.0001) / (1 - p + 0.0001))` for each kind:
+
+   ```sql
+   SELECT kind, probability FROM model_calls
+   WHERE stage = 'screening' AND outcome = 'answered';
+   ```
+
+3. Read each verification with the screening of its kind in the same call, and mark by hand,
+   or from the report of the run, which findings were real. Then fit a logistic regression of
+   that mark on `log_odds(verified)` and the suspicion of `screened`, held between -3 and 3 as
+   the confidence holds it:
+
+   ```sql
+   SELECT v.job_id, v.chunk, v.kind, v.probability AS verified,
+          (SELECT s.probability FROM model_calls s
+           WHERE s.job_id = v.job_id AND s.chunk = v.chunk AND s.kind = v.kind
+             AND s.stage = 'screening' AND s.outcome = 'answered' AND s.id < v.id
+           ORDER BY s.id DESC LIMIT 1) AS screened
+   FROM model_calls v
+   WHERE v.stage = 'verification' AND v.outcome = 'answered';
+   ```
+
+   A row with no `kind` verified a finding of the whole-change pass, whose suspicion is 0.
+4. Put the numbers in `review/calibration.rs`, and the hash the failing test prints in
+   `MEASURED_WITH`.
+
+A change to these numbers changes what the same commit finds, so raise the pipeline version.
+
+**Known.** `reviewer.md` still describes the free-form findings of the previous engine: it
+says to report at most 5, and explains a `confidence` that no answer has any more. The numbers
+were measured with those sentences, so they go with the next measurement.
+
 ## Time
 
 Targets on the default 14B model on an Apple M2 Max, measured by the eval runner, for the
@@ -985,13 +1112,14 @@ seconds left or outlives it, and the files not read in time are left out of the 
 keeping the pieces that were read, for a later review to finish (see
 [context.md](context.md#instruction-files)).
 
-- **One call always runs.** The correctness pass of the riskiest call is asked whatever
-  the budget says, once: when its prompt is cut, the smaller calls that replace it are
-  asked within the budget like any other, with the model's own time limit, so a review that is `done` has always
-  run its essential pass on the riskiest call, even when reading the context used the whole
-  budget, as a first run that extracts rules, runs analyzers and indexes may. So the true
-  worst case is reading the context, plus that call, up to `model.timeout_secs` for each of
-  its two seeds, plus what is left of the budget.
+- **The riskiest call always gets its essential work.** Its screening, and the investigation
+  and verification of its most suspicious kind, are asked whatever the budget says, with the
+  model's own time limit. When a prompt of it is cut, the smaller calls that replace it are
+  asked within the budget like any other. So a review that is `done` has always done this for
+  its riskiest call, even when reading the context used the whole budget, as a first run that
+  extracts rules, runs analyzers and indexes may. The true worst case is reading the context,
+  plus that work, up to `model.timeout_secs` for each of its answers, plus what is left of the
+  budget.
 - **No other call outlives it.** A model call may take the model's own time limit,
   `model.timeout_secs`, or the time left, whichever is shorter.
 - **The clock tells a cut from a fault.** A call that times out is cut by the deadline only
@@ -1011,10 +1139,12 @@ keeping the pieces that were read, for a later review to finish (see
   review records its calls, what it dropped and what it skipped in that order, and the
   whole-change pass and refutation read the findings in that order, so what a review finds,
   stores and prints never depends on the order the calls were asked in.
-- **Out of time.** The steps not yet done are skipped and recorded: each pass of each call
-  not asked, or stopped, as a pass skipped for time with its call's files, once per pass and
-  call of the plan, like a pass skipped for room, and the whole-change pass likewise. A
-  finding that would have been refuted is kept at its gate, unrefuted. The job is `done`
+- **Out of time.** The steps not yet done are skipped and recorded. A call whose screening
+  was not finished records every pass that applies to it as skipped for time, with its files.
+  A call that was screened records the passes of the kinds it had no time to investigate or
+  verify. Each is recorded once per pass and call of the plan, like a pass skipped for room,
+  and the whole-change pass likewise. A finding not verified in time is dropped. A finding
+  that would have been refuted is kept at its gate, unrefuted. The job is `done`
   with the findings it has, and not retried. Its summary counts what time cut in
   `out_of_time`, and the engine's line says so, as `out of time: 3 calls cut` (see
   [commands.md](commands.md#archer)).
@@ -1032,8 +1162,9 @@ asks the same calls, with the same prompts, as before, and grounding, merging an
 refutation do not depend on their order, so the version stays.
 
 What keeps it there:
-- passes after the first read only their own instructions, because the prompt prefix is
-  shared;
+- every question of a call after the first reads only its own task, because the prompt prefix
+  is shared, and a yes or no question writes one token;
+- only 3 kinds of a call are investigated;
 - refutation is off by default, and when on, limited to at most 5 findings that could be
   delivered;
 - the whole-change pass runs only for risky or cross-file changes.
