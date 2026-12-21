@@ -1435,7 +1435,8 @@ fn kind(failure: &Failure) -> Kind {
         Failure::Git(
             // Git ran and refused; it answers the same way until the user acts.
             GitError::CommandFailed { .. }
-            // The same change takes git as long again, and holds up every other job meanwhile.
+            // Git has also tried without comparing the files the change moves. It would take as
+            // long again, and hold up every other job meanwhile.
             | GitError::TimedOut { .. }
             // The commit or the worktree is gone.
             | GitError::UnknownRevision { .. }

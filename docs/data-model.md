@@ -824,9 +824,10 @@ Job states move `queued → running → done | failed | cancelled`.
 - A failed attempt goes back to `queued`, with `next_attempt_at` pushed back
   exponentially (5 s doubling, up to 10 minutes), and the reason in `error`.
 - A job ends as `failed` when its error cannot be retried, such as a commit that no longer
-  exists or a change git could not list or print within its time limit, or when the model server has failed it 8 times: it answered the engine but then
-  timed out, broke the connection, or answered 429 or 5xx, in 8 runs of the job, about 11
-  minutes of waiting. `model_failures` counts those runs. A server that cannot be reached and a
+  exists or a change git could not list or print within its time limit, even without
+  pairing renamed files, or when the model server has failed it 8 times: it answered the
+  engine but then timed out, broke the connection, or answered 429 or 5xx, in 8 runs of the
+  job, about 11 minutes of waiting. `model_failures` counts those runs. A server that cannot be reached and a
   model that is not installed are not counted, so a job waits for them as long as it takes.
   Asking for the job again with `archer review` puts it back in the queue with `attempts`,
   `model_failures` and `error` cleared.

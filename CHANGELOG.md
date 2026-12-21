@@ -493,12 +493,15 @@ your shell prompt, desktop notifications and git notes.
   per review and 8 million in all, parses for at most 30 seconds per review, both trees of
   the change together, and stops retrying a file that runs out of time twice. `archer
   context` says what each limit left out, once per review, and how to free a full index.
-- A commit that moves hundreds of files no longer holds up every review for minutes. Git
+- A commit that moves hundreds of files holds up other reviews for far less time. Git
   compared the contents of every moved file with every other, several times per review.
   Archer now lets it do so for at most 400 files, whatever `diff.renameLimit` says, showing
   the renamed and changed files past that as deleted and added, never does so to read a
-  commit's message, and stops git after 30 seconds, failing that review alone, without a
-  retry.
+  commit's message, and stops git after 30 seconds. It then reads the change once more with
+  every moved file shown as deleted and added, so that comparing large files does not fail
+  the review of what else the commit changes. Files past the 8 MiB of diff a review reads are
+  still left out, and listed as such. Only when git runs out of time again does the review
+  fail, that one alone and for good.
 - Archer finds what a change touches, its tags, in one pass over the changed lines. On a
   commit moving 990 files of 14 KB, looking for every pattern in every line took about 30
   seconds, during which no other review ran. The tags are the same.

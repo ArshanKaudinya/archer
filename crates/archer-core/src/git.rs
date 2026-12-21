@@ -72,7 +72,6 @@ const DIFF_FLAGS: &[&str] = &[
     "--src-prefix=a/",
     "--dst-prefix=b/",
     "--submodule=short",
-    "-M",
     "--function-context",
     // Code a small gap would hide may decide whether the change beside it is right.
     "--inter-hunk-context=10",
@@ -84,7 +83,7 @@ const DIFF_FLAGS: &[&str] = &[
 const RENAME_LIMIT: &str = "-l400";
 
 /// How long git may take to list or print a change. Comparing [`RENAME_LIMIT`] files of 14 KB
-/// takes it 1 s, and of 100 KB 6 s.
+/// takes it 1 s, of 100 KB 6 s, and of 270 KB about a minute.
 const DIFF_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 /// Why a git operation failed.
@@ -347,6 +346,24 @@ pub(crate) enum DiffSpec {
     /// A snapshot's tree against the commit it was taken on, or against the empty tree
     /// if it was taken before the first commit.
     Snapshot(Snapshot),
+}
+
+/// How a file a change moves is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Renames {
+    /// As one file with two paths, which git finds by comparing the contents of files, at
+    /// most as many as [`RENAME_LIMIT`] says.
+    Paired,
+    /// As one file deleted and another added, which takes no comparing.
+    Apart,
+}
+
+/// What to list or print: a change, and how its renames are shown. A listing and a diff of
+/// the same one name the same files.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Diffed<'a> {
+    pub(crate) spec: &'a DiffSpec,
+    pub(crate) renames: Renames,
 }
 
 /// A file a change touches, as `git diff --name-status` lists it.
@@ -791,23 +808,22 @@ impl Repo {
         Ok(Snapshot { base, tree })
     }
 
-    /// The files `spec` changes, as `git diff --name-status` lists them, finding renames as
-    /// [`Repo::diff`] does but reading no content.
+    /// The files `diffed` changes, as `git diff --name-status` lists them.
     ///
     /// # Errors
     ///
     /// [`GitError::UnknownRevision`] when an object does not exist, [`GitError::TimedOut`]
     /// when git runs past [`DIFF_TIME_LIMIT`], or another [`GitError`].
-    pub(crate) fn diff_paths(&self, spec: &DiffSpec) -> Result<Vec<DiffPath>, GitError> {
-        self.diff_paths_within(spec, DIFF_TIME_LIMIT)
+    pub(crate) fn diff_paths(&self, diffed: Diffed<'_>) -> Result<Vec<DiffPath>, GitError> {
+        self.diff_paths_within(diffed, DIFF_TIME_LIMIT)
     }
 
     fn diff_paths_within(
         &self,
-        spec: &DiffSpec,
+        diffed: Diffed<'_>,
         time_limit: Duration,
     ) -> Result<Vec<DiffPath>, GitError> {
-        let (args, objects) = self.diff_args(spec, &["--name-status", "-z", "-M"])?;
+        let (args, objects) = self.diff_args(diffed, &["--name-status", "-z"])?;
         let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
         let mut command = self.git(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         let (stdout, _) = stdout_within(&mut command, &objects, usize::MAX, time_limit)?;
@@ -838,7 +854,7 @@ impl Repo {
         Ok(listed)
     }
 
-    /// Produces a unified diff of the files `spec` changes that `pathspecs` match, all of
+    /// Produces a unified diff of the files `diffed` changes that `pathspecs` match, all of
     /// them when there are none, with whole surrounding functions as context, and with `a/`
     /// and `b/` prefixes whatever the user's diff settings are. A file over 1 MiB is shown
     /// as binary, unless `.gitattributes` names a diff driver for it or `content` asks for
@@ -860,18 +876,18 @@ impl Repo {
     /// when git runs past [`DIFF_TIME_LIMIT`], or another [`GitError`].
     pub(crate) fn diff(
         &self,
-        spec: &DiffSpec,
+        diffed: Diffed<'_>,
         attributes: &Attributes,
         pathspecs: &[String],
         content: Content,
         limit: usize,
     ) -> Result<DiffText, GitError> {
-        self.diff_within(spec, attributes, pathspecs, content, limit, DIFF_TIME_LIMIT)
+        self.diff_within(diffed, attributes, pathspecs, content, limit, DIFF_TIME_LIMIT)
     }
 
     fn diff_within(
         &self,
-        spec: &DiffSpec,
+        diffed: Diffed<'_>,
         attributes: &Attributes,
         pathspecs: &[String],
         content: Content,
@@ -883,7 +899,7 @@ impl Repo {
         if content == Content::Text {
             flags.push("--text");
         }
-        let (mut args, objects) = self.diff_args(spec, &flags)?;
+        let (mut args, objects) = self.diff_args(diffed, &flags)?;
         let mut config = [
             "-c",
             "core.quotePath=false",
@@ -926,14 +942,14 @@ impl Repo {
         })
     }
 
-    /// The arguments of the git command that diffs `spec` with `flags`, and the objects it
-    /// names, which are its last arguments.
+    /// The arguments of the git command that lists or prints `diffed` with `flags`, and the
+    /// objects it names, which are its last arguments.
     fn diff_args(
         &self,
-        spec: &DiffSpec,
+        diffed: Diffed<'_>,
         flags: &[&str],
     ) -> Result<(Vec<String>, Vec<String>), GitError> {
-        let (command, objects): (&[&str], Vec<String>) = match spec {
+        let (command, objects): (&[&str], Vec<String>) = match diffed.spec {
             DiffSpec::Commit(id) => (
                 &["diff-tree", "-r", "--root", "--diff-merges=first-parent", "--no-commit-id"],
                 vec![id.as_str().to_owned()],
@@ -953,8 +969,12 @@ impl Repo {
                 (&["diff"], vec![base, tree.as_str().to_owned()])
             }
         };
+        let renames: &[&str] = match diffed.renames {
+            Renames::Paired => &["-M", RENAME_LIMIT],
+            Renames::Apart => &["--no-renames"],
+        };
         let mut args: Vec<String> =
-            command.iter().chain(flags).chain(&[RENAME_LIMIT]).map(|&arg| arg.to_owned()).collect();
+            command.iter().chain(flags).chain(renames).map(|&arg| arg.to_owned()).collect();
         args.extend(objects.iter().cloned());
         Ok((args, objects))
     }
@@ -1743,10 +1763,14 @@ mod tests {
         (dir, repo, first, second)
     }
 
+    fn pairing(spec: &DiffSpec) -> Diffed<'_> {
+        Diffed { spec, renames: Renames::Paired }
+    }
+
     /// The whole diff of `spec`, shown as the `.gitattributes` of `attributes_from` say.
     fn diff_of(repo: &Repo, spec: &DiffSpec, attributes_from: &str) -> Result<String, GitError> {
         let attributes = repo.attributes_of(attributes_from)?;
-        let read = repo.diff(spec, &attributes, &[], Content::AsGitSays, usize::MAX)?;
+        let read = repo.diff(pairing(spec), &attributes, &[], Content::AsGitSays, usize::MAX)?;
         assert!(!read.cut);
         Ok(read.text)
     }
@@ -1987,7 +2011,7 @@ mod tests {
             write(&worktree, "new.txt", "new\n");
             let snapshot = repo.uncommitted_changes().unwrap().expect("a change");
             assert_eq!(
-                repo.diff_paths(&DiffSpec::Snapshot(snapshot)).unwrap(),
+                repo.diff_paths(pairing(&DiffSpec::Snapshot(snapshot))).unwrap(),
                 [DiffPath { old_path: None, new_path: Some("new.txt".to_owned()) }]
             );
         }
@@ -2720,7 +2744,7 @@ mod tests {
         let commit = commit_all(dir.path(), "Change");
         let repo = Repo::discover(dir.path()).expect("discover");
 
-        let listed = repo.diff_paths(&DiffSpec::Commit(commit)).expect("paths");
+        let listed = repo.diff_paths(pairing(&DiffSpec::Commit(commit))).expect("paths");
 
         let path = |path: &str| Some(path.to_owned());
         assert_eq!(
@@ -2761,7 +2785,7 @@ mod tests {
             let spec = DiffSpec::Commit(commit_moving_files(dir.path(), files));
             let repo = Repo::discover(dir.path()).expect("discover");
 
-            let listed = repo.diff_paths(&spec).expect("paths");
+            let listed = repo.diff_paths(pairing(&spec)).expect("paths");
             let text = diff_of(&repo, &spec, "HEAD").expect("diff");
 
             let renamed =
@@ -2773,14 +2797,40 @@ mod tests {
     }
 
     #[test]
+    fn renames_shown_apart_are_a_deleted_and_an_added_file_in_the_listing_and_the_diff() {
+        let dir = new_repo();
+        let spec = DiffSpec::Commit(commit_moving_files(dir.path(), 2));
+        let repo = Repo::discover(dir.path()).expect("discover");
+        let attributes = repo.attributes_of("HEAD").expect("attributes");
+        let apart = Diffed { spec: &spec, renames: Renames::Apart };
+
+        let listed = repo.diff_paths(apart).expect("paths");
+        let read =
+            repo.diff(apart, &attributes, &[], Content::AsGitSays, usize::MAX).expect("diff");
+
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().all(|file| file.old_path.is_none() || file.new_path.is_none()));
+        assert_eq!(read.text.matches("\ndeleted file mode ").count(), 2);
+        assert_eq!(read.text.matches("\nnew file mode ").count(), 2);
+        assert!(!read.text.contains("\nrename from "));
+    }
+
+    #[test]
     fn a_change_git_cannot_diff_in_time_is_given_up() {
         let (_dir, repo, _, second) = repo_with_function_change();
         let attributes = repo.attributes_of(second.as_str()).expect("attributes");
         let spec = DiffSpec::Commit(second);
 
-        let listed = repo.diff_paths_within(&spec, Duration::ZERO).map(drop);
+        let listed = repo.diff_paths_within(pairing(&spec), Duration::ZERO).map(drop);
         let diffed = repo
-            .diff_within(&spec, &attributes, &[], Content::AsGitSays, 1 << 20, Duration::ZERO)
+            .diff_within(
+                pairing(&spec),
+                &attributes,
+                &[],
+                Content::AsGitSays,
+                1 << 20,
+                Duration::ZERO,
+            )
             .map(drop);
 
         for read in [listed, diffed] {
@@ -2827,12 +2877,14 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let attributes = repo.attributes_of(commit.as_str()).expect("attributes");
         let spec = DiffSpec::Commit(commit);
-        let whole =
-            repo.diff(&spec, &attributes, &[], Content::AsGitSays, usize::MAX).expect("diff");
+        let whole = repo
+            .diff(pairing(&spec), &attributes, &[], Content::AsGitSays, usize::MAX)
+            .expect("diff");
         let first_file = whole.text.find("diff --git a/b.rs").expect("second file");
 
-        let cut =
-            repo.diff(&spec, &attributes, &[], Content::AsGitSays, first_file + 30).expect("diff");
+        let cut = repo
+            .diff(pairing(&spec), &attributes, &[], Content::AsGitSays, first_file + 30)
+            .expect("diff");
 
         assert!(!whole.cut);
         assert_eq!(

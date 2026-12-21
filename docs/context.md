@@ -68,8 +68,9 @@ about 400 such files, whatever your `diff.renameLimit` says, because the time th
 grows with their number squared. In a larger one, each shows as a file deleted and a file
 added. Files renamed without a change, or moved to another folder under a name no other
 file has, are paired however many there are. Git gets 30 seconds each time it lists or
-prints the change; a change it cannot get through in that time is not reviewed, and its job
-fails saying so.
+prints the change. When it runs out, as comparing 400 files of hundreds of KiB can make it,
+Archer reads the change once more with every moved file shown as deleted and added. A change
+git still cannot get through is not reviewed, and its job fails saying so.
 
 What a review leaves out it does not quote either: the reviewer sees no call site,
 definition or test from a lockfile, a vendored or generated file, or one `.archerignore`

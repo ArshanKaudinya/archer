@@ -6,7 +6,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::diff::{self, FileDiff, Hunk, LineKind};
-use crate::git::{Attributes, CommitId, Content, DiffPath, DiffSpec, GitError, Repo};
+use crate::git::{
+    Attributes, CommitId, Content, DiffPath, DiffSpec, Diffed, GitError, Renames, Repo,
+};
 
 use super::assemble::ContextError;
 
@@ -32,6 +34,7 @@ pub(super) fn later_parents(repo: &Repo, spec: &DiffSpec) -> Result<Vec<CommitId
 /// any commit's is.
 pub(super) struct Merge<'a> {
     repo: &'a Repo,
+    renames: Renames,
     /// The files it changed itself, against its first parent.
     pub(super) own_files: Vec<DiffPath>,
     later_parents: Vec<LaterParent>,
@@ -45,22 +48,23 @@ struct LaterParent {
 }
 
 impl<'a> Merge<'a> {
-    /// The merge `spec` names, of `later_parents` after its first, from which the files
-    /// `listed` differ. No parent is read once no file differs from all those before it.
+    /// The merge `diffed` names, of `later_parents` after its first, from which the files
+    /// `listed` differ, compared with every parent showing renames alike. No parent is read once no file differs from all those before it.
     pub(super) fn read(
         repo: &'a Repo,
-        spec: &DiffSpec,
+        diffed: Diffed<'_>,
         later_parents: Vec<CommitId>,
         listed: Vec<DiffPath>,
     ) -> Result<Merge<'a>, GitError> {
-        let mut merge = Merge { repo, own_files: listed, later_parents: Vec::new() };
+        let Diffed { spec, renames } = diffed;
+        let mut merge = Merge { repo, renames, own_files: listed, later_parents: Vec::new() };
         let DiffSpec::Commit(commit) = spec else { return Ok(merge) };
         for parent in later_parents {
             if merge.own_files.is_empty() {
                 break;
             }
             let spec = DiffSpec::Merge { parent, merge: commit.clone() };
-            let listed = repo.diff_paths(&spec)?;
+            let listed = repo.diff_paths(Diffed { spec: &spec, renames })?;
             let own_files = std::mem::take(&mut merge.own_files);
             merge.own_files = differing_too(own_files, &listed);
             merge.later_parents.push(LaterParent { spec, listed });
@@ -88,7 +92,8 @@ impl<'a> Merge<'a> {
                     .any(|path| own_paths.contains(path.as_str()))
             };
             let pathspecs = pathspecs(listed.iter().filter(of_own_file));
-            let read = self.repo.diff(spec, attributes, &pathspecs, Content::AsGitSays, limit)?;
+            let diffed = Diffed { spec, renames: self.renames };
+            let read = self.repo.diff(diffed, attributes, &pathspecs, Content::AsGitSays, limit)?;
             let changes: HashMap<String, Vec<Range<u32>>> = diff::parse(&read.text)?
                 .into_iter()
                 .filter(|file| !file.binary)

@@ -40,7 +40,8 @@ use crate::engine::{
 use crate::escape;
 use crate::event::ReviewTarget;
 use crate::git::{
-    BlobId, CommitId, Content, DiffPath, DiffSpec, GitError, Repo, TreeFiles, TreeId,
+    BlobId, CommitId, Content, DiffPath, DiffSpec, Diffed, GitError, Renames, Repo, TreeFiles,
+    TreeId,
 };
 use crate::glob::Glob;
 use crate::index;
@@ -769,8 +770,32 @@ fn reviewed_files(
     governing: &str,
     limits: DiffLimits,
 ) -> Result<ChangedFiles, ContextError> {
+    pairing_renames_in_time(|renames| {
+        read_reviewed_files(repo, Diffed { spec, renames }, head, governing, limits)
+    })
+}
+
+/// What `read` returns with renames paired or, when git runs out of time, which comparing
+/// large files can take, with them shown apart: moving large files must not fail the
+/// review of what else a change does.
+fn pairing_renames_in_time<T>(
+    mut read: impl FnMut(Renames) -> Result<T, ContextError>,
+) -> Result<T, ContextError> {
+    match read(Renames::Paired) {
+        Err(ContextError::Git(GitError::TimedOut { .. })) => read(Renames::Apart),
+        read => read,
+    }
+}
+
+fn read_reviewed_files(
+    repo: &Repo,
+    diffed: Diffed<'_>,
+    head: &str,
+    governing: &str,
+    limits: DiffLimits,
+) -> Result<ChangedFiles, ContextError> {
     let (exclusions, ignores_nothing) = ExclusionRules::read(repo, governing)?;
-    let later_parents = merge_commit::later_parents(repo, spec)?;
+    let later_parents = merge_commit::later_parents(repo, diffed.spec)?;
     let parents = later_parents.len() + 1;
     if parents > merge_commit::MAX_PARENTS {
         let detail = format!(
@@ -780,11 +805,11 @@ fn reviewed_files(
         let unavailable = Unavailable { source: Source::Diff, detail };
         return Ok(ChangedFiles::none(head, Some(unavailable), exclusions));
     }
-    let listed = repo.diff_paths(spec)?;
+    let listed = repo.diff_paths(diffed)?;
     let (listed, of_merge, merge) = if later_parents.is_empty() {
         (listed, Vec::new(), None)
     } else {
-        let merge = Merge::read(repo, spec, later_parents, listed)?;
+        let merge = Merge::read(repo, diffed, later_parents, listed)?;
         if merge.own_files.is_empty() {
             return Ok(ChangedFiles::none(head, None, exclusions));
         }
@@ -804,14 +829,14 @@ fn reviewed_files(
     if listed.iter().any(|file| paths_of(file).any(decides_what_is_left_out)) {
         let deciding = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(top,glob){glob}"));
         let pathspecs = [&deciding[..], &never_printed].concat();
-        let read = repo.diff(spec, attributes, &pathspecs, Content::Text, limits.deciding)?;
+        let read = repo.diff(diffed, attributes, &pathspecs, Content::Text, limits.deciding)?;
         cut = read.cut;
         files = diff::parse(&read.text)?;
         files.extend(diff::parse_unfinished(&read.unfinished));
     }
     let others = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(exclude,top,glob){glob}"));
     let read = repo.diff(
-        spec,
+        diffed,
         attributes,
         &[&of_merge[..], &others, &never_printed].concat(),
         Content::AsGitSays,
@@ -3178,6 +3203,25 @@ mod tests {
 
     fn lines(count: usize) -> String {
         (0..count).map(|n| format!("value_{n} = {n}\n")).collect::<Vec<_>>().concat()
+    }
+
+    #[test]
+    fn a_change_git_cannot_pair_renames_of_in_time_is_read_with_them_apart() {
+        let timed_out = || {
+            let limit = Duration::from_secs(30);
+            ContextError::Git(GitError::TimedOut { command: "git diff".to_owned(), limit })
+        };
+        let mut tried = Vec::new();
+
+        let read = pairing_renames_in_time(|renames| {
+            tried.push(renames);
+            if renames == Renames::Paired { Err(timed_out()) } else { Ok("read") }
+        });
+        let never_read = pairing_renames_in_time(|_| Err::<(), _>(timed_out()));
+
+        assert_eq!(read.expect("read apart"), "read");
+        assert_eq!(tried, [Renames::Paired, Renames::Apart]);
+        assert!(matches!(never_read, Err(ContextError::Git(GitError::TimedOut { .. }))));
     }
 
     #[test]
