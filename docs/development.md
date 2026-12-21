@@ -114,8 +114,9 @@ findings.
   command that finds its repository from a folder is made by `Repo::git` or `discovery_git`,
   which refuse one; only a command given the git directory, or run in the one a `Repo`
   already found, is made without them.
-- Text from a repository or a model may contain terminal escape sequences. Escape control
-  characters before printing it or putting it in an error message.
+- Text from a repository or a model may contain terminal escape sequences, or characters
+  drawn as nothing that hide text. Pass it through `archer_core::escape` before printing it
+  or putting it in an error message.
 
 ## Command-line conventions
 

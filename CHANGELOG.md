@@ -408,6 +408,10 @@ your shell prompt, desktop notifications and git notes.
   repository, as `gh` itself was already found, and without variables such as `GIT_DIR`. It
   runs `git` by name, and could have run one committed to the repository, or asked about
   another repository.
+- Characters a terminal draws as nothing, such as a zero-width space or Unicode's tag
+  characters, are shown escaped, as control characters are, so a file name or a finding
+  cannot hide text from you. The flags of England, Scotland and Wales, which are written with
+  tag characters, show as a black flag and escapes.
 - git never fetches: in a partial clone, what a review cannot read is left out instead of
   downloaded.
 - A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`,

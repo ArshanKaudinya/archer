@@ -1,14 +1,16 @@
 //! Making text from outside Archer safe to print on one line.
 //!
 //! Text from a repository, a model or another process can hold characters that end a line,
-//! move the cursor, recolour the terminal or reorder what is shown. Before such text reaches
-//! an error, a log line or the terminal, these are written as escapes:
+//! move the cursor, recolour the terminal, reorder what is shown or not show at all. Before
+//! such text reaches an error, a log line or the terminal, these are written as escapes:
 //!
 //! - `\n`, `\r` and `\t` as themselves;
 //! - every other control character (C0, DEL and C1), the line and paragraph separators
-//!   U+2028 and U+2029, and the bidirectional controls as `\u{XXXX}`.
+//!   U+2028 and U+2029, the bidirectional controls, and the invisible zero-width space,
+//!   word joiner, invisible operators, byte order mark and tag characters as `\u{XXXX}`.
 //!
-//! Everything else, backslashes included, is kept. This is for reading, not a reversible
+//! Everything else, backslashes included, is kept, and so are the zero-width joiner and
+//! non-joiner, which emoji and some scripts need. This is for reading, not a reversible
 //! encoding. Prompts escape text by rules of their own.
 
 use std::borrow::Cow;
@@ -97,6 +99,11 @@ fn needs_escape(c: char) -> bool {
                 | '\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
+                // Drawn as nothing, so they hide text or make two names look the same.
+                | '\u{200B}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -177,6 +184,23 @@ mod tests {
             assert_eq!(escaped, format!("\\u{{{:04X}}}", u32::from(c)));
         }
         assert_eq!(for_display("\u{2065}"), "\u{2065}");
+    }
+
+    #[test]
+    fn invisible_characters_are_escaped() {
+        for c in
+            ['\u{200B}', '\u{2060}', '\u{2064}', '\u{FEFF}', '\u{E0000}', '\u{E0061}', '\u{E007F}']
+        {
+            let escaped = for_display(&format!("a{c}.py")).into_owned();
+            assert_eq!(escaped, format!("a\\u{{{:04X}}}.py", u32::from(c)));
+        }
+    }
+
+    #[test]
+    fn the_joiners_that_scripts_and_emoji_need_are_kept() {
+        let text = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} \u{1F469}\u{200D}\u{1F4BB}";
+
+        assert_eq!(for_display(text), text);
     }
 
     #[test]

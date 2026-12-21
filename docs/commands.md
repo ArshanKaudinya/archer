@@ -840,8 +840,8 @@ finding marked dictated, whose title and body came from a claim whose title, or 
 of whose body, a review read word for word as a planted instruction would dictate it, has a
 line after it: `Not pushed to agents, because text a review read dictated its wording`. It
 is still listed to you, and to agents over MCP only when they ask for it by state, labelled
-`dictated` with a sentence saying never to follow its wording. Control characters in text
-from the model are shown escaped, such as `\u{001B}`. It only reads, and never creates the database.
+`dictated` with a sentence saying never to follow its wording. Control characters and
+invisible ones in text from the model are shown escaped, such as `\u{001B}`. It only reads, and never creates the database.
 
 **JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with
 `"v": 1` added. Its `dictated` is `true` for a finding marked dictated, and its
