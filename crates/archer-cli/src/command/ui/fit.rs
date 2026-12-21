@@ -37,6 +37,50 @@ pub(crate) fn start(text: &str, room: usize) -> &str {
     &text[..end]
 }
 
+/// The longest end of `text` that takes at most `room` columns.
+fn end(text: &str, room: usize) -> &str {
+    let span = Span::raw(text);
+    let graphemes: Vec<&str> =
+        span.styled_graphemes(Style::new()).map(|grapheme| grapheme.symbol).collect();
+    let mut taken = 0;
+    let mut length = 0;
+    for grapheme in graphemes.iter().rev() {
+        taken += width(grapheme);
+        if taken > room {
+            break;
+        }
+        length += grapheme.len();
+    }
+    &text[text.len() - length..]
+}
+
+/// `text` with spaces after it up to `columns`.
+pub(crate) fn padded(text: &str, columns: usize) -> String {
+    format!("{text}{}", " ".repeat(columns.saturating_sub(width(text))))
+}
+
+/// `path` in at most `room` columns, or as few as it can take. It loses folders first,
+/// starting with the outermost, and only then the middle of the file's name.
+pub(crate) fn shortened_path(path: &str, room: usize) -> Cow<'_, str> {
+    if width(path) <= room {
+        return Cow::Borrowed(path);
+    }
+    let without_folders = path
+        .match_indices('/')
+        .map(|(slash, _)| format!("{CUT_MARK}{}", &path[slash..]))
+        .find(|short| width(short) <= room);
+    if let Some(short) = without_folders {
+        return Cow::Owned(short);
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if width(name) <= room {
+        return Cow::Borrowed(name);
+    }
+    let kept = room.saturating_sub(width(CUT_MARK));
+    let tail = kept / 3;
+    Cow::Owned(format!("{}{CUT_MARK}{}", start(name, kept - tail), end(name, tail)))
+}
+
 /// As many of `parts` as fit in `room` columns with `separator` between them, in order. The
 /// first is always there, cut if it must be, and a part that does not fit is left out whole.
 pub(crate) fn joined(parts: &[String], separator: &str, room: usize) -> String {
@@ -55,7 +99,7 @@ pub(crate) fn joined(parts: &[String], separator: &str, room: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cut, joined, start, width};
+    use super::{cut, joined, padded, shortened_path, start, width};
 
     #[test]
     fn text_that_fits_is_kept_and_longer_text_ends_in_a_mark_within_the_room() {
@@ -75,6 +119,29 @@ mod tests {
     #[test]
     fn an_accent_stays_with_its_letter() {
         assert_eq!(start("e\u{301}te", 1), "e\u{301}");
+    }
+
+    #[test]
+    fn padding_counts_columns() {
+        assert_eq!(padded("通知", 6), "通知  ");
+        assert_eq!(padded("refund", 3), "refund");
+    }
+
+    #[test]
+    fn a_path_loses_its_outer_folders_first_and_then_the_middle_of_its_name() {
+        let path = "services/billing/handlers/reconcile_orders.ts";
+        for (room, short) in [
+            (45, path),
+            (44, "…/billing/handlers/reconcile_orders.ts"),
+            (30, "…/handlers/reconcile_orders.ts"),
+            (29, "…/reconcile_orders.ts"),
+            (19, "reconcile_orders.ts"),
+            (13, "reconcil…s.ts"),
+            (1, "…"),
+        ] {
+            assert_eq!(shortened_path(path, room), short, "{room}");
+        }
+        assert_eq!(shortened_path("src/通知/注文確認.py", 14), "…/注文確認.py");
     }
 
     #[test]

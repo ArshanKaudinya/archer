@@ -6,6 +6,7 @@
 
 pub(crate) mod fit;
 pub(crate) mod keys;
+pub(crate) mod rows;
 pub(crate) mod screen;
 pub(crate) mod terminal;
 pub(crate) mod view;

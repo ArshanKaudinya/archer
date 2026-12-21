@@ -1,13 +1,10 @@
-//! Drawing a [`Screen`]. It decides nothing: the rows are those `archer findings` prints,
-//! after the repository's name when the list holds every repository's, a finding in full is
-//! what `archer show` prints, and both escape text from outside Archer, as this escapes the
-//! reason being typed and the repository's name. No color is used, so `NO_COLOR` holds; the
-//! selection is shown in reverse video.
-
-use std::path::Path;
+//! Drawing a [`Screen`]. It decides nothing: the list holds the findings `archer findings`
+//! prints, in rows fitted to the width, and a finding in full is what `archer show` prints.
+//! Both escape text from outside Archer, as this escapes the reason being typed. No color is
+//! used, so `NO_COLOR` holds; the selection is shown in reverse video.
 
 use archer_core::escape;
-use archer_core::finding::{Finding, FindingId};
+use archer_core::finding::FindingId;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -16,19 +13,15 @@ use ratatui::widgets::{HighlightSpacing, List, ListState, Paragraph, Wrap};
 
 use super::keys::{self, Hint};
 use super::screen::{Mode, Screen};
-use crate::command::{findings, show};
+use super::{fit, rows};
+use crate::command::show;
+
+/// Before the selected row, which is also in reverse video.
+const SELECTED: &str = "> ";
 
 /// What the help page says of the keys that are `archer ui`'s own.
 const OWN_HELP: &[Hint] =
     &[Hint("?", "show these keys"), Hint("q", "quit; on the list, esc does too")];
-
-/// Whose findings a list holds, which decides whether each row names its repository.
-pub(crate) enum Listing {
-    /// One repository's, so no row names it.
-    OneRepository,
-    /// Every repository's, so each row names its own.
-    AllRepositories,
-}
 
 /// What stays the same from one frame to the next of `archer ui`.
 pub(super) struct View {
@@ -39,7 +32,7 @@ pub(super) struct View {
 
 impl View {
     pub(super) fn new(worktree: String) -> View {
-        View { worktree, findings: FindingsView::new(Listing::OneRepository) }
+        View { worktree, findings: FindingsView::default() }
     }
 
     /// Draws `screen`, and says how far a finding shown in full can scroll at this size.
@@ -57,7 +50,7 @@ impl View {
             header,
         );
         if screen.shows_help() {
-            keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP], body);
+            keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP, keys::MARKS_HELP], body);
             frame.render_widget(keys::of(keys::HELP), keys);
             return 0;
         }
@@ -80,18 +73,14 @@ impl View {
 }
 
 /// The list of findings, or one of them in full, as every screen of findings draws it.
+#[derive(Default)]
 pub(crate) struct FindingsView {
-    listing: Listing,
     /// Where the list is scrolled to, which ratatui keeps so that it scrolls only when the
     /// selection leaves the rows shown.
     list: ListState,
 }
 
 impl FindingsView {
-    pub(crate) fn new(listing: Listing) -> FindingsView {
-        FindingsView { listing, list: ListState::default() }
-    }
-
     /// Draws the list, or the finding shown in full, in `area`, and says how far a finding
     /// shown in full can scroll there.
     pub(crate) fn draw(&mut self, frame: &mut Frame<'_>, screen: &Screen, area: Rect) -> u16 {
@@ -109,33 +98,15 @@ impl FindingsView {
             frame.render_widget(Line::raw("Nothing to act on."), area);
             return;
         }
-        let rows = findings::table(screen.findings(), screen.read_at());
-        let rows = match self.listing {
-            Listing::OneRepository => rows,
-            Listing::AllRepositories => with_repositories(screen.findings(), rows),
-        };
-        let list = List::new(rows)
-            .highlight_symbol("> ")
+        let room = usize::from(area.width).saturating_sub(fit::width(SELECTED));
+        let selected = Style::new().add_modifier(Modifier::REVERSED).remove_modifier(Modifier::DIM);
+        let list = List::new(rows::rows(screen.findings(), screen.read_at(), room))
+            .highlight_symbol(SELECTED)
             .highlight_spacing(HighlightSpacing::Always)
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            .highlight_style(selected);
         self.list.select(screen.selected());
         frame.render_stateful_widget(list, area, &mut self.list);
     }
-}
-
-/// Each of `rows` after the name of its finding's repository, in a column as wide as the
-/// longest name.
-fn with_repositories(findings: &[Finding], rows: Vec<String>) -> Vec<String> {
-    let names: Vec<String> =
-        findings.iter().map(|finding| repository_name(&finding.worktree)).collect();
-    let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
-    names.into_iter().zip(rows).map(|(name, row)| format!("{name:<width$}  {row}")).collect()
-}
-
-/// The last component of `worktree`, which names a repository well enough in a row.
-pub(crate) fn repository_name(worktree: &Path) -> String {
-    let name = worktree.file_name().unwrap_or(worktree.as_os_str());
-    escape::for_display(&name.to_string_lossy()).into_owned()
 }
 
 /// Draws the question of why a finding is rejected while one is asked, or else the outcome
@@ -229,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn the_list_shows_archer_findings_rows_with_the_selection_marked() {
+    fn the_list_shows_a_row_a_finding_with_the_selection_marked() {
         let fixture = shop();
         let screen = press(Screen::new(fixture.findings(), Timestamp::now()), &[Key::Down]);
 
@@ -239,8 +210,8 @@ mod tests {
             text(&buffer),
             [
                 "Archer: 2 findings to act on in /src/shop",
-                "  #1  high  payments/refund.py:88  Refund can exceed the captured amount",
-                "> #2  low   README.md:88           Install step names the wrong binary",
+                "  high  #1  Refund can exceed the captured amount  payments/refund.py:88",
+                "> low   #2  Install step names the wrong binary    README.md:88",
                 "",
                 "",
                 "a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit",
@@ -351,7 +322,7 @@ mod tests {
         let (rows, _) = drawn(&screen, 4);
         let (detail, _) = drawn(&press(screen, &[Key::Enter]), 6);
 
-        assert_eq!(rows[1], "> #1  high  src/a\\u{001B}[2J.rs:88  Wipes \\u{001B}[2J the screen");
+        assert_eq!(rows[1], "> high  #1  Wipes \\u{001B}[2J the screen  src/a\\u{001B}[2J.rs:88");
         assert_eq!(detail[1..3], ["#1 Wipes \\u{001B}[2J the screen", "src/a\\u{001B}[2J.rs:88"]);
     }
 }

@@ -17,8 +17,9 @@ use super::state::{EngineState, Focus, Live, ModelState, Running, ScrollLimits};
 use crate::command::engine::clock;
 use crate::command::ui::fit;
 use crate::command::ui::keys::{self, Hint};
+use crate::command::ui::rows::repository_name;
 use crate::command::ui::screen::Mode;
-use crate::command::ui::view::{FindingsView, Listing, draw_status, repository_name};
+use crate::command::ui::view::{FindingsView, draw_status};
 
 const LIST_KEYS: &[Hint] = &[
     keys::ACCEPT,
@@ -51,7 +52,7 @@ pub(super) struct View {
 
 impl View {
     pub(super) fn new(model: String) -> View {
-        View { model, findings: FindingsView::new(Listing::AllRepositories) }
+        View { model, findings: FindingsView::default() }
     }
 
     /// Draws `live` as it is at `now`, and says how far its parts can scroll at this size.
@@ -74,7 +75,7 @@ impl View {
         frame.render_widget(Line::styled(self.header(live, header.width), bold()), header);
         if screen.shows_help() {
             let page = now_title.union(body);
-            keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP], page);
+            keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP, keys::MARKS_HELP], page);
             frame.render_widget(keys::of(keys::HELP), keys_area);
             return ScrollLimits::default();
         }
@@ -349,10 +350,9 @@ mod tests {
                 "shop  9fceb02  Fix refund \\u{001B}[2Jrounding".to_owned(),
                 "correctness pass · 1m 12s · 1 model call · 2m 48s left".to_owned(),
                 "Findings to act on (2)".to_owned(),
-                "> shop  #1  high  payments/refund.py:88  Refund can exceed the captured amount"
+                "> high  #1  Refund can exceed the captured amount  payments/refund.py:88"
                     .to_owned(),
-                "  shop  #2  low   README.md:88           Install step names the wrong binary"
-                    .to_owned(),
+                "  low   #2  Install step names the wrong binary    README.md:88".to_owned(),
                 String::new(),
                 "Activity".to_owned(),
                 "09:40:05Z model    m@sha256:1 is ready".to_owned(),

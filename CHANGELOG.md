@@ -356,6 +356,14 @@ your shell prompt, desktop notifications and git notes.
   is `Stop Archer and its reviews? y/N`, short enough to be read whole at 50 columns.
   `archer ui` has the page of keys that `?` opens too.
 
+- The list on the screens of `archer` and `archer ui` is fitted to the terminal's width. The
+  title comes before the location and has most of the room, where one long path used to leave
+  it 20 characters at 80 columns. A long location loses its folders first and keeps the file's
+  name and lines, `○` and `→` mark a report-only finding and one sent to an agent, the
+  repository is named only while the list holds several, and below 60 columns a finding takes
+  two lines. `archer findings` prints the columns it did, and wide characters in a path no
+  longer push the title out of line.
+
 ### Fixed
 
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.

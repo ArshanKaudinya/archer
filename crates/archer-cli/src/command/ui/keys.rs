@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::fit;
+use super::{fit, rows};
 
 /// A key, or a few that belong together, and what it does.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +40,13 @@ pub(crate) const FINDINGS_HELP: &[Hint] = &[
     Hint("f", "mark it fixed, which is final"),
     Hint("r", "reject it, with a reason you type"),
     Hint("s S", "snooze it for a day, or a week"),
+];
+
+/// What the help page says of the marks in the list.
+pub(crate) const MARKS_HELP: &[Hint] = &[
+    Hint(rows::SENT, "marks a finding sent to an agent"),
+    Hint(rows::REPORT_ONLY, "one only listed here, never sent"),
+    Hint(rows::SNOOZE_ENDED, "one whose snooze has ended"),
 ];
 
 /// As many of `hints` as fit in `width` columns, the first ones first, and then help and quit

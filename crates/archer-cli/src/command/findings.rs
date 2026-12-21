@@ -9,6 +9,7 @@ use archer_core::time::Timestamp;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use serde::Serialize;
 
+use super::ui::fit;
 use super::{current_repo, display_worktree, line_suffix, open_existing_store};
 use crate::output::{Envelope, Failure, Message, Output};
 
@@ -161,11 +162,11 @@ pub(super) fn select(
 }
 
 /// One line per finding, with the id, severity and location columns aligned.
-pub(super) fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
+fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
     let ids: Vec<String> = findings.iter().map(|finding| format!("#{}", finding.id)).collect();
     let locations: Vec<String> = findings.iter().map(short_location).collect();
-    let id_width = ids.iter().map(|id| id.chars().count()).max().unwrap_or(0);
-    let location_width = locations.iter().map(|loc| loc.chars().count()).max().unwrap_or(0);
+    let id_width = ids.iter().map(|id| fit::width(id)).max().unwrap_or(0);
+    let location_width = locations.iter().map(|loc| fit::width(loc)).max().unwrap_or(0);
 
     findings
         .iter()
@@ -186,7 +187,9 @@ pub(super) fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
             let marks: Vec<&str> = [state, gate].into_iter().flatten().collect();
             let marks =
                 if marks.is_empty() { String::new() } else { format!(" ({})", marks.join(", ")) };
-            format!("{id:<id_width$}  {severity:<4}  {location:<location_width$}  {title}{marks}")
+            let id = fit::padded(&id, id_width);
+            let location = fit::padded(&location, location_width);
+            format!("{id}  {severity:<4}  {location}  {title}{marks}")
         })
         .collect()
 }
@@ -203,7 +206,7 @@ fn by_repository(findings: &[Finding], rows: Vec<String>) -> Vec<(String, Vec<St
     groups.into_iter().map(|(_, header, rows)| (header, rows)).collect()
 }
 
-fn severity_label(severity: Severity) -> &'static str {
+pub(super) fn severity_label(severity: Severity) -> &'static str {
     match severity {
         Severity::Critical => "crit",
         Severity::High => "high",
@@ -241,7 +244,24 @@ fn state_parser() -> impl TypedValueParser<Value = State> {
 
 #[cfg(test)]
 mod tests {
-    use super::shorten_middle;
+    use archer_core::finding::Severity;
+    use archer_core::time::Timestamp;
+
+    use super::{shorten_middle, table};
+    use crate::command::ui::fixture::Fixture;
+
+    #[test]
+    fn a_wide_character_in_a_path_keeps_the_titles_in_line() {
+        let fixture = Fixture::with(&[
+            (Severity::High, "通知/a.py", "Off by one"),
+            (Severity::Low, "b.py", "Typo"),
+        ]);
+
+        assert_eq!(
+            table(&fixture.findings(), Timestamp::now()),
+            ["#1  high  通知/a.py:88  Off by one", "#2  low   b.py:88       Typo"]
+        );
+    }
 
     #[test]
     fn a_path_that_fits_is_unchanged() {

@@ -429,8 +429,8 @@ Now
 shop  3c697c4  Skip the header row
 correctness pass · 1m 12s · 1 model call · 2m 48s left
 Findings to act on (2)
-> shop  #43  high  payments/refund.py:88  Refund can exceed the captured amount
-  blog  #39  med   api/routes.py:142-150  New endpoint has no rate limit (delivered)
+> high  #43    Refund can exceed the captured amount  shop  payments/refund.py:88
+  med   #39  → New endpoint has no rate limit         blog  api/routes.py:142-150
 
 
 Activity
@@ -456,8 +456,8 @@ a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
   [time budget](review.md#time). Between reviews it says `Watching for commits.` and when
   the last review finished.
 - **Findings to act on** lists the findings of every repository as
-  [`archer ui`](#archer-ui) lists one repository's, most severe first, each after its
-  repository's name, and its keys work as they do there: ↑ ↓ or `k` `j` move, Enter shows a
+  [`archer ui`](#archer-ui) lists one repository's, most severe first, naming each one's
+  repository while the list holds findings of more than one, and its keys work as they do there: ↑ ↓ or `k` `j` move, Enter shows a
   finding in full, `a` accepts, `f` marks fixed, `r` rejects with a reason you type, and `s`
   and `S` snooze for a day or a week, each recorded as your verdict.
 - **Activity** is what plain mode prints, newest at the bottom, with what the agents did
@@ -900,13 +900,13 @@ archer ui [--json]
 
 A screen of the findings to act on in the repository you are in, from every worktree's
 reviews, which you work through from the keyboard. It lists what
-[`archer findings`](#archer-findings) lists by default, in the same order and the same
-columns, under a line that counts them:
+[`archer findings`](#archer-findings) lists by default, in the same order, under a line
+that counts them:
 
 ```text
 Archer: 2 findings to act on in ~/src/shop
-> #43  high  payments/refund.py:88  Refund can exceed the captured amount
-  #39  med   api/routes.py:142-150  New endpoint has no rate limit (delivered)
+> high  #43    Refund can exceed the captured amount  payments/refund.py:88
+  med   #39  → New endpoint has no rate limit         api/routes.py:142-150
 
 a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit
 ```
@@ -922,6 +922,13 @@ a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit
 | `?` | List the keys; the next key only goes back |
 | `q`, Esc, Ctrl-C | Quit; on a finding shown in full Esc goes back, and while you type a reason only Ctrl-C quits |
 
+- Each row is fitted to the screen's width. The title has most of the room, and `…` ends one
+  that is cut. A location that is too long loses its folders first, starting with the
+  outermost, and keeps the file's name and lines. Below 60 columns each finding takes two
+  lines: its severity and title, then its number and location.
+- `→` marks a finding that was sent to an agent, `○` one that is
+  [report-only](review.md#gate), so it is listed here and never sent, and `z` one whose
+  snooze has ended.
 - The last line lists the keys that work now, as many as fit, and always `? help` and
   `q quit`.
 - The keys that change a finding work on the selected one, or on the one shown in full.
