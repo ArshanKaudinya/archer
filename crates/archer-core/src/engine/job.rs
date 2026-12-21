@@ -5210,6 +5210,28 @@ mod tests {
         assert!(requests_trailing.is_empty() && requests_renamed.is_empty());
     }
 
+    #[test]
+    fn a_merge_whose_lines_all_come_from_its_parents_is_done_with_nothing_to_review() {
+        let dir = new_repo();
+        commit_files(dir.path(), &[("calc.py", "a = 1\n\n\n\n\nb = 1\n")], "Start");
+        run_git(dir.path(), &["checkout", "-q", "-b", "topic"]);
+        commit_files(dir.path(), &[("calc.py", "a = 2\n\n\n\n\nb = 1\n")], "Change a");
+        run_git(dir.path(), &["checkout", "-q", "main"]);
+        let theirs = [("calc.py", "a = 1\n\n\n\n\nb = 2\n"), ("other.py", "c = 1\n")];
+        commit_files(dir.path(), &theirs, "Change b");
+        run_git(dir.path(), &["checkout", "-q", "topic"]);
+        run_git(dir.path(), &["merge", "-q", "-m", "Merge main", "main"]);
+        let merge = run_git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+
+        let (ran, store, requests) = run_without_answers(dir.path(), merge);
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, ran.job).error);
+        let summary = ran.review.unwrap();
+        assert_eq!(summary.triage, Triage::skipped(NothingToReview::NoReviewableLines));
+        assert_eq!((summary.files, summary.skipped, summary.calls), (0, 0, 0));
+        assert_eq!(requests, Vec::<String>::new());
+    }
+
     /// Reviews `commit`, answering every call with nothing, and returns what the job did and
     /// the store it ran in.
     fn reviewed(dir: &Path, commit: CommitId) -> (ReviewSummary, Store, JobId) {

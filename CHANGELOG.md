@@ -500,3 +500,10 @@ your shell prompt, desktop notifications and git notes.
   characters, spacing or one changed word, is kept, and quotes the real code. Archer used to
   drop it as not grounded in the diff. A quote with another operator or number is still
   dropped.
+- A merge commit is reviewed only for what the merge changed itself, such as how a conflict
+  was resolved. Archer used to review everything the merge brought in from the other branch,
+  and the branch's own earlier changes again, which spent the review's time on code already
+  reviewed and pushed findings about it to the agent that merged. A merge that only
+  combines its parents' changes is recorded as having nothing to review. A merge that throws
+  away one branch's change, in a conflict or not, gets no finding for it, and a merge of
+  more than 16 parents is not reviewed, which its line says.

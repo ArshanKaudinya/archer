@@ -48,6 +48,9 @@ left out from the bottom of this order up (see
 
 ## Leaving files out
 
+Of a merge commit, a review reads only what the merge changed itself, such as how a conflict
+was resolved (see [data-model.md](data-model.md#targets)).
+
 Some files are never reviewed: package managers' lockfiles, vendored code (anything in a
 `vendor`, `node_modules` or `third_party` folder), files git treats as binary, which
 includes every file over 1 MiB unless `.gitattributes` names a `diff` driver for it, and

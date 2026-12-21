@@ -1070,7 +1070,7 @@ Asks the engine to review:
 | `<target>` | What is reviewed |
 | --- | --- |
 | left out | Your uncommitted changes, untracked files included |
-| `<rev>` | One commit, such as `HEAD` or `a1b2c3d` |
+| `<rev>` | One commit, such as `HEAD` or `a1b2c3d`; of a merge, only what it [changed itself](data-model.md#targets), such as a resolved conflict |
 | `<base>..<head>` | The commits after `base`, up to and including `head`. An empty side means `HEAD`, as in git |
 
 Revisions are resolved before anything is sent, so a name git does not know fails at once.

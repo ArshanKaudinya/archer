@@ -337,6 +337,13 @@ pub(crate) enum DiffSpec {
         /// The newer side.
         head: CommitId,
     },
+    /// A merge commit against one of its parents.
+    Merge {
+        /// The parent.
+        parent: CommitId,
+        /// The merge commit.
+        merge: CommitId,
+    },
     /// A snapshot's tree against the commit it was taken on, or against the empty tree
     /// if it was taken before the first commit.
     Snapshot(Snapshot),
@@ -927,12 +934,15 @@ impl Repo {
     ) -> Result<(Vec<String>, Vec<String>), GitError> {
         let (command, objects): (&[&str], Vec<String>) = match spec {
             DiffSpec::Commit(id) => (
-                &["diff-tree", "-r", "--root", "-m", "--first-parent", "--no-commit-id"],
+                &["diff-tree", "-r", "--root", "--diff-merges=first-parent", "--no-commit-id"],
                 vec![id.as_str().to_owned()],
             ),
             DiffSpec::Range { base, head } => {
                 let merge_base = self.merge_base(base, head)?;
                 (&["diff"], vec![merge_base.as_str().to_owned(), head.as_str().to_owned()])
+            }
+            DiffSpec::Merge { parent, merge } => {
+                (&["diff"], vec![parent.as_str().to_owned(), merge.as_str().to_owned()])
             }
             DiffSpec::Snapshot(Snapshot { base, tree }) => {
                 let base = match base {
@@ -2373,6 +2383,8 @@ mod tests {
         write(dir.path(), "topic.txt", "topic\n");
         commit_all(dir.path(), "Topic");
         run_git(dir.path(), &["checkout", "-q", "main"]);
+        write(dir.path(), "main.txt", "main 2\n");
+        commit_all(dir.path(), "Main 2");
         run_git(dir.path(), &["merge", "-q", "--no-ff", "-m", "Merge topic", "topic"]);
         let repo = Repo::discover(dir.path()).expect("discover");
         let merge = repo.resolve_commit("HEAD").expect("merge");

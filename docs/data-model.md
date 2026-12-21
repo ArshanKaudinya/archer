@@ -638,6 +638,26 @@ one listed by `git worktree list`, or the one its `core.worktree` names.
 ### Targets
 
 - A `commit` or `range` job reviews exactly those commits.
+- A `commit` job for a merge reviews only what the merge changed itself, as resolving a
+  conflict does: the hunks of its diff against its first parent that hold a change on, or
+  within 3 lines of, lines where it differs from every other parent too, because git shows
+  conflicts that near each other as one. A hunk shows a whole function, so a line the other
+  branch changed in the same function is shown with it. The files and hunks that match a
+  parent were written in that parent's commits, so they are not reviewed again, and are
+  neither shown nor counted as skipped. A merge without conflicts is `done` with nothing
+  to review (`no_reviewable_lines`), unless its sides changed lines within 3 of each other,
+  which are then reviewed.
+- **A merge that throws away one branch's change is not reviewed for it**, in a conflict or
+  not: where it holds the other branch's lines, nothing differs from that parent. A fix lost
+  that way, by taking one side of a conflict or by undoing what git had merged, gets no
+  finding.
+- A merge of more than 16 parents is not compared or reviewed. It is `done` with nothing to
+  review, and its line and `archer context` say so under the `diff` source.
+- A `range` job reviews the whole diff from the merge base of `base` and `head` to `head`,
+  so the changes a merge in the range brought in are reviewed with the rest, unless `base`
+  holds them already: after merging `main` into a branch, `main..HEAD` is the branch's own
+  changes and the resolution. Commits are never [joined](#joining-queued-commits) across a
+  merge.
 - Generated files are judged by the `.gitattributes` of the code under review: the commit,
   the range's head or the snapshot's tree, never the worktree.
 - A `tree` job reviews uncommitted changes. When the engine takes a `turn_end` event, it

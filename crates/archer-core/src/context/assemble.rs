@@ -26,6 +26,7 @@ use super::intent::{self, Reviewed};
 use super::issue;
 use super::item::{Item, Source};
 use super::line_history;
+use super::merge_commit::{self, Merge};
 use super::notes::{self, Note, NoteEmbedder, SEARCH_LIMIT, Search, SearchError};
 use super::past_findings;
 use super::token_ratio::{self, TokenRatio};
@@ -320,7 +321,7 @@ pub struct SkippedFile {
     /// Its path: from the repository, so escape it to print it.
     pub path: String,
     /// Why.
-    reason: SkipReason,
+    pub(super) reason: SkipReason,
 }
 
 impl Serialize for SkippedFile {
@@ -679,8 +680,20 @@ pub(crate) struct ChangedFiles {
     pub(crate) reviewed: Vec<FileDiff>,
     /// The files a review leaves out, and why.
     pub(crate) skipped: Vec<SkippedFile>,
-    /// Why `.archerignore` ignores nothing, if it does.
+    /// Why `.archerignore` ignores nothing, or why a merge was not reviewed, if either is so.
     pub(crate) unavailable: Option<Unavailable>,
+}
+
+impl ChangedFiles {
+    /// No files, of the change that leaves the tree `head`.
+    fn none(head: &str, unavailable: Option<Unavailable>) -> ChangedFiles {
+        ChangedFiles {
+            head: head.to_owned(),
+            reviewed: Vec::new(),
+            skipped: Vec::new(),
+            unavailable,
+        }
+    }
 }
 
 /// The changed files of `target`, read and left out exactly as [`assemble`] reads and leaves
@@ -731,7 +744,7 @@ fn governing(repo: &Repo, base: Option<&CommitId>) -> Result<String, GitError> {
 /// `.gitattributes` of `governing`, within `limits`. Git never prints the files their path
 /// leaves out, and prints a change to `.archerignore` or a `.gitattributes` as text, within
 /// a limit of its own, so that it is always shown: the one that limit stops git in keeps
-/// its lines up to there, marked cut.
+/// its lines up to there, marked cut. Of a merge, only what it changed itself is read.
 fn reviewed_files(
     repo: &Repo,
     spec: &DiffSpec,
@@ -739,7 +752,26 @@ fn reviewed_files(
     governing: &str,
     limits: DiffLimits,
 ) -> Result<ChangedFiles, ContextError> {
+    let later_parents = merge_commit::later_parents(repo, spec)?;
+    let parents = later_parents.len() + 1;
+    if parents > merge_commit::MAX_PARENTS {
+        let detail = format!(
+            "a merge of {parents} parents was not reviewed: Archer compares a merge with at most {}",
+            merge_commit::MAX_PARENTS
+        );
+        let unavailable = Unavailable { source: Source::Diff, detail };
+        return Ok(ChangedFiles::none(head, Some(unavailable)));
+    }
     let listed = repo.diff_paths(spec)?;
+    let (listed, of_merge, merge) = if later_parents.is_empty() {
+        (listed, Vec::new(), None)
+    } else {
+        let merge = Merge::read(repo, spec, later_parents, listed)?;
+        if merge.own_files.is_empty() {
+            return Ok(ChangedFiles::none(head, None));
+        }
+        (merge.own_files.clone(), merge_commit::pathspecs(&merge.own_files), Some(merge))
+    };
     let attributes = repo.attributes_of(governing)?;
     let mut skipped: Vec<SkippedFile> = listed
         .iter()
@@ -763,7 +795,7 @@ fn reviewed_files(
     let read = repo.diff(
         spec,
         &attributes,
-        &[&others[..], &exclusions].concat(),
+        &[&of_merge[..], &others, &exclusions].concat(),
         Content::AsGitSays,
         limits.rest,
     )?;
@@ -788,6 +820,9 @@ fn reviewed_files(
             path: file.path().to_owned(),
             reason: SkipReason::OverDiffLimit,
         }));
+    }
+    if let Some(merge) = &merge {
+        merge.keep_own_hunks(&mut files, &attributes, limits.rest)?;
     }
     let paths: Vec<&str> = files.iter().map(FileDiff::path).collect();
     let generated = repo.generated_paths(&attributes, &paths)?;

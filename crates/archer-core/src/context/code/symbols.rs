@@ -89,7 +89,7 @@ pub(super) fn changed_symbols(
     for key_wanted in wanted {
         let in_base = base_by_key.get(&key_wanted).map_or(&[][..], Vec::as_slice);
         let in_head = head_by_key.get(&key_wanted).map_or(&[][..], Vec::as_slice);
-        let paired = pair(base, head, in_base, in_head, &old_side.changed, hunks);
+        let paired = pair(base, head, in_base, in_head, &old_side, hunks);
         for (b, h) in paired.pairs {
             if !touched_base.contains(&b) && !touched_head.contains(&h) {
                 continue;
@@ -174,6 +174,10 @@ impl<'a> Side<'a> {
             }
         }
         side
+    }
+
+    fn shows_unchanged(&self, line: u32) -> bool {
+        self.text.contains_key(&line) && !self.changed.contains(&line)
     }
 
     /// The key of each definition. They come in reading order, so the definitions around one
@@ -267,20 +271,27 @@ struct Paired {
 }
 
 /// Pairs the definitions of one key across the change: first by an unchanged line they
-/// share, then by equal signatures, then the rest in line order.
+/// share, then by equal signatures, then the rest in line order. The definitions the hunks
+/// show come first: where another one is can be off by the hunks a merge left out.
 fn pair(
     base: &[Definition],
     head: &[Definition],
     in_base: &[usize],
     in_head: &[usize],
-    removed: &BTreeSet<u32>,
+    old_side: &Side<'_>,
     hunks: &[Hunk],
 ) -> Paired {
     let mut head_left: Vec<usize> = in_head.to_vec();
     let mut pairs = Vec::new();
     let mut base_left = Vec::new();
-    for &b in in_base {
-        let kept_line = base[b].lines.clone().find(|line| !removed.contains(line));
+    let mut in_base: Vec<(usize, Option<u32>)> = in_base
+        .iter()
+        .map(|&b| (b, base[b].lines.clone().find(|line| old_side.shows_unchanged(*line))))
+        .collect();
+    in_base.sort_by_key(|(_, shown)| shown.is_none());
+    for (b, shown) in in_base {
+        let kept_line =
+            shown.or_else(|| base[b].lines.clone().find(|line| !old_side.changed.contains(line)));
         let on_new_side = kept_line.and_then(|line| new_line_of(hunks, line));
         let found = on_new_side.and_then(|line| {
             (0..head_left.len())
@@ -301,31 +312,27 @@ fn pair(
     Paired { pairs, only_base: base_left.split_off(both), only_head: head_left.split_off(both) }
 }
 
-/// Where the old side's line `old` is on the new side, or `None` if the change removed it.
+/// Where the old side's line `old` is on the new side, or `None` if the change removed it. A
+/// line outside `hunks` is placed from the hunk before it, whose numbers count every change up
+/// to there, even one that is not in `hunks` because a merge did not make it itself.
 fn new_line_of(hunks: &[Hunk], old: u32) -> Option<u32> {
-    let mut shift = 0i64;
+    let (mut old_after, mut new_after) = (1, 1);
     for hunk in hunks {
-        // A hunk that removes nothing names the line before the lines it adds.
-        let before = if hunk.old_len == 0 { old <= hunk.old_start } else { old < hunk.old_start };
-        if before {
+        let (old_first, new_first) = hunk.first_lines();
+        if old < old_first {
             break;
         }
-        if old < hunk.old_start.saturating_add(hunk.old_len) {
+        if old < old_first.saturating_add(hunk.old_len) {
             return hunk
                 .lines
                 .iter()
                 .find(|line| line.old_no == Some(old))
                 .and_then(|line| line.new_no);
         }
-        for line in &hunk.lines {
-            match line.kind {
-                LineKind::Added => shift += 1,
-                LineKind::Removed => shift -= 1,
-                LineKind::Context => {}
-            }
-        }
+        old_after = old_first.saturating_add(hunk.old_len);
+        new_after = new_first.saturating_add(hunk.new_len);
     }
-    u32::try_from(i64::from(old) + shift).ok()
+    old.checked_sub(old_after)?.checked_add(new_after)
 }
 
 #[cfg(test)]
@@ -350,6 +357,41 @@ mod tests {
         assert_eq!(
             mapped,
             [Some(1), Some(2), None, Some(5), Some(6), Some(10), Some(11), Some(14)]
+        );
+    }
+
+    #[test]
+    fn a_line_after_a_hunk_is_placed_by_its_header_when_an_earlier_hunk_was_left_out() {
+        let hunks = hunks(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n\
+             @@ -10,2 +15,3 @@\n a\n+b\n c\n",
+        );
+
+        let mapped: Vec<_> = [10, 11, 12, 20].map(|old| new_line_of(&hunks, old)).into();
+
+        assert_eq!(mapped, [Some(15), Some(17), Some(18), Some(26)]);
+    }
+    #[test]
+    fn a_definition_the_hunks_show_is_paired_before_one_a_left_out_hunk_misplaces() {
+        let open = |argument: &str, lines| Definition {
+            name: "open".to_owned(),
+            kind: DefinitionKind::Function,
+            lines,
+            signature: format!("fn open({argument})"),
+        };
+        let base = [open("a: u8", 18..=20), open("b: u16", 29..=31)];
+        let head = [open("a: u8", 7..=9), open("b: u16", 18..=20)];
+        let hunks = hunks(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n\
+             @@ -29,3 +18,3 @@\n fn open(b: u16) {\n-    2\n+    4\n }\n",
+        );
+
+        let changed = changed_symbols(Some(&base), &head, &hunks);
+
+        let [symbol] = &changed[..] else { panic!("{changed:?}") };
+        assert!(
+            matches!(&symbol.change, SymbolChange::Modified { signature } if signature == "fn open(b: u16)"),
+            "{symbol:?}"
         );
     }
 }

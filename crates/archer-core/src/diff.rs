@@ -96,6 +96,15 @@ pub(crate) struct Hunk {
     pub(crate) lines: Vec<Line>,
 }
 
+impl Hunk {
+    /// The first lines it covers on the old and the new side, or, of a side it covers no line
+    /// of, the line after it, since git's header then names the line before.
+    pub(crate) fn first_lines(&self) -> (u32, u32) {
+        let first = |start: u32, len| if len == 0 { start.saturating_add(1) } else { start };
+        (first(self.old_start, self.old_len), first(self.new_start, self.new_len))
+    }
+}
+
 /// One line of a hunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Line {

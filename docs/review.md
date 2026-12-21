@@ -40,7 +40,7 @@ file the review would read is one of these:
 
 | Reason | Every file with a changed line |
 | --- | --- |
-| `no_reviewable_lines` | none: every changed file is skipped by the diff rules (lockfiles, vendored, binary or generated files, `.archerignore`), or has no changed line, as a pure rename, a mode change or a deleted binary has |
+| `no_reviewable_lines` | none: every changed file is skipped by the diff rules (lockfiles, vendored, binary or generated files, `.archerignore`), or has no changed line, as a pure rename, a mode change or a deleted binary has; or the commit is a merge that only combines its parents' changes, or has more than 16 parents |
 | `whitespace_only` | only adds or removes blank lines, or whitespace at line ends |
 | `prose_only` | is prose that no code names, once files with only such whitespace changes are set aside |
 
@@ -57,6 +57,23 @@ file the review would read is one of these:
   names, and only when every other file is skipped. A name found only in a comment counts
   too, and so does a search that fails, stops after 5 seconds, or finds a name more than
   1,000 times: each costs a review, never a finding.
+
+**A merge commit is reviewed for its resolution only.** What a review reads of a merge is
+its diff against its first parent, less the files and hunks that match another parent (see
+[data-model.md](data-model.md#targets)). The rest was written in commits reviewed on their
+own, and would take the time budget and push findings about other people's code to the agent
+that merged.
+
+- **Decision: compare with every parent, not with git's own attempt at the merge.**
+  `git show --remerge-diff` shows what a resolution did to the conflict, but its old side is
+  a tree with conflict markers in no commit: the model would read the markers as removed
+  code, and the code index and line history could not read that side. It also needs a newer
+  git than Archer does, and shows nothing for a merge of more than two parents. The old side
+  here is always the first parent, as for any commit.
+- **Not reviewed: a merge that throws away one branch's change**, in a conflict or not. It
+  then holds the other branch's lines, so nothing there differs from that parent.
+- **Decision: this changes the pipeline version.** A merge reviewed before, whose time went to the
+  other branch's changes, can get other findings now.
 
 **Tags** are hints, not gates. They come from added *and removed* lines, and from the
 signatures of the changed symbols where the language is indexed; comment-only lines and

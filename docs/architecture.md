@@ -73,7 +73,8 @@ git hooks / agent hooks / CLI
 
 ### Context engine
 
-Builds a small, deliberately chosen context for each review:
+Builds a small, deliberately chosen context for each review. Of a merge commit, the change
+is only what the merge changed itself, not what it brought in from another branch:
 
 | Source | Purpose |
 | --- | --- |
