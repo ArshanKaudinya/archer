@@ -823,8 +823,8 @@ reported it, not in its context items or the rest of the prompt.
 - The match must lie within one hunk. Each hunk is searched as shown, then its lines after the
   change alone, then those before it alone, so that correct code is found when lines of the
   other side stand between its own.
-- Evidence found nowhere is tried again without the line number, marker and tab the model may
-  have copied from the start of each line. What is stored is the code alone, so its
+- Evidence found nowhere is tried again without the line number, marker and tab, or spaces
+  for the tab, the model may have copied from the start of each line. What is stored is the code alone, so its
   [fingerprint](#fingerprint) is that of the same code quoted without them.
 - The match must lie within `line_start..=line_end`, widened by 3 lines on each side to
   absorb small miscounts. Failing that, it may lie anywhere in the file's lines shown to that
@@ -834,6 +834,20 @@ reported it, not in its context items or the rest of the prompt.
   whole line: most lines that short, such as `return` or `else {`, prove nothing, and as
   fingerprints they would make unrelated findings in one file the same.
 - The stored line range is corrected to where the evidence actually is.
+- Evidence of at least 12 characters that is nowhere in the file is last compared with the
+  code itself, because a model often finds the right code and copies it almost right. Runs of
+  up to 12 whole lines, after the change and then before it, are compared without whitespace
+  and with `'`, `"` and `` ` `` as the same character. The most alike run is taken, then the
+  shortest, when it holds the evidence or when twice their longest common subsequence is at
+  least 0.85 of the characters of both. On the pairs of lines of the development set this
+  agrees with the ratio of Python's `difflib`, which the 0.85 was chosen with.
+  - What is stored is the code of those lines and their numbers, never the model's text.
+  - The run must lie within 6 lines of the claimed ones. When the code most like the evidence
+    is elsewhere in the file, the evidence names that code, and the finding is dropped.
+  - Unless the run holds the evidence, both must have the same operators and digits in the
+    same order: lines that differ only there, such as `allow(x)` and `!allow(x)`, are alike by
+    every measure and say different things. One changed word is let through, so a quote of a
+    line shown nowhere can still land on a near line that differs from it by a name.
 - A finding whose evidence is not found is dropped.
 
 ### Fingerprint

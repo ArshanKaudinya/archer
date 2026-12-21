@@ -1,5 +1,7 @@
 //! Finding a model's quoted evidence in the code it was shown.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use crate::diff::{Change, FileDiff, Hunk, Line, LineKind, escape_for_prompt, escape_path};
@@ -11,6 +13,20 @@ const SLACK_LINES: u32 = 3;
 /// such as `return` or `else {`.
 pub(super) const MIN_EVIDENCE_CHARS: usize = 8;
 
+/// Lines of slack on each side of the claimed range for code that only resembles a quote.
+const RESEMBLING_SLACK_LINES: u32 = 6;
+/// The most lines of code compared with a quote at once.
+const MAX_RESEMBLING_LINES: usize = 12;
+/// The most characters of code compared with a quote at once, whitespace left out, so that a
+/// minified line is never stored whole for a few words of it.
+const MAX_RESEMBLING_CHARS: usize = 1000;
+/// Shorter quotes resemble too much other code: one character of 12 is all that may differ.
+const MIN_RESEMBLING_CHARS: usize = 12;
+/// How alike two texts are when one holds the other, as [`likeness`] counts it.
+const FULL_LIKENESS: usize = 1000;
+/// The least likeness at which code counts as what a quote was meant to copy.
+const MIN_LIKENESS: usize = 850;
+
 /// Where a finding's evidence is.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Location {
@@ -18,8 +34,8 @@ pub(super) enum Location {
     Found(Grounded),
     /// No file in the chunk is shown under the finding's path.
     UnknownPath,
-    /// The evidence is too short, or is neither near the claimed lines nor at only one place
-    /// in the file.
+    /// The evidence is too short, is at several places far from the claimed lines, or is
+    /// nowhere in the file and resembles no code near those lines.
     NotFound,
 }
 
@@ -32,7 +48,8 @@ pub(super) struct Grounded {
     pub(super) line_start: u32,
     /// The position of the last line the evidence covers.
     pub(super) line_end: u32,
-    /// The evidence in the form that matched.
+    /// The evidence in the form that matched, or the code shown on these lines when the
+    /// evidence only resembles it.
     pub(super) evidence: String,
 }
 
@@ -64,8 +81,9 @@ type Place<'a> = (&'a FileDiff, u32, u32);
 /// hunk, on one of [`SIDES`]. Of several matches near the claimed lines, the one starting
 /// closest to the first of them wins.
 ///
-/// Every form of the evidence that [`quote_forms`] gives is tried. Text that was not shown
-/// still cannot match.
+/// Every form of the evidence that [`quote_forms`] gives is tried. Evidence that is nowhere in
+/// the file in any of them is last compared with the code by [`resembling`], and then the code
+/// itself is what is given back, so text that was not shown is never evidence.
 pub(super) fn locate(
     chunk: &[FileDiff],
     path: &str,
@@ -77,16 +95,23 @@ pub(super) fn locate(
         return Location::UnknownPath;
     }
     let forms = quote_forms(evidence);
-    let near = forms.iter().find_map(|form| Some((form, nearest(&files, &claimed, form)?)));
-    let found =
-        near.or_else(|| forms.iter().find_map(|form| Some((form, only_place(&files, form)?))));
-    match found {
-        Some((form, (file, line_start, line_end))) => Location::Found(Grounded {
-            path: file.path().to_owned(),
-            line_start,
-            line_end,
-            evidence: form.clone(),
-        }),
+    let found = |(file, line_start, line_end): Place<'_>, evidence: String| {
+        Location::Found(Grounded { path: file.path().to_owned(), line_start, line_end, evidence })
+    };
+    for form in &forms {
+        if let Some(place) = nearest(&files, &claimed, form) {
+            return found(place, form.clone());
+        }
+    }
+    for form in &forms {
+        match everywhere(&files, form).as_slice() {
+            [] => {}
+            [place] => return found(*place, form.clone()),
+            _ => return Location::NotFound,
+        }
+    }
+    match resembling(&files, &claimed, evidence) {
+        Some((place, code)) => found(place, code),
         None => Location::NotFound,
     }
 }
@@ -106,7 +131,7 @@ pub(super) fn shows(
 /// characters escaped, because a model may decode a `\n` it saw in code into a real line
 /// break; and both again without the line numbers and markers it may have copied.
 fn quote_forms(evidence: &str) -> Vec<String> {
-    let code_only = evidence.lines().map(without_line_prefix).collect::<Vec<_>>().join("\n");
+    let code_only = without_line_prefixes(evidence);
     let mut forms: Vec<String> = Vec::new();
     for text in [evidence, &code_only] {
         for form in [text, &*escape_for_prompt(text)] {
@@ -118,13 +143,26 @@ fn quote_forms(evidence: &str) -> Vec<String> {
     forms
 }
 
+fn without_line_prefixes(evidence: &str) -> String {
+    evidence.lines().map(without_line_prefix).collect::<Vec<_>>().join("\n")
+}
+
 /// `line` without the number, marker and tab that the prompt shows before each line of code,
-/// or `line` itself when it does not start with a number or a marker and a tab.
+/// or `line` itself when it starts with neither a number nor a marker. The model may write
+/// spaces for the tab.
 fn without_line_prefix(line: &str) -> &str {
-    let Some((prefix, code)) = line.split_once('\t') else { return line };
-    let unnumbered = prefix.trim_start().trim_start_matches(|c: char| c.is_ascii_digit());
-    let is_prefix = !prefix.trim().is_empty() && matches!(unnumbered.trim(), "" | "+" | "-");
-    if is_prefix { code } else { line }
+    let prefixed = line.trim_start();
+    let unnumbered = prefixed.trim_start_matches(|c: char| c.is_ascii_digit());
+    let at_marker = unnumbered.strip_prefix(' ').unwrap_or(unnumbered);
+    let code = at_marker.strip_prefix(['+', '-']).unwrap_or(unnumbered);
+    let ends_prefix = code.is_empty() || code.starts_with([' ', '\t']);
+    if code.len() == prefixed.len() || !ends_prefix {
+        return line;
+    }
+    code.trim_start_matches(' ')
+        .strip_prefix('\t')
+        .or_else(|| code.strip_prefix(' '))
+        .unwrap_or(code)
 }
 
 fn shown_under<'a>(chunk: &'a [FileDiff], path: &str) -> Vec<&'a FileDiff> {
@@ -163,15 +201,150 @@ fn nearest<'a>(
     })
 }
 
-/// The place of `evidence` in `files`, when it is at only one, whichever side it is on.
-fn only_place<'a>(files: &[&'a FileDiff], evidence: &str) -> Option<Place<'a>> {
-    let needle = needle(evidence)?;
-    let mut found =
-        SIDES.into_iter().flat_map(|side| places(files, side, &(0..=u32::MAX), &needle));
-    let (file, first, last) = found.next()?;
-    found
-        .all(|other| std::ptr::eq(other.0, file) && (other.1, other.2) == (first, last))
-        .then_some((file, first, last))
+/// The places of `evidence` in `files`, each once, whichever side it is on.
+fn everywhere<'a>(files: &[&'a FileDiff], evidence: &str) -> Vec<Place<'a>> {
+    let Some(needle) = needle(evidence) else { return Vec::new() };
+    let mut distinct: Vec<Place<'a>> = Vec::new();
+    for place in SIDES.into_iter().flat_map(|side| places(files, side, &(0..=u32::MAX), &needle)) {
+        let known = |other: &Place<'a>| {
+            std::ptr::eq(other.0, place.0) && (other.1, other.2) == (place.1, place.2)
+        };
+        if !distinct.iter().any(known) {
+            distinct.push(place);
+        }
+    }
+    distinct
+}
+
+/// How good a run of lines is as what a quote was meant to copy: its likeness, whether it is
+/// near the claimed lines, then the fewer lines it has after its first, and the closer that
+/// one is to the first claimed, the better.
+type Rank = (usize, bool, Reverse<usize>, Reverse<u32>);
+
+/// The code of `files` that `evidence`, which is nowhere in them, was meant to copy, and its
+/// place: the run of whole lines of one side of one hunk most like it, or the shortest of
+/// several.
+///
+/// Whitespace is left out of the comparison and quote characters count as the same. The code
+/// most like the evidence in all of `files` must be within [`RESEMBLING_SLACK_LINES`] of the
+/// `claimed` lines: when it is elsewhere, the evidence names that other code, not a near line
+/// that happens to look alike. Its operators and digits must be the evidence's too, since a
+/// quote with another `<`, `!` or number was not misread in passing.
+fn resembling<'a>(
+    files: &[&'a FileDiff],
+    claimed: &RangeInclusive<u32>,
+    evidence: &str,
+) -> Option<(Place<'a>, String)> {
+    let quote = comparable(&without_line_prefixes(evidence));
+    if quote.len() < MIN_RESEMBLING_CHARS {
+        return None;
+    }
+    let window = claimed.start().saturating_sub(RESEMBLING_SLACK_LINES)
+        ..=claimed.end().saturating_add(RESEMBLING_SLACK_LINES);
+    let sides = [Side::New, Side::Old].into_iter().flat_map(|side| {
+        files.iter().flat_map(move |&file| {
+            file.hunks.iter().map(move |hunk| {
+                let lines = positioned(file, hunk).filter(|(_, line)| is_on(side, line.kind));
+                (file, lines.collect::<Vec<_>>())
+            })
+        })
+    });
+
+    let mut best_rank: Option<Rank> = None;
+    let mut best = None;
+    for (file, lines) in sides {
+        for (start, &(first, _)) in lines.iter().enumerate() {
+            let mut code: Vec<char> = Vec::new();
+            for (more, &(last, line)) in
+                lines[start..].iter().take(MAX_RESEMBLING_LINES).enumerate()
+            {
+                code.extend(comparable(&escape_for_prompt(&line.text)));
+                if code.len() > MAX_RESEMBLING_CHARS {
+                    break;
+                }
+                let least = best_rank.map_or(MIN_LIKENESS, |(likeness, ..)| likeness);
+                let Some(likeness) = likeness(&quote, &code, least) else { continue };
+                let is_near = window.contains(&first) && window.contains(&last);
+                let distance = first.abs_diff(*claimed.start());
+                let rank = (likeness, is_near, Reverse(more), Reverse(distance));
+                if best_rank.is_some_and(|known| rank <= known) {
+                    continue;
+                }
+                best_rank = Some(rank);
+                let names_the_code =
+                    likeness == FULL_LIKENESS || deciding_marks(&quote).eq(deciding_marks(&code));
+                best = (is_near && names_the_code)
+                    .then(|| ((file, first, last), shown_text(&lines[start..=start + more])));
+            }
+        }
+    }
+    best
+}
+
+/// The lines as the prompt shows them, without numbers and markers.
+fn shown_text(lines: &[(u32, &Line)]) -> String {
+    lines.iter().map(|(_, line)| escape_for_prompt(&line.text)).collect::<Vec<_>>().join("\n")
+}
+
+/// The characters of `text` that say what code it is: without whitespace, and with every kind
+/// of quote character as the same one.
+fn comparable(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if matches!(c, '\'' | '`') { '"' } else { c })
+        .collect()
+}
+
+/// The operators and digits of `code`, in order.
+fn deciding_marks(code: &[char]) -> impl Iterator<Item = &char> {
+    code.iter().filter(|c| c.is_ascii_digit() || "<>=!+-*/%&|^~".contains(**c))
+}
+
+/// How alike `quote` and `code` are, or `None` when less than `least`: [`FULL_LIKENESS`] when
+/// `code` holds `quote`, or else its share of twice their longest common subsequence in the
+/// characters of both.
+fn likeness(quote: &[char], code: &[char], least: usize) -> Option<usize> {
+    if code.windows(quote.len()).any(|window| window == quote) {
+        return Some(FULL_LIKENESS);
+    }
+    let share = |common: usize| 2 * common * FULL_LIKENESS / (quote.len() + code.len());
+    // The subsequence takes time in proportion to both lengths, so it is worked out only when
+    // the characters the two share, in any order, could be enough.
+    if share(quote.len().min(code.len())) < least || share(shared_chars(quote, code)) < least {
+        return None;
+    }
+    Some(share(common_subsequence_len(quote, code))).filter(|likeness| *likeness >= least)
+}
+
+/// How many characters `a` and `b` share, in any order.
+fn shared_chars(a: &[char], b: &[char]) -> usize {
+    let mut counts: HashMap<char, usize> = HashMap::new();
+    for c in a {
+        *counts.entry(*c).or_default() += 1;
+    }
+    let shared = |c: &&char| match counts.get_mut(*c) {
+        Some(left) if *left > 0 => {
+            *left -= 1;
+            true
+        }
+        _ => false,
+    };
+    b.iter().filter(shared).count()
+}
+
+/// The length of the longest sequence of characters both `a` and `b` hold in the same order.
+fn common_subsequence_len(a: &[char], b: &[char]) -> usize {
+    // `lengths[j]` is the answer for the characters of `a` read so far and the first `j` of `b`.
+    let mut lengths = vec![0; b.len() + 1];
+    for c in a {
+        let mut before = 0;
+        for (j, other) in b.iter().enumerate() {
+            let without_c = lengths[j + 1];
+            lengths[j + 1] = if c == other { before + 1 } else { without_c.max(lengths[j]) };
+            before = without_c;
+        }
+    }
+    lengths[b.len()]
 }
 
 /// Every place of `needle` on `side` of the hunks of `files`, among the lines whose position
@@ -326,6 +499,122 @@ mod tests {
         assert_eq!(grounded.evidence, "    subtotal = sum(items)\n    return subtotal * TAX_RATE");
         let removed = locate_in(MODIFIED, "calc.py", 11..=11, "   -\t    return subtotal * 1.2");
         assert_eq!(span(&removed), Some((11, 11)));
+    }
+
+    const FEED: &str = "diff --git a/feed.py b/feed.py\n--- a/feed.py\n+++ b/feed.py\n\
+        @@ -10,7 +10,10 @@\n def feed(rows, after):\n-    last = rows[0][\"created_at\"]\n\
+        +    last = rows[-1][\"created_at\"] if len(rows) == PAGE_SIZE else None\n\
+        +    names = sorted(\n+        row[\"name\"] for row in rows\n+    )\n\
+        \x20    audit(\"feed read\", after)\n     return last\n \n def limit():\n\
+        -    return 25\n+    return 50\n";
+
+    /// The lines and the evidence `quote`, claimed at `line` of [`FEED`], is stored with.
+    fn stored(line: u32, quote: &str) -> Option<(u32, u32, String)> {
+        match locate_in(FEED, "feed.py", line..=line, quote) {
+            Location::Found(found) => Some((found.line_start, found.line_end, found.evidence)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_quote_copied_almost_right_is_stored_as_the_code_it_copies() {
+        let last = "    last = rows[-1][\"created_at\"] if len(rows) == PAGE_SIZE else None";
+        for quote in [
+            "last = rows[-1]['created_at'] if len(rows) == PAGE_SIZE else None",
+            "rows[-1]['created_at']",
+            "last = rows[-1][\"created_at\"] if len(rows)==PAGE_SIZE else None",
+            "last = rows[-1][\"created_at\"] if len(items) == PAGE_SIZE else None",
+            "11 +    last = rows[-1]['created_at'] if len(rows) == PAGE_SIZE else None",
+        ] {
+            assert_eq!(stored(11, quote), Some((11, 11, last.to_owned())), "{quote}");
+        }
+        assert_eq!(
+            stored(17, "names = sorted(row['name'] for row in rows)"),
+            Some((
+                12,
+                14,
+                "    names = sorted(\n        row[\"name\"] for row in rows\n    )".to_owned()
+            ))
+        );
+        assert_eq!(
+            stored(11, "last = rows[0]['created_at']"),
+            Some((11, 11, "    last = rows[0][\"created_at\"]".to_owned())),
+            "code the change removed"
+        );
+    }
+
+    #[test]
+    fn a_prefix_copied_with_spaces_for_its_tab_is_stripped() {
+        for quote in ["15      audit(\"feed read\", after)", "15 +    audit(\"feed read\", after)"]
+        {
+            let (first, last, evidence) = stored(15, quote).unwrap();
+
+            assert_eq!((first, last), (15, 15));
+            assert_eq!(evidence.trim(), "audit(\"feed read\", after)");
+        }
+    }
+
+    #[test]
+    fn a_quote_of_other_code_does_not_resemble_the_code_near_it() {
+        for quote in [
+            // Another operator, number or index than the code's.
+            "last = rows[-1]['created_at'] if len(rows) != PAGE_SIZE else None",
+            "last = rows[-2]['created_at'] if len(rows) == PAGE_SIZE else None",
+            // Other code, and too little of any.
+            "first = columns.get('created_at', None)",
+            "rows['name']",
+            "return 'las'",
+        ] {
+            assert_eq!(stored(11, quote), None, "{quote}");
+        }
+        assert_eq!(stored(21, "last = rows[-1]['created_at'] if len(rows)"), None, "too far");
+    }
+
+    #[test]
+    fn a_quote_of_a_line_far_off_does_not_match_a_near_line_like_it() {
+        let filler = "+step()\n".repeat(20);
+        let diff = format!(
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -0,0 +1,22 @@\n\
+             +comment.deleted_at = load(\"at\")\n{filler}+comment.deleted_by = load(\"at\")\n"
+        );
+
+        assert_eq!(
+            locate_in(&diff, "a.py", 1..=1, "comment.deleted_by = load('at')"),
+            Location::NotFound
+        );
+        assert_eq!(
+            span(&locate_in(&diff, "a.py", 1..=1, "comment.deleted_at = load('at')")),
+            Some((1, 1))
+        );
+    }
+
+    #[test]
+    fn likeness_agrees_with_the_ratio_it_was_measured_with() {
+        // Python's `difflib.SequenceMatcher(None, a, b).ratio()` of each pair, in thousandths.
+        for (a, b, ratio) in [
+            ("comment.deleted_at=None;", "comment.deleted_by=None;", 916),
+            ("defsubtotal(lines):", "deftotal(lines):", 914),
+            ("defget(self,project_id):", "defremove(self,project_id):", 862),
+            (
+                "letend=self.first_at_or_after(to_ms);",
+                "letstart=self.first_at_or_after(from_ms);",
+                846,
+            ),
+            ("invites.delete(invite.token);", "invites.set(invite.token,invite);", 806),
+        ] {
+            let found = likeness(&comparable(a), &comparable(b), 0).unwrap();
+
+            assert!(found.abs_diff(ratio) <= 1, "{a} and {b}: {found}");
+        }
+    }
+
+    #[test]
+    fn code_a_quote_only_resembles_still_counts_as_shown() {
+        let files = parse(FEED).unwrap();
+        let (first, last, evidence) =
+            stored(12, "names = sorted(row['name'] for row in rows)").unwrap();
+
+        assert!(shows(&files, "feed.py", &(first..=last), &evidence));
     }
 
     #[test]
