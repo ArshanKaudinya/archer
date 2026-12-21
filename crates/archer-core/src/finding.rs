@@ -171,7 +171,8 @@ closed_set! {
 impl Gate {
     /// The gate of a finding of `severity` and `confidence`: `deliver` when it reaches both
     /// minimums of `threshold`.
-    pub(crate) fn decide(severity: Severity, confidence: f64, threshold: Threshold) -> Gate {
+    #[must_use]
+    pub fn decide(severity: Severity, confidence: f64, threshold: Threshold) -> Gate {
         let confident = confidence + CONFIDENCE_SLACK >= threshold.min_confidence.get();
         if severity >= threshold.min_severity && confident { Gate::Deliver } else { Gate::Report }
     }
@@ -200,6 +201,12 @@ pub struct Threshold {
     pub min_confidence: MinConfidence,
 }
 
+impl Threshold {
+    /// The minimums when no config file sets them.
+    pub const DEFAULT: Threshold =
+        Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT };
+}
+
 /// The least confidence a finding needs to be delivered: a number from 0.5 to 1.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct MinConfidence(f64);
@@ -217,7 +224,7 @@ impl MinConfidence {
 
     /// The confidence itself.
     #[must_use]
-    fn get(self) -> f64 {
+    pub fn get(self) -> f64 {
         self.0
     }
 }

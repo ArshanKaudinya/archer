@@ -106,7 +106,8 @@ A finding counts as delivered when its `gate` is `deliver`, as the defaults
 `delivery.min_severity` of `medium` and `delivery.min_confidence` of 0.9 decide; a
 report-only finding neither finds a defect nor counts as false. `--json` keeps every
 finding, whether it was delivered and which expected defects it finds, and each case's `id`,
-a hash of everything in the case that a review or its score depends on.
+a hash of everything in the case that a review or its score depends on. Each finding has
+its `severity`, `confidence` and `dictated` too, and `gate` holds the minimums the run used.
 
 ## Comparing two runs
 
@@ -157,6 +158,52 @@ The reports do not show a real difference: all of it is within noise.
   a false finding gone. The totals and each changed case say how many there were.
 - A report made before reports kept case ids still compares, with a note that an edited
   case cannot be told.
+
+## Sweeping the confidence minimum
+
+A report holds the findings that were only reported too, so what another
+`delivery.min_confidence` would have delivered can be replayed from it, with no model time:
+
+```sh
+target/release/archer-evals sweep report.json
+```
+
+```text
+dev · 66 cases × 1 runs · qwen2.5-coder:14b at http://127.0.0.1:11434
+findings of at least medium severity, as the run required
+
+min_confidence  recall            false per no-bug run  precision
+0.8             17/44 (38%)       0.18 (4 in 22)        18/50 (36%)
+0.9             17/44 (38%)       0.14 (3 in 22)        18/37 (48%)  the run's
+0.95            6/44 (13%)        0.05 (1 in 22)        6/14 (42%)
+
+delivered at no minimum: 3 not severe enough; 1 with a dictated title or body
+```
+
+There is a row for each confidence a finding has, and one for the run's own minimum, which
+always gives the run's own totals. A minimum between two rows scores as the higher one.
+`--json` prints the same as one object.
+
+Only confidence is swept. A finding is delivered by its severity too, and some are never
+delivered whatever their confidence, so these count at no minimum, and are listed apart:
+
+- a finding under the severity the run required;
+- a `dictated` one (see [the gate](../docs/review.md#gate));
+- one that reached both of the run's minimums and was only reported all the same. A report
+  does not say why; a refutation that answered `not_real` does that, and so would a case
+  whose own `.archer/config.toml` raises a minimum.
+
+**It is a replay, not a run.** What it cannot know:
+
+- With `--with refutation`, findings under the run's own minimum were never refuted, so the
+  rows below it show what delivering them unrefuted gives. The output says so.
+- Where Archer kept one of several claims in one finding, the minimum decided which, and
+  the report holds only the one kept. Another minimum may have kept another.
+- Whether the best row is luck. Sweep the report of a second run before changing a default:
+  a minimum fitted to one run's findings may not hold on the next.
+
+Choose a minimum by `dev` reports only: choosing it by another set's is tuning on that set.
+A report made before reports kept each finding's confidence is refused.
 
 ## The sets
 

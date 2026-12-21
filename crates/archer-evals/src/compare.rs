@@ -291,6 +291,7 @@ impl<'a> Comparison<'a> {
                 "model": suite.model,
                 "runs_per_case": suite.runs_per_case,
                 "with": suite.with,
+                "gate": suite.gate,
                 "cases": suite.cases.len(),
             })
         });
@@ -336,6 +337,11 @@ impl<'a> Comparison<'a> {
         }
         if before.with != after.with {
             notes.push("the stages turned on differ".to_owned());
+        }
+        if let (Some(before), Some(after)) = (before.gate, after.gate)
+            && before != after
+        {
+            notes.push("the minimums a finding needs to be delivered differ".to_owned());
         }
         if before.runs_per_case != after.runs_per_case {
             notes.push(format!("only runs 1 to {} of each case are compared", self.runs));
@@ -460,7 +466,7 @@ fn shown_p(p: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use archer_core::finding::Gate;
+    use archer_core::finding::{Gate, Severity, Threshold};
     use serde_json::json;
 
     use super::{
@@ -468,8 +474,8 @@ mod tests {
         SignTest,
     };
     use crate::case::{Kind, Set};
-    use crate::report::{CaseRef, Model, Report, Suite};
-    use crate::score::{Finding, Judged, Outcome, RunResult};
+    use crate::report::{CaseRef, Minimums, Model, Report, Suite};
+    use crate::score::{Claim, Finding, Judged, Outcome, RunResult};
 
     /// What one run did: which defects it found, and how many false findings it delivered.
     type Run<'a> = (&'a [bool], usize);
@@ -483,6 +489,7 @@ mod tests {
                 title: title.to_owned(),
                 body: String::new(),
                 gate: Gate::Deliver,
+                claim: Some(Claim { severity: Severity::High, confidence: 0.95, dictated: false }),
             },
             delivered: true,
             finds,
@@ -521,6 +528,7 @@ mod tests {
                 model: Model { name: "m:14b".to_owned(), url: "http://127.0.0.1:1".to_owned() },
                 runs_per_case,
                 with: Vec::new(),
+                gate: Some(Threshold::DEFAULT.into()),
                 cases: cases.iter().map(case_ref).collect(),
             },
             results,
@@ -657,6 +665,8 @@ mod tests {
         ]);
         after.suite.cases[1].id = Some("edited v2".to_owned());
         after.suite.model.name = "m:32b".to_owned();
+        after.suite.gate =
+            Some(Minimums { min_severity: Severity::High, ..Threshold::DEFAULT.into() });
 
         let comparison = Comparison::of(&before, &after).unwrap();
 
@@ -668,6 +678,7 @@ mod tests {
             comparison.notes(),
             [
                 "the models differ",
+                "the minimums a finding needs to be delivered differ",
                 "only runs 1 to 1 of each case are compared",
                 "only in before, left out: gone",
                 "only in after, left out: new\\u{001B}",

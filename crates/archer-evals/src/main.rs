@@ -6,6 +6,7 @@ mod compare;
 mod report;
 mod runner;
 mod score;
+mod sweep;
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use crate::case::Set;
 use crate::compare::Comparison;
 use crate::report::Report;
 use crate::runner::{GUARD_ENGINE, Settings, Stage};
+use crate::sweep::Sweep;
 
 /// Measures how well Archer reviews, on the cases in `evals/cases/`.
 ///
@@ -89,6 +91,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Shows what a report that `--json` printed would have scored at other minimums of
+    /// confidence, without asking the model.
+    Sweep {
+        report: PathBuf,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
     /// Runs the engine and stops it when the runner ends.
     #[command(name = GUARD_ENGINE, hide = true)]
     GuardEngine { archer: PathBuf },
@@ -102,6 +112,7 @@ fn main() -> ExitCode {
             Err(error) => Err(error.to_string()),
         },
         Some(Command::Compare { before, after, json }) => compare(&before, &after, json),
+        Some(Command::Sweep { report, json }) => sweep(&report, json),
         None => run(cli),
     };
     match done {
@@ -118,6 +129,13 @@ fn compare(before: &Path, after: &Path, json: bool) -> Result<(), String> {
     let after = Report::read(after).map_err(|error| error.to_string())?;
     let comparison = Comparison::of(&before, &after).map_err(|error| error.to_string())?;
     print_as(json, || comparison.json(), || comparison.text());
+    Ok(())
+}
+
+fn sweep(report: &Path, json: bool) -> Result<(), String> {
+    let report = Report::read(report).map_err(|error| error.to_string())?;
+    let sweep = Sweep::of(&report).map_err(|error| error.to_string())?;
+    print_as(json, || sweep.json(), || sweep.text());
     Ok(())
 }
 

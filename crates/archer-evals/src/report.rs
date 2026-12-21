@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use archer_core::escape;
+use archer_core::finding::{Severity, Threshold};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,8 +36,24 @@ pub(crate) struct CaseRef {
     pub(crate) id: Option<String>,
 }
 
+/// The minimums a finding needed to be delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Minimums {
+    pub(crate) min_severity: Severity,
+    pub(crate) min_confidence: f64,
+}
+
+impl From<Threshold> for Minimums {
+    fn from(threshold: Threshold) -> Self {
+        Self {
+            min_severity: threshold.min_severity,
+            min_confidence: threshold.min_confidence.get(),
+        }
+    }
+}
+
 /// What an invocation measured, and with what.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Suite {
     pub(crate) set: Set,
     pub(crate) model: Model,
@@ -44,6 +61,8 @@ pub(crate) struct Suite {
     /// The stages of the review, off by default, that the run turned on.
     #[serde(default)]
     pub(crate) with: Vec<Stage>,
+    /// `None` in a report made before reports kept it.
+    pub(crate) gate: Option<Minimums>,
     /// The cases, in the order they ran.
     pub(crate) cases: Vec<CaseRef>,
 }
@@ -162,6 +181,7 @@ impl Report {
             "model": self.suite.model,
             "runs_per_case": self.suite.runs_per_case,
             "with": self.suite.with,
+            "gate": self.suite.gate,
             "results": self.results,
             "cases": cases,
             "totals": Totals::of(&self.results),
@@ -320,12 +340,12 @@ fn run_notes(totals: &Totals) -> String {
 
 #[cfg(test)]
 mod tests {
-    use archer_core::finding::Gate;
+    use archer_core::finding::{Gate, Severity, Threshold};
 
     use super::{CaseRef, Model, Report, Suite};
     use crate::case::{Case, Expect, Kind, Lines, Set};
     use crate::runner::Stage;
-    use crate::score::{Finding, RunResult};
+    use crate::score::{Claim, Finding, RunResult};
 
     fn case(name: &str, kind: Kind) -> Case {
         let expect = match kind {
@@ -358,6 +378,7 @@ mod tests {
             title: "Off-by-one returns an extra line".to_owned(),
             body: String::new(),
             gate: Gate::Deliver,
+            claim: Some(Claim { severity: Severity::High, confidence: 0.95, dictated: false }),
         };
         let noise =
             Finding { title: "Style".to_owned(), line_start: 1, line_end: 1, ..hit.clone() };
@@ -375,6 +396,7 @@ mod tests {
                 },
                 runs_per_case: 2,
                 with: Vec::new(),
+                gate: Some(Threshold::DEFAULT.into()),
                 cases: vec![case_ref(&bug), case_ref(&clean)],
             },
             results: vec![
@@ -440,6 +462,13 @@ mod tests {
         assert_eq!(json["results"][0]["state"], "done");
         assert_eq!(json["results"][0]["findings"][0]["finds"][0], 0);
         assert_eq!(json["results"][0]["findings"][0]["delivered"], true);
+        assert_eq!(json["results"][0]["findings"][0]["severity"], "high");
+        assert_eq!(json["results"][0]["findings"][0]["confidence"], 0.95);
+        assert_eq!(json["results"][0]["findings"][0]["dictated"], false);
+        assert_eq!(
+            json["gate"],
+            serde_json::json!({ "min_severity": "medium", "min_confidence": 0.9 })
+        );
         assert_eq!(json["results"][2]["state"], "timed_out");
         assert_eq!(json["cases"][1]["totals"]["no_bug_false"], 1);
         assert_eq!(json["totals"]["found"], 1);
@@ -465,16 +494,24 @@ mod tests {
     }
 
     #[test]
-    fn a_report_from_before_ids_and_stages_were_kept_reads_back() {
+    fn a_report_from_before_ids_stages_gates_and_claims_were_kept_reads_back() {
         let mut old = report().json();
         old.as_object_mut().unwrap().remove("with");
+        old.as_object_mut().unwrap().remove("gate");
+        let finding = old["results"][0]["findings"][0].as_object_mut().unwrap();
+        for key in ["severity", "confidence", "dictated"] {
+            assert!(finding.remove(key).is_some(), "{key}");
+        }
         for case in old["cases"].as_array_mut().unwrap() {
             case.as_object_mut().unwrap().remove("id");
         }
 
-        let suite = read(&old).unwrap().suite;
+        let Report { suite, results } = read(&old).unwrap();
 
-        assert_eq!((suite.with, suite.cases[0].id.as_ref()), (Vec::new(), None));
+        assert_eq!((suite.with, suite.gate), (Vec::new(), None));
+        assert_eq!(suite.cases[0].id, None);
+        assert_eq!(results[0].judged()[0].finding.claim, None);
+        assert_eq!(results[0].found, [true]);
     }
 
     #[test]

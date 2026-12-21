@@ -25,7 +25,6 @@ const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CONTEXT_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
 const DEFAULT_WAIT_SECS: u64 = 540;
-const DEFAULT_MIN_SEVERITY: Severity = Severity::Medium;
 const DEFAULT_DESKTOP_NOTIFICATIONS: bool = false;
 const DEFAULT_MAX_ROUNDS: u32 = 2;
 const DEFAULT_GIT_NOTES: bool = false;
@@ -885,8 +884,8 @@ impl Default for Settings {
             context_tokens: Setting::built_in(DEFAULT_CONTEXT_TOKENS),
             max_findings_per_commit: Setting::built_in(DEFAULT_MAX_FINDINGS_PER_COMMIT),
             wait_secs: Setting::built_in(DEFAULT_WAIT_SECS),
-            min_severity: Setting::built_in(DEFAULT_MIN_SEVERITY),
-            min_confidence: Setting::built_in(MinConfidence::DEFAULT),
+            min_severity: Setting::built_in(Threshold::DEFAULT.min_severity),
+            min_confidence: Setting::built_in(Threshold::DEFAULT.min_confidence),
             desktop_notifications: Setting::built_in(DEFAULT_DESKTOP_NOTIFICATIONS),
             max_rounds: Setting::built_in(DEFAULT_MAX_ROUNDS),
             git_notes: Setting::built_in(DEFAULT_GIT_NOTES),

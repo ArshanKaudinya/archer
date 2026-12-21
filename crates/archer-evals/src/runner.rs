@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use archer_core::escape;
+use archer_core::finding::Threshold;
 use archer_core::git::CommitId;
 use archer_core::queue::{self, Job, JobId, JobState, QueueError, Target};
 use archer_core::store::Store;
@@ -123,6 +124,8 @@ pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Repor
         model: work.model()?,
         runs_per_case: settings.runs,
         with: settings.with.clone(),
+        // The config this wrote sets neither minimum.
+        gate: Some(Threshold::DEFAULT.into()),
         cases: cases.iter().map(|case| work.case_ref(case)).collect::<Result<_, _>>()?,
     };
     let mut engine = Engine::start(&work)?;
@@ -571,12 +574,19 @@ impl Work {
         let listing: Listing =
             parse(command, &self.archer(&["findings", "--all", "--json"], repo)?)?;
         check_version(command, listing.v)?;
-        Ok(listing
+        let findings: Vec<Finding> = listing
             .findings
             .into_iter()
             .filter(|listed| listed.commit.as_deref() == Some(commit.as_str()))
             .map(|listed| listed.finding)
-            .collect())
+            .collect();
+        if findings.iter().any(|finding| finding.claim.is_none()) {
+            return Err(RunError::Unexpected {
+                command: command.to_owned(),
+                detail: "a finding without its severity, confidence or `dictated`".to_owned(),
+            });
+        }
+        Ok(findings)
     }
 }
 

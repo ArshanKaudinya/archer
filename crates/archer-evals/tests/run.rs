@@ -457,7 +457,7 @@ fn offline(root: &Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn a_printed_report_compares_with_an_edited_copy_of_itself() {
+fn a_printed_report_can_be_compared_and_swept() {
     let model = StubModel::start();
     let root = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(root.path()).unwrap();
@@ -474,12 +474,22 @@ fn a_printed_report_compares_with_an_edited_copy_of_itself() {
 
     let compared = offline(&root, &["compare", "before.json", "after.json", "--json"]);
     let missing = offline(&root, &["compare", "before.json", "absent.json"]);
+    let swept = offline(&root, &["sweep", "after.json", "--json"]);
 
     assert!(compared.status.success(), "{}", String::from_utf8_lossy(&compared.stderr));
     let compared: Value = serde_json::from_slice(&compared.stdout).unwrap();
     assert_eq!(compared["changes"][0]["case"], "total", "{compared}");
     assert_eq!(compared["changes"][0]["changes"], json!(["gained"]), "{compared}");
     assert_eq!(compared["significance"][0]["within_noise"], true, "{compared}");
+    assert!(swept.status.success(), "{}", String::from_utf8_lossy(&swept.stderr));
+    let swept: Value = serde_json::from_slice(&swept.stdout).unwrap();
+    let minimums: Vec<_> = swept["minimums"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["min_confidence"].as_f64(), row["found"].as_u64()))
+        .collect();
+    assert_eq!(minimums, [(Some(0.9), Some(1)), (Some(0.95), Some(1))], "{swept}");
     assert_eq!(missing.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("could not read absent.json"), "{stderr}");

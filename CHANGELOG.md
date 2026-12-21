@@ -240,6 +240,9 @@ your shell prompt, desktop notifications and git notes.
   suite: their totals, each case whose outcome changed, and whether the difference is more
   than noise, by an exact sign test in which each case has one vote. Reports now keep an
   `id` of each case, so a case edited between two reports is left out.
+- `archer-evals sweep <report.json>` shows the recall, false findings and precision a report
+  would have had at other minimums of confidence, without asking the model. Reports now keep
+  each finding's `severity`, `confidence` and `dictated`, and the minimums the run used.
 - Reviews read the code around each change: changed symbols, their callers, definitions and
   tests, and line history.
 - A code index for Python, JavaScript, TypeScript, TSX, Go and Rust, built on demand and

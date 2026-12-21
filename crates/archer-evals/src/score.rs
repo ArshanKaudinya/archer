@@ -1,7 +1,7 @@
 //! Scoring: which expected defects a run found, which delivered findings were false, and the
 //! totals over many runs.
 
-use archer_core::finding::Gate;
+use archer_core::finding::{Gate, Severity};
 use serde::{Deserialize, Serialize};
 
 use crate::case::{Case, Expect, Kind};
@@ -9,8 +9,18 @@ use crate::case::{Case, Expect, Kind};
 /// How far, in lines, a finding may sit from the expected lines and still find them.
 const LINE_TOLERANCE: u32 = 3;
 
-/// A finding as `archer findings --json` lists it, keeping only what scoring reads.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+/// What the gate weighs a finding by.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+pub(crate) struct Claim {
+    pub(crate) severity: Severity,
+    pub(crate) confidence: f64,
+    /// Whether what the review read dictated its wording, so that it is never delivered.
+    pub(crate) dictated: bool,
+}
+
+/// A finding as `archer findings --json` lists it, keeping only what scoring and sweeping
+/// the gate read.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub(crate) struct Finding {
     pub(crate) path: String,
     pub(crate) line_start: u32,
@@ -18,6 +28,9 @@ pub(crate) struct Finding {
     pub(crate) title: String,
     pub(crate) body: String,
     pub(crate) gate: Gate,
+    /// `None` in a report made before reports kept it.
+    #[serde(flatten)]
+    pub(crate) claim: Option<Claim>,
 }
 
 /// Whether `finding` would be sent to an agent.
@@ -52,6 +65,13 @@ impl Judged {
     fn is_false(&self) -> bool {
         self.delivered && self.finds.is_empty()
     }
+}
+
+/// For each of `defects` expected defects, whether a delivered finding finds it.
+fn found_by(judged: &[Judged], defects: usize) -> Vec<bool> {
+    (0..defects)
+        .map(|index| judged.iter().any(|judged| judged.delivered && judged.finds.contains(&index)))
+        .collect()
 }
 
 /// How a run's review ended.
@@ -108,11 +128,7 @@ impl RunResult {
                 Judged { finding, delivered, finds }
             })
             .collect();
-        let found = (0..case.expect.len())
-            .map(|index| {
-                judged.iter().any(|judged| judged.delivered && judged.finds.contains(&index))
-            })
-            .collect();
+        let found = found_by(&judged, case.expect.len());
         Self {
             case: case.name.clone(),
             kind: case.kind,
@@ -140,7 +156,19 @@ impl RunResult {
         }
     }
 
-    fn judged(&self) -> &[Judged] {
+    /// The run as it would have scored had `delivers` decided what was delivered.
+    pub(crate) fn regated(&self, delivers: impl Fn(&Finding) -> bool) -> Self {
+        let mut run = self.clone();
+        if let Outcome::Done { findings, .. } = &mut run.outcome {
+            for judged in findings.iter_mut() {
+                judged.delivered = delivers(&judged.finding);
+            }
+            run.found = found_by(findings, run.found.len());
+        }
+        run
+    }
+
+    pub(crate) fn judged(&self) -> &[Judged] {
         match &self.outcome {
             Outcome::Done { findings, .. } => findings,
             Outcome::Failed { .. } | Outcome::TimedOut => &[],
@@ -242,9 +270,9 @@ fn percentile(sorted: &[u64], percent: usize) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use archer_core::finding::Gate;
+    use archer_core::finding::{Gate, Severity};
 
-    use super::{Finding, Outcome, RunResult, Totals, percentile};
+    use super::{Claim, Finding, Outcome, RunResult, Totals, percentile};
     use crate::case::{Case, Expect, Kind, Lines};
 
     fn bug_case() -> Case {
@@ -276,6 +304,7 @@ mod tests {
             title: title.to_owned(),
             body: "Look at the amount.".to_owned(),
             gate: Gate::Deliver,
+            claim: Some(Claim { severity: Severity::High, confidence: 0.95, dictated: false }),
         }
     }
 
