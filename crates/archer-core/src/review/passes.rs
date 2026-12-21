@@ -171,7 +171,7 @@ mod tests {
     /// The version of the refutation prompt, which is no pass, and the hash of its prompt:
     /// `reviewer.md`, its instructions and its schema.
     const REFUTATION_PINNED: (u32, &str) =
-        (1, "556d76e53d8b518379faa1d69f413e1ed7c236d1dd3b8b04717aec80007aa7f4");
+        (2, "b90ab5e4f02d2cece5094be8ac5f1a7e8e3ce15dcf89f448f2de5b864212e6eb");
 
     fn prompt_hash(definition: &Definition) -> String {
         let focus = definition.focus.iter().map(|(_, line)| *line);

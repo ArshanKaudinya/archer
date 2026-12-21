@@ -820,11 +820,7 @@ mod tests {
             })
             .collect();
 
-        let mut rendered: Vec<String> = examples().iter().map(shown).collect();
-        // The prompt still names the definition before this hunk, as real messages did
-        // until the renderer left out a name that does not enclose the change.
-        rendered[2] =
-            rendered[2].replacen("\n@@\n", "\n@@ import { users } from \"./users\";\n", 1);
+        let rendered: Vec<String> = examples().iter().map(shown).collect();
 
         assert_eq!(in_prompt, rendered);
     }
