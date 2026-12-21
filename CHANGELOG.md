@@ -202,7 +202,7 @@ your shell prompt, desktop notifications and git notes.
   show --json` carry each finding's `gate`, and the engine's line for a review, and its
   `job_finished` JSON, count the findings kept as report-only.
 - A confidence gate: a finding is pushed into your agent's session only when its confidence
-  is at least `delivery.min_confidence`, 0.9 by default; a less confident one is kept as
+  is at least `delivery.min_confidence`, 0.9 by default, from 0 to 1; a less confident one is kept as
   report-only, like a less severe one. A repository may raise the setting but not lower it,
   and a lower value is ignored with a warning. On the development set this delivered as many
   defects as refutation did, with no more false findings and higher precision.

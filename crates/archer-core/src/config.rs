@@ -1902,7 +1902,7 @@ mod tests {
     #[test]
     fn the_minimum_confidence_is_0_9_unless_your_global_file_sets_it() {
         assert_eq!(defaults().delivery.threshold.min_confidence, confidence(0.9));
-        for (set, expected) in [("0.5", 0.5), ("0.75", 0.75), ("1.0", 1.0), ("1", 1.0)] {
+        for (set, expected) in [("0", 0.0), ("0.75", 0.75), ("1.0", 1.0), ("1", 1.0)] {
             let text = format!("[delivery]\nmin_confidence = {set}\n");
             let config = global_only(&text).unwrap().config;
             assert_eq!(config.delivery.threshold.min_confidence, confidence(expected), "{set}");
@@ -1910,18 +1910,18 @@ mod tests {
     }
 
     #[test]
-    fn a_minimum_confidence_outside_0_5_to_1_is_refused() {
-        for set in ["0.49", "1.01", "-1", "nan"] {
+    fn a_minimum_confidence_outside_0_to_1_is_refused() {
+        for set in ["-0.01", "1.01", "-1", "nan"] {
             assert_global_rejects(
                 &format!("[delivery]\nmin_confidence = {set}\n"),
                 "delivery.min_confidence",
             );
         }
         assert_global_rejects_with(
-            "[delivery]\nmin_confidence = 0.3\n",
+            "[delivery]\nmin_confidence = 50\n",
             &format!(
-                "invalid delivery.min_confidence = 0.3 from {GLOBAL}: 0.3 is not a minimum \
-                 confidence; it must be between 0.5 and 1"
+                "invalid delivery.min_confidence = 50.0 from {GLOBAL}: 50 is not a minimum \
+                 confidence; it must be between 0 and 1"
             ),
         );
         let error = global_only("[delivery]\nmin_confidence = \"high\"\n").unwrap_err();
@@ -1929,8 +1929,8 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_minimum_confidence_outside_0_5_to_1_names_that_file() {
-        for set in ["1.5", "0.3"] {
+    fn a_repository_minimum_confidence_outside_0_to_1_names_that_file() {
+        for set in ["1.5", "-0.3"] {
             let text = format!("[delivery]\nmin_confidence = {set}\n");
             let error = resolve(None, Some((Path::new(REPO), &text)), env(&[])).unwrap_err();
 
@@ -1983,7 +1983,7 @@ mod tests {
             "ignored `delivery.min_confidence = 0.6` in /src/shop/.archer/config.toml: a \
              repository may only raise it, and yours is 0.8"
         );
-        let alone = repo_only("[delivery]\nmin_confidence = 0.7\n");
+        let alone = repo_only("[delivery]\nmin_confidence = 0.4\n");
         assert_eq!(alone.config, defaults());
         assert_eq!(alone.warnings.len(), 1, "{:?}", alone.warnings);
         assert_eq!(

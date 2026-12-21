@@ -207,7 +207,8 @@ impl Threshold {
         Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT };
 }
 
-/// The least confidence a finding needs to be delivered: a number from 0.5 to 1.
+/// The least confidence a finding needs to be delivered: a number from 0 to 1. A lower one
+/// delivers more of the real defects and more false findings.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct MinConfidence(f64);
 
@@ -216,7 +217,7 @@ impl Eq for MinConfidence {}
 
 impl MinConfidence {
     /// Every value it may take.
-    const RANGE: RangeInclusive<f64> = 0.5..=1.0;
+    const RANGE: RangeInclusive<f64> = 0.0..=1.0;
 
     /// `delivery.min_confidence` by default. On the development set it delivered every true
     /// finding a lower minimum did, and the fewest false ones.
@@ -2029,9 +2030,10 @@ mod tests {
         }
     }
 
-    /// The threshold Archer ships with: `medium`, and a confidence of 0.9.
-    fn default_gate() -> Threshold {
-        Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT }
+    /// A gate that `medium` passes at a confidence of 0.9.
+    fn gate_at_0_9() -> Threshold {
+        let min_confidence = MinConfidence::try_from(0.9).unwrap();
+        Threshold { min_severity: Severity::Medium, min_confidence }
     }
 
     #[test]
@@ -2047,15 +2049,14 @@ mod tests {
                 );
             }
         }
-        assert_eq!(Gate::decide(Severity::Low, 0.9, default_gate()), Gate::Report);
-        assert_eq!(Gate::decide(Severity::Medium, 0.9, default_gate()), Gate::Deliver);
-        assert_eq!(Gate::decide(Severity::Critical, 0.95, default_gate()), Gate::Deliver);
+        assert_eq!(Gate::decide(Severity::Low, 0.9, gate_at_0_9()), Gate::Report);
+        assert_eq!(Gate::decide(Severity::Medium, 0.9, gate_at_0_9()), Gate::Deliver);
+        assert_eq!(Gate::decide(Severity::Critical, 0.95, gate_at_0_9()), Gate::Deliver);
     }
 
     #[test]
     fn a_finding_below_the_minimum_confidence_is_report_only_at_any_severity() {
-        let threshold =
-            Threshold { min_severity: Severity::Low, min_confidence: MinConfidence::DEFAULT };
+        let threshold = Threshold { min_severity: Severity::Low, ..gate_at_0_9() };
 
         for severity in Severity::ALL {
             assert_eq!(Gate::decide(severity, 0.85, threshold), Gate::Report, "{severity}");
@@ -2066,26 +2067,26 @@ mod tests {
     }
 
     #[test]
-    fn a_confidence_raised_by_a_sum_that_floating_point_leaves_just_under_the_minimum_reaches_it() {
+    fn a_confidence_that_floating_point_leaves_just_under_the_minimum_reaches_it() {
         let at_0_8 = MinConfidence::try_from(0.8).unwrap();
         let threshold = Threshold { min_severity: Severity::Low, min_confidence: at_0_8 };
-        let corroborated = 0.7 + 0.1;
+        let just_under = 0.7 + 0.1;
 
-        assert_eq!(Gate::decide(Severity::Low, corroborated, threshold), Gate::Deliver);
+        assert_eq!(Gate::decide(Severity::Low, just_under, threshold), Gate::Deliver);
         assert_eq!(Gate::decide(Severity::Low, 0.79, threshold), Gate::Report);
     }
 
     #[test]
-    fn a_minimum_confidence_is_a_number_from_0_5_to_1() {
-        for valid in [0.5, 0.75, 0.9, 1.0] {
+    fn a_minimum_confidence_is_a_number_from_0_to_1() {
+        for valid in [0.0, 0.3, 0.75, 1.0] {
             assert_eq!(MinConfidence::try_from(valid).map(MinConfidence::get), Ok(valid));
         }
-        for invalid in [0.49, 1.01, -1.0, f64::NAN, f64::INFINITY] {
+        for invalid in [-0.01, 1.01, -1.0, f64::NAN, f64::INFINITY] {
             assert!(MinConfidence::try_from(invalid).is_err(), "{invalid}");
         }
         assert_eq!(
-            MinConfidence::try_from(0.3).unwrap_err().to_string(),
-            "0.3 is not a minimum confidence; it must be between 0.5 and 1"
+            MinConfidence::try_from(50.0).unwrap_err().to_string(),
+            "50 is not a minimum confidence; it must be between 0 and 1"
         );
         assert_eq!(MinConfidence::DEFAULT.to_string(), "0.9");
     }
@@ -2162,12 +2163,12 @@ mod tests {
         let sure = NewFinding { confidence: 0.9, ..quoting("sure") };
 
         let Stored::Inserted(unsure) =
-            store(&mut db, &origin, &unsure, &[], default_gate(), T0).unwrap()
+            store(&mut db, &origin, &unsure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
         let Stored::Inserted(sure) =
-            store(&mut db, &origin, &sure, &[], default_gate(), T0).unwrap()
+            store(&mut db, &origin, &sure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
@@ -2185,14 +2186,14 @@ mod tests {
         let (mut db, origin) = setup();
         let unsure = NewFinding { confidence: 0.8, ..refund() };
         let Stored::Inserted(id) =
-            store(&mut db, &origin, &unsure, &[], default_gate(), T0).unwrap()
+            store(&mut db, &origin, &unsure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
         assert_eq!(finding(&db, id).gate, Gate::Report);
         let sure = NewFinding { confidence: 0.95, ..refund() };
 
-        let raised = store(&mut db, &origin, &sure, &[], default_gate(), at(5)).unwrap();
+        let raised = store(&mut db, &origin, &sure, &[], gate_at_0_9(), at(5)).unwrap();
 
         assert_eq!(raised, Stored::Updated(id));
         let updated = finding(&db, id);
@@ -2204,14 +2205,14 @@ mod tests {
     fn a_re_review_that_lowers_only_a_delivered_findings_confidence_keeps_it_delivered() {
         let (mut db, origin) = setup();
         let sure = NewFinding { confidence: 0.95, ..refund() };
-        let Stored::Inserted(id) = store(&mut db, &origin, &sure, &[], default_gate(), T0).unwrap()
+        let Stored::Inserted(id) = store(&mut db, &origin, &sure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
         record(&mut db, id, Agent::Claude, Some("s1"), at(1));
         let unsure = NewFinding { confidence: 0.8, ..refund() };
 
-        store(&mut db, &origin, &unsure, &[], default_gate(), at(5)).unwrap();
+        store(&mut db, &origin, &unsure, &[], gate_at_0_9(), at(5)).unwrap();
 
         let updated = finding(&db, id);
         assert_eq!((updated.severity, updated.gate), (Severity::High, Gate::Deliver));
@@ -2223,13 +2224,13 @@ mod tests {
     fn a_re_review_that_lowers_an_undelivered_findings_confidence_makes_it_report_only() {
         let (mut db, origin) = setup();
         let sure = NewFinding { confidence: 0.95, ..refund() };
-        let Stored::Inserted(id) = store(&mut db, &origin, &sure, &[], default_gate(), T0).unwrap()
+        let Stored::Inserted(id) = store(&mut db, &origin, &sure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
         let unsure = NewFinding { confidence: 0.8, ..refund() };
 
-        store(&mut db, &origin, &unsure, &[], default_gate(), at(5)).unwrap();
+        store(&mut db, &origin, &unsure, &[], gate_at_0_9(), at(5)).unwrap();
 
         let updated = finding(&db, id);
         assert_eq!(updated.gate, Gate::Report);
@@ -2666,7 +2667,7 @@ mod tests {
                         origin: &origin,
                         finding: &finding,
                         reports: &[],
-                        threshold: default_gate(),
+                        threshold: gate_at_0_9(),
                         refuted: report_only,
                         dictated: false,
                         now: T0,
@@ -2740,7 +2741,7 @@ mod tests {
             origin,
             finding,
             reports: &[],
-            threshold: default_gate(),
+            threshold: gate_at_0_9(),
             refuted: false,
             dictated,
             now: T0,
@@ -2795,7 +2796,7 @@ mod tests {
                     origin,
                     finding,
                     reports: &[],
-                    threshold: default_gate(),
+                    threshold: gate_at_0_9(),
                     refuted: *refuted,
                     dictated: *dictated,
                     now: T0,
@@ -3002,7 +3003,7 @@ mod tests {
                         origin: &origin,
                         finding: &finding,
                         reports: &[],
-                        threshold: default_gate(),
+                        threshold: gate_at_0_9(),
                         refuted: false,
                         dictated,
                         now: T0,
@@ -3074,7 +3075,7 @@ mod tests {
                         origin: &origin,
                         finding,
                         reports: &[],
-                        threshold: default_gate(),
+                        threshold: gate_at_0_9(),
                         refuted: false,
                         dictated: false,
                         now: T0,

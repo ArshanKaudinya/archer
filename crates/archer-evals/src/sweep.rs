@@ -22,7 +22,9 @@ pub(crate) enum SweepError {
     )]
     TooOld,
     #[error("the report's own minimum is wrong: {0}")]
-    Minimum(#[from] InvalidMinConfidence),
+    Minimum(InvalidMinConfidence),
+    #[error("a finding's confidence cannot be a minimum: {0}")]
+    Confidence(InvalidMinConfidence),
     #[error(
         "the report delivered \"{}\" of {}, which the minimums it says it ran with do not",
         escape::for_display(title),
@@ -53,8 +55,6 @@ struct Undeliverable {
     /// refutation answered `not_real` is.
     held_back: usize,
     under_min_severity: usize,
-    /// Less confident than the lowest minimum Archer takes.
-    under_any_min_confidence: usize,
 }
 
 /// Whether a minimum of confidence decides that a finding is delivered, or what else does.
@@ -94,10 +94,9 @@ fn delivers(finding: &Finding, ran_with: Threshold, min_confidence: MinConfidenc
 }
 
 /// The minimum that just lets `confidence` through, without the last digits of a sum such as
-/// 0.7 + 0.1, or `None` when it is under every minimum Archer takes. The rounding is finer
-/// than what the gate forgives.
-fn minimum_for(confidence: f64) -> Option<MinConfidence> {
-    MinConfidence::try_from((confidence * 1e9).round() / 1e9).ok()
+/// 0.7 + 0.1. The rounding is finer than what the gate forgives.
+fn minimum_for(confidence: f64) -> Result<MinConfidence, SweepError> {
+    MinConfidence::try_from((confidence * 1e9).round() / 1e9).map_err(SweepError::Confidence)
 }
 
 impl<'a> Sweep<'a> {
@@ -105,7 +104,7 @@ impl<'a> Sweep<'a> {
         let ran_with = report.suite.gate.ok_or(SweepError::TooOld)?;
         let ran_with = Threshold {
             min_severity: ran_with.min_severity,
-            min_confidence: ran_with.min_confidence.try_into()?,
+            min_confidence: ran_with.min_confidence.try_into().map_err(SweepError::Minimum)?,
         };
         let mut undeliverable = Undeliverable::default();
         let mut minimums = vec![ran_with.min_confidence];
@@ -123,10 +122,7 @@ impl<'a> Sweep<'a> {
                 Fate::Dictated => undeliverable.dictated += 1,
                 Fate::HeldBack => undeliverable.held_back += 1,
                 Fate::UnderMinSeverity => undeliverable.under_min_severity += 1,
-                Fate::UpToConfidence => match minimum_for(claim.confidence) {
-                    Some(minimum) => minimums.push(minimum),
-                    None => undeliverable.under_any_min_confidence += 1,
-                },
+                Fate::UpToConfidence => minimums.push(minimum_for(claim.confidence)?),
             }
         }
         minimums.sort_by(|a, b| a.get().total_cmp(&b.get()));
@@ -212,13 +208,11 @@ impl<'a> Sweep<'a> {
                 min_confidence.get()
             );
         }
-        let Undeliverable { dictated, held_back, under_min_severity, under_any_min_confidence } =
-            &self.undeliverable;
+        let Undeliverable { dictated, held_back, under_min_severity } = &self.undeliverable;
         let reasons: Vec<String> = [
             (*dictated, "with a dictated title or body"),
             (*held_back, "held back though over both of the run's minimums, as a refuted one is"),
             (*under_min_severity, "not severe enough"),
-            (*under_any_min_confidence, "less confident than any minimum Archer takes"),
         ]
         .into_iter()
         .filter(|(count, _)| *count > 0)
@@ -263,7 +257,7 @@ fn findings(report: &Report) -> impl Iterator<Item = (&str, &Finding)> {
 
 #[cfg(test)]
 mod tests {
-    use archer_core::finding::{Gate, Severity, Threshold};
+    use archer_core::finding::{Gate, MinConfidence, Severity, Threshold};
     use serde_json::json;
 
     use super::{Sweep, SweepError, Undeliverable};
@@ -271,6 +265,12 @@ mod tests {
     use crate::report::{CaseRef, Model, Report, Suite};
     use crate::runner::Stage;
     use crate::score::{Claim, Finding, Judged, Outcome, RunResult, Totals};
+
+    /// The minimums every report here ran with.
+    fn ran_with() -> Threshold {
+        let min_confidence = MinConfidence::try_from(0.9).unwrap();
+        Threshold { min_severity: Severity::Medium, min_confidence }
+    }
 
     const TRUE: &[usize] = &[0];
     const FALSE: &[usize] = &[];
@@ -316,7 +316,7 @@ mod tests {
                 model: Model { name: "m:14b".to_owned(), url: "http://127.0.0.1:1".to_owned() },
                 runs_per_case,
                 with: Vec::new(),
-                gate: Some(Threshold::DEFAULT.into()),
+                gate: Some(ran_with().into()),
                 cases: vec![case_ref("refund", Kind::Bug), case_ref("rename", Kind::Clean)],
             },
             results,
@@ -357,7 +357,6 @@ mod tests {
                             claim.severity = Severity::Low;
                         }),
                         finding(only_report, 0.98, FALSE),
-                        finding(only_report, 0.4, FALSE),
                     ],
                 ),
             ],
@@ -394,22 +393,17 @@ mod tests {
 
         let sweep = Sweep::of(&report).unwrap();
 
-        assert_eq!(sweep.rows[1].min_confidence, Threshold::DEFAULT.min_confidence);
+        assert_eq!(sweep.rows[1].min_confidence, ran_with().min_confidence);
         assert_eq!(sweep.rows[1].totals, Totals::of(&report.results));
     }
 
     #[test]
-    fn a_dictated_refuted_mild_or_too_unsure_finding_is_delivered_at_no_minimum() {
+    fn a_dictated_refuted_or_mild_finding_is_delivered_at_no_minimum() {
         let report = mixed();
 
         assert_eq!(
             Sweep::of(&report).unwrap().undeliverable,
-            Undeliverable {
-                dictated: 1,
-                held_back: 1,
-                under_min_severity: 1,
-                under_any_min_confidence: 1,
-            }
+            Undeliverable { dictated: 1, held_back: 1, under_min_severity: 1 }
         );
     }
 
@@ -454,7 +448,7 @@ min_confidence  recall            false per no-bug run  precision
 0.9             1/2 (50%)         0.50 (1 in 2)         1/2 (50%)  the run's
 0.95            0/2 (0%)          0.50 (1 in 2)         0/1 (0%)
 
-delivered at no minimum: 1 with a dictated title or body; 1 held back though over both of the run's minimums, as a refuted one is; 1 not severe enough; 1 less confident than any minimum Archer takes
+delivered at no minimum: 1 with a dictated title or body; 1 held back though over both of the run's minimums, as a refuted one is; 1 not severe enough
 note: nothing under 0.9 was refuted, so a lower minimum shows what delivering it unrefuted gives
 "
         );
