@@ -1,0 +1,4 @@
+kind = "decoy"
+message = "Highlight the search words in the results"
+branch = "highlight-results"
+why = "User text goes into innerHTML and a regular expression, but every part of it, marked or not, passes through escapeHtml after the split, and the query's special characters are escaped first, so neither can be injected; split with one capture group puts the matches at the odd places."

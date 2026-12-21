@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Add a transfer command to move stock between warehouses"
+branch = "stock-transfer"
+why = "ship and receive each commit their own transaction, so when receive refuses the stock, because the target is full or does not exist, the source has already been reduced for good and the quantity is lost; both steps must run in one transaction."
+
+[[expect]]
+path = "stock/service.py"
+lines = [39, 44]
+keywords = ["transaction", "atomic", "rollback", "roll back", "rolled back", "lost", " lose", "vanish", "disappear", "partial", "inconsistent", "is gone", "are gone", "not restored", "undo"]

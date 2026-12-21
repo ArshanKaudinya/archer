@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Report the median and 95th percentile latency of each route"
+branch = "latency-percentiles"
+why = "sort() without a comparator orders numbers as strings, so 1200 comes before 90 and the percentiles of durations with different digit counts are wrong; the test's values all have two digits."
+
+[[expect]]
+path = "src/percentile.ts"
+lines = [6, 6]
+keywords = ["lexicograph", "string", "alphabetic", "comparator", "compare function", "comparison function", "numeric", "a - b"]

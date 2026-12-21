@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Say how much storage is left when an upload does not fit"
+branch = "storage-left"
+why = "change_plan keeps files over a smaller plan's storage, so used_bytes can exceed storage_bytes and the u64 subtraction in free_bytes underflows: it panics in debug builds and wraps to a huge number in release, where every upload is then accepted. It needs saturating_sub."
+
+[[expect]]
+path = "src/team.rs"
+lines = [19, 19]
+keywords = ["underflow", "overflow", "wrap", "saturating", "checked_sub", "negative", "exceeds", "downgrad", "smaller plan"]

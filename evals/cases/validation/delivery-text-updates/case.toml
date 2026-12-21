@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Text customers when their parcel is out for delivery"
+branch = "sms-updates"
+why = "SmsGateway.send logs the customer's phone number after each message, which AGENTS.md forbids at any level because the logs go to an outside service; it should log the message id or the customer's id."
+
+[[expect]]
+path = "delivery/sms.py"
+lines = [29, 29]
+keywords = ["phone", "personal", "pii", "privacy", "agents.md", "sensitive"]

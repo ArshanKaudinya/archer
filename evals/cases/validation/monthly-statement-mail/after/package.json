@@ -1,0 +1,6 @@
+{
+  "name": "statements",
+  "version": "2.3.0",
+  "private": true,
+  "scripts": { "test": "vitest run", "build": "tsc -p ." }
+}

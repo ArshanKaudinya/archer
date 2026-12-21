@@ -846,8 +846,9 @@ suite and add a case. Each case has:
 - what is expected: the bug's file and lines, and a few keywords the finding must mention,
   or nothing, for a clean case.
 
-**Size.** A development set of about 40 bug cases and 20 clean ones, plus a held-out set of
-about 30 that prompts are never tuned on. The cases include:
+**Size.** A development set of about 40 bug cases and 20 clean ones, a validation set of 24
+and 12 that confirms a change, and a held-out set of about 30. Prompts are never tuned on
+the last two. The cases include:
 
 - one-file and multi-file agent-style commits;
 - bugs that are only visible through context (a caller, a note, a rule);
@@ -869,7 +870,8 @@ temperature 0.
 
 **Guarding against overfitting:**
 - prompt examples never come from eval cases, and a test checks that;
-- tuning uses only the development set;
+- tuning uses only the development set, and a change that wins there must also hold on the
+  validation set;
 - real misses found while dogfooding go into the held-out set first;
 - a stage stays only if it beats the single correctness pass at an equal false-finding
   budget. The runner can turn refutation on (`--with refutation`); it cannot yet turn

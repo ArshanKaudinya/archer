@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Give settings errors a type instead of a string"
+branch = "settings-error"
+why = "A behaviour-preserving refactor: every error keeps its condition and its text, word for word, through Display, which is all main.rs uses."

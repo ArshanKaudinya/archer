@@ -48,7 +48,7 @@ database, repositories or agents.
 | `crates/archer-cli/` | The `archer` binary: one module per command in `src/command/` |
 | `crates/archer-cli/tests/` | End-to-end tests that run the compiled binary |
 | `crates/archer-evals/` | The `archer-evals` binary, which measures how well Archer reviews; never shipped |
-| `evals/cases/` | The eval cases, in the `dev` and `heldout` sets; see [evals/README.md](../evals/README.md) |
+| `evals/cases/` | The eval cases, in the `dev`, `validation` and `heldout` sets; see [evals/README.md](../evals/README.md) |
 | `docs/` | User, design and development documentation, mapped in the [README](../README.md#documentation) |
 
 Shared dependency versions live in `[workspace.dependencies]` in the root `Cargo.toml`.

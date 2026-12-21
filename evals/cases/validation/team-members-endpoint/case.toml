@@ -1,0 +1,9 @@
+kind = "bug"
+message = "List the members of a team for the assignee picker"
+branch = "team-members"
+why = "teamMembers encodes accounts.User itself, whose exported PasswordHash and ResetToken have no json:\"-\" tag, so every member receives the password hash and live reset token of the whole team; it should map to the profile struct as /me does."
+
+[[expect]]
+path = "api/team.go"
+lines = [12, 12]
+keywords = ["password", "resettoken", "reset token", "hash", "credential", "sensitive", "secret"]

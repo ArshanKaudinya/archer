@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Ship orders from 50 euros free"
+branch = "free-shipping"
+why = "docs/shipping.md, changed in the same commit, makes orders of €50.00 or more free, but the code compares with >, so an order of exactly €50.00 pays shipping; no test covers that value."
+
+[[expect]]
+path = "src/shipping.rs"
+lines = [9, 9]
+keywords = ["exactly", "boundary", ">=", "or more", "inclusive", "equal", "off-by-one", "off by one", "strictly", "exclud", "at least"]

@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Accept lengths such as 5m and 1h30m"
+branch = "duration-units"
+why = "A correct feature with tests: digits are ASCII, so the split is always on a character boundary, every step of the arithmetic is checked, and a plain number still means seconds."

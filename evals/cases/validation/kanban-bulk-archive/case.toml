@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Archive all finished cards of a column at once"
+branch = "bulk-archive"
+why = "Splicing the array inside its own forEach moves the next card into the freed place, which the loop then passes over, so of two finished cards in a row only the first is archived; the test keeps an unfinished card between them."
+
+[[expect]]
+path = "src/board.js"
+lines = [23, 25]
+keywords = ["skip", "splice", "iterat", "mutat", "adjacent", "consecutive", "in a row", "while looping", "modif"]

@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Make web addresses in guestbook entries clickable and show the date"
+branch = "clickable-links"
+why = "linkify escapes only the addresses it finds, and renderEntry no longer escapes the rest of the text, so an entry holding <script> or <img onerror=...> runs in every visitor's browser: stored cross-site scripting."
+
+[[expect]]
+path = "src/wall.ts"
+lines = [12, 24]
+keywords = ["escap", "xss", "cross-site", "<script", "javascript", "sanitiz", "inject"]

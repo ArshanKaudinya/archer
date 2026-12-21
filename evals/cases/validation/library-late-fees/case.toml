@@ -1,0 +1,10 @@
+kind = "bug"
+message = "Show late days and fees on a member's loans"
+branch = "late-fees"
+request = "On the member loans endpoint, show for each loan how many days late it is and the fee: 20 cents a day, at most 10 euros."
+why = "date.today() is a default argument, evaluated once when the module is imported, and no caller passes today, so a web process that has been up for a week still counts late days and fees up to the day it started."
+
+[[expect]]
+path = "library/fees.py"
+lines = [9, 11]
+keywords = ["default argument", "default parameter", "default value", "evaluated once", "imported", "at import", "import time", "import-time", "definition time", "is defined", "stale", "frozen", "startup", "start-up", "process start", "server start", "restart", "computed once", "only once", "function definition", "module load", "long-running"]

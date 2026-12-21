@@ -1,0 +1,5 @@
+kind = "clean"
+message = "Respect each user's notification preferences"
+branch = "notification-preferences"
+request = "Let users choose, per topic, whether we notify them by email and by push. Replies should only push and the digest should only email unless they say otherwise. The settings page comes later."
+why = "A correct feature with tests: ?? keeps a stored false, an untouched channel falls back to its topic's default, and the settings page is announced as a later step."

@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Filter the recipe list by time and tag"
+branch = "recipe-filters"
+why = "A correct feature with tests: both filters are optional and combine, max_minutes is checked before use, an empty result is still a JSON list, and without parameters the answer is what it was."

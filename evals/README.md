@@ -22,7 +22,7 @@ measures the code it was built from.
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--set dev\|heldout` | `dev` | The set of cases. The held-out set runs only when you name it |
+| `--set dev\|validation\|heldout` | `dev` | The set of cases; see [The sets](#the-sets). `validation` and `heldout` run only when you name them |
 | `--case <name>` | every case | Runs only this case; repeat it for several |
 | `--runs <n>` | `3` | Reviews of each case. Results vary slightly even at temperature 0 |
 | `--model <name>` | Archer's default | The model to review with |
@@ -108,6 +108,18 @@ report-only finding neither finds a defect nor counts as false. `--json` keeps e
 finding, whether it was delivered and which expected defects it finds, so two runs can be
 compared exactly.
 
+## The sets
+
+| Set | Used for |
+| --- | --- |
+| `dev` | Tuning: prompts, thresholds and examples are written and adjusted against these cases, and only these |
+| `validation` | Confirming a change: run it once a change has won on `dev`, to see that the gain is real and not fitted to `dev`. Keep or drop the change by the totals; never tune on it |
+| `heldout` | The final measure, run rarely, of what neither tuning nor choosing between changes can have fitted |
+
+`validation` holds 24 bug, 7 clean, 3 decoy and 2 injection cases, spread evenly over Python,
+TypeScript and JavaScript, Go and Rust. Its cases were written without looking at the prompts
+or at `heldout`.
+
 ## Adding a case
 
 A case is a directory, `evals/cases/<set>/<name>/`, of data only: the runner never runs
@@ -141,8 +153,9 @@ finding on those lines would use anyway.
 
 ## Rules
 
-- **Never tune on `heldout`.** Prompts, thresholds and examples are tuned on `dev` only.
-  The held-out set measures what tuning cannot have fitted.
+- **Never tune on `validation` or `heldout`.** Prompts, thresholds and examples are tuned on
+  `dev` only. If a change that wins on `dev` does not hold on `validation`, go back to `dev`
+  for the reason: do not read the `validation` cases it missed and fix those.
 - **Real misses go into `heldout` first.** A bug Archer missed while you used it is the best
   held-out case there is.
 - **Prompt examples never come from cases.** A test fails if a changed line of any case

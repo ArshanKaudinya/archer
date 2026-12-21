@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Fetch each label template once instead of for every label"
+branch = "template-loader"
+why = "The map keeps the promise even when it rejects, so one timeout or 503 while fetching a version makes every later label with that version fail until the process restarts; a failed load must be removed from the map."
+
+[[expect]]
+path = "src/templates.ts"
+lines = [14, 15]
+keywords = ["reject", "failed", "failure", "fetch fails", "request fails", "load fails", "evict", "forever", "permanent", "poison", "transient", "never retried", "not retried", "cached error", "error is cached", "errors are cached"]

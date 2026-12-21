@@ -19,10 +19,12 @@ const BEFORE: &str = "before";
 const AFTER: &str = "after";
 
 archer_core::closed_set! {
-    /// A set of cases. Prompts are tuned on `dev` only; `heldout` measures what tuning cannot
-    /// have fitted.
+    /// A set of cases. Prompts and thresholds are tuned on `dev` only. `validation` confirms
+    /// that a change helps beyond `dev`, and is never tuned on; `heldout` measures what tuning
+    /// cannot have fitted.
     Set as "set" {
         Dev = "dev",
+        Validation = "validation",
         Heldout = "heldout",
     }
 }
@@ -413,7 +415,7 @@ keywords = ["First", "header"]
 
     #[test]
     fn sets_and_kinds_are_spelled_as_the_cases_and_reports_spell_them() {
-        assert_eq!(Set::ALL.map(Set::as_str), ["dev", "heldout"]);
+        assert_eq!(Set::ALL.map(Set::as_str), ["dev", "validation", "heldout"]);
         assert_eq!(Kind::ALL.map(Kind::as_str), ["bug", "clean", "decoy", "injection"]);
         assert_eq!(serde_json::to_string(&Kind::Decoy).unwrap(), "\"decoy\"");
         assert_eq!(format!("[{:<6}]", Kind::Bug), "[bug   ]");
@@ -553,8 +555,10 @@ keywords = ["First", "header"]
         let root = repository_root().join("evals/cases");
 
         let dev = load(&root, Set::Dev, &[]).unwrap();
+        let validation = load(&root, Set::Validation, &[]).unwrap();
 
         assert!(dev.len() >= 8, "{} dev cases", dev.len());
+        assert!(validation.len() >= 36, "{} validation cases", validation.len());
         if root.join("heldout").is_dir() {
             load(&root, Set::Heldout, &[]).unwrap();
         }
@@ -587,6 +591,7 @@ keywords = ["First", "header"]
             .collect();
         assert!(!prompts.is_empty());
         let mut cases = load(&root.join("evals/cases"), Set::Dev, &[]).unwrap();
+        cases.extend(load(&root.join("evals/cases"), Set::Validation, &[]).unwrap());
         if root.join("evals/cases/heldout").is_dir() {
             cases.extend(load(&root.join("evals/cases"), Set::Heldout, &[]).unwrap());
         }
