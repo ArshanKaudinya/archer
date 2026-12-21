@@ -22,7 +22,7 @@ use crate::command::ui::palette::Palette;
 use crate::command::ui::rows::repository_name;
 use crate::command::ui::screen::Mode;
 use crate::command::ui::title;
-use crate::command::ui::view::{FindingsView, draw_status};
+use crate::command::ui::view::{FindingsView, draw_status, status_rows};
 
 const LIST_KEYS: &[Hint] = &[
     keys::ACCEPT,
@@ -78,17 +78,17 @@ impl View {
         snippet: Option<&Snippet>,
         now: Instant,
     ) -> ScrollLimits {
+        let screen = live.findings();
         let (now_panel, now_rows) = now_panel(live, now, frame.area().width);
         let [header, now_title, now_body, body, status, keys_area] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(now_rows),
             Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Length(status_rows(screen, frame.area().width)),
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        let screen = live.findings();
         frame.render_widget(self.header(live, header.width), header);
         if screen.shows_help() {
             let page = now_title.union(body);

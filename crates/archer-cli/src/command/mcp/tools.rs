@@ -1301,7 +1301,13 @@ mod tests {
         for result in [&accepted, &rejected, &fixed] {
             assert_eq!(result["isError"], json!(false), "{result}");
         }
-        assert_eq!(text(&accepted), format!("Accepted #{}.", ids[0]));
+        assert_eq!(
+            text(&accepted),
+            format!(
+                "Accepted #{} as a real bug. It stays under \"accepted\" until it is fixed.",
+                ids[0]
+            )
+        );
         assert_eq!(text(&rejected), format!("Rejected #{}.", ids[1]));
         assert_eq!(text(&fixed), format!("Marked #{} as fixed.", ids[2]));
         assert_eq!(fixture.state_of(ids[0]), State::Accepted);

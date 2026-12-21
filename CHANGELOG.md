@@ -397,6 +397,9 @@ your shell prompt, desktop notifications and git notes.
 - Commits reviewed together as one range now take the agent, session and request the agent
   reports after they were joined, so `delivery.max_rounds` counts their findings and Codex's
   `Stop` hook waits for their review.
+- A finding you accept no longer drops out of every count while its bug is still in the
+  code. Accepting it says that it stays under `accepted` until it is fixed, and
+  `archer status` counts those beside the findings to act on, as `findings.accepted` in JSON.
 - A repository that Archer never reviewed no longer reads as clean. `archer status` says
   whether the hooks are installed and how many events, such as commits, wait for the engine,
   and `archer findings` and `archer ui` say that there are no reviews yet and, where it is

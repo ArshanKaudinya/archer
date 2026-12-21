@@ -72,7 +72,11 @@ struct Queue {
 enum Findings {
     NotInRepository,
     NoReviews,
-    ToActOn(usize),
+    Counted {
+        to_act_on: usize,
+        /// Accepted as real bugs, and not fixed yet.
+        accepted: usize,
+    },
 }
 
 pub(crate) fn run(args: &Args, out: &mut Output) -> Result<(), Failure> {
@@ -183,12 +187,15 @@ fn exists(path: &Path) -> Result<bool, Message> {
 }
 
 fn findings_of(store: &Store, repo: &Repo) -> Result<Findings, Failure> {
-    let to_act_on = count_to_act_on(store, repo)?;
-    let reviewed = match queue::find_repo(store, repo.common_dir())? {
-        Some(id) => queue::has_reviewed(store, id)?,
-        None => false,
+    let Some(id) = queue::find_repo(store, repo.common_dir())? else {
+        return Ok(Findings::NoReviews);
     };
-    Ok(if to_act_on == 0 && !reviewed { Findings::NoReviews } else { Findings::ToActOn(to_act_on) })
+    let to_act_on = actionable::count(store, id, Timestamp::now())?;
+    let accepted = actionable::count_accepted(store, id)?;
+    if to_act_on + accepted == 0 && !queue::has_reviewed(store, id)? {
+        return Ok(Findings::NoReviews);
+    }
+    Ok(Findings::Counted { to_act_on, accepted })
 }
 
 /// How many of `repo`'s findings can be acted on now, as `archer findings` lists them.
@@ -303,7 +310,12 @@ fn findings_text(findings: &Findings) -> String {
     match findings {
         Findings::NotInRepository => "not in a repository".to_owned(),
         Findings::NoReviews => "no reviews of this repository yet".to_owned(),
-        Findings::ToActOn(count) => format!("{count} to act on in this repository"),
+        Findings::Counted { to_act_on, accepted: 0 } => {
+            format!("{to_act_on} to act on in this repository")
+        }
+        Findings::Counted { to_act_on, accepted } => {
+            format!("{to_act_on} to act on · {accepted} accepted, not fixed yet")
+        }
     }
 }
 
@@ -347,8 +359,10 @@ fn to_json(status: &Status) -> Value {
 
     let findings = match status.findings {
         Findings::NotInRepository => Value::Null,
-        Findings::NoReviews => json!({ "to_act_on": 0 }),
-        Findings::ToActOn(count) => json!({ "to_act_on": count }),
+        Findings::NoReviews => json!({ "to_act_on": 0, "accepted": 0 }),
+        Findings::Counted { to_act_on, accepted } => {
+            json!({ "to_act_on": to_act_on, "accepted": accepted })
+        }
     };
 
     let hooks = match &status.hooks {
@@ -409,7 +423,7 @@ mod tests {
                 last_problem: None,
             }),
             events_waiting: 0,
-            findings: Findings::ToActOn(3),
+            findings: Findings::Counted { to_act_on: 3, accepted: 0 },
             trust: Some(Trust::Trusted(Timestamp::from_millis(1_765_532_400_000))),
         }
     }
@@ -622,6 +636,15 @@ mod tests {
     }
 
     #[test]
+    fn accepted_findings_are_counted_until_they_are_fixed() {
+        let status =
+            Status { findings: Findings::Counted { to_act_on: 1, accepted: 3 }, ..healthy() };
+
+        assert_eq!(to_lines(&status)[4], "findings  1 to act on · 3 accepted, not fixed yet");
+        assert_eq!(to_json(&status)["findings"], json!({ "to_act_on": 1, "accepted": 3 }));
+    }
+
+    #[test]
     fn json_names_the_last_problem_in_full() {
         let status = Status {
             queue: Some(Queue {
@@ -641,7 +664,7 @@ mod tests {
             json["model"],
             json!({ "name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true })
         );
-        assert_eq!(json["findings"], json!({ "to_act_on": 3 }));
+        assert_eq!(json["findings"], json!({ "to_act_on": 3, "accepted": 0 }));
         assert_eq!(json["trust"], json!({ "trusted": true, "since": 1_765_532_400_000_i64 }));
     }
 

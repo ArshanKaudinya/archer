@@ -71,6 +71,23 @@ pub fn count(store: &Store, repo: RepoId, now: Timestamp) -> Result<usize, Store
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
+/// How many findings of the repository `repo` are accepted as real bugs and not fixed yet,
+/// which [`findings`] and [`count`] leave out.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn count_accepted(store: &Store, repo: RepoId) -> Result<usize, StoreError> {
+    let count: i64 = store.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT count(*) FROM findings WHERE repo_id = ?1 AND state = ?2",
+            params![repo.0, State::Accepted.as_str()],
+            |row| row.get(0),
+        )?)
+    })?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
 /// When the first snooze in `scope` that is still running at `now` ends, which is when
 /// [`findings`] next changes without a write to the database.
 ///
@@ -212,6 +229,7 @@ mod tests {
 
         // A snooze with no end is not running, so it counts as ended.
         assert_eq!(titles(&found), ["open", "delivered", "snoozed"]);
+        assert_eq!(count_accepted(&store, repo).unwrap(), 1);
     }
 
     #[test]

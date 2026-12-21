@@ -235,7 +235,7 @@ fn with_nothing_set_up_json_parses_and_says_the_same() {
         })
     );
     assert_eq!(json["hooks"], serde_json::json!({ "installed": false }));
-    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 0 }));
+    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 0, "accepted": 0 }));
     assert_eq!(json["trust"], serde_json::json!({ "trusted": false, "since": null }));
 }
 
@@ -278,7 +278,7 @@ fn json_with_a_database_carries_counts_the_last_problem_and_findings() {
             },
         })
     );
-    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 1 }));
+    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 1, "accepted": 0 }));
 }
 
 #[test]
@@ -312,6 +312,28 @@ fn after_init_a_review_asked_for_while_archer_is_stopped_is_told_of() {
     assert!(text.contains("\nhooks     installed\n"), "{text}");
     assert!(text.contains("\nqueue     empty · 1 event waits for the engine\n"), "{text}");
     assert!(text.contains("\nfindings  no reviews of this repository yet\n"), "{text}");
+}
+
+#[test]
+fn accepting_a_finding_says_it_is_still_to_fix_and_status_keeps_counting_it() {
+    let sandbox = Sandbox::new();
+    sandbox.seed_database("gone");
+    let findings_line = || {
+        let text = sandbox.status();
+        text.lines().find(|line| line.starts_with("findings")).unwrap().to_owned()
+    };
+
+    let accepted = stdout(&sandbox.archer_in(&sandbox.repo(), &["resolve", "1", "accept"]));
+
+    assert_eq!(
+        accepted,
+        "Accepted #1 as a real bug. It stays under \"accepted\" until it is fixed.\n"
+    );
+    assert_eq!(findings_line(), "findings      0 to act on · 1 accepted, not fixed yet");
+    assert_eq!(sandbox.count(), "", "only what is to act on is counted for the prompt");
+
+    stdout(&sandbox.archer_in(&sandbox.repo(), &["resolve", "1", "fix"]));
+    assert_eq!(findings_line(), "findings      0 to act on in this repository");
 }
 
 #[test]

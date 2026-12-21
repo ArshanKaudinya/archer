@@ -54,7 +54,7 @@ impl View {
         let [header, body, status, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Length(status_rows(screen, frame.area().width)),
             Constraint::Length(1),
         ])
         .areas(frame.area());
@@ -187,9 +187,22 @@ pub(crate) fn draw_status(frame: &mut Frame<'_>, screen: &Screen, area: Rect) {
         }
         Mode::Filter => draw_typed(frame, "Filter by title or path: ", screen.filter(), area),
         Mode::List | Mode::Detail { .. } => {
-            frame.render_widget(Line::raw(screen.status().unwrap_or_default()), area);
+            frame.render_widget(outcome(screen), area);
         }
     }
+}
+
+/// How many rows [`draw_status`] needs in `width` columns to cut no outcome off.
+pub(crate) fn status_rows(screen: &Screen, width: u16) -> u16 {
+    if screen.is_typing() {
+        return 1;
+    }
+    u16::try_from(outcome(screen).line_count(width)).unwrap_or(u16::MAX).max(1)
+}
+
+/// What came of the last change, wrapped.
+fn outcome(screen: &Screen) -> Paragraph<'static> {
+    Paragraph::new(screen.status().unwrap_or_default()).wrap(Wrap { trim: true })
 }
 
 /// Draws `lines`, a finding in full, from row `scroll`, and says what fits and what does not.
@@ -322,6 +335,28 @@ mod tests {
             (Severity::High, "payments/refund.py", "Refund can exceed the captured amount"),
             (Severity::Low, "README.md", "Install step names the wrong binary"),
         ])
+    }
+
+    #[test]
+    fn the_outcome_of_a_change_wraps_above_the_keys_instead_of_being_cut_off() {
+        let fixture = shop();
+        let outcome = "Accepted #1 as a real bug. It stays under \"accepted\" until it is fixed.";
+        let screen = Screen::new(fixture.findings(), Timestamp::from_millis(0));
+        let screen = screen.changed(outcome.to_owned());
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        let mut view = View::new(WORKTREE.to_owned(), Palette::Colored);
+
+        terminal.draw(|frame| _ = view.draw(frame, &screen, None)).unwrap();
+
+        assert_eq!(
+            text(terminal.backend().buffer())[8..],
+            [
+                "",
+                "Accepted #1 as a real bug. It stays under",
+                "\"accepted\" until it is fixed.",
+                "a accept  f fixed  r reject  ? help  q quit",
+            ]
+        );
     }
 
     #[test]

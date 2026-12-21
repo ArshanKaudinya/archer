@@ -708,7 +708,7 @@ trust     not trusted · see `archer trust`
 | `hooks` | Only in a repository: `installed`; `` not installed here · run `archer init` so commits are reviewed ``; or why that cannot be read |
 | `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued. Queued jobs that failed before and wait for another try are counted too, as `2 queued (1 to be tried again)`. While events such as commits wait for the engine to take them, as they do when it is not running, it ends with how many, such as `empty · 2 events wait for the engine` |
 | `last problem` | Only when a job failed and has not been reviewed since: the most recent one's target and error, on one line, and when it is tried again, if it is, such as `3c697c4, next try at 10:52:36Z: the model server answered with HTTP status 500: …` |
-| `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`; `no reviews of this repository yet` before the first review finished; or `not in a repository` |
+| `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`, and those accepted as real bugs and not fixed yet, if there are any, such as `1 to act on · 3 accepted, not fixed yet`; `no reviews of this repository yet` before the first review finished; or `not in a repository` |
 | `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC; `` not trusted · see `archer trust` ``; `` not trusted · trusted before, but this is a different repository at the same path; run `archer trust` again `` when the repository there was made again after you trusted it; or `` not trusted · this folder's `.git` file names the git directory of a trusted repository, but it is not one of that repository's worktrees `` |
 
 It starts nothing, pulls no model, and creates no database or lock file.
@@ -716,7 +716,7 @@ It starts nothing, pulls no model, and creates no database or lock file.
 **JSON:**
 
 ```json
-{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "hooks": {"installed": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0, "events_waiting": 0}, "findings": {"to_act_on": 1}, "trust": {"trusted": false, "since": null}}
+{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "hooks": {"installed": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0, "events_waiting": 0}, "findings": {"to_act_on": 1, "accepted": 0}, "trust": {"trusted": false, "since": null}}
 ```
 
 - `model.detail` is the error's message when `ready` is `false`.
@@ -728,7 +728,8 @@ It starts nothing, pulls no model, and creates no database or lock file.
   job failed and has not been reviewed since, with the target as the database stores it.
   `retried` is `false` when it failed for good. `retry_at` is when it is due again, in Unix
   milliseconds, or `null` when it is not retried or runs again now.
-- `findings` is `null` outside a repository, and `{"to_act_on": 0}` before the first review.
+- `findings` is `null` outside a repository, and `{"to_act_on": 0, "accepted": 0}` before the
+  first review.
 - `trust` is `null` outside a repository. `since` is when the repository was trusted, in
   Unix milliseconds, or `null` when it is not. A trust that no longer applies, for a
   different repository at the same path or a folder that is not the repository's
@@ -739,7 +740,7 @@ is not set or the database cannot be read. With `--count`, always 0.
 
 ### In your shell prompt
 
-`archer status --count` prints only the number on the `findings` line, such as `3`, followed
+`archer status --count` prints only the number to act on of the `findings` line, such as `3`, followed
 by a newline. It prints nothing when there are none to act on, outside a repository, before
 the first review, and when the database cannot be read at once: while another process holds
 it locked, or when it was written by another version of Archer (`archer status` upgrades an
@@ -901,7 +902,11 @@ work as well.
 - A reason holds at most 2,000 characters and no control character but newline and tab.
   The same rule holds for every way of giving a verdict: `--agent`, the MCP server's
   `resolve_finding`, the language server's Reject action and `archer ui`.
-- It prints `Rejected #43.`, `Accepted #43.` or `Marked #43 as fixed.`, or
+- Accepting says that the finding is a real bug, still to fix. It leaves the findings to act
+  on, but `archer findings --state accepted` lists it, and `archer status` counts it, until
+  it is fixed.
+- It prints `Rejected #43.`, `Marked #43 as fixed.` or
+  `Accepted #43 as a real bug. It stays under "accepted" until it is fixed.`, or
   `#43 is already rejected.` when the finding was already in that state, with or without a
   reason. Running it twice changes nothing the second time.
 - You can accept a finding that was rejected. `fixed` and `stale` are final. Other changes
@@ -970,7 +975,7 @@ a accept  f fixed  r reject  enter show  s snooze  / filter  ? help  q quit
 | `g` `G`, Home End | Go to the first or the last finding; on a finding shown in full, to its start or end |
 | `n`, `p` | On a finding shown in full, show the next or the previous one |
 | Enter | Show the selected finding in full, as [`archer show`](#archer-show) prints it; Enter or Esc goes back |
-| `a` | Accept the finding |
+| `a` | Accept the finding: it is a real bug, still to fix |
 | `f` | Mark it fixed |
 | `r` | Reject it: type why on the line that asks, then Enter; Esc cancels |
 | `s`, `S` | Snooze it for a day, or a week |
