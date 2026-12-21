@@ -35,9 +35,10 @@ use signal_hook::consts::SIGINT;
 
 use self::state::{Effect, Live, Read};
 use self::view::View;
+use super::snippet;
 use super::ui::screen::Key;
 use super::ui::terminal::{self, Guard, StopSignals, Waited};
-use super::ui::{self, Database, REREAD_EVERY, Snippets, exit_status_after};
+use super::ui::{self, Database, REREAD_EVERY, exit_status_after};
 use crate::output::{Failure, Message};
 
 /// How often the screen is drawn while nothing changes, so the time a review has run ticks.
@@ -161,7 +162,7 @@ impl Session {
             terminal::never_dropped(Terminal::new(CrosstermBackend::new(io::stdout()))?);
         let mut next_reread = Instant::now() + REREAD_EVERY;
         let mut next_draw = Instant::now();
-        let mut snippets = Snippets::default();
+        let mut snippets = snippet::Reader::start()?;
         loop {
             let mut engine_said = false;
             let mut next =

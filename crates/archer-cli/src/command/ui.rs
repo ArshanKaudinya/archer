@@ -35,16 +35,13 @@ use self::screen::{Change, Effect, Fitted, Screen};
 use self::terminal::Waited;
 use self::view::View;
 use super::resolve::{self, Refusal};
-use super::snippet::{self, Snippet};
+use super::snippet;
 use super::{current_repo, display_worktree, findings, open_existing_store, snooze};
 use crate::output::{Failure, Message, Output};
 
 /// How often the findings are checked for a change made elsewhere, such as a review that
 /// finished or an agent's verdict.
 pub(crate) const REREAD_EVERY: Duration = Duration::from_secs(2);
-
-/// How long the keys rest on a finding before its code is read.
-const READ_CODE_AFTER: Duration = Duration::from_millis(40);
 
 /// How a rejection without a reason is told to give one.
 const HOW_TO_GIVE_A_REASON: &str = "press r and type one";
@@ -110,7 +107,7 @@ fn interact(
     let (sender, inputs) = mpsc::channel();
     terminal::read_on_a_thread(sender, |read| read)?;
     let mut next_reread = Instant::now() + REREAD_EVERY;
-    let mut snippets = Snippets::default();
+    let mut snippets = snippet::Reader::start()?;
     loop {
         let (code, code_due) = snippets.of(screen.in_full(true), Instant::now());
         let mut fitted = Fitted::default();
@@ -172,50 +169,6 @@ pub(crate) fn apply(store: &mut Store, change: Change, now: Timestamp) -> String
             Err(failure) => escape::error_line(failure.as_ref()),
         },
     }
-}
-
-/// The code of the finding the keys work on, read once they have rested on it, so that git,
-/// which is slow on a busy machine, never holds up a key.
-#[derive(Default)]
-pub(crate) struct Snippets {
-    /// The finding last read for, and its code when there was one to show.
-    read: Option<(Finding, Option<Snippet>)>,
-    /// The finding the keys rest on now, and since when.
-    wanted: Option<(Finding, Instant)>,
-}
-
-impl Snippets {
-    /// The code to draw of `finding` at `now`, and when to draw again because it is only read
-    /// then.
-    pub(crate) fn of(
-        &mut self,
-        finding: Option<&Finding>,
-        now: Instant,
-    ) -> (Option<&Snippet>, Option<Instant>) {
-        let Some(finding) = finding else {
-            return (None, None);
-        };
-        if !self.read.as_ref().is_some_and(|(last, _)| same_code(last, finding)) {
-            let since = match &self.wanted {
-                Some((wanted, since)) if same_code(wanted, finding) => *since,
-                _ => now,
-            };
-            if now < since + READ_CODE_AFTER {
-                self.wanted = Some((finding.clone(), since));
-                return (None, Some(since + READ_CODE_AFTER));
-            }
-            self.wanted = None;
-            self.read = Some((finding.clone(), snippet::read(finding)));
-        }
-        (self.read.as_ref().and_then(|(_, snippet)| snippet.as_ref()), None)
-    }
-}
-
-/// Whether two readings of a finding name the same lines of the same commit, which a later
-/// review may change.
-fn same_code(a: &Finding, b: &Finding) -> bool {
-    let place = |finding: &Finding| (finding.id, finding.line_start, finding.line_end);
-    place(a) == place(b) && a.commit == b.commit
 }
 
 /// The connection a screen reads and writes the findings in its scope through, and what it
@@ -333,24 +286,6 @@ mod tests {
 
         assert_eq!(outcome, format!("Snoozed #{id} for 1 week."));
         assert_eq!(state_of(&fixture), State::Snoozed);
-    }
-
-    #[test]
-    fn code_is_read_once_the_keys_rest_on_a_finding_and_not_again() {
-        let fixture = Fixture::with(&[
-            (Severity::High, "payments/refund.py", "Refund can exceed"),
-            (Severity::Low, "README.md", "Wrong binary"),
-        ]);
-        let findings = fixture.findings();
-        let mut snippets = Snippets::default();
-        let start = Instant::now();
-        let soon = start + READ_CODE_AFTER / 2;
-
-        assert_eq!(snippets.of(Some(&findings[0]), start).1, Some(start + READ_CODE_AFTER));
-        assert_eq!(snippets.of(Some(&findings[1]), soon).1, Some(soon + READ_CODE_AFTER));
-        assert_eq!(snippets.of(Some(&findings[1]), soon + READ_CODE_AFTER).1, None);
-        assert_eq!(snippets.of(Some(&findings[1]), soon).1, None);
-        assert_eq!(snippets.of(None, soon), (None, None));
     }
 
     #[test]
