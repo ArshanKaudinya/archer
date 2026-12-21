@@ -456,10 +456,10 @@ your shell prompt, desktop notifications and git notes.
   status` says why.
 - git is found on `PATH` as the analyzers are, so a `git` committed to a repository never
   runs through a relative entry such as `.`.
-- A cloned repository can no longer make Archer's git run a command. A folder in it could be
-  laid out as a git directory of its own, and `archer review`, `archer context`, a review an
-  agent requested or the hook at the end of its turn, started from inside that folder,
-  followed the settings in it. Archer now refuses such a folder, and says to run it from a
+- Archer no longer uses a folder of a repository that is itself laid out as a git
+  directory. Git would run commands that folder's settings name: `archer review`, `archer
+  context`, a review an agent requested or the hook at the end of its turn, started from
+  inside it, followed them. Archer now refuses such a folder, and says to run it from a
   worktree outside it.
 - Git runs with only the folders of your `PATH` outside the repository, as `git` itself was
   already found. A filter your git settings name without a path, such as `git-lfs`, could
@@ -477,10 +477,13 @@ your shell prompt, desktop notifications and git notes.
 - A folder on your `PATH` that is a link to one with a `:` in its name is skipped. It left the
   tools Archer runs, such as `gh`, `claude` and the analyzers, with an empty `PATH`, which a
   shell reads as the folder it runs in.
-- Characters a terminal draws as nothing, such as a zero-width space or Unicode's tag
-  characters, are shown escaped, as control characters are, so a file name or a finding
-  cannot hide text from you. The flags of England, Scotland and Wales, which are written with
-  tag characters, show as a black flag and escapes.
+- Characters a terminal draws as nothing or as a blank, such as a zero-width space, a soft
+  hyphen, a Hangul filler or Unicode's tag characters, are shown escaped, as control
+  characters are, so that they cannot hide text in a file name or a finding from you. The
+  zero-width joiner and non-joiner are kept only beside a character outside ASCII, as in an
+  emoji, since they join nothing elsewhere, and the variation selectors U+FE00 to U+FE0F,
+  which choose how an emoji is drawn, are kept. The flags of England, Scotland and Wales,
+  which are written with tag characters, show as a black flag and escapes.
 - git never fetches: in a partial clone, what a review cannot read is left out instead of
   downloaded.
 - A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`,
