@@ -4,15 +4,15 @@
 //! used, so `NO_COLOR` holds; the selection is shown in reverse video.
 
 use archer_core::escape;
-use archer_core::finding::FindingId;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Text};
-use ratatui::widgets::{HighlightSpacing, List, ListState, Paragraph, Wrap};
+use ratatui::widgets::{HighlightSpacing, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::keys::{self, Hint};
-use super::screen::{Mode, Screen};
+use super::screen::{Fitted, Mode, Screen};
+use super::title::{self, Unseen};
 use super::{fit, rows};
 use crate::command::show::{self, Shown};
 use crate::command::snippet::Snippet;
@@ -41,14 +41,14 @@ impl View {
         View { worktree, findings: FindingsView::default() }
     }
 
-    /// Draws `screen`, with the code `snippet` of the finding in full, and says how far that
-    /// can scroll at this size.
+    /// Draws `screen`, with the code `snippet` of the finding in full, and says what fits at
+    /// this size.
     pub(super) fn draw(
         &mut self,
         frame: &mut Frame<'_>,
         screen: &Screen,
         snippet: Option<&Snippet>,
-    ) -> u16 {
+    ) -> Fitted {
         let [header, body, status, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
@@ -57,30 +57,24 @@ impl View {
         ])
         .areas(frame.area());
 
-        frame.render_widget(
-            Line::styled(self.header(screen), Style::new().add_modifier(Modifier::BOLD)),
-            header,
-        );
+        let about = Some(self.worktree.as_str());
         if screen.shows_help() {
+            title::draw(frame, screen, Unseen::default(), bold(), about, header);
             keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP, keys::MARKS_HELP], body);
             frame.render_widget(keys::of(keys::HELP), keys);
-            return 0;
+            return Fitted::default();
         }
-        let scroll_limit = self.findings.draw(frame, screen, snippet, body);
+        let (fitted, unseen) = self.findings.draw(frame, screen, snippet, body);
+        title::draw(frame, screen, unseen, bold(), about, header);
         draw_status(frame, screen, status);
         let hints = match screen.mode() {
             Mode::List => keys::line(keys::LIST, keys.width),
             Mode::Detail { .. } => keys::line(keys::DETAIL, keys.width),
+            Mode::Filter => keys::of(keys::TYPING_FILTER),
             Mode::Reason { .. } => keys::of(keys::REASON),
         };
         frame.render_widget(hints, keys);
-        scroll_limit
-    }
-
-    fn header(&self, screen: &Screen) -> String {
-        let count = screen.findings().len();
-        let noun = if count == 1 { "finding" } else { "findings" };
-        format!("Archer: {count} {noun} to act on in {}", self.worktree)
+        fitted
     }
 }
 
@@ -99,80 +93,112 @@ pub(crate) struct FindingsView {
 
 impl FindingsView {
     /// Draws the list, or the finding shown in full with the code `snippet`, in `area`, or
-    /// both side by side where it is wide enough, and says how far a finding shown in full can
-    /// scroll there.
+    /// both side by side where it is wide enough, and says what fits there and what does not.
     pub(crate) fn draw(
         &mut self,
         frame: &mut Frame<'_>,
         screen: &Screen,
         snippet: Option<&Snippet>,
         area: Rect,
-    ) -> u16 {
+    ) -> (Fitted, Unseen) {
         let beside = shows_both(area.width);
         let scroll = match screen.mode() {
             Mode::Detail { scroll, .. } => Some(*scroll),
-            Mode::List | Mode::Reason { .. } => None,
+            Mode::List | Mode::Filter | Mode::Reason { .. } => None,
         };
         let Some(finding) = screen.in_full(beside) else {
-            self.draw_list(frame, screen, area);
-            return 0;
+            return self.draw_list(frame, screen, area);
         };
         let lines = show::describe(finding, snippet, screen.read_at());
-        let detail = if beside { self.draw_list_beside(frame, screen, area) } else { area };
-        if let Some(scroll) = scroll {
-            return draw_detail(frame, lines, scroll, detail);
+        if !beside {
+            return draw_detail(frame, lines, scroll.unwrap_or_default(), area);
         }
-        draw_start(frame, lines, detail);
-        0
-    }
-
-    /// Draws the list on the left of `area` and a rule after it, and gives what is left.
-    fn draw_list_beside(&mut self, frame: &mut Frame<'_>, screen: &Screen, area: Rect) -> Rect {
-        let [list, rule, rest] = Layout::horizontal([
+        let [list, rule, detail] = Layout::horizontal([
             Constraint::Length((area.width * 2 / 5).min(MAX_LIST_COLUMNS)),
             Constraint::Length(3),
             Constraint::Fill(1),
         ])
         .areas(area);
-        self.draw_list(frame, screen, list);
+        let of_list = self.draw_list(frame, screen, list);
         let bar = Line::styled(" │", faint());
         frame.render_widget(Paragraph::new(vec![bar; usize::from(rule.height)]), rule);
-        rest
+        if let Some(scroll) = scroll {
+            return draw_detail(frame, lines, scroll, detail);
+        }
+        draw_start(frame, lines, detail);
+        of_list
     }
 
-    fn draw_list(&mut self, frame: &mut Frame<'_>, screen: &Screen, area: Rect) {
-        if screen.findings().is_empty() {
-            frame.render_widget(Line::raw("Nothing to act on."), area);
-            return;
+    fn draw_list(
+        &mut self,
+        frame: &mut Frame<'_>,
+        screen: &Screen,
+        area: Rect,
+    ) -> (Fitted, Unseen) {
+        let listed = screen.listed();
+        if listed.is_empty() {
+            let why = Paragraph::new(why_empty(screen)).wrap(Wrap { trim: true });
+            frame.render_widget(why, area);
+            return (Fitted::default(), Unseen::default());
         }
         let room = usize::from(area.width).saturating_sub(fit::width(SELECTED));
+        let rows = rows::rows(&listed, screen.read_at(), room);
+        let row_height = rows.first().map_or(1, ListItem::height);
         let selected = Style::new().add_modifier(Modifier::REVERSED).remove_modifier(Modifier::DIM);
-        let list = List::new(rows::rows(screen.findings(), screen.read_at(), room))
+        let list = List::new(rows)
             .highlight_symbol(SELECTED)
             .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(selected);
+        let page = usize::from(area.height) / row_height;
+        let last_offset = listed.len().saturating_sub(page);
+        *self.list.offset_mut() = self.list.offset().min(last_offset);
         self.list.select(screen.selected());
         frame.render_stateful_widget(list, area, &mut self.list);
+
+        let above = self.list.offset();
+        let below = listed.len().saturating_sub(above + page);
+        (Fitted { scroll_limit: 0, page }, Unseen { above, below })
     }
 }
 
-/// Draws the question of why a finding is rejected while one is asked, or else the outcome
-/// of the last change.
+/// What an empty list says, with the key that fills it when findings are only left out.
+fn why_empty(screen: &Screen) -> &'static str {
+    if screen.total() == 0 {
+        "Nothing to act on."
+    } else if screen.filter().is_empty() {
+        "Every finding to act on is report-only, and those are hidden. o shows them."
+    } else {
+        "No finding listed has that in its title or path. esc clears the filter."
+    }
+}
+
+/// Draws the text being typed, a filter or why a finding is rejected, or else the outcome of
+/// the last change.
 pub(crate) fn draw_status(frame: &mut Frame<'_>, screen: &Screen, area: Rect) {
     match screen.mode() {
-        Mode::Reason { id, input } => draw_reason(frame, *id, input, area),
+        Mode::Reason { id, input } => {
+            draw_typed(frame, &format!("Why reject #{id}? "), input, area);
+        }
+        Mode::Filter => draw_typed(frame, "Filter by title or path: ", screen.filter(), area),
         Mode::List | Mode::Detail { .. } => {
             frame.render_widget(Line::raw(screen.status().unwrap_or_default()), area);
         }
     }
 }
 
-/// Draws `lines`, a finding in full, from row `scroll`, and says how far they can scroll.
-fn draw_detail(frame: &mut Frame<'_>, lines: Vec<Shown>, scroll: u16, area: Rect) -> u16 {
+/// Draws `lines`, a finding in full, from row `scroll`, and says what fits and what does not.
+fn draw_detail(
+    frame: &mut Frame<'_>,
+    lines: Vec<Shown>,
+    scroll: u16,
+    area: Rect,
+) -> (Fitted, Unseen) {
     let (paragraph, rows) = in_full(lines, area.width);
     let limit = u16::try_from(rows.saturating_sub(usize::from(area.height))).unwrap_or(u16::MAX);
-    frame.render_widget(paragraph.scroll((scroll.min(limit), 0)), area);
-    limit
+    let scroll = scroll.min(limit);
+    frame.render_widget(paragraph.scroll((scroll, 0)), area);
+    let unseen = Unseen { above: usize::from(scroll), below: usize::from(limit - scroll) };
+    (Fitted { scroll_limit: limit, page: usize::from(area.height) }, unseen)
 }
 
 /// Draws as many of `lines`, a finding in full, as fit in `area`, and says how to read the
@@ -226,10 +252,13 @@ fn faint() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-/// Draws the question of why finding `id` is rejected, with the answer typed so far and the
-/// cursor after it.
-fn draw_reason(frame: &mut Frame<'_>, id: FindingId, input: &str, area: Rect) {
-    let line = Line::from(format!("Why reject #{id}? {}", escape::for_display(input)));
+fn bold() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
+}
+
+/// Draws `question` with the `input` typed so far and the cursor after it.
+fn draw_typed(frame: &mut Frame<'_>, question: &str, input: &str, area: Rect) {
+    let line = Line::from(format!("{question}{}", escape::for_display(input)));
     let end = u16::try_from(line.width()).unwrap_or(u16::MAX);
     frame.render_widget(line, area);
     let x = area.x.saturating_add(end).min(area.right().saturating_sub(1));
@@ -238,7 +267,7 @@ fn draw_reason(frame: &mut Frame<'_>, id: FindingId, input: &str, area: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use archer_core::finding::Severity;
+    use archer_core::finding::{Gate, Severity};
     use archer_core::time::Timestamp;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -256,18 +285,18 @@ mod tests {
     }
 
     /// The text of each row of `screen` drawn at `WIDTH` by `height`, without trailing
-    /// spaces, and the scroll limit the drawing reported.
-    fn drawn(screen: &Screen, height: u16) -> (Vec<String>, u16) {
-        let (buffer, limit) = draw(screen, height);
-        (text(&buffer), limit)
+    /// spaces, and what the drawing said fits.
+    fn drawn(screen: &Screen, height: u16) -> (Vec<String>, Fitted) {
+        let (buffer, fitted) = draw(screen, height);
+        (text(&buffer), fitted)
     }
 
-    fn draw(screen: &Screen, height: u16) -> (Buffer, u16) {
+    fn draw(screen: &Screen, height: u16) -> (Buffer, Fitted) {
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
         let mut view = View::new(WORKTREE.to_owned());
-        let mut limit = 0;
-        terminal.draw(|frame| limit = view.draw(frame, screen, None)).unwrap();
-        (terminal.backend().buffer().clone(), limit)
+        let mut fitted = Fitted::default();
+        terminal.draw(|frame| fitted = view.draw(frame, screen, None)).unwrap();
+        (terminal.backend().buffer().clone(), fitted)
     }
 
     fn text(buffer: &Buffer) -> Vec<String> {
@@ -291,20 +320,20 @@ mod tests {
         let fixture = shop();
         let screen = press(Screen::new(fixture.findings(), Timestamp::now()), &[Key::Down]);
 
-        let (buffer, limit) = draw(&screen, 6);
+        let (buffer, fitted) = draw(&screen, 6);
 
         assert_eq!(
             text(&buffer),
             [
-                "Archer: 2 findings to act on in /src/shop",
+                "2 findings to act on · 1 high · 1 low · /src/shop                            2/2",
                 "  high  #1  Refund can exceed the captured amount  payments/refund.py:88",
                 "> low   #2  Install step names the wrong binary    README.md:88",
                 "",
                 "",
-                "a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit",
+                "a accept  f fixed  r reject  enter show  s snooze  / filter  ? help  q quit",
             ]
         );
-        assert_eq!(limit, 0);
+        assert_eq!(fitted, Fitted { scroll_limit: 0, page: 3 });
         let selected = buffer.cell((4, 2)).unwrap().modifier;
         let other = buffer.cell((4, 1)).unwrap().modifier;
         assert!(selected.contains(Modifier::REVERSED) && !other.contains(Modifier::REVERSED));
@@ -316,7 +345,58 @@ mod tests {
 
         let (rows, _) = drawn(&screen, 4);
 
-        assert_eq!(rows[..2], ["Archer: 0 findings to act on in /src/shop", "Nothing to act on."]);
+        assert_eq!(rows[..2], ["0 findings to act on · /src/shop", "Nothing to act on."]);
+    }
+
+    #[test]
+    fn a_list_that_gets_shorter_scrolls_back_to_fill_the_screen() {
+        let titles = ["One", "Two", "Three", "Four", "Five"];
+        let fixture = Fixture::with(&titles.map(|title| (Severity::Low, "a.rs", title)));
+        let mut findings = fixture.findings();
+        findings[4].gate = Gate::Report;
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 6)).unwrap();
+        let mut view = View::new(WORKTREE.to_owned());
+        let screen = press(Screen::new(findings, Timestamp::now()), &[Key::End]);
+        terminal.draw(|frame| _ = view.draw(frame, &screen, None)).unwrap();
+        assert!(text(terminal.backend().buffer())[0].ends_with("↑2  5/5"));
+
+        let shorter = press(screen, &[Key::Char('o')]);
+        terminal.draw(|frame| _ = view.draw(frame, &shorter, None)).unwrap();
+
+        let rows = text(terminal.backend().buffer());
+        assert!(rows[0].ends_with("↑1  4/4"), "{rows:?}");
+        assert!(rows[1].contains("Two") && rows[3].contains("Four"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_list_that_leaves_findings_out_says_how_to_see_them() {
+        let mut findings = shop().findings();
+        for finding in &mut findings {
+            finding.gate = Gate::Report;
+        }
+        let screen = Screen::new(findings, Timestamp::now());
+
+        let (hidden, _) = drawn(&press(screen.clone(), &[Key::Char('o')]), 5);
+        assert_eq!(
+            hidden[..2],
+            [
+                "0 of 2 findings · 2 report-only hidden · /src/shop",
+                "Every finding to act on is report-only, and those are hidden. o shows them.",
+            ]
+        );
+
+        let typing = press(screen, &[Key::Char('/'), Key::Char('x'), Key::Char('\u{202e}')]);
+        let (typing, _) = drawn(&typing, 5);
+        assert_eq!(
+            typing,
+            [
+                "0 of 2 findings · matching x\\u{202E} · /src/shop",
+                "No finding listed has that in its title or path. esc clears the filter.",
+                "",
+                "Filter by title or path: x\\u{202E}",
+                "enter keep  esc clear",
+            ]
+        );
     }
 
     #[test]
@@ -324,12 +404,12 @@ mod tests {
         let fixture = shop();
         let screen = press(Screen::new(fixture.findings(), Timestamp::now()), &[Key::Enter]);
 
-        let (rows, limit) = drawn(&screen, 8);
+        let (rows, fitted) = drawn(&screen, 8);
 
         assert_eq!(
             rows,
             [
-                "Archer: 2 findings to act on in /src/shop",
+                "2 findings to act on · 1 high · 1 low · /src/shop                        ↓6  1/2",
                 "high  #1  Refund can exceed the captured amount",
                 "payments/refund.py:88",
                 "",
@@ -340,10 +420,11 @@ mod tests {
             ]
         );
         // `show` prints 11 lines, and 5 rows show them.
-        assert_eq!(limit, 6);
+        assert_eq!(fitted, Fitted { scroll_limit: 6, page: 5 });
 
-        let scrolled = press(screen.with_scroll_limit(limit), &[Key::Down; 9]);
+        let scrolled = press(screen.with_fitted(fitted), &[Key::Down; 9]);
         let (rows, _) = drawn(&scrolled, 8);
+        assert!(rows[0].ends_with("↑6  1/2"), "{rows:?}");
         assert_eq!(
             rows[1..6],
             [
@@ -449,8 +530,8 @@ mod tests {
 
         let (rows, _) = drawn(&screen, 15);
 
-        assert_eq!(rows[1], "↑↓ j k  move, or scroll the finding shown");
-        assert_eq!(rows[9], "q       quit; on the list, esc does too");
+        assert_eq!(rows[1], "↑↓ j k     move, or scroll the finding shown");
+        assert_eq!(rows[12], "q          quit; on the list, esc does too");
         assert_eq!(rows[14], "any key goes back");
     }
 

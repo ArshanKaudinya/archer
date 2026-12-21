@@ -371,6 +371,11 @@ your shell prompt, desktop notifications and git notes.
   the next and the previous finding, and from 110 columns on the selected finding is shown
   beside the list.
 
+- Long lists are quicker to read on the screens: the line above them counts the findings by
+  severity and says which is selected and how many are out of sight, Page Up, Page Down, `g`,
+  `G`, Home and End move further, `o` hides or shows report-only findings, and `/` lists only
+  those with a text in their title or path.
+
 ### Fixed
 
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.

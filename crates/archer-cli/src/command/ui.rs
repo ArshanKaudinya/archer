@@ -9,6 +9,7 @@ pub(crate) mod keys;
 pub(crate) mod rows;
 pub(crate) mod screen;
 pub(crate) mod terminal;
+pub(crate) mod title;
 pub(crate) mod view;
 
 #[cfg(test)]
@@ -30,7 +31,7 @@ use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use self::screen::{Change, Effect, Screen};
+use self::screen::{Change, Effect, Fitted, Screen};
 use self::terminal::Waited;
 use self::view::View;
 use super::resolve::{self, Refusal};
@@ -112,9 +113,9 @@ fn interact(
     let mut snippets = Snippets::default();
     loop {
         let (code, code_due) = snippets.of(screen.in_full(true), Instant::now());
-        let mut scroll_limit = 0;
-        terminal.draw(|frame| scroll_limit = view.draw(frame, &screen, code))?;
-        screen = screen.with_scroll_limit(scroll_limit);
+        let mut fitted = Fitted::default();
+        terminal.draw(|frame| fitted = view.draw(frame, &screen, code))?;
+        screen = screen.with_fitted(fitted);
 
         screen = match terminal::wait(
             &inputs,

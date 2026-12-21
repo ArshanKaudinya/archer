@@ -26,22 +26,29 @@ pub(crate) const SNOOZE: Hint = Hint("s", "snooze");
 pub(crate) const MOVE: Hint = Hint("↑↓", "move");
 pub(crate) const SCROLL: Hint = Hint("↑↓", "scroll");
 
-pub(crate) const LIST: &[Hint] = &[ACCEPT, FIXED, REJECT, SHOW, SNOOZE, MOVE];
+pub(crate) const FILTER: Hint = Hint("/", "filter");
+pub(crate) const REPORT_ONLY: Hint = Hint("o", "report-only");
+
+pub(crate) const LIST: &[Hint] = &[ACCEPT, FIXED, REJECT, SHOW, SNOOZE, FILTER, MOVE, REPORT_ONLY];
 pub(crate) const DETAIL: &[Hint] =
     &[ACCEPT, FIXED, REJECT, Hint("n/p", "next"), Hint("esc", "back"), SNOOZE, SCROLL];
 pub(crate) const REASON: &[Hint] = &[Hint("enter", "reject"), Hint("esc", "cancel")];
+pub(crate) const TYPING_FILTER: &[Hint] = &[Hint("enter", "keep"), Hint("esc", "clear")];
 
 pub(crate) const HELP: &[Hint] = &[Hint("any key", "goes back")];
 
 /// What the help page says of the keys that work on findings.
 pub(crate) const FINDINGS_HELP: &[Hint] = &[
     Hint("↑↓ j k", "move, or scroll the finding shown"),
-    Hint("enter", "show the finding; enter or esc goes back"),
-    Hint("n p", "the next or previous, while one is shown"),
+    Hint("pgup pgdn", "a page; g and G go to either end"),
+    Hint("enter", "show the finding in full; esc goes back"),
+    Hint("n p", "the next or previous finding, in full"),
     Hint("a", "accept it: it is real, and still to fix"),
     Hint("f", "mark it fixed, which is final"),
     Hint("r", "reject it, with a reason you type"),
     Hint("s S", "snooze it for a day, or a week"),
+    Hint("/", "filter by title or path; esc clears"),
+    Hint("o", "hide or show report-only findings"),
 ];
 
 /// What the help page says of the marks in the list.
@@ -112,7 +119,7 @@ mod tests {
             (30, "a accept  ? help  q quit"),
             (50, "a accept  f fixed  r reject  ? help  q quit"),
             (60, "a accept  f fixed  r reject  enter show  ? help  q quit"),
-            (80, "a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit"),
+            (80, "a accept  f fixed  r reject  enter show  s snooze  / filter  ? help  q quit"),
         ] {
             assert_eq!(line(LIST, width).to_string(), shown, "{width}");
         }

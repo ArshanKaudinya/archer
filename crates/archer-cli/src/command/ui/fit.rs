@@ -2,10 +2,11 @@
 
 use std::borrow::Cow;
 
-use ratatui::style::Style;
-use ratatui::text::Span;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 
 const CUT_MARK: &str = "…";
+const SEPARATOR: &str = " · ";
 
 /// How many columns `text` takes.
 pub(crate) fn width(text: &str) -> usize {
@@ -96,24 +97,33 @@ pub(crate) fn shortened_path(path: &str, room: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{}{CUT_MARK}{}", start(name, kept - tail), end(name, tail)))
 }
 
-/// As many of `parts` as fit in `room` columns with `separator` between them, in order. The
-/// first is always there, cut if it must be, and a part that does not fit is left out whole.
-pub(crate) fn joined(parts: &[String], separator: &str, room: usize) -> String {
-    let Some((first, rest)) = parts.split_first() else {
-        return String::new();
-    };
-    let mut line = cut(first, room).into_owned();
+/// `first`, cut if it must be, and after it as many of `rest` as fit in `room` columns, with a
+/// faint dot between them. A part that does not fit is left out whole.
+pub(crate) fn joined(
+    mut first: Span<'static>,
+    rest: Vec<Line<'static>>,
+    room: usize,
+) -> Line<'static> {
+    first.content = cut(&first.content, room).into_owned().into();
+    let mut line = Line::from(first);
     for part in rest {
-        if width(&line) + width(separator) + width(part) <= room {
-            line.push_str(separator);
-            line.push_str(part);
+        if line.width() + width(SEPARATOR) + part.width() <= room {
+            line.push_span(separator());
+            line.extend(part.spans);
         }
     }
     line
 }
 
+/// What stands between two parts of a line.
+pub(crate) fn separator() -> Span<'static> {
+    Span::styled(SEPARATOR, Style::new().add_modifier(Modifier::DIM))
+}
+
 #[cfg(test)]
 mod tests {
+    use ratatui::text::{Line, Span};
+
     use super::{cut, joined, padded, shortened_path, start, width, wrapped};
 
     #[test]
@@ -168,11 +178,13 @@ mod tests {
 
     #[test]
     fn parts_that_do_not_fit_are_left_out_whole_but_the_first_is_cut() {
-        let parts = ["Reviewing", "2 queued", "a long model name", "v1"].map(str::to_owned);
+        let line = |room| {
+            let rest = ["2 queued", "a long model name", "v1"].map(Line::raw);
+            joined(Span::raw("Reviewing"), rest.to_vec(), room).to_string()
+        };
 
-        assert_eq!(joined(&parts, " · ", 80), "Reviewing · 2 queued · a long model name · v1");
-        assert_eq!(joined(&parts, " · ", 25), "Reviewing · 2 queued · v1");
-        assert_eq!(joined(&parts, " · ", 5), "Revi…");
-        assert_eq!(joined(&[], " · ", 5), "");
+        assert_eq!(line(80), "Reviewing · 2 queued · a long model name · v1");
+        assert_eq!(line(25), "Reviewing · 2 queued · v1");
+        assert_eq!(line(5), "Revi…");
     }
 }

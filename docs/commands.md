@@ -428,7 +428,7 @@ Reviewing · 0 queued · model qwen2.5-coder:14b ready · archer 0.0.0
 Now
 shop  3c697c4  Skip the header row
 correctness pass · 1m 12s · 1 model call · 2m 48s left
-Findings to act on (2)
+2 findings to act on · 1 high · 1 med                                        1/2
 > high  #43    Refund can exceed the captured amount  shop  payments/refund.py:88
   med   #39  → New endpoint has no rate limit         blog  api/routes.py:142-150
 
@@ -455,12 +455,10 @@ a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
   is left of its
   [time budget](review.md#time). Between reviews it says `Watching for commits.` and when
   the last review finished.
-- **Findings to act on** lists the findings of every repository as
+- **The findings to act on** are those of every repository, listed as
   [`archer ui`](#archer-ui) lists one repository's, most severe first, naming each one's
-  repository while the list holds findings of more than one, and its keys work as they do there: ↑ ↓ or `k` `j` move, Enter shows a
-  finding in full, over the activity, `n` and `p` then show the next and the previous one,
-  `a` accepts, `f` marks fixed, `r` rejects with a reason you type, and `s`
-  and `S` snooze for a day or a week, each recorded as your verdict.
+  repository while the list holds findings of more than one. The line above them and the keys
+  work as they do there. A finding in full covers the activity.
 - **Activity** is what plain mode prints, newest at the bottom, with what the agents did
   with findings since the screen started, read from the database: a finding sent into an
   agent's session, with the first 8 characters of the session's id, and an agent's verdict
@@ -921,25 +919,33 @@ reviews, which you work through from the keyboard. It lists what
 that counts them:
 
 ```text
-Archer: 2 findings to act on in ~/src/shop
+2 findings to act on · 1 high · 1 med · ~/src/shop                           1/2
 > high  #43    Refund can exceed the captured amount  payments/refund.py:88
   med   #39  → New endpoint has no rate limit         api/routes.py:142-150
 
-a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit
+a accept  f fixed  r reject  enter show  s snooze  / filter  ? help  q quit
 ```
 
 | Key | What it does |
 | --- | --- |
 | ↑ ↓, `k` `j` | Move the selection; on a finding shown in full, scroll |
+| Page Up, Page Down | Move or scroll by as much as the screen shows |
+| `g` `G`, Home End | Go to the first or the last finding; on a finding shown in full, to its start or end |
 | `n`, `p` | On a finding shown in full, show the next or the previous one |
 | Enter | Show the selected finding in full, as [`archer show`](#archer-show) prints it; Enter or Esc goes back |
 | `a` | Accept the finding |
 | `f` | Mark it fixed |
 | `r` | Reject it: type why on the line that asks, then Enter; Esc cancels |
 | `s`, `S` | Snooze it for a day, or a week |
+| `/` | List only findings with the text you type in their title or path, in any case; Enter keeps the filter, and Esc, then or later, clears it |
+| `o` | Hide the [report-only](review.md#gate) findings, or show them again |
 | `?` | List the keys; the next key only goes back |
-| `q`, Esc, Ctrl-C | Quit; on a finding shown in full Esc goes back, and while you type a reason only Ctrl-C quits |
+| `q`, Esc, Ctrl-C | Quit; on a finding shown in full Esc goes back, with a filter it clears that, and while you type only Ctrl-C quits |
 
+- The first line counts the findings to act on, by severity, and says at its right which one
+  is selected, as `3/41`, and how many are out of sight above and below, as `↑2 ↓18`: findings
+  of the list, or lines of a finding shown in full. While a filter or `o` leaves some out, it
+  says `12 of 41 findings` and why. What does not fit is left out, the repository first.
 - Each row is fitted to the screen's width. The title has most of the room, and `…` ends one
   that is cut. A location that is too long loses its folders first, starting with the
   outermost, and keeps the file's name and lines. Below 60 columns each finding takes two
@@ -961,7 +967,7 @@ a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit
   `no reason given`.
 - After each change, and whenever the database changed or a snooze ended, checked every
   2 seconds, it reads the findings again, so a review that finishes or an agent's verdict
-  shows up. The selection stays on its finding while it is listed. When the selected
+  shows up. The selection stays on its finding while it is listed, also when you filter. When the selected
   finding, or the one shown in full, leaves the list because of someone else, such as an
   agent that fixed it, the selection moves to the finding now in its place and the line
   above the keys says so: `#43 was resolved elsewhere. Now on #44.` The next key that would

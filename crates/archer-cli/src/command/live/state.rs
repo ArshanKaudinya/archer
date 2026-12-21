@@ -14,7 +14,7 @@ use archer_core::finding::{AgentAction, AgentActionKind, Finding, Verdict};
 use archer_core::queue::{JobId, Target};
 use archer_core::time::Timestamp;
 
-use crate::command::ui::screen::{self, Change, Key, Mode, Screen};
+use crate::command::ui::screen::{self, Change, Fitted, Key, Mode, Screen};
 
 /// How many of the engine's lines the screen keeps; older ones are dropped.
 pub(super) const MAX_ENGINE_LINES: usize = 500;
@@ -107,8 +107,7 @@ pub(super) struct Read {
 /// How far the parts of the screen that scroll can scroll at the terminal's current size.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ScrollLimits {
-    /// The finding shown in full.
-    pub(super) detail: u16,
+    pub(super) findings: Fitted,
     /// The activity log, in rows up from its newest line.
     pub(super) activity: usize,
 }
@@ -335,7 +334,7 @@ impl Live {
 
     /// The screen at a terminal size where its parts scroll at most `limits`.
     pub(super) fn with_scroll_limits(mut self, limits: ScrollLimits) -> Live {
-        self.findings = self.findings.with_scroll_limit(limits.detail);
+        self.findings = self.findings.with_fitted(limits.findings);
         self.activity_limit = limits.activity;
         self.activity_scroll = self.activity_scroll.min(limits.activity);
         self
@@ -505,7 +504,7 @@ mod tests {
         let fixture = two();
         let (on_activity, _) = press(live(&fixture), &[Key::Tab]);
         assert_eq!(on_activity.focus(), Focus::Activity);
-        let limits = ScrollLimits { detail: 0, activity: 2 };
+        let limits = ScrollLimits { findings: Fitted::default(), activity: 2 };
         let on_activity = on_activity.with_scroll_limits(limits);
 
         let (scrolled, effect) = press(on_activity, &[Key::Up, Key::Char('k'), Key::Up]);

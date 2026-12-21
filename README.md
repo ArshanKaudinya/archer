@@ -209,11 +209,11 @@ archer
 ```
 
 ```text
-archer 0.0.0 · model qwen2.5-coder:14b ready · 0 queued · watching for commits
+Watching for commits · 0 queued · model qwen2.5-coder:14b ready · archer 0.0.0
 Now
 Watching for commits.
 
-Findings to act on (0)
+0 findings to act on
 Nothing to act on.
 
 
@@ -222,7 +222,7 @@ Activity
 10:35:02Z model    qwen2.5-coder:14b@sha256:0a8c2669 is ready
 
 
-↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze  tab activity  ? help  q quit
+a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
 ```
 
 `q` stops Archer once you confirm, and Ctrl-C stops it at once. With `archer --plain`, or

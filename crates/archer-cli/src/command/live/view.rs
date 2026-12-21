@@ -10,7 +10,7 @@ use archer_core::escape;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::state::{EngineState, Focus, Live, ModelState, Running, ScrollLimits};
@@ -20,6 +20,7 @@ use crate::command::ui::fit;
 use crate::command::ui::keys::{self, Hint};
 use crate::command::ui::rows::repository_name;
 use crate::command::ui::screen::Mode;
+use crate::command::ui::title;
 use crate::command::ui::view::{FindingsView, draw_status};
 
 const LIST_KEYS: &[Hint] = &[
@@ -29,6 +30,7 @@ const LIST_KEYS: &[Hint] = &[
     keys::SHOW,
     keys::SNOOZE,
     Hint("tab", "activity"),
+    keys::FILTER,
     keys::MOVE,
 ];
 const ACTIVITY_KEYS: &[Hint] = &[keys::SCROLL, Hint("tab", "findings")];
@@ -75,7 +77,7 @@ impl View {
         ])
         .areas(frame.area());
         let screen = live.findings();
-        frame.render_widget(Line::styled(self.header(live, header.width), bold()), header);
+        frame.render_widget(self.header(live, header.width), header);
         if screen.shows_help() {
             let page = now_title.union(body);
             keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP, keys::MARKS_HELP], page);
@@ -85,31 +87,27 @@ impl View {
         frame.render_widget(Line::styled("Now", bold()), now_title);
         frame.render_widget(Paragraph::new(now_lines(live, now)), now_body);
 
+        let (title_rows, activity_rows) = match screen.mode() {
+            Mode::Detail { .. } => (Constraint::Length(0), Constraint::Length(0)),
+            Mode::List | Mode::Filter | Mode::Reason { .. } => {
+                (Constraint::Length(1), Constraint::Fill(1))
+            }
+        };
+        let [findings_title, findings, activity_title, activity] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            title_rows,
+            activity_rows,
+        ])
+        .areas(body);
         let mut limits = ScrollLimits::default();
-        match screen.mode() {
-            Mode::Detail { .. } => {
-                limits.detail = self.findings.draw(frame, screen, snippet, body);
-            }
-            Mode::List | Mode::Reason { .. } => {
-                let [findings_title, findings, activity_title, activity] = Layout::vertical([
-                    Constraint::Length(1),
-                    Constraint::Fill(1),
-                    Constraint::Length(1),
-                    Constraint::Fill(1),
-                ])
-                .areas(body);
-                let count = screen.findings().len();
-                let title = format!("Findings to act on ({count})");
-                frame.render_widget(
-                    section_title(title, live.focus() == Focus::Findings),
-                    findings_title,
-                );
-                self.findings.draw(frame, screen, snippet, findings);
-                let focused = live.focus() == Focus::Activity;
-                frame.render_widget(section_title("Activity".to_owned(), focused), activity_title);
-                limits.activity = draw_activity(frame, live, activity);
-            }
-        }
+        let (fitted, unseen) = self.findings.draw(frame, screen, snippet, findings);
+        limits.findings = fitted;
+        let style = section_style(live.focus() == Focus::Findings);
+        title::draw(frame, screen, unseen, style, None, findings_title);
+        let style = section_style(live.focus() == Focus::Activity);
+        frame.render_widget(Span::styled("Activity", style), activity_title);
+        limits.activity = draw_activity(frame, live, activity);
 
         if live.asks_to_stop() {
             frame.render_widget(Line::raw(CONFIRM_STOP), status);
@@ -117,13 +115,14 @@ impl View {
             return limits;
         }
         match stopping_line(live) {
-            Some(stopping) if !matches!(screen.mode(), Mode::Reason { .. }) => {
+            Some(stopping) if !screen.is_typing() => {
                 frame.render_widget(Line::raw(stopping), status);
             }
             _ => draw_status(frame, screen, status),
         }
         let hints = match (screen.mode(), live.focus()) {
             (Mode::Reason { .. }, _) => keys::of(keys::REASON),
+            (Mode::Filter, _) => keys::of(keys::TYPING_FILTER),
             (Mode::Detail { .. }, _) => keys::line(keys::DETAIL, keys_area.width),
             (Mode::List, Focus::Findings) => keys::line(LIST_KEYS, keys_area.width),
             (Mode::List, Focus::Activity) => keys::line(ACTIVITY_KEYS, keys_area.width),
@@ -133,7 +132,7 @@ impl View {
     }
 
     /// What the engine does, and then as much else as fits in `width` columns.
-    fn header(&self, live: &Live, width: u16) -> String {
+    fn header(&self, live: &Live, width: u16) -> Line<'static> {
         let model = match live.model() {
             ModelState::Connecting => "connecting",
             ModelState::Ready => "ready",
@@ -146,13 +145,12 @@ impl View {
             EngineState::ConfigInvalid => "Reviews wait for config.toml to be fixed",
             EngineState::Stopping => "Stopping",
         };
-        let parts = [
-            engine.to_owned(),
-            format!("{} queued", live.queued()),
-            format!("model {} {model}", self.model),
-            format!("archer {}", archer_core::VERSION),
+        let rest = vec![
+            Line::raw(format!("{} queued", live.queued())),
+            Line::raw(format!("model {} {model}", self.model)),
+            Line::raw(format!("archer {}", archer_core::VERSION)),
         ];
-        fit::joined(&parts, " · ", usize::from(width))
+        fit::joined(Span::styled(engine, bold()), rest, usize::from(width))
     }
 }
 
@@ -160,10 +158,9 @@ fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-/// A section's title, in reverse video while the keys move in it.
-fn section_title(title: String, focused: bool) -> Line<'static> {
-    let style = if focused { bold().add_modifier(Modifier::REVERSED) } else { bold() };
-    Line::styled(title, style)
+/// How a section's title is drawn: in reverse video while the keys move in it.
+fn section_style(focused: bool) -> Style {
+    if focused { bold().add_modifier(Modifier::REVERSED) } else { bold() }
 }
 
 /// What the review in progress is doing, or that none is.
@@ -352,7 +349,7 @@ mod tests {
                 "Now".to_owned(),
                 "shop  9fceb02  Fix refund \\u{001B}[2Jrounding".to_owned(),
                 "correctness pass · 1m 12s · 1 model call · 2m 48s left".to_owned(),
-                "Findings to act on (2)".to_owned(),
+                format!("2 findings to act on · 1 high · 1 low{}1/2", " ".repeat(60)),
                 "> high  #1  Refund can exceed the captured amount  payments/refund.py:88"
                     .to_owned(),
                 "  low   #2  Install step names the wrong binary    README.md:88".to_owned(),
@@ -362,8 +359,8 @@ mod tests {
                 "09:40:06Z review   9fceb02  shop".to_owned(),
                 String::new(),
                 String::new(),
-                "a accept  f fixed  r reject  enter show  s snooze  tab activity  ↑↓ move  ? help  \
-                 q quit"
+                "a accept  f fixed  r reject  enter show  s snooze  tab activity  / filter  \
+                 ↑↓ move  ? help  q quit"
                     .to_owned(),
             ]
         );
@@ -483,13 +480,17 @@ mod tests {
         let rows = text(&buffer);
         assert_eq!(
             rows[4..7],
-            ["high  #1  Refund can exceed the captured amount", "payments/refund.py:88", ""]
+            [
+                "2 findings to act on · 1 high · 1 low                                    ↓6  1/2",
+                "high  #1  Refund can exceed the captured amount",
+                "payments/refund.py:88"
+            ]
         );
         assert_eq!(
             rows[11],
             "a accept  f fixed  r reject  n/p next  esc back  s snooze  ? help  q quit"
         );
-        assert_eq!(limits.detail, 5, "`show` prints 11 lines, and 6 rows show them");
+        assert_eq!(limits.findings.scroll_limit, 6, "`show` prints 11 lines, and 5 rows show them");
     }
 
     #[test]
@@ -520,8 +521,8 @@ mod tests {
 
         let rows = drawn(&live, 80, 18, Instant::now());
 
-        assert_eq!(rows[1], "↑↓ j k  move, or scroll the finding shown");
-        assert_eq!(rows[11], "ctrl-c  stop at once, even during a review");
+        assert_eq!(rows[1], "↑↓ j k     move, or scroll the finding shown");
+        assert_eq!(rows[14], "ctrl-c     stop at once, even during a review");
         assert_eq!(rows[17], "any key goes back");
     }
 

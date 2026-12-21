@@ -2,7 +2,7 @@
 //! terminal: a key turns one [`Screen`] into the next, and into the [`Effect`] the caller
 //! carries out, so that every key can be tested without either.
 
-use archer_core::finding::{Finding, FindingId, Verdict};
+use archer_core::finding::{Finding, FindingId, Gate, Verdict};
 use archer_core::time::Timestamp;
 
 use crate::command::snooze::SnoozeLength;
@@ -16,6 +16,10 @@ pub(crate) enum Key {
     Esc,
     Backspace,
     Tab,
+    PageUp,
+    PageDown,
+    Home,
+    End,
     Char(char),
     /// Ctrl-C, which quits whatever the screen is doing.
     Interrupt,
@@ -28,6 +32,8 @@ pub(crate) enum Mode {
     List,
     /// Showing finding `id` in full, from row `scroll`.
     Detail { id: FindingId, scroll: u16 },
+    /// Listing the findings that match the filter, while it is typed.
+    Filter,
     /// Asking why finding `id` is rejected, with what has been typed so far.
     Reason { id: FindingId, input: String },
 }
@@ -46,12 +52,27 @@ pub(crate) enum Change {
     Snooze { id: FindingId, length: SnoozeLength },
 }
 
+/// What fits on the terminal at its current size, as the last drawing found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Fitted {
+    /// The furthest a finding shown in full can scroll.
+    pub(crate) scroll_limit: u16,
+    /// How far the page keys move: the findings, or the rows of one, shown at once.
+    pub(crate) page: usize,
+}
+
 /// Everything the screen shows.
 #[derive(Debug, Clone)]
 pub(crate) struct Screen {
+    /// Every finding to act on, listed or not.
     findings: Vec<Finding>,
+    /// Whether findings that are only reported are left out of the list.
+    hides_report_only: bool,
+    /// Only findings with this text in their title or path are listed.
+    filter: String,
     /// When `findings` were read, which decides whether a snooze shows as ended.
     read_at: Timestamp,
+    /// The selected row of the findings listed.
     selected: usize,
     mode: Mode,
     /// The outcome of the last change, or why the findings could not be read again.
@@ -65,8 +86,7 @@ pub(crate) struct Screen {
     resolved_elsewhere: Option<FindingId>,
     /// Whether the page that lists the keys covers the screen, until the next key.
     help: bool,
-    /// The furthest a finding shown in full can scroll at the terminal's current size.
-    scroll_limit: u16,
+    fitted: Fitted,
 }
 
 impl Screen {
@@ -74,6 +94,8 @@ impl Screen {
     pub(crate) fn new(findings: Vec<Finding>, read_at: Timestamp) -> Screen {
         Screen {
             findings,
+            hides_report_only: false,
+            filter: String::new(),
             read_at,
             selected: 0,
             mode: Mode::List,
@@ -81,12 +103,38 @@ impl Screen {
             changing: None,
             resolved_elsewhere: None,
             help: false,
-            scroll_limit: 0,
+            fitted: Fitted::default(),
         }
     }
 
-    pub(crate) fn findings(&self) -> &[Finding] {
-        &self.findings
+    /// The findings listed, in order.
+    pub(crate) fn listed(&self) -> Vec<&Finding> {
+        self.findings.iter().filter(|finding| self.lists(finding)).collect()
+    }
+
+    /// How many findings there are to act on, listed or not.
+    pub(crate) fn total(&self) -> usize {
+        self.findings.len()
+    }
+
+    /// How many findings the list leaves out because they are only reported.
+    pub(crate) fn hidden_report_only(&self) -> usize {
+        if !self.hides_report_only {
+            return 0;
+        }
+        self.findings.iter().filter(|finding| finding.gate == Gate::Report).count()
+    }
+
+    pub(crate) fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    fn lists(&self, finding: &Finding) -> bool {
+        let wanted = self.filter.to_lowercase();
+        !(self.hides_report_only && finding.gate == Gate::Report)
+            && [&finding.title, &finding.path]
+                .iter()
+                .any(|text| text.to_lowercase().contains(&wanted))
     }
 
     pub(crate) fn read_at(&self) -> Timestamp {
@@ -95,7 +143,7 @@ impl Screen {
 
     /// The selected row, when there is one.
     pub(crate) fn selected(&self) -> Option<usize> {
-        (!self.findings.is_empty()).then_some(self.selected)
+        self.selected_id().map(|_| self.selected)
     }
 
     pub(crate) fn mode(&self) -> &Mode {
@@ -106,12 +154,27 @@ impl Screen {
     /// moved because its finding was resolved elsewhere.
     pub(crate) fn status(&self) -> Option<String> {
         self.status.clone().or_else(|| {
-            let gone = self.resolved_elsewhere?;
+            let left = self.left_the_list(self.resolved_elsewhere?);
             Some(match self.selected_id() {
-                Some(id) => format!("#{gone} was resolved elsewhere. Now on #{id}."),
-                None => format!("#{gone} was resolved elsewhere."),
+                Some(id) => format!("{left}. Now on #{id}."),
+                None => format!("{left}."),
             })
         })
+    }
+
+    /// Why finding `gone` is no longer listed: a later review may also have made it one that
+    /// is only reported while those are hidden.
+    fn left_the_list(&self, gone: FindingId) -> String {
+        if self.findings.iter().any(|finding| finding.id == gone) {
+            format!("#{gone} is hidden now")
+        } else {
+            format!("#{gone} was resolved elsewhere")
+        }
+    }
+
+    /// Whether the keys type into a line of text.
+    pub(crate) fn is_typing(&self) -> bool {
+        matches!(self.mode, Mode::Reason { .. } | Mode::Filter)
     }
 
     pub(crate) fn shows_help(&self) -> bool {
@@ -119,7 +182,11 @@ impl Screen {
     }
 
     fn selected_id(&self) -> Option<FindingId> {
-        self.findings.get(self.selected).map(|finding| finding.id)
+        self.selected_finding().map(|finding| finding.id)
+    }
+
+    fn selected_finding(&self) -> Option<&Finding> {
+        self.findings.iter().filter(|finding| self.lists(finding)).nth(self.selected)
     }
 
     /// The finding `id`, if it is still listed.
@@ -133,8 +200,8 @@ impl Screen {
         match self.mode {
             Mode::Detail { id, .. } => self.finding(id),
             Mode::Reason { id, .. } if beside_the_list => self.finding(id),
-            Mode::List if beside_the_list => self.findings.get(self.selected),
-            Mode::List | Mode::Reason { .. } => None,
+            Mode::List | Mode::Filter if beside_the_list => self.selected_finding(),
+            Mode::List | Mode::Filter | Mode::Reason { .. } => None,
         }
     }
 
@@ -149,7 +216,7 @@ impl Screen {
             return (self, None);
         }
         self.status = None;
-        if key == Key::Char('?') && !matches!(self.mode, Mode::Reason { .. }) {
+        if key == Key::Char('?') && !self.is_typing() {
             self.help = true;
             return (self, None);
         }
@@ -157,14 +224,25 @@ impl Screen {
             Mode::List => self.on_list_key(key),
             Mode::Detail { id, scroll } => self.on_detail_key(id, scroll, key),
             Mode::Reason { id, input } => self.on_reason_key(id, input, key),
+            Mode::Filter => (self.on_filter_key(key), None),
         }
     }
 
     fn on_list_key(mut self, key: Key) -> (Screen, Option<Effect>) {
+        let last = self.listed().len().saturating_sub(1);
+        if let Some(row) = moved(key, self.selected, self.fitted.page, last) {
+            self.select(row);
+            return (self, None);
+        }
         match (key, self.selected_id()) {
+            (Key::Esc, _) if !self.filter.is_empty() => {
+                self.relist(|screen| screen.filter.clear());
+            }
             (Key::Char('q') | Key::Esc, _) => return (self, Some(Effect::Quit)),
-            (Key::Up | Key::Char('k'), _) => self.select(self.selected.saturating_sub(1)),
-            (Key::Down | Key::Char('j'), _) => self.select(self.selected + 1),
+            (Key::Char('/'), _) => self.mode = Mode::Filter,
+            (Key::Char('o'), _) => {
+                self.relist(|screen| screen.hides_report_only = !screen.hides_report_only);
+            }
             (Key::Enter, Some(id)) => {
                 self.resolved_elsewhere = None;
                 self.mode = Mode::Detail { id, scroll: 0 };
@@ -177,18 +255,49 @@ impl Screen {
 
     /// Selects `row`, or the last one there is, as you asked.
     fn select(&mut self, row: usize) {
-        self.selected = row.min(self.findings.len().saturating_sub(1));
+        self.selected = row.min(self.listed().len().saturating_sub(1));
         self.resolved_elsewhere = None;
     }
 
+    /// Changes which findings are listed. The selection stays on its finding, or moves to the
+    /// one now in its place.
+    fn relist(&mut self, change: impl FnOnce(&mut Screen)) {
+        let selected = self.selected_id();
+        change(self);
+        let before = self.findings.iter().take_while(|finding| Some(finding.id) != selected);
+        let row = before.filter(|finding| self.lists(finding)).count();
+        self.selected = row.min(self.listed().len().saturating_sub(1));
+    }
+
+    fn on_filter_key(mut self, key: Key) -> Screen {
+        self.mode = Mode::Filter;
+        match key {
+            Key::Enter => self.mode = Mode::List,
+            Key::Esc => {
+                self.mode = Mode::List;
+                self.relist(|screen| screen.filter.clear());
+            }
+            Key::Backspace => self.relist(|screen| {
+                screen.filter.pop();
+            }),
+            Key::Char(typed) if !typed.is_control() => {
+                self.relist(|screen| screen.filter.push(typed));
+            }
+            _ => {}
+        }
+        self
+    }
+
     fn on_detail_key(mut self, id: FindingId, scroll: u16, key: Key) -> (Screen, Option<Effect>) {
+        let limit = usize::from(self.fitted.scroll_limit);
+        if let Some(row) = moved(key, usize::from(scroll), self.fitted.page, limit) {
+            let scroll = u16::try_from(row).unwrap_or(self.fitted.scroll_limit);
+            self.mode = Mode::Detail { id, scroll };
+            return (self, None);
+        }
         self.mode = match key {
             Key::Char('q') => return (self, Some(Effect::Quit)),
             Key::Enter | Key::Esc => Mode::List,
-            Key::Up | Key::Char('k') => Mode::Detail { id, scroll: scroll.saturating_sub(1) },
-            Key::Down | Key::Char('j') => {
-                Mode::Detail { id, scroll: scroll.saturating_add(1).min(self.scroll_limit) }
-            }
             Key::Char('n') => self.beside(id, scroll, self.selected.checked_add(1)),
             Key::Char('p') => self.beside(id, scroll, self.selected.checked_sub(1)),
             _ => {
@@ -201,7 +310,7 @@ impl Screen {
 
     /// The finding at `row` in full and selected, or `id` as it was when there is no such row.
     fn beside(&mut self, id: FindingId, scroll: u16, row: Option<usize>) -> Mode {
-        match row.and_then(|row| Some((row, self.findings.get(row)?.id))) {
+        match row.and_then(|row| Some((row, self.listed().get(row)?.id))) {
             Some((row, next)) => {
                 self.select(row);
                 Mode::Detail { id: next, scroll: 0 }
@@ -242,7 +351,8 @@ impl Screen {
         {
             self.resolved_elsewhere = None;
             self.status = Some(format!(
-                "#{gone} was resolved elsewhere. Now on #{id}: press {pressed} again to act on it."
+                "{}. Now on #{id}: press {pressed} again to act on it.",
+                self.left_the_list(gone)
             ));
             return (self, None);
         }
@@ -279,14 +389,15 @@ impl Screen {
         let changed = self.changing.take();
         self.findings = findings;
         self.read_at = read_at;
-        let row = selected.and_then(|id| self.findings.iter().position(|found| found.id == id));
-        self.selected = row.unwrap_or(self.selected).min(self.findings.len().saturating_sub(1));
+        let listed = self.listed();
+        let row = selected.and_then(|id| listed.iter().position(|found| found.id == id));
+        self.selected = row.unwrap_or(self.selected).min(listed.len().saturating_sub(1));
         if row.is_none() && selected.is_some() && selected != changed {
             self.resolved_elsewhere = selected;
             self.status = None;
         }
         if let Mode::Detail { id, .. } = self.mode
-            && self.finding(id).is_none()
+            && self.selected_id() != Some(id)
         {
             self.mode = Mode::List;
         }
@@ -300,15 +411,29 @@ impl Screen {
         self
     }
 
-    /// The screen at a terminal size where a finding shown in full scrolls at most `limit`
-    /// rows.
-    pub(crate) fn with_scroll_limit(mut self, limit: u16) -> Screen {
-        self.scroll_limit = limit;
+    /// The screen at a terminal size where `fitted` fits.
+    pub(crate) fn with_fitted(mut self, fitted: Fitted) -> Screen {
+        self.fitted = fitted;
         if let Mode::Detail { scroll, .. } = &mut self.mode {
-            *scroll = (*scroll).min(limit);
+            *scroll = (*scroll).min(fitted.scroll_limit);
         }
         self
     }
+}
+
+/// Where `key` moves to from row `at` of rows up to `last`, `page` of them shown at once, if it
+/// is a key that moves.
+fn moved(key: Key, at: usize, page: usize, last: usize) -> Option<usize> {
+    let row = match key {
+        Key::Up | Key::Char('k') => at.saturating_sub(1),
+        Key::Down | Key::Char('j') => at.saturating_add(1),
+        Key::PageUp => at.saturating_sub(page.max(1)),
+        Key::PageDown => at.saturating_add(page.max(1)),
+        Key::Home | Key::Char('g') => 0,
+        Key::End | Key::Char('G') => last,
+        _ => return None,
+    };
+    Some(row.min(last))
 }
 
 #[cfg(test)]
@@ -322,6 +447,11 @@ mod tests {
 
     fn screen(fixture: &Fixture) -> Screen {
         Screen::new(fixture.findings(), Timestamp::now())
+    }
+
+    /// `screen` where a finding in full scrolls `limit` rows and 2 rows are shown at once.
+    fn scrolling(screen: Screen, limit: u16) -> Screen {
+        screen.with_fitted(Fitted { scroll_limit: limit, page: 2 })
     }
 
     /// `screen` after each of `keys`, with the effect of the last.
@@ -338,7 +468,7 @@ mod tests {
     }
 
     fn id_of(screen: &Screen, row: usize) -> FindingId {
-        screen.findings()[row].id
+        screen.listed()[row].id
     }
 
     #[test]
@@ -351,6 +481,93 @@ mod tests {
         assert_eq!(screen.selected(), Some(2));
         let (screen, _) = press(screen, &[Key::Up, Key::Char('k'), Key::Up]);
         assert_eq!(screen.selected(), Some(0));
+    }
+
+    #[test]
+    fn a_page_and_either_end_are_a_key_away_in_the_list_and_in_a_finding() {
+        let fixture = Fixture::with(&[(Severity::High, "a.rs", "Same"); 1]);
+        let screen = Screen::new(vec![fixture.findings().remove(0); 7], T_AFTER);
+        let screen = scrolling(screen, 5);
+
+        for (key, from_top, from_end) in [
+            (Key::PageDown, 2, 6),
+            (Key::PageUp, 0, 4),
+            (Key::End, 6, 6),
+            (Key::Char('G'), 6, 6),
+            (Key::Home, 0, 0),
+            (Key::Char('g'), 0, 0),
+        ] {
+            assert_eq!(press(screen.clone(), &[key]).0.selected(), Some(from_top), "{key:?}");
+            let from_last = press(screen.clone(), &[Key::End, key]).0;
+            assert_eq!(from_last.selected(), Some(from_end), "{key:?}");
+        }
+        for (key, scrolled) in [(Key::PageDown, 2), (Key::End, 5), (Key::Char('G'), 5)] {
+            let (detail, _) = press(screen.clone(), &[Key::Enter, key]);
+            assert!(matches!(detail.mode(), Mode::Detail { scroll, .. } if *scroll == scrolled));
+            assert_eq!(detail.selected(), Some(0));
+        }
+    }
+
+    #[test]
+    fn o_hides_and_shows_report_only_findings_and_keeps_the_selection_or_its_place() {
+        let fixture = three();
+        let mut all = fixture.findings();
+        all[1].gate = Gate::Report;
+        let screen = Screen::new(all.clone(), T_AFTER);
+
+        let (hidden, effect) = press(screen.clone(), &[Key::End, Key::Char('o')]);
+        assert_eq!(effect, None);
+        assert_eq!((hidden.listed().len(), hidden.total(), hidden.hidden_report_only()), (2, 3, 1));
+        assert_eq!(id_of(&hidden, hidden.selected().unwrap()), all[2].id);
+        let (shown, _) = press(hidden, &[Key::Char('o')]);
+        assert_eq!((shown.selected(), shown.listed().len()), (Some(2), 3));
+
+        let (hidden, _) = press(screen, &[Key::Down, Key::Char('o')]);
+        assert_eq!(id_of(&hidden, hidden.selected().unwrap()), all[2].id, "in its place");
+    }
+
+    #[test]
+    fn a_finding_made_report_only_while_those_are_hidden_is_not_called_resolved() {
+        let fixture = three();
+        let mut all = fixture.findings();
+        let (screen, _) = press(Screen::new(all.clone(), T_AFTER), &[Key::Char('o'), Key::Enter]);
+        all[0].gate = Gate::Report;
+
+        let moved = screen.reread(all, T_AFTER);
+
+        assert_eq!(moved.mode(), &Mode::List);
+        assert_eq!(moved.status().as_deref(), Some("#1 is hidden now. Now on #2."));
+        assert_eq!(moved.on_key(Key::Char('f')).1, None);
+    }
+
+    #[test]
+    fn slash_lists_the_findings_whose_title_or_path_has_the_text_until_esc() {
+        let fixture = Fixture::with(&[
+            (Severity::High, "src/Refund.rs", "First"),
+            (Severity::Medium, "src/b.rs", "A refund is lost"),
+            (Severity::Low, "src/c.rs", "Third"),
+        ]);
+        let all = fixture.findings();
+        let text = |text: &str| text.chars().map(Key::Char).collect::<Vec<_>>();
+
+        let (typing, _) = press(screen(&fixture), &[Key::End, Key::Char('/')]);
+        let (typing, effect) = press(typing, &text("reFund?q"));
+        assert_eq!((typing.mode(), effect), (&Mode::Filter, None), "every letter is typed");
+        assert_eq!((typing.listed().len(), typing.selected()), (0, None));
+        let (typing, _) = press(typing, &[Key::Backspace, Key::Backspace]);
+        assert_eq!(typing.filter(), "reFund");
+        assert_eq!(typing.listed().len(), 2);
+
+        let (kept, _) = press(typing.clone(), &[Key::Enter, Key::Up, Key::Down, Key::Char('f')]);
+        assert_eq!((kept.mode(), kept.filter()), (&Mode::List, "reFund"));
+        let (_, effect) = press(kept.clone(), &[Key::Char('f')]);
+        let fixed = Change::Verdict { id: all[1].id, verdict: Verdict::Fixed, reason: None };
+        assert_eq!(effect, Some(Effect::Change(fixed)));
+
+        let (cleared, effect) = press(kept, &[Key::Esc]);
+        assert_eq!((cleared.filter(), cleared.selected(), effect), ("", Some(1), None));
+        assert_eq!(press(cleared, &[Key::Esc]).1, Some(Effect::Quit));
+        assert_eq!(press(typing, &[Key::Esc]).0.filter(), "");
     }
 
     #[test]
@@ -420,7 +637,7 @@ mod tests {
     #[test]
     fn a_finding_shown_in_full_scrolls_within_its_limit() {
         let fixture = three();
-        let (screen, _) = press(screen(&fixture).with_scroll_limit(2), &[Key::Enter]);
+        let (screen, _) = press(scrolling(screen(&fixture), 2), &[Key::Enter]);
         let id = id_of(&screen, 0);
 
         let (screen, _) = press(screen, &[Key::Down, Key::Char('j'), Key::Down]);
@@ -428,14 +645,14 @@ mod tests {
         let (screen, _) = press(screen, &[Key::Up, Key::Char('k'), Key::Up]);
         assert_eq!(screen.mode(), &Mode::Detail { id, scroll: 0 });
         let (screen, _) = press(screen, &[Key::Down, Key::Down]);
-        assert_eq!(screen.with_scroll_limit(1).mode(), &Mode::Detail { id, scroll: 1 });
+        assert_eq!(scrolling(screen, 1).mode(), &Mode::Detail { id, scroll: 1 });
     }
 
     #[test]
     fn n_and_p_show_the_next_and_previous_finding_in_full_from_its_top() {
         let fixture = three();
         let all = fixture.findings();
-        let (screen, _) = press(screen(&fixture).with_scroll_limit(2), &[Key::Enter, Key::Down]);
+        let (screen, _) = press(scrolling(screen(&fixture), 2), &[Key::Enter, Key::Down]);
 
         let (next, effect) = press(screen, &[Key::Char('n')]);
         assert_eq!((next.mode(), effect), (&Mode::Detail { id: all[1].id, scroll: 0 }, None));

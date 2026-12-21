@@ -42,7 +42,7 @@ struct Cells {
 }
 
 /// A row for each of `findings` at `now`, in `width` columns.
-pub(super) fn rows(findings: &[Finding], now: Timestamp, width: usize) -> Vec<ListItem<'static>> {
+pub(super) fn rows(findings: &[&Finding], now: Timestamp, width: usize) -> Vec<ListItem<'static>> {
     let several = findings.windows(2).any(|pair| pair[0].repo != pair[1].repo);
     let cells: Vec<Cells> = findings
         .iter()
@@ -181,7 +181,8 @@ mod tests {
     /// The rows of `findings` in `width` columns, as text.
     fn drawn(findings: &[Finding], width: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
-        let list = List::new(rows(findings, Timestamp::now(), usize::from(width)));
+        let findings: Vec<&Finding> = findings.iter().collect();
+        let list = List::new(rows(&findings, Timestamp::now(), usize::from(width)));
         terminal.draw(|frame| frame.render_widget(list, frame.area())).unwrap();
         let mut lines: Vec<String> = terminal
             .backend()
