@@ -197,7 +197,7 @@ pub(super) fn fetch(
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1");
-    for variable in REPOSITORY_ENV_VARS {
+    for variable in REPOSITORY_ENV_VARS.iter().chain(&["GH_REPO"]) {
         command.env_remove(variable);
     }
     let limits =
@@ -452,7 +452,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
     #[test]
     fn gh_finds_no_program_in_the_repository_and_no_other_repository() {
         let fixture = Fixture::new(
-            r#"printf '%s\n' "$PATH" "${GIT_DIR-unset}" > "$0.env"
+            r#"printf '%s\n' "$PATH" "${GIT_DIR-unset}" "${GH_REPO-unset}" > "$0.env"
 printf '%s' '{"number":12,"title":"t","body":"b","state":"OPEN"}'"#,
         );
         let inside = fixture.repo_dir.path().join("bin");
@@ -464,18 +464,19 @@ printf '%s' '{"number":12,"title":"t","body":"b","state":"OPEN"}'"#,
 
         let env = fs::read_to_string(fixture.bin.path().join("gh.env")).unwrap();
         let outside = fixture.bin.path().canonicalize().unwrap();
-        assert_eq!(env, format!("{}\nunset\n", outside.display()));
+        assert_eq!(env, format!("{}\nunset\nunset\n", outside.display()));
     }
 
     #[test]
-    fn gh_ignores_an_inherited_git_directory() {
-        // Setting the variable in this process would need `unsafe`, which the workspace
-        // forbids, so another test runs in a child process that inherits it.
+    fn gh_ignores_an_inherited_repository() {
+        // Setting the variables in this process would need `unsafe`, which the workspace
+        // forbids, so another test runs in a child process that inherits them.
         let child = "context::issue::tests::\
                      gh_finds_no_program_in_the_repository_and_no_other_repository";
         let output = Command::new(std::env::current_exe().unwrap())
             .args([child, "--exact", "--test-threads=1"])
             .env("GIT_DIR", "/nonexistent")
+            .env("GH_REPO", "someone/else")
             .output()
             .unwrap();
 

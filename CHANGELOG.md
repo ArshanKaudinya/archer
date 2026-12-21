@@ -471,9 +471,9 @@ your shell prompt, desktop notifications and git notes.
   folder of the repository, as husky sets it, each review ran that folder's
   `post-index-change` hook.
 - With `context.github_issues` on, `gh` runs with only the folders of your `PATH` outside the
-  repository, as `gh` itself was already found, and without variables such as `GIT_DIR`. It
-  runs `git` by name, and could have run one committed to the repository, or asked about
-  another repository.
+  repository, as `gh` itself was already found, and without `GH_REPO` and git's own
+  variables that name a repository, such as `GIT_DIR`. It runs `git` by name, and could have
+  run one committed to the repository, or asked about another repository.
 - A folder on your `PATH` that is a link to one with a `:` in its name is skipped. It left the
   tools Archer runs, such as `gh`, `claude` and the analyzers, with an empty `PATH`, which a
   shell reads as the folder it runs in.
