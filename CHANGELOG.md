@@ -353,6 +353,8 @@ your shell prompt, desktop notifications and git notes.
   stored, so they stay fast as findings build up.
 - `archer status --count` counts the findings without reading them, so that a shell prompt
   stays quick however many there are.
+- An agent's hook runs git once instead of three times while there is nothing to deliver,
+  which is most of the time.
 
 - The screens of `archer` and `archer ui` fit narrow terminals. The line of keys always shows
   `? help` and `q quit`, and as many others as fit, verdicts first, where 80 columns used to

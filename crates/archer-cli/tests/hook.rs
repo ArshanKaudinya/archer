@@ -1226,6 +1226,21 @@ fn your_prompt_starts_the_rounds_over_and_brings_what_was_held_back() {
 }
 
 #[test]
+fn your_prompt_starts_the_rounds_over_while_nothing_is_held_back() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    round_at_stop(&sandbox, &mut store, 1, SESSION);
+    round_at_stop(&sandbox, &mut store, 2, SESSION);
+    let prompt = with(common(&sandbox, "UserPromptSubmit"), json!({ "prompt": "Carry on" }));
+
+    let prompted = sandbox.hook("user-prompt-submit", &prompt);
+    let (stop, _) = round_at_stop(&sandbox, &mut store, 3, SESSION);
+
+    assert_silent_success(&prompted);
+    assert!(block_reason(&stop).contains("round 3"));
+}
+
+#[test]
 fn after_its_rounds_a_reviewed_commit_does_not_wake_claude() {
     let sandbox = Sandbox::new();
     let mut store = sandbox.store();

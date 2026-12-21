@@ -614,13 +614,17 @@ fn deliver_unseen(
     let Some(mut store) = open_existing_store()? else {
         return Ok(());
     };
-    let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
+    let findings = match queue::find_repo(&store, repo.common_dir())? {
+        Some(repo_id) => deliver::pending(&store, repo_id, repo.worktree())?,
+        None => Vec::new(),
+    };
+    // Most hooks end here. Reading the config runs git twice, which would double their time.
+    if findings.is_empty() {
         if push == Push::Prompt {
             deliver::start_rounds_over(&mut store, agent, Some(session), Timestamp::now())?;
         }
         return Ok(());
-    };
-    let findings = deliver::pending(&store, repo_id, repo.worktree())?;
+    }
     let config = Config::load_committed(paths, repo)?.config.delivery;
     let limit = config.max_findings_per_commit;
     let selected = deliver::select(&findings, limit, Batch::Unseen, agent, encoding);
