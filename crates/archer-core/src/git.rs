@@ -68,6 +68,8 @@ const DIFF_FLAGS: &[&str] = &[
     "--submodule=short",
     "-M",
     "--function-context",
+    // Code a small gap would hide may decide whether the change beside it is right.
+    "--inter-hunk-context=10",
 ];
 
 /// Why a git operation failed.
@@ -2157,6 +2159,28 @@ mod tests {
         let diff = diff_of(&repo, &DiffSpec::Commit(second), "HEAD").expect("diff");
 
         assert_whole_function_changed(&diff);
+    }
+
+    #[test]
+    fn diff_shows_the_code_between_two_changes_near_each_other() {
+        let source = |first: &str, last: &str| {
+            format!(
+                "fn first() -> u32 {{\n    {first}\n}}\n\nfn guard(user: u32) -> bool {{\n    \
+                 let owner = owner_of();\n    log(user);\n    log(owner);\n    user == owner\n}}\n\n\
+                 fn last() -> u32 {{\n    {last}\n}}\n"
+            )
+        };
+        let dir = new_repo();
+        write(dir.path(), "lib.rs", &source("1", "1"));
+        commit_all(dir.path(), "Add guard");
+        write(dir.path(), "lib.rs", &source("2", "2"));
+        let second = commit_all(dir.path(), "Change the functions around it");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let diff = diff_of(&repo, &DiffSpec::Commit(second), "HEAD").expect("diff");
+
+        assert!(diff.contains("\n     user == owner\n"), "{diff}");
+        assert_eq!(diff.matches("\n@@ ").count(), 1, "{diff}");
     }
 
     #[test]

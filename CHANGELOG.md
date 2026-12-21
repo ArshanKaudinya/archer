@@ -412,3 +412,6 @@ your shell prompt, desktop notifications and git notes.
 - A finding titled as an instruction planted in a file name, or in a file or note the
   whole-change pass looked up, is kept from your agent like one planted in the diff. Archer
   used to send it, because it looked for the title in neither.
+- The reviewer sees the code between two changes in one file that are up to 10 lines apart.
+  Git used to cut out a function between them, even when it held the check the new code
+  lacked. Commits reviewed before are reviewed again when you ask for them.

@@ -32,7 +32,7 @@ left out from the bottom of this order up (see
 
 | Source | What the reviewer gets | Where it comes from |
 | --- | --- | --- |
-| `diff` | The change, with whole surrounding functions and a line number on every line | `git diff --function-context`, without [files left out](#leaving-files-out) |
+| `diff` | The change, with whole surrounding functions and a line number on every line | `git diff --function-context --inter-hunk-context=10`, so changes up to 10 lines apart show the code between them, without [files left out](#leaving-files-out) |
 | `intent` | What the change was meant to do | [Intent](#intent): your latest requests to the agent, the commit messages, the branch name and, if you turn it on, the linked issue |
 | `notes` | Notes whose scope covers a changed file | [Notes](#notes) |
 | `changed_symbols` | The functions, methods and types the change touches, and any signature that changed | The code index, before and after the change |
