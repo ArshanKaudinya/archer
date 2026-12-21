@@ -17,6 +17,7 @@ use super::{
 };
 use crate::context::Context;
 use crate::context::budget::{self, Chunk, Window};
+use crate::context::code::CodeItems;
 use crate::context::item::{Item, Source};
 use crate::diff::{FileDiff, escape_for_prompt, escape_path, render};
 use crate::escape;
@@ -70,8 +71,10 @@ pub(super) fn runs(triage: &Triage) -> bool {
 pub(super) struct Change {
     /// Every piece of the diff the calls of the other passes reviewed, in diff order.
     files: Vec<FileDiff>,
-    /// The scoped notes, changed symbols, callers and rules.
+    /// The scoped notes and rules.
     items: Vec<Item>,
+    /// What makes the changed symbols and callers.
+    code: CodeItems,
     /// The room of each of its calls.
     window: Window,
     /// Whether one call of the other passes read every piece of the diff, so that only
@@ -82,7 +85,7 @@ pub(super) struct Change {
 impl Change {
     /// The change `context` holds, read in calls of `window`.
     pub(super) fn of(context: &Context, window: Window) -> Change {
-        let read = [Source::Notes, Source::ChangedSymbols, Source::Callers, Source::Rules];
+        let read = [Source::Notes, Source::Rules];
         Change {
             files: context.calls.iter().flat_map(|call| call.files().iter().cloned()).collect(),
             items: context
@@ -92,6 +95,7 @@ impl Change {
                 .filter(|item| read.contains(&item.source()))
                 .cloned()
                 .collect(),
+            code: context.code.clone(),
             window,
             read_whole_by_one_call: context.calls.len() == 1,
         }
@@ -251,6 +255,8 @@ fn start(change: &Change, findings: &[Found]) -> Option<Start> {
         return None;
     }
     let mut items = change.items.clone();
+    let code = change.code.about(&change.files, &shown);
+    items.extend(code.into_iter().filter(|item| item.source() != Source::Definitions));
     if !left_out.is_empty() {
         items.push(left_out_item(&left_out));
     }
@@ -437,6 +443,7 @@ mod tests {
         Change {
             files: diffs.iter().flat_map(|diff| parse(diff).unwrap()).collect(),
             items,
+            code: CodeItems::default(),
             window: window(&Budget { context_tokens }, TokenRatio::DEFAULT),
             read_whole_by_one_call: false,
         }

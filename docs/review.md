@@ -324,10 +324,10 @@ messages start the same way:
   render it, or as much of it as fits, in diff order. When pieces are left out, a
   `<context source="diff" title="Left out of the diff">` item names their files, the first
   10 of them;
-- the scoped notes, the changed symbols, the callers and the rules, packed by the order of
-  [context.md](context.md#fitting-it-into-the-context-window). Scoped notes within their
-  quarter of the window are never dropped, as in the passes' calls; the other items are
-  dropped as that order says when they do not fit;
+- the scoped notes, the changed symbols, the callers the diff does not show, and the rules,
+  packed by the order of [context.md](context.md#fitting-it-into-the-context-window).
+  Scoped notes within their quarter of the window are never dropped, as in the passes'
+  calls; the other items are dropped as that order says when they do not fit;
 - the findings so far, one line each with its file, lines, category, pass and title, as a
   `past_findings` item titled `Findings of this review so far`.
 

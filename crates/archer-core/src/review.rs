@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::context::budget::{self, Chunk, Packed, Window};
+use crate::context::code::CodeItems;
 use crate::context::item::{Item, Source};
 use crate::context::token_ratio::TokenRatio;
 use crate::context::{Context, LeftOut, Unavailable};
@@ -541,6 +542,7 @@ pub(crate) fn review(
             files: call.files(),
             kept: &context.kept(call),
             applying: &applying(context, call),
+            code: &context.code,
             top_level: &context.top_level,
         };
         let reviewed = review_call(&asking, &planned, &context.tasks, &mut by_call[index]);
@@ -633,6 +635,8 @@ struct Planned<'a> {
     kept: &'a [&'a Item],
     /// Every item besides the diff that applies to it, read or left out.
     applying: &'a [Item],
+    /// What makes the items of the code sources, for the smaller calls.
+    code: &'a CodeItems,
     /// Where its diff is best cut.
     top_level: &'a TopLevel,
 }
@@ -649,14 +653,16 @@ fn review_call(
     review: &mut Review,
 ) -> Result<Option<TokenRatio>, ReviewError> {
     let budget = Budget { context_tokens: asking.context_tokens };
-    let Planned { chunk, files, kept, applying, top_level } = *planned;
+    let Planned { chunk, files, kept, applying, code, top_level } = *planned;
     let sources: Vec<Source> = applying.iter().map(Item::source).collect();
     let Some(cut) = review_passes(asking, chunk, files, kept, &sources, tasks, review)? else {
         return Ok(None);
     };
     review.dropped.push(truncated(files, cut.prompt_tokens, Recovery::RetriedSmaller));
     let ratio = TokenRatio::clamped(cut.bytes, u64::from(cut.prompt_tokens));
-    let plan = plan_calls(files, applying, &window(&budget, ratio), top_level, tasks);
+    let others: Vec<Item> =
+        applying.iter().filter(|item| !CodeItems::makes(item.source())).cloned().collect();
+    let plan = plan_calls(files, &others, code, &window(&budget, ratio), top_level, tasks);
     let unplanned = plan.too_large.iter().chain(plan.crowded.iter().map(|crowded| &crowded.path));
     for path in unplanned {
         review.dropped.push(Dropped::Truncated {
@@ -667,8 +673,8 @@ fn review_call(
     }
     let smaller = Asking { essential_always: false, ..*asking };
     for call in &plan.calls {
-        let kept: Vec<&Item> = call.packed.kept.iter().map(|&index| &applying[index]).collect();
-        let left_out = call.packed.dropped.iter().map(|dropped| &applying[dropped.item]);
+        let kept: Vec<&Item> = call.packed.kept.iter().map(|&index| &plan.items[index]).collect();
+        let left_out = call.packed.dropped.iter().map(|dropped| &plan.items[dropped.item]);
         let sources: Vec<Source> = kept.iter().copied().chain(left_out).map(Item::source).collect();
         if let Some(cut) =
             review_passes(&smaller, chunk, &call.files, &kept, &sources, tasks, review)?
@@ -840,14 +846,16 @@ pub(crate) fn window(budget: &Budget, ratio: TokenRatio) -> Window {
 pub(crate) struct Call {
     /// Its piece of the diff: files and pieces of files, in diff order.
     pub(crate) files: Vec<FileDiff>,
-    /// The items it reads and those left out of it, as indexes into the items given to
-    /// [`plan_calls`].
+    /// The items it reads and those left out of it, as indexes into [`CallPlan::items`].
     pub(crate) packed: Packed,
 }
 
 /// The model calls of a review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallPlan {
+    /// The items given to [`plan_calls`], then those of the code sources made for a call, each
+    /// once however many calls it is for.
+    pub(crate) items: Vec<Item>,
     /// In diff order.
     pub(crate) calls: Vec<Call>,
     /// The path of every hunk with a changed line that fits no call, once per hunk. The line
@@ -874,8 +882,10 @@ pub(crate) struct Crowded {
 
 /// Splits `files` into calls that each fit `window` with the `items` that apply to them:
 /// those about one of the call's files, and those about the whole change, whose paths are
-/// empty. `items` holds no diff, and each source's items come most relevant first. Every
-/// call keeps room for the longest of `tasks`, so that the prompt of each pass fits.
+/// empty. `items` holds no diff, and each source's items come most relevant first. The items
+/// of the code sources are not among them, but made from `code` for each call's piece of the
+/// diff. Every call keeps room for the longest of `tasks`, so that the prompt of each pass
+/// fits.
 ///
 /// Several files or hunks share a call up to [`budget::diff_capacity`], half the room. A
 /// hunk larger than that gets a call of its own, as large as the room the items never dropped
@@ -884,6 +894,7 @@ pub(crate) struct Crowded {
 pub(crate) fn plan_calls(
     files: &[FileDiff],
     items: &[Item],
+    code: &CodeItems,
     window: &Window,
     top_level: &TopLevel,
     tasks: &[Task],
@@ -910,18 +921,37 @@ pub(crate) fn plan_calls(
     let target = budget::diff_capacity(window, fixed_bytes);
     let mut sizing = chunking::Sizing { target, room: &room, ratio, top_level };
     let first = chunking::plan(files, &sizing);
-    let mut plan = CallPlan { calls: Vec::new(), too_large: first.too_large, crowded: Vec::new() };
+    let mut plan = CallPlan {
+        items: items.to_vec(),
+        calls: Vec::new(),
+        too_large: first.too_large,
+        crowded: Vec::new(),
+    };
     let mut crowded = first.crowded;
     let mut pending: Vec<Vec<FileDiff>> = first.chunks.into_iter().rev().collect();
     while let Some(files) = pending.pop() {
-        let applying: Vec<usize> =
+        let mut applying: Vec<usize> =
             (0..items.len()).filter(|&index| applies(&items[index], &files)).collect();
-        let candidates: Vec<Item> = applying.iter().map(|&index| items[index].clone()).collect();
+        let made = code.about(&files, &files);
+        let candidates: Vec<Item> = applying
+            .iter()
+            .map(|&index| items[index].clone())
+            .chain(made.iter().cloned())
+            .collect();
         let diff_bytes = render(&files).len();
         let chunk =
             Chunk { fixed_bytes, diff_bytes, items: &candidates, item_bytes: rendered_bytes };
         match budget::pack(window, &chunk) {
-            Ok(packed) => plan.calls.push(Call { files, packed: in_items(packed, &applying) }),
+            Ok(packed) => {
+                for item in made {
+                    let known = plan.items.iter().position(|planned| *planned == item);
+                    applying.push(known.unwrap_or(plan.items.len()));
+                    if known.is_none() {
+                        plan.items.push(item);
+                    }
+                }
+                plan.calls.push(Call { files, packed: in_items(packed, &applying) });
+            }
             Err(overflow) => {
                 let excess = overflow.essential_tokens - overflow.capacity_tokens;
                 sizing.target = ratio.tokens(diff_bytes).saturating_sub(excess);
@@ -1619,6 +1649,7 @@ index 1111111..2222222 100644
             files,
             kept: context,
             applying: &applying,
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
         let mut review = Review::default();
@@ -2129,6 +2160,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &[],
             applying: &[],
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
         let mut review = Review::default();
@@ -2340,7 +2372,14 @@ index 1111111..2222222 100644
         applying: &[Item],
         tasks: &[Task],
     ) -> Review {
-        let planned = Planned { chunk: 1, files, kept: &[], applying, top_level: &TopLevel::new() };
+        let planned = Planned {
+            chunk: 1,
+            files,
+            kept: &[],
+            applying,
+            code: &CodeItems::default(),
+            top_level: &TopLevel::new(),
+        };
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
         review_call(&asking(backend, &budget), &planned, tasks, &mut review).unwrap();
@@ -2536,6 +2575,7 @@ index 1111111..2222222 100644
         let plan = plan_calls(
             &files,
             &history,
+            &CodeItems::default(),
             &window_at(CONTEXT_TOKENS),
             &TopLevel::new(),
             &untagged(passes),
@@ -2604,6 +2644,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &kept,
             applying: &history,
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
@@ -2638,6 +2679,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &kept,
             applying: &history,
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
@@ -2672,6 +2714,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &kept,
             applying: &history,
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
         let window = 2 * CONTEXT_TOKENS;
@@ -2718,6 +2761,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &kept,
             applying: &history,
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
         let with_long: [&'static Definition; 2] = [&CORRECTNESS, &*LONG];
@@ -2756,15 +2800,28 @@ index 1111111..2222222 100644
         let definitions = (0..70).map(|n| 5 * n + 1..=5 * n + 4).collect();
         let top_level = TopLevel::from([("big.py".to_owned(), definitions)]);
         let window = window_at(CONTEXT_TOKENS);
-        let first = plan_calls(&files, &[], &window, &top_level, &untagged(&WITH_OPTIONAL));
+        let first = plan_calls(
+            &files,
+            &[],
+            &CodeItems::default(),
+            &window,
+            &top_level,
+            &untagged(&WITH_OPTIONAL),
+        );
         assert_eq!(first.calls.len(), 1, "the whole file fits one call at three bytes a token");
         let server = Cutting {
             tokens_of: |bytes| u32::try_from(bytes * 10 / 22).unwrap(),
             answer: answer(&[]),
             users: Mutex::default(),
         };
-        let planned =
-            Planned { chunk: 1, files: &files, kept: &[], applying: &[], top_level: &top_level };
+        let planned = Planned {
+            chunk: 1,
+            files: &files,
+            kept: &[],
+            applying: &[],
+            code: &CodeItems::default(),
+            top_level: &top_level,
+        };
 
         let mut review = Review::default();
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
@@ -2887,8 +2944,14 @@ index 1111111..2222222 100644
         // The diff gets half the room: one file, not two.
         let window = window_for(fixed_tokens() + 3 * file);
 
-        let plan =
-            plan_calls(&files, &items, &window, &TopLevel::new(), &untagged(&CORRECTNESS_ONLY));
+        let plan = plan_calls(
+            &files,
+            &items,
+            &CodeItems::default(),
+            &window,
+            &TopLevel::new(),
+            &untagged(&CORRECTNESS_ONLY),
+        );
 
         let kept: Vec<(Vec<&str>, &[usize])> = plan
             .calls
@@ -2910,8 +2973,14 @@ index 1111111..2222222 100644
         // The diff's half of the room holds both files, but the note then leaves room for one.
         let window = window_for(fixed_tokens() + 4 * file + 4);
 
-        let plan =
-            plan_calls(&files, &items, &window, &TopLevel::new(), &untagged(&CORRECTNESS_ONLY));
+        let plan = plan_calls(
+            &files,
+            &items,
+            &CodeItems::default(),
+            &window,
+            &TopLevel::new(),
+            &untagged(&CORRECTNESS_ONLY),
+        );
 
         let calls: Vec<Vec<&str>> =
             plan.calls.iter().map(|call| call.files.iter().map(FileDiff::path).collect()).collect();
@@ -2927,8 +2996,14 @@ index 1111111..2222222 100644
 
         let window = window_for(5000);
 
-        let plan =
-            plan_calls(&files, &items, &window, &TopLevel::new(), &untagged(&CORRECTNESS_ONLY));
+        let plan = plan_calls(
+            &files,
+            &items,
+            &CodeItems::default(),
+            &window,
+            &TopLevel::new(),
+            &untagged(&CORRECTNESS_ONLY),
+        );
 
         assert!(plan.calls.is_empty() && plan.too_large.is_empty());
         let notes_tokens = TokenRatio::DEFAULT.tokens(rendered_bytes(&items[0]));
@@ -2953,7 +3028,14 @@ index 1111111..2222222 100644
         let big = tokens(render(&files[1..]).len());
         assert!(big > budget::diff_capacity(&window, fixed_bytes()) && big < 4000);
 
-        let plan = plan_calls(&files, &[], &window, &TopLevel::new(), &untagged(&CORRECTNESS_ONLY));
+        let plan = plan_calls(
+            &files,
+            &[],
+            &CodeItems::default(),
+            &window,
+            &TopLevel::new(),
+            &untagged(&CORRECTNESS_ONLY),
+        );
 
         let calls: Vec<Vec<&str>> =
             plan.calls.iter().map(|call| call.files.iter().map(FileDiff::path).collect()).collect();
@@ -2981,8 +3063,14 @@ index 1111111..2222222 100644
         let items = many_callers();
         let window = window_for(fixed_tokens() + 2000);
 
-        let plan =
-            plan_calls(&files, &items, &window, &TopLevel::new(), &untagged(&CORRECTNESS_ONLY));
+        let plan = plan_calls(
+            &files,
+            &items,
+            &CodeItems::default(),
+            &window,
+            &TopLevel::new(),
+            &untagged(&CORRECTNESS_ONLY),
+        );
 
         assert_eq!(plan.calls.len(), 1);
         assert!(!plan.calls[0].packed.dropped.is_empty() && !plan.calls[0].packed.kept.is_empty());
@@ -3004,9 +3092,22 @@ index 1111111..2222222 100644
                 > task_text(&CORRECTNESS, &BTreeSet::new()).len()
         );
 
-        let short =
-            plan_calls(&files, &items, &window, &TopLevel::new(), &untagged(&CORRECTNESS_ONLY));
-        let long = plan_calls(&files, &items, &window, &TopLevel::new(), &untagged(&with_long));
+        let short = plan_calls(
+            &files,
+            &items,
+            &CodeItems::default(),
+            &window,
+            &TopLevel::new(),
+            &untagged(&CORRECTNESS_ONLY),
+        );
+        let long = plan_calls(
+            &files,
+            &items,
+            &CodeItems::default(),
+            &window,
+            &TopLevel::new(),
+            &untagged(&with_long),
+        );
 
         let [short] = short.calls.as_slice() else { panic!("{short:?}") };
         let [long] = long.calls.as_slice() else { panic!("{long:?}") };
@@ -3249,6 +3350,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &[],
             applying: &[],
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
 
@@ -3361,6 +3463,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &[],
             applying: &[],
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
         let budget = Budget { context_tokens: CONTEXT_TOKENS };
@@ -3405,8 +3508,16 @@ index 1111111..2222222 100644
         assert_eq!(passes_of(&focused), [Pass::Correctness, Pass::Security]);
         assert!(focused[1].text().len() > unfocused[1].text().len());
 
-        let without = plan_calls(&files, &items, &window, &TopLevel::new(), &unfocused);
-        let with = plan_calls(&files, &items, &window, &TopLevel::new(), &focused);
+        let without = plan_calls(
+            &files,
+            &items,
+            &CodeItems::default(),
+            &window,
+            &TopLevel::new(),
+            &unfocused,
+        );
+        let with =
+            plan_calls(&files, &items, &CodeItems::default(), &window, &TopLevel::new(), &focused);
 
         let [without] = without.calls.as_slice() else { panic!("{without:?}") };
         let [call] = with.calls.as_slice() else { panic!("{with:?}") };
@@ -3725,6 +3836,7 @@ index 1111111..2222222 100644
                 files: &files,
                 kept,
                 applying: &applying,
+                code: &CodeItems::default(),
                 top_level: &TopLevel::new(),
             };
             let mut review = Review::default();
@@ -3759,6 +3871,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &[&intent],
             applying: &applying,
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
 
@@ -3797,6 +3910,7 @@ index 1111111..2222222 100644
             files: &files,
             kept: &[&intent],
             applying: &applying,
+            code: &CodeItems::default(),
             top_level: &TopLevel::new(),
         };
         let budget = Budget { context_tokens: CONTEXT_TOKENS };

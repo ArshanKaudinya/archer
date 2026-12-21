@@ -17,7 +17,7 @@ use serde_json::json;
 
 use super::analyzers::{self, Analyzer, Hint};
 use super::budget::{DropReason, Window};
-use super::code;
+use super::code::{self, CodeItems};
 use super::covering_tests;
 use super::instructions::{
     self, Applicable, FileRules, Location, RulesError, SkipReason as InstructionSkip,
@@ -161,6 +161,10 @@ pub struct Context {
     /// says the same to a reader.
     #[serde(skip)]
     pub(crate) model_outage: Option<ModelError>,
+    /// What makes the items of the code sources, for a call planned again and for the
+    /// whole-change pass.
+    #[serde(skip)]
+    pub(crate) code: CodeItems,
     /// The top-level definitions of each changed file, where a call planned again is best cut.
     #[serde(skip)]
     pub(crate) top_level: TopLevel,
@@ -509,6 +513,7 @@ fn assemble_within(
         unavailable: Vec::new(),
         left_out: Vec::new(),
         model_outage: None,
+        code: CodeItems::default(),
         top_level: TopLevel::new(),
         triage: Triage::default(),
         tasks: Vec::new(),
@@ -541,8 +546,7 @@ fn assemble_within(
     let found = sources.notes(&loaded, &mut items, &mut missing);
     progress(Step::PastFindings);
     let repo_id = sources.past_findings(store, &mut items, &mut missing);
-    let (top_level, changed_symbols) =
-        sources.code_sources(store, progress, &mut items, &mut missing);
+    let code = sources.code_sources(store, progress, &mut items, &mut missing);
     progress(Step::LineHistory);
     sources.line_history(&mut items, &mut missing);
     progress(Step::Rules);
@@ -564,15 +568,16 @@ fn assemble_within(
 
     progress(Step::Packing);
     items.sort_by_key(Item::source);
-    let triage = triage::assess(&files, &changed_symbols);
+    let triage = triage::assess(&files, &code.touched);
     let tasks = review::tasks(&files, &triage.tags, &items, intent_has_request);
-    let plan = review::plan_calls(&files, &items, &window, &top_level, &tasks);
-    record_unplanned(&plan, &mut missing);
-    let (numbered, mut calls) = numbered(&files, items, plan, &tasks, window.ratio);
-    score_risks(&mut calls, &files, &changed_symbols);
+    let plan = review::plan_calls(&files, &items, &code.items, &window, &code.top_level, &tasks);
+    record_unplanned(&plan, &code.items, &mut missing);
+    let (numbered, mut calls) = numbered(&files, plan, &tasks, window.ratio);
+    score_risks(&mut calls, &files, &code.touched);
     context.items = numbered;
     context.calls = calls;
-    context.top_level = top_level;
+    context.code = code.items;
+    context.top_level = code.top_level;
     context.triage = triage;
     context.tasks = tasks;
     context.warnings = warnings;
@@ -590,6 +595,14 @@ fn score_risks(calls: &mut [Call], files: &[FileDiff], symbols: &[code::TouchedS
         let pieces = call.files.iter().filter_map(|piece| risks.get(piece.path()));
         call.risk = pieces.copied().max().unwrap_or_default();
     }
+}
+
+/// What the code index gave a review.
+#[derive(Default)]
+struct CodeSources {
+    items: CodeItems,
+    touched: Vec<code::TouchedSymbol>,
+    top_level: TopLevel,
 }
 
 /// The lines of the top-level definitions of each changed file after the change. A file
@@ -993,7 +1006,7 @@ impl Sources<'_> {
         progress: &mut dyn FnMut(Step),
         items: &mut Vec<Item>,
         missing: &mut Missing,
-    ) -> (TopLevel, Vec<code::TouchedSymbol>) {
+    ) -> CodeSources {
         progress(Step::Index);
         let request = self.request;
         let mut budget = index::Budget::lasting(self.limits.index);
@@ -1017,7 +1030,7 @@ impl Sources<'_> {
                         format_args!("the files after the change could not be listed: {error}"),
                     );
                 }
-                (TopLevel::new(), Vec::new())
+                CodeSources::default()
             }
             Ok(Err(error)) => {
                 for source in from_index {
@@ -1026,14 +1039,14 @@ impl Sources<'_> {
                         format_args!("the code could not be indexed: {error}"),
                     );
                 }
-                (TopLevel::new(), Vec::new())
+                CodeSources::default()
             }
             Ok(Ok(head)) => {
                 for path in &head.summary().missing {
                     missing.limit(Limit::NotInClone, 1, Some(path));
                 }
                 progress(Step::Code);
-                let code = self.code(store, &head, &mut budget, items, missing);
+                let code = self.code(store, &head, &mut budget, missing);
                 if let Some(unfinished) = budget.unfinished() {
                     missing.stated(
                         Source::ChangedSymbols,
@@ -1045,7 +1058,11 @@ impl Sources<'_> {
                 }
                 progress(Step::Tests);
                 self.tests(store, &head, &code, items, missing);
-                (top_level_definitions(store, &head, self.changed), code.touched)
+                CodeSources {
+                    items: code.items,
+                    touched: code.touched,
+                    top_level: top_level_definitions(store, &head, self.changed),
+                }
             }
         }
     }
@@ -1098,7 +1115,6 @@ impl Sources<'_> {
         store: &mut Store,
         head: &index::IndexedTree,
         budget: &mut index::Budget,
-        items: &mut Vec<Item>,
         missing: &mut Missing,
     ) -> code::CodeContext {
         let request = code::Request {
@@ -1113,7 +1129,6 @@ impl Sources<'_> {
         for left_out in code.left_out.drain(..) {
             missing.code(left_out);
         }
-        items.append(&mut code.items);
         code
     }
 
@@ -1580,8 +1595,12 @@ fn hints_item(path: &str, hints: &[&Hint]) -> Item {
     )
 }
 
-/// Records the parts of the diff no call reviews.
-fn record_unplanned(plan: &review::CallPlan, missing: &mut Missing) {
+/// Records the parts of the diff no call reviews, and the definitions no call has a place for.
+fn record_unplanned(plan: &review::CallPlan, code: &CodeItems, missing: &mut Missing) {
+    let pieces: Vec<&[FileDiff]> = plan.calls.iter().map(|call| &call.files[..]).collect();
+    for left_out in code.definitions_past_cap(&pieces) {
+        missing.code(left_out);
+    }
     for path in &plan.too_large {
         missing.limit(Limit::LongLines, 1, Some(path));
     }
@@ -1605,14 +1624,15 @@ fn record_unplanned(plan: &review::CallPlan, missing: &mut Missing) {
 /// The items numbered, the diff of each call first, and the calls by those numbers.
 fn numbered(
     files: &[FileDiff],
-    items: Vec<Item>,
     plan: review::CallPlan,
     tasks: &[Task],
     ratio: TokenRatio,
 ) -> (Vec<NumberedItem>, Vec<Call>) {
     let pieces: Vec<&FileDiff> = plan.calls.iter().flat_map(|call| &call.files).collect();
-    let first_other = pieces.len() + 1;
-    let mut numbered: Vec<NumberedItem> = Vec::with_capacity(pieces.len() + items.len());
+    let mut others: Vec<(usize, Item)> = plan.items.into_iter().enumerate().collect();
+    others.sort_by_key(|(_, item)| item.source());
+    let mut id_of_planned = vec![0; others.len()];
+    let mut numbered: Vec<NumberedItem> = Vec::with_capacity(pieces.len() + others.len());
     let mut push = |item: Item| {
         let id = numbered.len() + 1;
         let bytes = match item.source() {
@@ -1627,21 +1647,17 @@ fn numbered(
         diff_ids
             .push(call.files.iter().map(|piece| push(diff_item(files, &pieces, piece))).collect());
     }
-    for item in items {
-        push(item);
+    for (planned, item) in others {
+        id_of_planned[planned] = push(item);
     }
     let calls = plan
         .calls
         .into_iter()
         .zip(diff_ids)
         .map(|(call, mut ids)| {
-            ids.extend(call.packed.kept.iter().map(|index| first_other + index));
-            let context: Vec<&Item> = call
-                .packed
-                .kept
-                .iter()
-                .map(|index| &numbered[first_other - 1 + index].item)
-                .collect();
+            let kept = call.packed.kept.iter().map(|&planned| id_of_planned[planned]);
+            ids.extend(kept.clone());
+            let context: Vec<&Item> = kept.map(|id| &numbered[id - 1].item).collect();
             let messages = review::call_messages(&call.files, &context, tasks);
             Call {
                 items: ids,
@@ -1651,7 +1667,7 @@ fn numbered(
                     .dropped
                     .iter()
                     .map(|dropped| DroppedItem {
-                        item: first_other + dropped.item,
+                        item: id_of_planned[dropped.item],
                         reason: dropped.reason,
                     })
                     .collect(),
@@ -2439,6 +2455,56 @@ mod tests {
     }
 
     #[test]
+    fn every_item_is_one_that_a_call_reads_or_dropped() {
+        let mut fixture = Fixture::new();
+        fixture.config.model.context_tokens = 10_240;
+        let body = |first: &str, value: u32| {
+            let lines: Vec<String> = (0..60).map(|at| format!("    x{at} = {value}\n")).collect();
+            format!("{first}{}", lines.concat())
+        };
+        let files = |value| {
+            [
+                ("p/a.py", body("def alpha():\n", value)),
+                ("q/b.py", body("def beta():\n    alpha()\n", value)),
+            ]
+        };
+        for (path, content) in files(1) {
+            write(fixture.dir.path(), path, &content);
+        }
+        write(fixture.dir.path(), "z.py", "def gamma():\n    alpha()\n");
+        // The diffs of both files fit one call, but not with the notes of both.
+        for folder in ["p", "q"] {
+            let note = "Keep it right. ".repeat(240);
+            let note = format!("---\nscope: {folder}/**\ntype: invariant\n---\n{note}\n");
+            write(fixture.dir.path(), &format!(".archer/notes/{folder}.md"), &note);
+        }
+        commit(fixture.dir.path(), "Add two functions");
+        for (path, content) in files(2) {
+            write(fixture.dir.path(), path, &content);
+        }
+        fixture.head = commit(fixture.dir.path(), "Change two functions");
+        let model = rule_extractor();
+
+        let context = fixture.assemble(Ok(&model));
+
+        assert!(context.calls.len() > 1);
+        let planned: HashSet<usize> = context
+            .calls
+            .iter()
+            .flat_map(|call| {
+                call.items.iter().copied().chain(call.dropped.iter().map(|dropped| dropped.item))
+            })
+            .collect();
+        let unplanned: Vec<&str> = context
+            .items
+            .iter()
+            .filter(|item| !planned.contains(&item.id))
+            .map(|item| item.item.title())
+            .collect();
+        assert_eq!(unplanned, [] as [&str; 0]);
+    }
+
+    #[test]
     fn a_new_file_larger_than_the_window_is_cut_between_definitions() {
         let mut fixture = Fixture::new();
         fixture.config.model.context_tokens = 8192;
@@ -2468,6 +2534,15 @@ mod tests {
             numbers.extend(lines.iter().map(|line| number(line).unwrap()));
         }
         assert_eq!(numbers, (1..=2000).collect::<Vec<_>>());
+        let symbols_of = |call: &Call| -> Vec<&str> {
+            let dropped = call.dropped.iter().map(|dropped| &dropped.item);
+            let items = call.items.iter().chain(dropped).map(|id| &context.items[id - 1].item);
+            items.filter(|item| item.source() == Source::ChangedSymbols).map(Item::text).collect()
+        };
+        let [first] = symbols_of(&context.calls[0])[..] else { panic!("one item") };
+        assert!(first.starts_with("function f1, lines 2-8: added"), "{first}");
+        // Only the first 20 symbols of a file are listed, all of them in its first pieces.
+        assert_eq!(symbols_of(&context.calls[count - 1]), [] as [&str; 0]);
         assert!(context.unavailable.iter().all(|missing| missing.source != Source::Diff));
     }
 

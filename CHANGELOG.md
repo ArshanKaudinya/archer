@@ -295,6 +295,10 @@ your shell prompt, desktop notifications and git notes.
 
 ### Changed
 
+- When a review is split into several model calls, each call reads the changed symbols,
+  callers and definitions of its own piece of the diff, rather than those of every change
+  to the same files. A caller that the call's diff already shows no longer takes the place
+  of one it does not.
 - The reviewer is shown where a changed constant is used, and where a changed function is
   passed as a value, as in `pool.submit(handler)`. The code index knows only calls and
   types, so these are found with `git grep`.

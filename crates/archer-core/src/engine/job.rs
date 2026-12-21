@@ -779,6 +779,8 @@ fn held_input(context: &Context, lookups: &[Item]) -> HeldInput {
             held.push((diff::unescape_for_prompt(requests), Held::Quotable));
         }
     }
+    // The whole-change pass and a call planned again read other parts of it than the calls.
+    held.extend(context.code.code().map(|code| (Cow::Owned(code), Held::Prose)));
     held.extend(lookups.iter().filter_map(held_text).map(|text| (text, Held::Prose)));
     let texts = |keep: fn(Held) -> bool| {
         held.iter().filter(move |(_, kind)| keep(*kind)).map(|(text, _)| text.as_ref())

@@ -46,6 +46,10 @@ left out from the bottom of this order up (see
 | `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range and 8 per file |
 | `lookup` | Only in the [whole-change pass](review.md#whole-change-pass)'s answer: a file, the uses of a name, notes or line history that its plan asked for | The reviewed commit, the code index, the notes and `git log -L`, as the sources above read them |
 
+When a change is split over several
+[model calls](#fitting-it-into-the-context-window), each reads the `changed_symbols`,
+`callers` and `definitions` of its own piece of the diff only.
+
 ## Leaving files out
 
 Of a merge commit, a review reads only what the merge changed itself, such as how a conflict
@@ -449,7 +453,10 @@ showed, and asked once more in smaller calls, with every pass. If one of those i
 that part of the change is not reviewed.
 
 A review is split into model calls, each with its own piece of the diff and the context
-about that piece's files. Several files or hunks share a call while their diff takes at
+about that piece: for the code index's sources, the symbols whose lines the piece shows,
+their callers and the definitions its added lines use, and for the others, what is about
+its files. A caller on a line the piece shows is left out, and the next best takes its
+place. Several files or hunks share a call while their diff takes at
 most half of the room the instructions leave, because a diff's context is usually about
 as long as the diff. A hunk larger than that gets a call of its own, as large as the room
 the items that are never dropped leave it. A hunk larger still, such as a large new file,

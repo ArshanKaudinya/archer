@@ -1207,7 +1207,11 @@ and validated like a review pass's output:
   which is `planned`; `archer context` never shows that. `bytes_per_token` is shown rounded
   to 3 decimals; the calls are planned with the exact ratio.
 - `source` is one of the sources in [context.md](context.md#sources), in that order of
-  importance. Items of one source are listed most relevant first.
+  importance. Items of one source are listed most relevant first, and those made for a
+  chunk in the order of the chunks.
+- The `changed_symbols`, `callers` and `definitions` items are made for each chunk, from the
+  lines of the diff it holds. Two chunks can so read items with the same title and
+  different texts, each listed once, with its own id.
 - `paths` names the changed files an item is about. An item about the whole change, such
   as the intent, has an empty list and goes to every chunk.
 - An item's `tokens` are those of its text with its delimiters. A diff item's are those of
