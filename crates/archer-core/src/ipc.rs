@@ -14,6 +14,7 @@ pub(crate) use socket::Listener;
 #[cfg(test)]
 pub(crate) use socket::send_all_within;
 pub use socket::{SEND_DEADLINE, Wake, send, send_all};
+pub use spool::events_waiting;
 pub(crate) use spool::{Drained, spool_append, spool_drain};
 
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -107,6 +108,15 @@ pub enum IpcError {
     SpoolBusy {
         /// The spool file.
         path: PathBuf,
+    },
+    /// The spool or the draining file could not be read to count its events.
+    #[error("could not read the spool through {}; check that you can read it", path.display())]
+    SpoolRead {
+        /// The spool or the draining file.
+        path: PathBuf,
+        /// The underlying I/O error.
+        #[source]
+        source: io::Error,
     },
     /// The spool or the draining file could not be read, written, truncated or removed.
     #[error(

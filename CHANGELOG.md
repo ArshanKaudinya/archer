@@ -397,6 +397,11 @@ your shell prompt, desktop notifications and git notes.
 - Commits reviewed together as one range now take the agent, session and request the agent
   reports after they were joined, so `delivery.max_rounds` counts their findings and Codex's
   `Stop` hook waits for their review.
+- A repository that Archer never reviewed no longer reads as clean. `archer status` says
+  whether the hooks are installed and how many events, such as commits, wait for the engine,
+  and `archer findings` and `archer ui` say that there are no reviews yet and, where it is
+  missing, to run `archer init`. In JSON, `archer status` has `hooks` and
+  `queue.events_waiting`.
 - A review that fails says why. The engine's line, the live screen and `archer status` show the
   reason and when the review is tried again, the live screen no longer calls it finished, and
   `archer status` counts the reviews to be tried again. In JSON, the outcome of

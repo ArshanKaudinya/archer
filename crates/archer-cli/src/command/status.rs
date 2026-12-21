@@ -11,7 +11,8 @@ use archer_core::actionable;
 use archer_core::config::{Config, ModelConfig};
 use archer_core::escape;
 use archer_core::git::Repo;
-use archer_core::ipc::EngineLock;
+use archer_core::install;
+use archer_core::ipc::{self, EngineLock};
 use archer_core::model::{ModelError, Ollama};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, JobCounts, NextTry, Problem};
@@ -43,12 +44,24 @@ struct Status {
     engine_running: bool,
     model: ModelConfig,
     model_check: Result<(), ModelError>,
+    /// Whether commits of the repository the command runs in reach Archer; `None` outside a
+    /// repository.
+    hooks: Option<Hooks>,
     /// `None` until the engine has created the database.
     queue: Option<Queue>,
+    /// Events, such as commits, that wait for the engine to queue their reviews.
+    events_waiting: usize,
     findings: Findings,
     /// Whether the repository the command runs in lets Archer run its own tools; `None`
     /// outside a repository.
     trust: Option<Trust>,
+}
+
+enum Hooks {
+    Installed,
+    NotInstalled,
+    /// Whether they are could not be read, for this reason.
+    Unknown(String),
 }
 
 struct Queue {
@@ -58,7 +71,7 @@ struct Queue {
 
 enum Findings {
     NotInRepository,
-    NoDatabase,
+    NoReviews,
     ToActOn(usize),
 }
 
@@ -85,16 +98,31 @@ pub(crate) fn run(args: &Args, out: &mut Output) -> Result<(), Failure> {
     };
     let findings = match (&repo, &store) {
         (None, _) => Findings::NotInRepository,
-        (Some(_), None) => Findings::NoDatabase,
-        (Some(repo), Some(store)) => Findings::ToActOn(count_to_act_on(store, repo)?),
+        (Some(_), None) => Findings::NoReviews,
+        (Some(repo), Some(store)) => findings_of(store, repo)?,
     };
+    let hooks = repo.as_ref().map(|repo| match install::is_installed(repo) {
+        Ok(true) => Hooks::Installed,
+        Ok(false) => Hooks::NotInstalled,
+        Err(error) => Hooks::Unknown(error.to_string()),
+    });
+    let events_waiting = ipc::events_waiting(&paths)?;
     let trust = match (&repo, &store) {
         (None, _) => None,
         (Some(_), None) => Some(Trust::NotTrusted),
         (Some(repo), Some(store)) => Some(trust_of(store, repo)?),
     };
 
-    let status = Status { engine_running, model, model_check, queue, findings, trust };
+    let status = Status {
+        engine_running,
+        model,
+        model_check,
+        hooks,
+        queue,
+        events_waiting,
+        findings,
+        trust,
+    };
     if out.is_json() {
         out.json(&Envelope::new(STATUS_VERSION, to_json(&status)))?;
     } else {
@@ -154,6 +182,15 @@ fn exists(path: &Path) -> Result<bool, Message> {
     })
 }
 
+fn findings_of(store: &Store, repo: &Repo) -> Result<Findings, Failure> {
+    let to_act_on = count_to_act_on(store, repo)?;
+    let reviewed = match queue::find_repo(store, repo.common_dir())? {
+        Some(id) => queue::has_reviewed(store, id)?,
+        None => false,
+    };
+    Ok(if to_act_on == 0 && !reviewed { Findings::NoReviews } else { Findings::ToActOn(to_act_on) })
+}
+
 /// How many of `repo`'s findings can be acted on now, as `archer findings` lists them.
 fn count_to_act_on(store: &Store, repo: &Repo) -> Result<usize, Failure> {
     let Some(id) = queue::find_repo(store, repo.common_dir())? else {
@@ -166,8 +203,11 @@ fn to_lines(status: &Status) -> Vec<String> {
     let mut rows = vec![
         ("engine", engine_text(status.engine_running)),
         ("model", model_text(&status.model, status.model_check.as_ref().err())),
-        ("queue", queue_text(status.queue.as_ref())),
     ];
+    if let Some(hooks) = &status.hooks {
+        rows.push(("hooks", hooks_text(hooks)));
+    }
+    rows.push(("queue", queue_text(status.queue.as_ref(), status.events_waiting)));
     if let Some(problem) = status.queue.as_ref().and_then(|queue| queue.last_problem.as_ref()) {
         rows.push(("last problem", problem_text(problem, status.engine_running)));
     }
@@ -214,8 +254,18 @@ fn model_text(model: &ModelConfig, error: Option<&ModelError>) -> String {
     format!("{} at {} · {state}", escape::for_display(&model.name), escape::for_display(&model.url))
 }
 
-fn queue_text(queue: Option<&Queue>) -> String {
-    match queue.map(|queue| queue.counts) {
+fn hooks_text(hooks: &Hooks) -> String {
+    match hooks {
+        Hooks::Installed => "installed".to_owned(),
+        Hooks::NotInstalled => {
+            "not installed here · run `archer init` so commits are reviewed".to_owned()
+        }
+        Hooks::Unknown(error) => escape::for_display_truncated(error, MAX_ERROR_CHARS).into_owned(),
+    }
+}
+
+fn queue_text(queue: Option<&Queue>, events_waiting: usize) -> String {
+    let jobs = match queue.map(|queue| queue.counts) {
         None | Some(JobCounts { queued: 0, running: 0, failed: 0, .. }) => "empty".to_owned(),
         Some(JobCounts { queued, retrying, running, failed }) => {
             let retrying = match retrying {
@@ -224,6 +274,11 @@ fn queue_text(queue: Option<&Queue>) -> String {
             };
             format!("{running} running, {queued} queued{retrying}, {failed} failed")
         }
+    };
+    match events_waiting {
+        0 => jobs,
+        1 => format!("{jobs} · 1 event waits for the engine"),
+        waiting => format!("{jobs} · {waiting} events wait for the engine"),
     }
 }
 
@@ -247,7 +302,7 @@ fn problem_text(problem: &Problem, engine_running: bool) -> String {
 fn findings_text(findings: &Findings) -> String {
     match findings {
         Findings::NotInRepository => "not in a repository".to_owned(),
-        Findings::NoDatabase => "none yet".to_owned(),
+        Findings::NoReviews => "no reviews of this repository yet".to_owned(),
         Findings::ToActOn(count) => format!("{count} to act on in this repository"),
     }
 }
@@ -275,6 +330,7 @@ fn to_json(status: &Status) -> Value {
         "retrying": counts.retrying,
         "running": counts.running,
         "failed": counts.failed,
+        "events_waiting": status.events_waiting,
     });
     if let Some(problem) = status.queue.as_ref().and_then(|queue| queue.last_problem.as_ref()) {
         let retry_at = match problem.next {
@@ -291,8 +347,15 @@ fn to_json(status: &Status) -> Value {
 
     let findings = match status.findings {
         Findings::NotInRepository => Value::Null,
-        Findings::NoDatabase => json!({ "to_act_on": 0 }),
+        Findings::NoReviews => json!({ "to_act_on": 0 }),
         Findings::ToActOn(count) => json!({ "to_act_on": count }),
+    };
+
+    let hooks = match &status.hooks {
+        None => Value::Null,
+        Some(Hooks::Installed) => json!({ "installed": true }),
+        Some(Hooks::NotInstalled) => json!({ "installed": false }),
+        Some(Hooks::Unknown(error)) => json!({ "installed": null, "detail": error }),
     };
 
     let trust = status.trust.map_or(
@@ -303,6 +366,7 @@ fn to_json(status: &Status) -> Value {
     json!({
         "engine": { "running": status.engine_running },
         "model": model,
+        "hooks": hooks,
         "queue": queue,
         "findings": findings,
         "trust": trust,
@@ -319,7 +383,9 @@ mod tests {
     use archer_core::time::Timestamp;
     use serde_json::json;
 
-    use super::{Envelope, Findings, Queue, STATUS_VERSION, Status, Trust, to_json, to_lines};
+    use super::{
+        Envelope, Findings, Hooks, Queue, STATUS_VERSION, Status, Trust, to_json, to_lines,
+    };
 
     const SHA: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 
@@ -337,10 +403,12 @@ mod tests {
             engine_running: true,
             model: model(),
             model_check: Ok(()),
+            hooks: Some(Hooks::Installed),
             queue: Some(Queue {
                 counts: JobCounts { queued: 2, retrying: 0, running: 1, failed: 0 },
                 last_problem: None,
             }),
+            events_waiting: 0,
             findings: Findings::ToActOn(3),
             trust: Some(Trust::Trusted(Timestamp::from_millis(1_765_532_400_000))),
         }
@@ -351,8 +419,10 @@ mod tests {
             engine_running: false,
             model: model(),
             model_check: Err(ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() }),
+            hooks: Some(Hooks::NotInstalled),
             queue: None,
-            findings: Findings::NoDatabase,
+            events_waiting: 0,
+            findings: Findings::NoReviews,
             trust: Some(Trust::NotTrusted),
         }
     }
@@ -368,12 +438,13 @@ mod tests {
     }
 
     #[test]
-    fn a_healthy_setup_reads_as_five_aligned_lines() {
+    fn a_healthy_setup_reads_as_six_aligned_lines() {
         assert_eq!(
             to_lines(&healthy()),
             [
                 "engine    running",
                 "model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready",
+                "hooks     installed",
                 "queue     1 running, 2 queued, 0 failed",
                 "findings  3 to act on in this repository",
                 "trust     trusted since 2025-12-12",
@@ -389,8 +460,9 @@ mod tests {
                 "engine    not running · start it with `archer`",
                 "model     qwen2.5-coder:14b at http://127.0.0.1:11434 · not reachable · \
                  start Ollama with `ollama serve`",
+                "hooks     not installed here · run `archer init` so commits are reviewed",
                 "queue     empty",
-                "findings  none yet",
+                "findings  no reviews of this repository yet",
                 "trust     not trusted · see `archer trust`",
             ]
         );
@@ -403,6 +475,7 @@ mod tests {
                 counts: JobCounts { queued: 0, retrying: 0, running: 0, failed: 1 },
                 last_problem: Some(problem("git failed:\n\u{1b}[2Jgone", NextTry::Never)),
             }),
+            hooks: None,
             findings: Findings::NotInRepository,
             trust: None,
             ..healthy()
@@ -447,6 +520,7 @@ mod tests {
     fn json_gives_counts_the_model_detail_and_null_findings_outside_a_repository() {
         let mut status = nothing_set_up();
         status.findings = Findings::NotInRepository;
+        status.hooks = None;
         status.trust = None;
 
         assert_eq!(
@@ -461,7 +535,14 @@ mod tests {
                     "detail": "cannot connect to the model server at http://127.0.0.1:11434: is \
                                Ollama running? Start it with `ollama serve`",
                 },
-                "queue": { "queued": 0, "retrying": 0, "running": 0, "failed": 0 },
+                "hooks": null,
+                "queue": {
+                    "queued": 0,
+                    "retrying": 0,
+                    "running": 0,
+                    "failed": 0,
+                    "events_waiting": 0,
+                },
                 "findings": null,
                 "trust": null,
             })
@@ -482,14 +563,14 @@ mod tests {
         };
 
         assert_eq!(
-            to_lines(&retrying(true))[2..4],
+            to_lines(&retrying(true))[3..5],
             [
                 "queue         0 running, 2 queued (1 to be tried again), 0 failed",
                 "last problem  9fceb02, next try at 09:40:05Z: HTTP status 500",
             ]
         );
         assert_eq!(
-            to_lines(&retrying(false))[3],
+            to_lines(&retrying(false))[4],
             "last problem  9fceb02, to be tried again: HTTP status 500"
         );
         assert_eq!(
@@ -499,6 +580,7 @@ mod tests {
                 "retrying": 1,
                 "running": 0,
                 "failed": 0,
+                "events_waiting": 0,
                 "last_problem": {
                     "target": SHA,
                     "error": "HTTP status 500",
@@ -507,6 +589,36 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn events_the_engine_has_not_taken_yet_are_told_of_beside_the_jobs() {
+        let waiting = |queue, events_waiting| {
+            to_lines(&Status { queue, events_waiting, ..healthy() })[3].clone()
+        };
+
+        assert_eq!(waiting(None, 1), "queue     empty · 1 event waits for the engine");
+        assert_eq!(
+            waiting(healthy().queue, 2),
+            "queue     1 running, 2 queued, 0 failed · 2 events wait for the engine"
+        );
+        let status = Status { events_waiting: 2, ..healthy() };
+        assert_eq!(to_json(&status)["queue"]["events_waiting"], 2);
+    }
+
+    #[test]
+    fn json_says_whether_the_hooks_are_installed_or_why_that_is_unknown() {
+        let hooks = |hooks| to_json(&Status { hooks: Some(hooks), ..healthy() })["hooks"].clone();
+        let unknown = || Hooks::Unknown("the manifest is\nbroken".to_owned());
+
+        assert_eq!(hooks(Hooks::Installed), json!({ "installed": true }));
+        assert_eq!(hooks(Hooks::NotInstalled), json!({ "installed": false }));
+        assert_eq!(
+            hooks(unknown()),
+            json!({ "installed": null, "detail": "the manifest is\nbroken" })
+        );
+        let status = Status { hooks: Some(unknown()), ..healthy() };
+        assert_eq!(to_lines(&status)[2], "hooks     the manifest is\\nbroken");
     }
 
     #[test]
@@ -539,11 +651,11 @@ mod tests {
         let borrowed = Status { trust: Some(Trust::NotItsWorktree), ..healthy() };
 
         assert_eq!(
-            to_lines(&different)[4],
+            to_lines(&different)[5],
             "trust     not trusted · trusted before, but this is a different repository at the \
              same path; run `archer trust` again"
         );
-        assert!(to_lines(&borrowed)[4].contains("is not one of that repository's worktrees"));
+        assert!(to_lines(&borrowed)[5].contains("is not one of that repository's worktrees"));
         assert_eq!(to_json(&different)["trust"], json!({ "trusted": false, "since": null }));
     }
 

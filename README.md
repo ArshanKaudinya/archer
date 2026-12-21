@@ -276,6 +276,7 @@ archer status
 ```text
 engine    running
 model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready
+hooks     installed
 queue     empty
 findings  1 to act on in this repository
 trust     not trusted · see `archer trust`

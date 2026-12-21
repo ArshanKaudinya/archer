@@ -3,6 +3,8 @@
 use archer_core::actionable::{self, Scope, is_snooze_running};
 use archer_core::escape;
 use archer_core::finding::{self, Filter, Finding, FindingError, Gate, Severity, State};
+use archer_core::git::Repo;
+use archer_core::install;
 use archer_core::queue::{self, RepoId};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -83,10 +85,16 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let default_states = args.selection.is_default();
     let grouped = args.all_repos;
     let now = Timestamp::now();
-    let findings = load(args, now)?;
+    let (findings, unreviewed) = match load(args, now)? {
+        Loaded::Findings(findings) => (findings, None),
+        Loaded::NoReviews(repo) => (Vec::new(), Some(repo)),
+    };
 
     if out.is_json() {
         return Ok(out.json(&Envelope::new(LISTING_VERSION, Listing { findings: &findings }))?);
+    }
+    if let Some(repo) = unreviewed {
+        return Ok(out.line(no_reviews(&repo))?);
     }
     if findings.is_empty() {
         let message = if default_states { "Nothing to act on." } else { "No findings." };
@@ -111,7 +119,26 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     Ok(())
 }
 
-fn load(args: Args, now: Timestamp) -> Result<Vec<Finding>, Failure> {
+/// What is said instead of a list of findings where there are none because nothing was
+/// reviewed, which must not read as a clean repository.
+pub(super) fn no_reviews(repo: &Repo) -> &'static str {
+    match install::is_installed(repo) {
+        Ok(false) => {
+            "No reviews of this repository yet.\nRun `archer init` here so commits are reviewed."
+        }
+        // `archer status` says what is wrong with the installation.
+        Ok(true) | Err(_) => "No reviews of this repository yet.",
+    }
+}
+
+/// What the arguments select.
+enum Loaded {
+    Findings(Vec<Finding>),
+    /// Nothing, as no review of this one repository has finished.
+    NoReviews(Repo),
+}
+
+fn load(args: Args, now: Timestamp) -> Result<Loaded, Failure> {
     let Args { selection, all_repos, limit } = args;
     let only_repo = if all_repos {
         None
@@ -124,19 +151,25 @@ fn load(args: Args, now: Timestamp) -> Result<Vec<Finding>, Failure> {
             )
         })?)
     };
-    let Some(store) = open_existing_store()? else {
-        return Ok(Vec::new());
+    let store = open_existing_store()?;
+    let Some(repo) = only_repo else {
+        let findings = match store {
+            Some(store) => select(&store, None, selection, limit, now)?,
+            None => Vec::new(),
+        };
+        return Ok(Loaded::Findings(findings));
     };
-    let repo = match only_repo {
-        None => None,
-        Some(repo) => {
-            let Some(id) = queue::find_repo(&store, repo.common_dir())? else {
-                return Ok(Vec::new());
-            };
-            Some(id)
-        }
+    let Some(store) = store else {
+        return Ok(Loaded::NoReviews(repo));
     };
-    Ok(select(&store, repo, selection, limit, now)?)
+    let Some(id) = queue::find_repo(&store, repo.common_dir())? else {
+        return Ok(Loaded::NoReviews(repo));
+    };
+    let findings = select(&store, Some(id), selection, limit, now)?;
+    if findings.is_empty() && !queue::has_reviewed(&store, id)? {
+        return Ok(Loaded::NoReviews(repo));
+    }
+    Ok(Loaded::Findings(findings))
 }
 
 /// The findings of `repo`, or of every repository, in the states `selection` picks, at most

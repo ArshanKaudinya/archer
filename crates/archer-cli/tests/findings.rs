@@ -91,7 +91,11 @@ impl Sandbox {
     }
 }
 
-/// Stores `findings` as found by one review of `worktree`, gated on the default
+/// What `archer findings` prints in a repository Archer is not installed in.
+const NO_REVIEWS: &str =
+    "No reviews of this repository yet.\nRun `archer init` here so commits are reviewed.\n";
+
+/// Stores `findings` as found by one finished review of `worktree`, gated on the default
 /// `delivery.min_severity` alone, and returns their ids.
 fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<FindingId> {
     seed_at(store, worktree, COMMIT, findings)
@@ -130,7 +134,7 @@ fn seed_at(
     };
     let min_confidence = MinConfidence::try_from(0.5).unwrap();
     let threshold = Threshold { min_severity: Severity::Medium, min_confidence };
-    findings
+    let ids = findings
         .iter()
         .map(|finding| {
             match finding::store(store, &origin, finding, &[], threshold, now).unwrap() {
@@ -138,7 +142,11 @@ fn seed_at(
                 other => panic!("expected a new finding, got {other:?}"),
             }
         })
-        .collect()
+        .collect();
+    if let Some(claimed) = queue::claim_next(store, now).unwrap() {
+        queue::complete(store, claimed.id, now).unwrap();
+    }
+    ids
 }
 
 fn new_finding(path: &str, lines: (u32, u32), severity: Severity, title: &str) -> NewFinding {
@@ -675,7 +683,7 @@ fn findings_of_other_repositories_show_only_with_all_repos() {
 
     assert!(in_shop.contains("Refund can exceed"), "{in_shop}");
     assert!(!in_shop.contains("rate limit"), "{in_shop}");
-    assert_eq!(in_fresh, "Nothing to act on.\n");
+    assert_eq!(in_fresh, NO_REVIEWS);
     assert_eq!(
         everywhere,
         "~/src/shop\n\
@@ -708,12 +716,16 @@ fn findings_outside_a_repository_fail_unless_all_repos() {
 }
 
 #[test]
-fn a_missing_database_reads_as_empty_and_is_not_created() {
+fn a_missing_database_reads_as_not_reviewed_and_is_not_created() {
     let sandbox = Sandbox::new("no-database");
     let repo = sandbox.git_repo("shop");
 
-    assert_eq!(stdout(&sandbox.archer(&repo, &["findings"])), "Nothing to act on.\n");
-    assert_eq!(stdout(&sandbox.archer(&repo, &["findings", "--all"])), "No findings.\n");
+    assert_eq!(stdout(&sandbox.archer(&repo, &["findings"])), NO_REVIEWS);
+    assert_eq!(stdout(&sandbox.archer(&repo, &["findings", "--all"])), NO_REVIEWS);
+    assert_eq!(
+        stdout(&sandbox.archer(&repo, &["findings", "--all-repos"])),
+        "Nothing to act on.\n"
+    );
     assert_eq!(
         json(&sandbox.archer(&repo, &["findings", "--json"])),
         json!({ "v": 1, "findings": [] })

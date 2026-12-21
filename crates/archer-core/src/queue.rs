@@ -449,6 +449,21 @@ pub fn find_repo(store: &Store, git_dir: &Path) -> Result<Option<RepoId>, QueueE
     Ok(id.map(RepoId))
 }
 
+/// Whether any review of `repo` has finished.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn has_reviewed(store: &Store, repo: RepoId) -> Result<bool, QueueError> {
+    Ok(store.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE repo_id = ?1 AND state = 'done')",
+            [repo.0],
+            |row| row.get(0),
+        )?)
+    })?)
+}
+
 /// Adds a job, or merges it into the existing job for the same repository, target and
 /// pipeline version. A snapshot job also cancels every other queued snapshot job from the
 /// same worktree.
@@ -2518,6 +2533,21 @@ mod tests {
         assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, good);
         assert_eq!(requeue_interrupted(&mut store, T0).unwrap(), 1);
         assert_eq!(claim_next(&mut store, at(5_000)).unwrap().unwrap().id, good);
+    }
+
+    #[test]
+    fn a_repository_is_reviewed_once_a_review_of_it_finished() {
+        let (mut store, repo) = setup();
+        let other = register_repo(&mut store, Path::new("/src/blog/.git"), T0).unwrap();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        assert!(!has_reviewed(&store, repo).unwrap());
+
+        complete(&mut store, id, T0).unwrap();
+
+        assert!(has_reviewed(&store, repo).unwrap());
+        assert!(!has_reviewed(&store, other).unwrap());
     }
 
     #[test]

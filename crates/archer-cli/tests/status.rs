@@ -199,8 +199,9 @@ fn with_nothing_set_up_it_says_what_to_start_and_creates_nothing() {
         format!(
             "engine    not running · start it with `archer`\n\
              model     qwen2.5-coder:14b at {} · not reachable · start Ollama with `ollama serve`\n\
+             hooks     not installed here · run `archer init` so commits are reviewed\n\
              queue     empty\n\
-             findings  none yet\n\
+             findings  no reviews of this repository yet\n\
              trust     not trusted · see `archer trust`\n",
             sandbox.model_url
         )
@@ -225,8 +226,15 @@ fn with_nothing_set_up_json_parses_and_says_the_same() {
     assert!(json["model"]["detail"].as_str().unwrap().contains("cannot connect"), "{json}");
     assert_eq!(
         json["queue"],
-        serde_json::json!({ "queued": 0, "retrying": 0, "running": 0, "failed": 0 })
+        serde_json::json!({
+            "queued": 0,
+            "retrying": 0,
+            "running": 0,
+            "failed": 0,
+            "events_waiting": 0,
+        })
     );
+    assert_eq!(json["hooks"], serde_json::json!({ "installed": false }));
     assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 0 }));
     assert_eq!(json["trust"], serde_json::json!({ "trusted": false, "since": null }));
 }
@@ -240,11 +248,11 @@ fn it_counts_jobs_and_findings_and_shows_the_last_problem_on_one_line() {
 
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "engine        not running · start it with `archer`");
-    assert_eq!(lines[2], "queue         0 running, 0 queued, 1 failed");
-    assert_eq!(lines[3], r"last problem  9fceb02: git failed:\nfatal: \u{001B}[31mbad object");
-    assert_eq!(lines[4], "findings      1 to act on in this repository");
-    assert_eq!(lines[5], "trust         not trusted · see `archer trust`");
-    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines[3], "queue         0 running, 0 queued, 1 failed");
+    assert_eq!(lines[4], r"last problem  9fceb02: git failed:\nfatal: \u{001B}[31mbad object");
+    assert_eq!(lines[5], "findings      1 to act on in this repository");
+    assert_eq!(lines[6], "trust         not trusted · see `archer trust`");
+    assert_eq!(lines.len(), 7, "{text}");
 }
 
 #[test]
@@ -261,6 +269,7 @@ fn json_with_a_database_carries_counts_the_last_problem_and_findings() {
             "retrying": 0,
             "running": 0,
             "failed": 1,
+            "events_waiting": 0,
             "last_problem": {
                 "target": SHA_A,
                 "error": "gone",
@@ -285,6 +294,38 @@ fn outside_a_repository_findings_are_not_counted() {
     assert_eq!(text.lines().last(), Some("findings      not in a repository"));
     assert_eq!(json["findings"], serde_json::Value::Null);
     assert_eq!(json["trust"], serde_json::Value::Null);
+    assert_eq!(json["hooks"], serde_json::Value::Null);
+}
+
+#[test]
+fn after_init_a_review_asked_for_while_archer_is_stopped_is_told_of() {
+    let sandbox = Sandbox::new();
+    // Before `init`, as a commit after it would run Archer's hook outside the sandbox.
+    sandbox.git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    for args in [&["init", "--no-mcp", "--no-instructions"][..], &["review", "HEAD"]] {
+        let output = sandbox.archer_in(&sandbox.repo(), args);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let text = sandbox.status();
+
+    assert!(text.contains("\nhooks     installed\n"), "{text}");
+    assert!(text.contains("\nqueue     empty · 1 event waits for the engine\n"), "{text}");
+    assert!(text.contains("\nfindings  no reviews of this repository yet\n"), "{text}");
+}
+
+#[test]
+fn a_broken_install_manifest_is_reported_and_the_rest_still_shown() {
+    let sandbox = Sandbox::new();
+    let manifest = sandbox.repo().join(".git/archer");
+    fs::create_dir_all(&manifest).unwrap();
+    fs::write(manifest.join("manifest.json"), "not json").unwrap();
+
+    let text = sandbox.status();
+
+    let hooks = text.lines().find(|line| line.starts_with("hooks")).unwrap();
+    assert!(hooks.contains("manifest.json"), "{hooks}");
+    assert!(text.contains("\ntrust "), "{text}");
 }
 
 #[test]

@@ -62,11 +62,11 @@ pub(crate) fn run(out: &mut Output) -> Result<ExitCode, Failure> {
         return Ok(ExitCode::SUCCESS);
     }
     let Some(store) = open_existing_store()? else {
-        out.line("No reviews yet.")?;
+        out.line(findings::no_reviews(&repo))?;
         return Ok(ExitCode::SUCCESS);
     };
     let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
-        out.line("No reviews yet.")?;
+        out.line(findings::no_reviews(&repo))?;
         return Ok(ExitCode::SUCCESS);
     };
     let mut database = Database::new(store, Scope::Repository(repo_id));

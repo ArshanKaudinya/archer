@@ -695,6 +695,7 @@ Says whether Archer is working and, if not, what to do:
 ```text
 engine    running
 model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready
+hooks     installed
 queue     empty
 findings  1 to act on in this repository
 trust     not trusted · see `archer trust`
@@ -704,9 +705,10 @@ trust     not trusted · see `archer trust`
 | --- | --- |
 | `engine` | `running`, or `` not running · start it with `archer` `` |
 | `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
-| `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued. Queued jobs that failed before and wait for another try are counted too, as `2 queued (1 to be tried again)` |
+| `hooks` | Only in a repository: `installed`; `` not installed here · run `archer init` so commits are reviewed ``; or why that cannot be read |
+| `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued. Queued jobs that failed before and wait for another try are counted too, as `2 queued (1 to be tried again)`. While events such as commits wait for the engine to take them, as they do when it is not running, it ends with how many, such as `empty · 2 events wait for the engine` |
 | `last problem` | Only when a job failed and has not been reviewed since: the most recent one's target and error, on one line, and when it is tried again, if it is, such as `3c697c4, next try at 10:52:36Z: the model server answered with HTTP status 500: …` |
-| `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`; `none yet` before the first review; or `not in a repository` |
+| `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`; `no reviews of this repository yet` before the first review finished; or `not in a repository` |
 | `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC; `` not trusted · see `archer trust` ``; `` not trusted · trusted before, but this is a different repository at the same path; run `archer trust` again `` when the repository there was made again after you trusted it; or `` not trusted · this folder's `.git` file names the git directory of a trusted repository, but it is not one of that repository's worktrees `` |
 
 It starts nothing, pulls no model, and creates no database or lock file.
@@ -714,10 +716,13 @@ It starts nothing, pulls no model, and creates no database or lock file.
 **JSON:**
 
 ```json
-{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0}, "findings": {"to_act_on": 1}, "trust": {"trusted": false, "since": null}}
+{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "hooks": {"installed": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0, "events_waiting": 0}, "findings": {"to_act_on": 1}, "trust": {"trusted": false, "since": null}}
 ```
 
 - `model.detail` is the error's message when `ready` is `false`.
+- `hooks` is `null` outside a repository. `hooks.installed` is `null` when it cannot be read,
+  and `hooks.detail` says why.
+- `queue.events_waiting` counts the events of every repository that wait for the engine.
 - `queue.retrying` counts those of the `queued` that failed before.
 - `queue.last_problem` is `{"target": …, "error": …, "retried": true, "retry_at": …}` when a
   job failed and has not been reviewed since, with the target as the database stores it.
@@ -810,8 +815,11 @@ confident, then oldest:
 
 - `--limit <n>` lists at most `n` findings.
 - With nothing to list it prints `Nothing to act on.`, or `No findings.` when `--state` or
-  `--all` is given.
-- It only reads, and never creates the database. Without one, there are no findings.
+  `--all` is given. Before the first review of the repository has finished it says so
+  instead, as nothing found there does not mean the code is clean:
+  `No reviews of this repository yet.`, and, where Archer is not installed, on a second line,
+  `` Run `archer init` here so commits are reviewed. ``
+- It only reads, and never creates the database.
 
 **JSON:** one object whose `findings` hold each finding as described in
 [Finding JSON for other programs](data-model.md#finding-json-for-other-programs), in the
@@ -1013,8 +1021,8 @@ a accept  f fixed  r reject  enter show  s snooze  / filter  ? help  q quit
 - When stdin or stdout is not a terminal, as in `archer ui | cat`, or it runs in the
   terminal's background, as with `archer ui &`, it prints what `archer findings` prints and
   exits.
-- It never creates the database. Without one, or with no review of this repository yet, it
-  prints `No reviews yet.` and exits.
+- It never creates the database. Without one, or when Archer was never asked to review this
+  repository, it says that there are no reviews yet, as `archer findings` does, and exits.
 
 **JSON:** `--json` prints the document of [`archer findings --json`](#archer-findings) and
 shows no screen.
