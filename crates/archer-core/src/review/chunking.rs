@@ -4,7 +4,11 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use crate::context::token_ratio::TokenRatio;
-use crate::diff::{Change, FileDiff, Hunk, Line, escape_for_prompt, render};
+use crate::diff::{Change, FileDiff, Hunk, Line, escape_for_prompt, render, starts_definition};
+use crate::truncate;
+
+/// The most bytes of a definition's line that name a piece of it, as git cuts its own names.
+const MAX_SECTION_BYTES: usize = 80;
 
 /// For each path, the lines of its top-level definitions after the change, where a hunk too
 /// large for one call is best not cut.
@@ -138,7 +142,6 @@ fn split_hunk(
     pieces: &mut Vec<Piece>,
     too_large: &mut Vec<String>,
 ) {
-    let header = render(&[with_hunks(file, vec![Hunk { lines: Vec::new(), ..hunk.clone() }])]);
     let width = number_width(file, hunk);
     let line_bytes: Vec<usize> = hunk
         .lines
@@ -146,14 +149,15 @@ fn split_hunk(
         .map(|line| width + " +\t\n".len() + escape_for_prompt(&line.text).len())
         .collect();
     let starts = Starts::of(hunk);
-    let fits = |lines: RangeInclusive<usize>| {
-        let bytes: usize = line_bytes[lines].iter().sum();
-        limits.ratio.tokens(header.len() + bytes) <= limits.room
-    };
 
     let mut any_too_long = false;
     let mut start = 0;
     while start < hunk.lines.len() {
+        let header = render(&[with_hunks(file, vec![sub_hunk(hunk, &starts, start..start)])]);
+        let fits = |lines: RangeInclusive<usize>| {
+            let bytes: usize = line_bytes[lines].iter().sum();
+            limits.ratio.tokens(header.len() + bytes) <= limits.room
+        };
         let mut end = start;
         while end < hunk.lines.len() && fits(start..=end) {
             end += 1;
@@ -232,9 +236,19 @@ fn sub_hunk(hunk: &Hunk, starts: &Starts, range: std::ops::Range<usize>) -> Hunk
         old_len: count(|line| line.old_no),
         new_start: starts.new[range.start],
         new_len: count(|line| line.new_no),
-        section: hunk.section.clone(),
+        section: section_at(hunk, range.start).to_owned(),
         lines,
     }
+}
+
+/// The definition the lines of `hunk` from `start` on are inside: the last top-level one the
+/// hunk shows before them, or else the one git named for the hunk.
+fn section_at(hunk: &Hunk, start: usize) -> &str {
+    hunk.lines[..start]
+        .iter()
+        .rev()
+        .find(|line| starts_definition(&line.text))
+        .map_or(&hunk.section, |line| truncate::to_bytes(&line.text, MAX_SECTION_BYTES))
 }
 
 /// The width of the number column when `hunk` is rendered alone, as [`render`] sets it.
@@ -417,6 +431,46 @@ mod tests {
         }
         assert_eq!(numbers, (1..=250).collect::<Vec<_>>());
         assert!(plan.too_large.is_empty());
+    }
+
+    /// `class Ledger:` with `count` changed methods, in one hunk git named `import os`.
+    fn ledger(count: u32) -> Vec<FileDiff> {
+        let body = (1..=count).fold(String::new(), |mut body, n| {
+            let _ = write!(body, " \n     def m{n}(self):\n-        old()\n+        new()\n");
+            body
+        });
+        let lines = 1 + count * 3;
+        let diff = format!(
+            "diff --git a/l.py b/l.py\n--- a/l.py\n+++ b/l.py\n\
+             @@ -9,{lines} +9,{lines} @@ import os\n class Ledger:\n{body}"
+        );
+        parse(&diff).unwrap()
+    }
+
+    #[test]
+    fn a_piece_names_the_definition_it_starts_inside() {
+        let files = ledger(50);
+        let room = |_: &FileDiff| 120;
+        let sizing = Sizing {
+            target: 60,
+            room: &room,
+            ratio: TokenRatio::DEFAULT,
+            top_level: &TopLevel::new(),
+        };
+
+        let plan = plan(&files, &sizing);
+
+        assert!(plan.chunks.len() > 2);
+        let region_lines: Vec<String> = plan
+            .chunks
+            .iter()
+            .map(|chunk| render(chunk).lines().nth(1).unwrap().to_owned())
+            .collect();
+        assert_eq!(region_lines[0], "@@");
+        assert!(
+            region_lines[1..].iter().all(|line| line == "@@ class Ledger:"),
+            "{region_lines:?}"
+        );
     }
 
     #[test]

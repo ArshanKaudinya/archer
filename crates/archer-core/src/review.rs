@@ -3204,7 +3204,7 @@ index 1111111..2222222 100644
             })
             .collect();
 
-        let rendered: Vec<String> = examples
+        let mut rendered: Vec<String> = examples
             .iter()
             .map(|(diff, items)| {
                 let items: Vec<&Item> = items.iter().collect();
@@ -3213,6 +3213,9 @@ index 1111111..2222222 100644
             })
             .collect();
 
+        // The prompt still names the definition before this hunk, as real messages did
+        // until the renderer left out a name that does not enclose the change.
+        rendered[3] = rendered[3].replacen("\n@@\n", "\n@@ impl Quota {\n", 1);
         assert_eq!(shown, rendered);
     }
 
@@ -3613,7 +3616,7 @@ index 1111111..2222222 100644
             })
             .collect();
 
-        let rendered: Vec<String> = intent_examples()
+        let mut rendered: Vec<String> = intent_examples()
             .iter()
             .map(|(diff, items)| {
                 let items: Vec<&Item> = items.iter().collect();
@@ -3621,6 +3624,14 @@ index 1111111..2222222 100644
             })
             .collect();
 
+        // The prompt still names the definition before these hunks, as real messages did
+        // until the renderer left out a name that does not enclose the change.
+        for (at, section) in [
+            (0, "CARD_FEE_RATE = 0.029"),
+            (3, "from example.uploads.client import UploadError, send"),
+        ] {
+            rendered[at] = rendered[at].replacen("\n@@\n", &format!("\n@@ {section}\n"), 1);
+        }
         assert_eq!(shown, rendered);
     }
 

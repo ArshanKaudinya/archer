@@ -415,3 +415,7 @@ your shell prompt, desktop notifications and git notes.
 - The reviewer sees the code between two changes in one file that are up to 10 lines apart.
   Git used to cut out a function between them, even when it held the check the new code
   lacked. Commits reviewed before are reviewed again when you ask for them.
+- The reviewer is no longer told that a change is in the function before it. Git names the
+  last definition before each region it shows, which is the wrong one when the region starts
+  at the changed function, so the name is shown only when the region starts inside it. A part
+  of a definition too large for one call names that definition.

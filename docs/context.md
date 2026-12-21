@@ -436,7 +436,8 @@ most half of the room the instructions leave, because a diff's context is usuall
 as long as the diff. A hunk larger than that gets a call of its own, as large as the room
 the items that are never dropped leave it. A hunk larger still, such as a large new file,
 is cut into runs of consecutive lines, each in a call of its own with its real line
-numbers and titled `part 2 of 5`. Cuts fall between top-level definitions, after a blank
+numbers and titled `part 2 of 5`, naming after `@@` the top-level definition it starts inside.
+Cuts fall between top-level definitions, after a blank
 line where one is near, as the code index finds them; in a file the index does not read,
 at blank lines; and only failing those, at any line. Only a single line too long for a
 whole call is not reviewed, and `left_out` says so.

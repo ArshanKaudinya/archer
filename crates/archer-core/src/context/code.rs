@@ -6,7 +6,7 @@
 //! signatures, paths and lines of code all come from the repository, so each is escaped as
 //! it goes into an item.
 
-mod enclosing;
+pub(crate) mod enclosing;
 mod sites;
 mod symbols;
 
