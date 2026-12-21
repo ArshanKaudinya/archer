@@ -2,20 +2,24 @@
 //! small repositories with known bugs, against the local model. See `evals/README.md`.
 
 mod case;
+mod compare;
 mod report;
 mod runner;
 mod score;
 
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use rustix::process::{Signal, getpid, kill_process};
+use serde_json::Value;
 
 use crate::case::Set;
+use crate::compare::Comparison;
+use crate::report::Report;
 use crate::runner::{GUARD_ENGINE, Settings, Stage};
 
 /// Measures how well Archer reviews, on the cases in `evals/cases/`.
@@ -53,7 +57,7 @@ struct Cli {
     #[arg(long)]
     json: bool,
     #[command(subcommand)]
-    internal: Option<Internal>,
+    command: Option<Command>,
 }
 
 fn set_parser() -> impl TypedValueParser<Value = Set> {
@@ -74,9 +78,17 @@ fn stage_help(stage: Stage) -> &'static str {
     }
 }
 
-/// What the runner starts `archer-evals` itself for.
 #[derive(Debug, Subcommand)]
-enum Internal {
+enum Command {
+    /// Compares two reports that `--json` printed, case by case, and says whether the
+    /// difference is more than noise.
+    Compare {
+        before: PathBuf,
+        after: PathBuf,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
     /// Runs the engine and stops it when the runner ends.
     #[command(name = GUARD_ENGINE, hide = true)]
     GuardEngine { archer: PathBuf },
@@ -84,21 +96,36 @@ enum Internal {
 
 fn main() -> ExitCode {
     let mut cli = Cli::parse();
-    if let Some(Internal::GuardEngine { archer }) = cli.internal.take() {
-        return match runner::guard_engine(&archer) {
-            Ok(status) => ended_as(status),
-            Err(error) => {
-                eprintln!("archer-evals: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    match run(cli) {
+    let done = match cli.command.take() {
+        Some(Command::GuardEngine { archer }) => match runner::guard_engine(&archer) {
+            Ok(status) => return ended_as(status),
+            Err(error) => Err(error.to_string()),
+        },
+        Some(Command::Compare { before, after, json }) => compare(&before, &after, json),
+        None => run(cli),
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("archer-evals: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn compare(before: &Path, after: &Path, json: bool) -> Result<(), String> {
+    let before = Report::read(before).map_err(|error| error.to_string())?;
+    let after = Report::read(after).map_err(|error| error.to_string())?;
+    let comparison = Comparison::of(&before, &after).map_err(|error| error.to_string())?;
+    print_as(json, || comparison.json(), || comparison.text());
+    Ok(())
+}
+
+fn print_as(json: bool, as_json: impl Fn() -> Value, as_text: impl Fn() -> String) {
+    if json {
+        println!("{}", as_json());
+    } else {
+        print!("{}", as_text());
     }
 }
 
@@ -123,11 +150,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let settings =
         Settings { runs: cli.runs, model: cli.model, work: cwd.join(work), with: cli.with };
     let report = runner::run(cli.set, &cases, &settings).map_err(|error| error.to_string())?;
-    if cli.json {
-        println!("{}", report.json());
-    } else {
-        print!("{}", report.text());
-    }
+    print_as(cli.json, || report.json(), || report.text());
     Ok(())
 }
 

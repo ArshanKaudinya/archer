@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use archer_core::escape;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Cases are a few small files; anything larger is a mistake, not a case.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -47,14 +47,14 @@ archer_core::closed_set! {
 pub(crate) type Tree = BTreeMap<String, String>;
 
 /// Lines `start` to `end` of a file, inclusive, counted from 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct Lines {
     pub(crate) start: u32,
     pub(crate) end: u32,
 }
 
 /// A defect a review must report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Expect {
     pub(crate) path: String,
     pub(crate) lines: Lines,
@@ -62,8 +62,9 @@ pub(crate) struct Expect {
     pub(crate) keywords: Vec<String>,
 }
 
-/// A valid case.
-#[derive(Debug, Clone)]
+/// A valid case. Every field changes a review or its score, and so the case's id, which
+/// hashes them all; a case file's `why` is not one, as only people read it.
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct Case {
     pub(crate) name: String,
     pub(crate) kind: Kind,

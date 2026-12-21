@@ -105,8 +105,58 @@ budget     1 of 24 finished jobs ran out of time, and skipped what was left
 A finding counts as delivered when its `gate` is `deliver`, as the defaults
 `delivery.min_severity` of `medium` and `delivery.min_confidence` of 0.9 decide; a
 report-only finding neither finds a defect nor counts as false. `--json` keeps every
-finding, whether it was delivered and which expected defects it finds, so two runs can be
-compared exactly.
+finding, whether it was delivered and which expected defects it finds, and each case's `id`,
+a hash of everything in the case that a review or its score depends on.
+
+## Comparing two runs
+
+Results vary from run to run, and a set has a few dozen cases, so a few more defects found
+may be luck. Save each run's `--json` report, then:
+
+```sh
+target/release/archer-evals compare before.json after.json
+```
+
+```text
+66 cases × 1 runs             before                after
+recall                        17/44 (38%)           20/44 (45%)
+…
+
+changed cases, over 1 runs each
+  export-path-traversal  bug        gained: found in 0 → 1
+  …
+
+significance, by an exact two-sided sign test with one vote per case
+  defects found, bug cases      5 better, 2 worse of 44  p = 0.453  within noise
+  false findings, no-bug cases  0 better, 1 worse of 22  p = 1.000  within noise, as any split of fewer than 6 changed cases is
+  false findings, bug cases     3 better, 3 worse of 44  p = 1.000  within noise
+
+The reports do not show a real difference: all of it is within noise.
+```
+
+`--json` prints the same as one object. It runs nothing and needs no model.
+
+- **A case has one vote, however many runs it had.** Runs of one case tend to agree, so
+  counting them as separate evidence would make noise look real. A case votes *better* or
+  *worse* by its total over its runs, and one whose total did not change does not vote.
+  `p` is how often tosses of a fair coin would split the votes at least this unevenly. With
+  one run and one defect per case this is McNemar's exact test.
+- **Under 0.05 is called a real difference**, which takes at least 6 changed cases, all one
+  way. *Within noise* means the reports cannot tell, not that nothing changed. The three
+  tests each have that 1 in 20 chance of a false alarm, and so does every variant you try:
+  confirm a win you picked out of several with a fresh run.
+- **Precision and time have no test.** Precision follows from the three outcomes tested.
+- **Only what both reports measured is compared**, its totals included. Reports of different
+  sets are refused. A case only one report has, or one edited between them, is left out and
+  named; when one report has more runs of each case, only as many as the other has are used,
+  because a mean of more runs varies less and the votes would not be fair. Different models
+  or `--with` stages are compared, and said to differ.
+- **False findings are compared by their number**, not their text, since a model words the
+  same claim differently each time.
+- **A run that failed or timed out delivers nothing**, so it can look like a lost defect or
+  a false finding gone. The totals and each changed case say how many there were.
+- A report made before reports kept case ids still compares, with a note that an edited
+  case cannot be told.
 
 ## The sets
 

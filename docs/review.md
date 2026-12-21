@@ -866,7 +866,9 @@ the last two. The cases include:
 - calls per job.
 
 Each case runs 3 times with the call cache off, because results vary slightly even at
-temperature 0.
+temperature 0. `archer-evals compare` says which cases two reports differ on and whether
+that is more than noise. The case is the unit of evidence, not the run: runs of one case
+tend to agree, so each case has one vote in an exact sign test.
 
 **Guarding against overfitting:**
 - prompt examples never come from eval cases, and a test checks that;

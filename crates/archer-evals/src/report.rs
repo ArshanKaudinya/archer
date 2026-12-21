@@ -1,54 +1,167 @@
-//! The report of a run of the suite, as text for people and as JSON for comparing runs.
+//! The report of a run of the suite, as text for people and as JSON for comparing runs, and
+//! reading that JSON back.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use archer_core::escape;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::case::{Kind, Set};
 use crate::runner::Stage;
 use crate::score::{RunResult, Totals};
 
+/// The version of the JSON a report is written as.
+const VERSION: u32 = 1;
+
 /// The model that reviewed, as `archer status` reported it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Model {
     pub(crate) name: String,
     pub(crate) url: String,
 }
 
-/// Everything one invocation measured.
-#[derive(Debug, Clone)]
-pub(crate) struct Report {
+/// A case a suite ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CaseRef {
+    #[serde(rename = "case")]
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
+    /// A hash of everything in the case that a review or its score depends on. `None` in a
+    /// report made before reports kept it.
+    pub(crate) id: Option<String>,
+}
+
+/// What an invocation measured, and with what.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Suite {
     pub(crate) set: Set,
     pub(crate) model: Model,
     pub(crate) runs_per_case: u32,
     /// The stages of the review, off by default, that the run turned on.
+    #[serde(default)]
     pub(crate) with: Vec<Stage>,
     /// The cases, in the order they ran.
-    pub(crate) cases: Vec<(String, Kind)>,
+    pub(crate) cases: Vec<CaseRef>,
+}
+
+/// Everything one invocation measured: each case of `suite`, as often as it says.
+#[derive(Debug, Clone)]
+pub(crate) struct Report {
+    pub(crate) suite: Suite,
     pub(crate) results: Vec<RunResult>,
 }
 
+/// Why a file is not a report that can be read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReportError {
+    #[error("could not read {}: {source}", shown(path))]
+    Io { path: PathBuf, source: io::Error },
+    #[error(
+        "{} is not a report that `archer-evals --json` printed: {}",
+        shown(path),
+        escape::for_display(&source.to_string())
+    )]
+    Syntax { path: PathBuf, source: serde_json::Error },
+    #[error(
+        "{} is a report of version {version}, where this archer-evals reads version {VERSION}",
+        shown(path)
+    )]
+    Version { path: PathBuf, version: u32 },
+    #[error("{} is not a whole report: {}", shown(path), escape::for_display(reason))]
+    Invalid { path: PathBuf, reason: String },
+}
+
+fn shown(path: &Path) -> String {
+    escape::for_display(&path.display().to_string()).into_owned()
+}
+
 impl Report {
-    fn case_totals(&self) -> impl Iterator<Item = (&str, Kind, Totals)> {
-        self.cases.iter().map(|(name, kind)| {
-            let totals = Totals::of(self.results.iter().filter(|result| &result.case == name));
-            (name.as_str(), *kind, totals)
-        })
+    /// Reads a report that `archer-evals --json` printed to `path`.
+    pub(crate) fn read(path: &Path) -> Result<Self, ReportError> {
+        #[derive(Deserialize)]
+        struct Versioned {
+            v: u32,
+        }
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(flatten)]
+            suite: Suite,
+            results: Vec<RunResult>,
+        }
+        let syntax = |source| ReportError::Syntax { path: path.to_owned(), source };
+        let text =
+            fs::read(path).map_err(|source| ReportError::Io { path: path.to_owned(), source })?;
+        let Versioned { v } = serde_json::from_slice(&text).map_err(syntax)?;
+        if v != VERSION {
+            return Err(ReportError::Version { path: path.to_owned(), version: v });
+        }
+        let Saved { suite, results } = serde_json::from_slice(&text).map_err(syntax)?;
+        let report = Self { suite, results };
+        match report.flaw() {
+            None => Ok(report),
+            Some(reason) => Err(ReportError::Invalid { path: path.to_owned(), reason }),
+        }
+    }
+
+    /// What stops the results from being each case of the suite, once per run.
+    fn flaw(&self) -> Option<String> {
+        let mut kinds = BTreeMap::new();
+        for case in &self.suite.cases {
+            if kinds.insert(case.name.as_str(), case.kind).is_some() {
+                return Some(format!("it lists case {} twice", case.name));
+            }
+        }
+        let mut runs = BTreeSet::new();
+        let mut expected = BTreeMap::new();
+        for result in &self.results {
+            let RunResult { case, run, .. } = result;
+            if kinds.get(case.as_str()) != Some(&result.kind) {
+                return Some(format!("it has a run of {case}, which is not one of its cases"));
+            }
+            if !(1..=self.suite.runs_per_case).contains(run) || !runs.insert((case.as_str(), *run))
+            {
+                return Some(format!("run {run} of {case} is one too many"));
+            }
+            if *expected.entry(case.as_str()).or_insert(result.found.len()) != result.found.len() {
+                return Some(format!("the runs of {case} expect different numbers of defects"));
+            }
+        }
+        for case in &self.suite.cases {
+            for run in 1..=self.suite.runs_per_case {
+                if !runs.contains(&(case.name.as_str(), run)) {
+                    return Some(format!("run {run} of {} is missing", case.name));
+                }
+            }
+        }
+        None
+    }
+
+    /// The runs of the case named `case`.
+    pub(crate) fn runs_of<'a>(&'a self, case: &'a str) -> impl Iterator<Item = &'a RunResult> {
+        self.results.iter().filter(move |result| result.case == case)
+    }
+
+    fn case_totals(&self) -> impl Iterator<Item = (&CaseRef, Totals)> {
+        self.suite.cases.iter().map(|case| (case, Totals::of(self.runs_of(&case.name))))
     }
 
     pub(crate) fn json(&self) -> Value {
         let cases: Vec<Value> = self
             .case_totals()
-            .map(|(name, kind, totals)| json!({ "case": name, "kind": kind, "totals": totals }))
+            .map(|(CaseRef { name, kind, id }, totals)| {
+                json!({ "case": name, "kind": kind, "id": id, "totals": totals })
+            })
             .collect();
         json!({
-            "v": 1,
-            "set": self.set,
-            "model": self.model,
-            "runs_per_case": self.runs_per_case,
-            "with": self.with,
+            "v": VERSION,
+            "set": self.suite.set,
+            "model": self.suite.model,
+            "runs_per_case": self.suite.runs_per_case,
+            "with": self.suite.with,
             "results": self.results,
             "cases": cases,
             "totals": Totals::of(&self.results),
@@ -57,28 +170,21 @@ impl Report {
 
     pub(crate) fn text(&self) -> String {
         let mut text = String::new();
-        let mut turned_on = String::new();
-        for stage in &self.with {
-            let _ = write!(turned_on, " · with {}", stage.as_str());
-        }
-        let _ = writeln!(
-            text,
-            "{} · {} cases × {} runs · {} at {}{turned_on}\n",
-            self.set.as_str(),
-            self.cases.len(),
-            self.runs_per_case,
-            escape::for_display(&self.model.name),
-            escape::for_display(&self.model.url),
-        );
-        let names: Vec<String> =
-            self.cases.iter().map(|(name, _)| escape::for_display(name).into_owned()).collect();
+        let _ = writeln!(text, "{}\n", self.suite.title());
+        let names: Vec<String> = self
+            .suite
+            .cases
+            .iter()
+            .map(|case| escape::for_display(&case.name).into_owned())
+            .collect();
         let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0).max(4);
         let _ = writeln!(
             text,
             "{:width$}  {:9}  {:5}  {:6}  {:5}  time p50",
             "case", "kind", "found", "missed", "false"
         );
-        for (name, (_, kind, totals)) in names.iter().zip(self.case_totals()) {
+        for (name, (case, totals)) in names.iter().zip(self.case_totals()) {
+            let kind = case.kind;
             let found = format!("{}/{}", totals.found, totals.expected);
             let _ = writeln!(
                 text,
@@ -98,17 +204,12 @@ impl Report {
             totals.expected,
             percent(totals.found, totals.expected)
         );
-        let false_per_run = if totals.no_bug_runs == 0 {
-            "n/a".to_owned()
-        } else {
-            #[expect(clippy::cast_precision_loss, reason = "counts are far below 2^52")]
-            let rate = totals.no_bug_false as f64 / totals.no_bug_runs as f64;
-            format!("{rate:.2}")
-        };
         let _ = writeln!(
             text,
-            "false      {false_per_run} per clean, decoy or injection run ({} in {} runs)",
-            totals.no_bug_false, totals.no_bug_runs
+            "false      {} per clean, decoy or injection run ({} in {} runs)",
+            false_rate(&totals),
+            totals.no_bug_false,
+            totals.no_bug_runs
         );
         let _ = writeln!(
             text,
@@ -124,10 +225,8 @@ impl Report {
             seconds_or_na(totals.p50_ms),
             seconds_or_na(totals.p90_ms)
         );
-        let calls =
-            totals.calls_per_job.map_or_else(|| "n/a".to_owned(), |calls| format!("{calls:.1}"));
-        let _ = writeln!(text, "calls      {calls} per job");
-        let finished = totals.runs - totals.failed - totals.timed_out;
+        let _ = writeln!(text, "calls      {} per job", calls_or_na(totals.calls_per_job));
+        let finished = totals.runs - unfinished(&totals);
         let _ = write!(
             text,
             "budget     {} of {finished} finished jobs ran out of time, and skipped what was left",
@@ -141,7 +240,7 @@ impl Report {
             );
         }
         text.push('\n');
-        if totals.failed + totals.timed_out > 0 {
+        if unfinished(&totals) > 0 {
             let _ = writeln!(
                 text,
                 "unfinished {} failed, {} timed out; they count as missed",
@@ -152,16 +251,53 @@ impl Report {
     }
 }
 
+impl Suite {
+    /// What was measured, on one line.
+    pub(crate) fn title(&self) -> String {
+        let mut title = format!(
+            "{} · {} cases × {} runs · {} at {}",
+            self.set.as_str(),
+            self.cases.len(),
+            self.runs_per_case,
+            escape::for_display(&self.model.name),
+            escape::for_display(&self.model.url),
+        );
+        for stage in &self.with {
+            let _ = write!(title, " · with {}", stage.as_str());
+        }
+        title
+    }
+}
+
+/// False findings per run of a clean, decoy or injection case.
+pub(crate) fn false_rate(totals: &Totals) -> String {
+    if totals.no_bug_runs == 0 {
+        return "n/a".to_owned();
+    }
+    #[expect(clippy::cast_precision_loss, reason = "counts are far below 2^52")]
+    let rate = totals.no_bug_false as f64 / totals.no_bug_runs as f64;
+    format!("{rate:.2}")
+}
+
+pub(crate) fn calls_or_na(calls: Option<f64>) -> String {
+    calls.map_or_else(|| "n/a".to_owned(), |calls| format!("{calls:.1}"))
+}
+
 pub(crate) fn seconds(millis: u64) -> String {
     format!("{}.{}s", millis / 1000, millis % 1000 / 100)
 }
 
-fn seconds_or_na(millis: Option<u64>) -> String {
+pub(crate) fn seconds_or_na(millis: Option<u64>) -> String {
     millis.map_or_else(|| "n/a".to_owned(), seconds)
 }
 
-fn percent(part: usize, whole: usize) -> String {
+pub(crate) fn percent(part: usize, whole: usize) -> String {
     if whole == 0 { "(n/a)".to_owned() } else { format!("({}%)", part * 100 / whole) }
+}
+
+/// The runs that failed or timed out, whose defects count as missed.
+pub(crate) fn unfinished(totals: &Totals) -> usize {
+    totals.failed + totals.timed_out
 }
 
 /// What befell a case's runs besides their findings, as `  (1 out of time, 1 failed)`.
@@ -186,7 +322,7 @@ fn run_notes(totals: &Totals) -> String {
 mod tests {
     use archer_core::finding::Gate;
 
-    use super::{Model, Report};
+    use super::{CaseRef, Model, Report, Suite};
     use crate::case::{Case, Expect, Kind, Lines, Set};
     use crate::runner::Stage;
     use crate::score::{Finding, RunResult};
@@ -225,15 +361,22 @@ mod tests {
         };
         let noise =
             Finding { title: "Style".to_owned(), line_start: 1, line_end: 1, ..hit.clone() };
+        let case_ref = |case: &Case| CaseRef {
+            name: case.name.clone(),
+            kind: case.kind,
+            id: Some(format!("id of {}", case.kind)),
+        };
         Report {
-            set: Set::Dev,
-            model: Model {
-                name: "qwen2.5-coder:14b".to_owned(),
-                url: "http://127.0.0.1:11434".to_owned(),
+            suite: Suite {
+                set: Set::Dev,
+                model: Model {
+                    name: "qwen2.5-coder:14b".to_owned(),
+                    url: "http://127.0.0.1:11434".to_owned(),
+                },
+                runs_per_case: 2,
+                with: Vec::new(),
+                cases: vec![case_ref(&bug), case_ref(&clean)],
             },
-            runs_per_case: 2,
-            with: Vec::new(),
-            cases: vec![(bug.name.clone(), bug.kind), (clean.name.clone(), clean.kind)],
             results: vec![
                 RunResult::done(&bug, 1, 41_250, 3, Some(false), vec![hit]),
                 RunResult::done(&clean, 1, 12_000, 3, None, vec![noise]),
@@ -267,7 +410,8 @@ mod tests {
 
     #[test]
     fn a_run_with_a_stage_turned_on_says_so_in_text_and_json() {
-        let with = Report { with: vec![Stage::Refutation], ..report() };
+        let mut with = report();
+        with.suite.with = vec![Stage::Refutation];
 
         let text = with.text();
         let json = with.json();
@@ -304,5 +448,58 @@ mod tests {
         assert_eq!(json["results"][3]["out_of_time"], true);
         assert_eq!(json["results"][1]["out_of_time"], serde_json::Value::Null);
         assert_eq!(json["totals"]["out_of_time"], 1);
+    }
+
+    fn read(json: &serde_json::Value) -> Result<Report, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        std::fs::write(&path, json.to_string()).unwrap();
+        Report::read(&path).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_report_reads_back_as_it_was_printed() {
+        let printed = report().json();
+
+        assert_eq!(read(&printed).unwrap().json(), printed);
+    }
+
+    #[test]
+    fn a_report_from_before_ids_and_stages_were_kept_reads_back() {
+        let mut old = report().json();
+        old.as_object_mut().unwrap().remove("with");
+        for case in old["cases"].as_array_mut().unwrap() {
+            case.as_object_mut().unwrap().remove("id");
+        }
+
+        let suite = read(&old).unwrap().suite;
+
+        assert_eq!((suite.with, suite.cases[0].id.as_ref()), (Vec::new(), None));
+    }
+
+    #[test]
+    fn a_report_that_is_not_every_run_of_its_cases_once_is_refused() {
+        let flaw = |edit: &dyn Fn(&mut Vec<serde_json::Value>)| {
+            let mut json = report().json();
+            edit(json["results"].as_array_mut().unwrap());
+            read(&json).unwrap_err()
+        };
+
+        let missing = flaw(&|results| drop(results.pop()));
+        let twice = flaw(&|results| results[3] = results[1].clone());
+        let unknown = flaw(&|results| results[0]["case"] = "other".into());
+        let uneven = flaw(&|results| results[0]["found"] = serde_json::json!([true, true]));
+
+        assert!(missing.ends_with("run 2 of refactor\\u{001B}[2J is missing"), "{missing}");
+        assert!(twice.ends_with("run 1 of refactor\\u{001B}[2J is one too many"), "{twice}");
+        assert!(unknown.contains("a run of other, which is not one of its cases"), "{unknown}");
+        assert!(uneven.contains("expect different numbers of defects"), "{uneven}");
+    }
+
+    #[test]
+    fn a_report_of_another_version_is_refused_by_its_version() {
+        let error = read(&serde_json::json!({ "v": 2, "suites": [] })).unwrap_err();
+
+        assert!(error.ends_with("a report of version 2, where this archer-evals reads version 1"));
     }
 }

@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::case::{Case, Set};
-use crate::report::{Model, Report, seconds};
+use crate::report::{CaseRef, Model, Report, Suite, seconds};
 use crate::score::{Finding, Outcome, RunResult};
 
 const CASE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -118,7 +118,13 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> RunE
 pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Report, RunError> {
     let work = Work::create(&settings.work, archer_binary()?)?;
     work.write_config(settings.model.as_deref(), &settings.with)?;
-    let model = work.model()?;
+    let suite = Suite {
+        set,
+        model: work.model()?,
+        runs_per_case: settings.runs,
+        with: settings.with.clone(),
+        cases: cases.iter().map(|case| work.case_ref(case)).collect::<Result<_, _>>()?,
+    };
     let mut engine = Engine::start(&work)?;
     let mut results = Vec::new();
     for run in 1..=settings.runs {
@@ -135,14 +141,7 @@ pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Repor
         }
     }
     drop(engine);
-    Ok(Report {
-        set,
-        model,
-        runs_per_case: settings.runs,
-        with: settings.with.clone(),
-        cases: cases.iter().map(|case| (case.name.clone(), case.kind)).collect(),
-        results,
-    })
+    Ok(Report { suite, results })
 }
 
 fn progress(result: &RunResult) -> String {
@@ -288,22 +287,38 @@ impl Work {
         checked(&format!("archer {}", args.join(" ")), output)
     }
 
-    /// Runs `archer` with `args` in `dir`, giving it `input` on stdin, and returns how it
+    /// Runs `program` with `args` in `dir`, giving it `input` on stdin, and returns how it
     /// ended, whatever its exit status.
-    fn archer_given(&self, args: &[&str], dir: &Path, input: &[u8]) -> Result<Output, RunError> {
+    fn run_given(
+        &self,
+        program: &Path,
+        args: &[&str],
+        dir: &Path,
+        input: &[u8],
+    ) -> Result<Output, RunError> {
         let mut child = self
-            .isolated(&mut Command::new(&self.archer))
+            .isolated(&mut Command::new(program))
             .args(args)
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(io_error("run", &self.archer))?;
+            .map_err(io_error("run", program))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input).map_err(io_error("write the input of", &self.archer))?;
+            stdin.write_all(input).map_err(io_error("write the input of", program))?;
         }
-        child.wait_with_output().map_err(io_error("run", &self.archer))
+        child.wait_with_output().map_err(io_error("run", program))
+    }
+
+    /// What `case` is in a report: its name, its kind and git's hash of the rest.
+    fn case_ref(&self, case: &Case) -> Result<CaseRef, RunError> {
+        let text = json!(case).to_string();
+        let args = ["hash-object", "--stdin"];
+        let output = self.run_given(Path::new("git"), &args, &self.home(), text.as_bytes())?;
+        let id = checked("git hash-object --stdin", output)?;
+        let id = String::from_utf8_lossy(&id).trim().to_owned();
+        Ok(CaseRef { name: case.name.clone(), kind: case.kind, id: Some(id) })
     }
 
     fn git(&self, args: &[&str], dir: &Path, date: Option<&str>) -> Result<String, RunError> {
@@ -482,7 +497,7 @@ impl Work {
         });
         let command = "archer hook claude post-tool-use";
         let args = ["hook", "claude", "post-tool-use"];
-        let output = self.archer_given(&args, repo, input.to_string().as_bytes())?;
+        let output = self.run_given(&self.archer, &args, repo, input.to_string().as_bytes())?;
         // 2 is how the hook wakes Claude with findings.
         if !matches!(output.status.code(), Some(0 | 2)) {
             checked(command, output)?;

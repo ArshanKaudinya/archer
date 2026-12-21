@@ -236,6 +236,10 @@ your shell prompt, desktop notifications and git notes.
   the same commit asks the model only for what was not done. The `review.time_budget_secs`
   setting changes it, and a repository may lower it but not raise it. `archer-evals` reports
   how many jobs ran out of time.
+- `archer-evals compare <before.json> <after.json>` compares two `--json` reports of the eval
+  suite: their totals, each case whose outcome changed, and whether the difference is more
+  than noise, by an exact sign test in which each case has one vote. Reports now keep an
+  `id` of each case, so a case edited between two reports is left out.
 - Reviews read the code around each change: changed symbols, their callers, definitions and
   tests, and line history.
 - A code index for Python, JavaScript, TypeScript, TSX, Go and Rust, built on demand and

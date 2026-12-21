@@ -35,7 +35,7 @@ fn finds(finding: &Finding, expect: &Expect) -> bool {
 }
 
 /// A finding with what scoring made of it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub(crate) struct Judged {
     #[serde(flatten)]
     pub(crate) finding: Finding,
@@ -55,7 +55,7 @@ impl Judged {
 }
 
 /// How a run's review ended.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Outcome {
     /// `out_of_time` when the job's time budget cut some of its review; `None` when the
@@ -74,7 +74,7 @@ pub(crate) enum Outcome {
 }
 
 /// One review of one case, scored.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub(crate) struct RunResult {
     pub(crate) case: String,
     pub(crate) kind: Kind,

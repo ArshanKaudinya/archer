@@ -444,3 +444,43 @@ fn a_work_folder_that_holds_files_is_refused() {
     assert!(stderr.contains("already holds files"), "{stderr}");
     assert_eq!(fs::read_to_string(work.join("keep.txt")).unwrap(), "mine");
 }
+
+/// Runs `archer-evals` with `args` on files alone: it starts no engine and asks no model.
+fn offline(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_archer-evals"))
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env("ARCHER_MODEL_URL", "http://127.0.0.1:9")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_printed_report_compares_with_an_edited_copy_of_itself() {
+    let model = StubModel::start();
+    let root = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(root.path()).unwrap();
+    let work = root.join("w");
+    let args = ["--runs", "1", "--json", "--work", work.to_str().unwrap()];
+    let output = archer_evals(&root, &args, &model.url);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    fs::write(root.join("after.json"), &output.stdout).unwrap();
+    let mut before: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(before["cases"][0]["id"].as_str().unwrap().len(), 40, "{before}");
+    before["results"][0]["found"] = json!([false]);
+    before["results"][0]["findings"] = json!([]);
+    fs::write(root.join("before.json"), before.to_string()).unwrap();
+
+    let compared = offline(&root, &["compare", "before.json", "after.json", "--json"]);
+    let missing = offline(&root, &["compare", "before.json", "absent.json"]);
+
+    assert!(compared.status.success(), "{}", String::from_utf8_lossy(&compared.stderr));
+    let compared: Value = serde_json::from_slice(&compared.stdout).unwrap();
+    assert_eq!(compared["changes"][0]["case"], "total", "{compared}");
+    assert_eq!(compared["changes"][0]["changes"], json!(["gained"]), "{compared}");
+    assert_eq!(compared["significance"][0]["within_noise"], true, "{compared}");
+    assert_eq!(missing.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("could not read absent.json"), "{stderr}");
+}
