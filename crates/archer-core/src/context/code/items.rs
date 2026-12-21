@@ -258,12 +258,12 @@ impl Callers {
             .iter()
             .filter(|site| !shows(shown, &site.path, &(site.line..=site.line)))
             .partition(|site| !site.around.is_empty());
-        if sites.is_empty() {
+        let not_shown = self.others + unread.len() + sites.len().saturating_sub(MAX_SITES);
+        if sites.is_empty() && not_shown == 0 {
             return Vec::new();
         }
-        let not_shown = self.others + unread.len() + sites.len().saturating_sub(MAX_SITES);
         sites.truncate(MAX_SITES);
-        let mut first = self.first_line(not_shown);
+        let mut first = self.first_line(not_shown, sites.is_empty());
         let mut rest = String::new();
         let mut sites_first = 0;
         for excerpt in excerpts(&sites) {
@@ -291,8 +291,16 @@ impl Callers {
         items
     }
 
-    fn first_line(&self, not_shown: usize) -> String {
+    fn first_line(&self, not_shown: usize, none_shown: bool) -> String {
         let name = escape_for_prompt(&self.name);
+        if none_shown {
+            let or_more = if self.cut { " or more" } else { "" };
+            let places = if not_shown == 1 && !self.cut { "place" } else { "places" };
+            return format!(
+                "The name {name} is also found in {not_shown}{or_more} other {places}, not shown, \
+                 which may mean another {name}."
+            );
+        }
         let more = match (not_shown, self.cut) {
             (_, true) => format!(" ({not_shown} or more by name not shown)"),
             (0, false) => String::new(),

@@ -295,6 +295,13 @@ your shell prompt, desktop notifications and git notes.
 
 ### Changed
 
+- The callers of a changed symbol that name its own type or module, such as `Server::new`,
+  come first. Lines that seem to mean another symbol of the same name, such as
+  `Limiter::new`, `errors.New` or `json.loads`, are shown only when there is no better one,
+  and counted otherwise. When none can be shown, the reviewer is told how many there are.
+  Lines in vendored files are left out.
+- A function passed as a value is also looked for with `git grep` when the code index knows
+  only calls that seem to mean another of the same name.
 - When a review is split into several model calls, each call reads the changed symbols,
   callers and definitions of its own piece of the diff, rather than those of every change
   to the same files. A caller that the call's diff already shows no longer takes the place

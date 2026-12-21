@@ -1,11 +1,13 @@
 //! Reading code out of the new tree: the places that may use a changed symbol, and short
 //! definitions.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use super::LeftOut;
 use super::items::{CallSite, NumberedLine, shows};
+use super::uses::Meaning;
 use crate::diff::{FileDiff, escape_for_prompt};
 use crate::git::{Blob, BlobError, BlobId, BlobReader, GitError, Repo};
 use crate::truncate;
@@ -14,7 +16,7 @@ use crate::truncate;
 pub(super) const MAX_SITES: usize = 5;
 /// Call sites read per symbol before giving up on filling [`MAX_SITES`], so that sites in
 /// files too large or gone cannot make one symbol read many files.
-pub(super) const MAX_SITES_TRIED: usize = 20;
+const MAX_SITES_TRIED: usize = 20;
 /// Lines shown on either side of a call site.
 const SITE_CONTEXT_LINES: u32 = 3;
 /// A line of code is cut to this many bytes, so one minified line cannot fill the prompt.
@@ -34,6 +36,7 @@ pub(super) struct Site {
     pub(super) line: u32,
     /// Whether the index saw a call there, rather than another use.
     pub(super) call: bool,
+    pub(super) meaning: Meaning,
 }
 
 /// What was read of the sites that may use one symbol.
@@ -88,20 +91,26 @@ impl<'r> SiteReader<'r> {
     /// Reads the lines around `sites`, best first, for the calls that will show them. A site
     /// in `diff`, the whole change, is not shown by the call that reviews its lines, so
     /// [`MAX_SITES`] are read outside it, trying at most [`MAX_SITES_TRIED`], and
-    /// [`MAX_SITES_TRIED`] in it.
+    /// [`MAX_SITES_TRIED`] in it. A site that seems to mean another symbol is read only when
+    /// no better one is there to show.
     pub(super) fn call_sites(&mut self, sites: &[Site], diff: &[FileDiff]) -> SitesRead {
         let mut read = SitesRead { sites: Vec::new(), others: 0 };
         let (mut tried_in_diff, mut tried_outside, mut read_outside) = (0, 0, 0);
-        for Site { path, line, .. } in sites {
+        let mut has_better = false;
+        for Site { path, line, meaning, .. } in sites {
             let in_diff = shows(diff, path, &(*line..=*line));
+            let is_doubtful = *meaning == Meaning::SeemsAnother;
             let tried = if in_diff { &mut tried_in_diff } else { &mut tried_outside };
-            let wanted = *tried < MAX_SITES_TRIED && (in_diff || read_outside < MAX_SITES);
+            let wanted = *tried < MAX_SITES_TRIED
+                && (in_diff || read_outside < MAX_SITES)
+                && !(is_doubtful && has_better);
             let around = if wanted {
                 *tried += 1;
                 self.around(path, *line).unwrap_or_default()
             } else {
                 Vec::new()
             };
+            has_better |= !is_doubtful && !around.is_empty();
             if around.is_empty() && !in_diff {
                 read.others += 1;
                 continue;
@@ -133,17 +142,9 @@ impl<'r> SiteReader<'r> {
         (usize::try_from(*lines.end()).ok()? <= content.len()).then(|| numbered(&content, lines))
     }
 
-    /// Whether `line` of the file at `path` is inside braces that start before it and end on
-    /// the line `end`, which starts with the closing one.
-    pub(super) fn is_in_braces_closed_on(&mut self, path: &str, line: u32, end: u32) -> bool {
-        let Some(content) = self.content(path).map(lines_of) else { return false };
-        let line_at = |number: u32| {
-            let raw = content.get(usize::try_from(number.checked_sub(1)?).ok()?)?;
-            Some(raw.trim_ascii())
-        };
-        let between = (line..end).filter_map(line_at);
-        line_at(end).is_some_and(|raw| raw.starts_with(b"}"))
-            && between.into_iter().all(|raw| !raw.contains(&b'{') && !raw.contains(&b'}'))
+    /// The lines of the file at `path` as text, or `None` when it cannot be shown.
+    pub(super) fn text_lines(&mut self, path: &str) -> Option<Vec<Cow<'_, str>>> {
+        Some(lines_of(self.content(path)?).into_iter().map(String::from_utf8_lossy).collect())
     }
 
     /// The content of the file at `path` in the tree, or `None` when it cannot be shown.
@@ -275,7 +276,7 @@ mod tests {
     }
 
     fn site(path: &str, line: u32) -> Site {
-        Site { path: path.to_owned(), line, call: true }
+        Site { path: path.to_owned(), line, call: true, meaning: Meaning::Unknown }
     }
 
     /// The path and line of each site `read` holds, and the lines around it.
@@ -321,6 +322,20 @@ mod tests {
 
         assert_eq!(tried(20), (0, 21));
         assert_eq!(tried(19), (1, 19));
+    }
+
+    #[test]
+    fn a_site_that_seems_to_mean_another_symbol_is_read_only_without_a_better_one() {
+        let (_dir, repo, commit) = committed(&[("a.rs", "one\ntwo\n")]);
+        let doubtful = Site { meaning: Meaning::SeemsAnother, ..site("a.rs", 2) };
+        let mut reader = SiteReader::new(&repo, &commit);
+
+        let with_better = reader.call_sites(&[site("a.rs", 1), doubtful.clone()], &[]);
+        let alone = reader.call_sites(&[site("gone.rs", 1), doubtful], &[]);
+
+        let lines = |read: &SitesRead| -> Vec<u32> { read.sites.iter().map(|s| s.line).collect() };
+        assert_eq!((lines(&with_better), with_better.others), (vec![1], 1));
+        assert_eq!((lines(&alone), alone.others), (vec![2], 1));
     }
 
     #[test]

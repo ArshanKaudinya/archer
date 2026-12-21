@@ -10,6 +10,7 @@ pub(crate) mod enclosing;
 mod items;
 mod sites;
 mod symbols;
+mod uses;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -19,7 +20,7 @@ use std::time::Duration;
 use super::covering_tests;
 use super::item::Source;
 use super::test_paths::is_test_path;
-use crate::diff::{FileDiff, LineKind, escape_for_prompt};
+use crate::diff::{FileDiff, LineKind, escape_for_prompt, path_skip_reason};
 use crate::escape;
 use crate::git::{GitError, Repo, WordMatches};
 use crate::index::{
@@ -34,16 +35,17 @@ use items::{
     UsedName,
 };
 pub(crate) use items::{CodeItems, unnumbered};
-use sites::{MAX_BYTES_READ, MAX_SITES, MAX_SITES_TRIED, Site, SiteReader, SitesRead};
+use sites::{MAX_BYTES_READ, Site, SiteReader, SitesRead};
 pub(crate) use symbols::{ChangedSymbol, SymbolChange};
+use uses::{Meaning, Named};
 
 /// Changed files looked at; the rest are reported as left out.
 const MAX_FILES: usize = 50;
 /// Changed symbols listed per file, each with its callers.
 pub(super) const MAX_SYMBOLS_PER_FILE: usize = 20;
 /// Uses of a name read per symbol, to rank. The index hands over calls first, then uses as
-/// a type, so these are the best by kind; the ranking then puts files outside tests and
-/// near the symbol first. A thousand rows take milliseconds and tens of kilobytes, and
+/// a type, so these are the best by kind; the ranking then puts those that surely
+/// mean the symbol, files outside tests and near it first. A thousand rows take milliseconds and tens of kilobytes, and
 /// leave room for a name's tests to outnumber its other uses many times over. `git grep`
 /// keeps as many lines per name.
 const CANDIDATE_POOL: usize = 1000;
@@ -360,7 +362,8 @@ pub(crate) enum CodeError {
 
 /// Finds what the `changed_symbols`, `callers` and `definitions` items of a change hold,
 /// indexing the tree before it first. [`CodeItems::about`] makes them for each call, with
-/// only what is about the call's piece of the diff. Only files with hunks count as changed, and only the first 50.
+/// only what is about the call's piece of the diff. Only files with hunks count as changed,
+/// and only the first 50.
 ///
 /// - **Changed symbols:** one item per changed file with symbols, at most 20 each: the
 ///   definitions its added and removed lines belong to, each added, modified (with its new
@@ -368,18 +371,21 @@ pub(crate) enum CodeError {
 ///   just above a definition, such as its doc comment, belong to it; any other line belongs
 ///   to the innermost definition around it.
 /// - **Callers:** for each changed symbol not added, its uses in the new tree outside its
-///   own definition, matched by name: non-test files first, then those in the definition's
-///   folder, then calls, then by path and line. The first 3 sites go in one item and the
-///   next 2 in an item the budget drops earlier. A site the call's diff shows is left out,
-///   and the next one takes its place. A constant or function the index finds no
-///   use of is searched for with `git grep`, since the index knows only calls and types. In
-///   a file the index did not parse, whether for its language or its size, the functions
-///   around the changed lines are guessed from the hunks and found with `git grep` too.
+///   own definition and vendored files, matched by name: those that name its own type or
+///   module first, then code, non-test files, the definition's folder and calls, then by
+///   path and line. Those that seem to mean another symbol, as `Limiter::new` does when
+///   `Server::new` changed, are shown only when there is no better one. The first 3 sites go
+///   in one item and the next 2 in an item the budget drops earlier. A site the call's diff
+///   shows is left out, and the next one takes its place. A constant or function for which
+///   the index finds nothing better than those is searched for with `git grep` too, since
+///   the index knows only calls and types. In a file the index did not parse, whether for
+///   its language or its size, the functions around the changed lines are guessed from the
+///   hunks and found with `git grep`.
 /// - **Definitions:** one item per changed file, with at most 10 definitions of names the
-///   lines the call adds to it use, the closest first: in the same file, then the same folder, then
-///   anywhere. One of at most 12 lines is shown whole, and any other by its signature. Those
-///   the call's diff already shows, and names defined in more than 5 places,
-///   are left out.
+///   lines the call adds to it use, the closest first: in the same file, then the same
+///   folder, then anywhere. One of at most 12 lines is shown whole, and any other by its
+///   signature. Those the call's diff already shows, and names defined in more than 5
+///   places, are left out.
 ///
 /// Failures that leave out part of the context, such as one file that cannot be read, are
 /// reported in [`CodeContext::left_out`].
@@ -420,6 +426,10 @@ pub(super) fn gather_within(
         symbols: files.iter().filter_map(ChangedFile::symbols).collect(),
         ..CodeItems::default()
     };
+    let mut trees = Trees {
+        before: request.base.map(|base| SiteReader::new(request.repo, base)),
+        after: SiteReader::new(request.repo, request.head),
+    };
     let mut touched = Vec::new();
     let mut subjects: Vec<Subject<'_>> = Vec::new();
     for file in files.iter().filter(|file| !file.in_test_file) {
@@ -427,19 +437,10 @@ pub(super) fn gather_within(
             Found::Symbols(symbols) => {
                 let outside_tests = symbols.iter().filter(|symbol| !file.is_test_code(symbol));
                 outside_tests.into_iter().try_for_each(|symbol| {
-                    let candidates = indexed_candidates(store, head, file, symbol)?;
-                    touched.push(TouchedSymbol {
-                        path: file.path().to_owned(),
-                        symbol: symbol.clone(),
-                        used_in: candidates
-                            .sites
-                            .iter()
-                            .map(|site| site.path.as_str())
-                            .filter(|path| *path != file.path() && changed_paths.contains(path))
-                            .map(str::to_owned)
-                            .collect(),
-                    });
-                    subjects.extend(Subject::of_symbol(store, head, file, symbol, candidates)?);
+                    let (changed, subject) =
+                        search(store, head, file, symbol, &changed_paths, &mut trees)?;
+                    touched.push(changed);
+                    subjects.extend(subject);
                     Ok(())
                 })
             }
@@ -453,11 +454,10 @@ pub(super) fn gather_within(
         }
     }
     let grepped = grep_names(request, &subjects, limits.grep, &mut left_out);
-    let mut reader = SiteReader::new(request.repo, request.head);
     for subject in &subjects {
-        match subject.candidates(store, head, &mut reader, &grepped) {
+        match subject.candidates(store, head, &mut trees.after, &grepped) {
             Ok(candidates) => {
-                items.callers.push(subject.callers(&candidates, request.files, &mut reader));
+                items.callers.push(subject.callers(&candidates, request.files, &mut trees.after));
             }
             Err(error) => left_out.push(callers_failed(subject.home, error)),
         }
@@ -471,7 +471,7 @@ pub(super) fn gather_within(
         })
         .collect();
     for file in &files {
-        match definitions(store, head, file, &changed_names, &mut reader) {
+        match definitions(store, head, file, &changed_names, &mut trees.after) {
             Ok(definitions) => items.definitions.extend(definitions),
             Err(error) => left_out.push(LeftOut::Failed {
                 path: file.path().to_owned(),
@@ -480,7 +480,7 @@ pub(super) fn gather_within(
             }),
         }
     }
-    left_out.append(&mut reader.left_out);
+    left_out.append(&mut trees.after.left_out);
     let names_outside_tests =
         files.into_iter().map(|file| (file.path().to_owned(), file.names_outside_tests)).collect();
     CodeContext { items, left_out, names_outside_tests, touched }
@@ -727,6 +727,8 @@ struct Subject<'a> {
     name: &'a str,
     /// The changed file that defines it.
     home: &'a str,
+    /// What tells its uses from those of another symbol, or `None` for one guessed.
+    named: Option<Named<'a>>,
     /// Where it is there, or `None` when that is not known.
     defined_on: Option<ChangedLines>,
     search: CallerSearch,
@@ -738,48 +740,107 @@ enum CallerSearch {
     Index(Candidates),
     /// In the index, for a symbol the change removed, so the uses found are broken.
     IndexAfterRemoval(Candidates),
-    /// With `git grep`. Lines within `definitions`, those of the name in the new tree as
-    /// far as they are known, are no uses of it.
-    Grep { definitions: Vec<Located<RangeInclusive<u32>>> },
+    /// With `git grep`, besides those the index found, which all seem to mean another symbol.
+    /// Lines within `definitions`, those of the name in the new tree as far as they are
+    /// known, are no uses of it.
+    Grep { definitions: Vec<Located<RangeInclusive<u32>>>, indexed: Candidates },
+}
+
+/// Reads code from the trees of a change.
+struct Trees<'r> {
+    before: Option<SiteReader<'r>>,
+    after: SiteReader<'r>,
+}
+
+/// `symbol` of `file`, with the other changed files that use its name, and how its callers are
+/// searched for, or `None` for an added symbol, which has no callers yet.
+fn search<'a>(
+    store: &Store,
+    head: &IndexedTree,
+    file: &ChangedFile<'a>,
+    symbol: &'a ChangedSymbol,
+    changed_paths: &HashSet<&str>,
+    trees: &mut Trees<'_>,
+) -> Result<(TouchedSymbol, Option<Subject<'a>>), IndexError> {
+    let candidates = indexed_candidates(store, head, file, symbol)?;
+    let touched = TouchedSymbol {
+        path: file.path().to_owned(),
+        symbol: symbol.clone(),
+        used_in: candidates
+            .sites
+            .iter()
+            .map(|site| site.path.as_str())
+            .filter(|path| *path != file.path() && changed_paths.contains(path))
+            .map(str::to_owned)
+            .collect(),
+    };
+    if matches!(symbol.change, SymbolChange::Added { .. }) {
+        return Ok((touched, None));
+    }
+    let named = named(file, symbol, trees);
+    let reader = &mut trees.after;
+    let sites = uses::judged(store, head, reader, named.as_ref(), candidates.sites, false)?;
+    let candidates = Candidates { sites, ..candidates };
+    let subject = Subject::of_symbol(store, head, file, symbol, named, candidates)?;
+    Ok((touched, Some(subject)))
+}
+
+/// `symbol` of `file` as the lines that hold its name are compared with it, read from the
+/// tree that defines it.
+fn named<'a>(
+    file: &ChangedFile<'a>,
+    symbol: &'a ChangedSymbol,
+    trees: &mut Trees<'_>,
+) -> Option<Named<'a>> {
+    match symbol.change {
+        SymbolChange::Removed { .. } => {
+            Named::new(symbol, file.diff.old_path.as_deref()?, trees.before.as_mut()?)
+        }
+        _ => Named::new(symbol, file.path(), &mut trees.after),
+    }
 }
 
 impl<'a> Subject<'a> {
-    /// `symbol` of `file`, for which the index found `candidates`. `git grep` searches for a
-    /// constant or function the index found no use of, since the index knows only calls and
-    /// types, unless its name is defined in too many places for a word to tell. `None` for an
-    /// added symbol, which has no callers yet.
+    /// `symbol` of `file`, for which the index found `candidates`. `git grep` searches too for
+    /// a constant or function when none of them may mean it, since the index knows only calls
+    /// and types, unless its name is defined in too many places for a word to tell.
     fn of_symbol(
         store: &Store,
         head: &IndexedTree,
         file: &ChangedFile<'a>,
         symbol: &'a ChangedSymbol,
+        named: Option<Named<'a>>,
         candidates: Candidates,
-    ) -> Result<Option<Self>, IndexError> {
-        let subject = |search| {
-            let defined_on = Some(changed_lines(symbol));
-            Ok(Some(Subject { name: &symbol.name, home: file.path(), defined_on, search }))
-        };
-        if matches!(symbol.change, SymbolChange::Added { .. }) {
-            return Ok(None);
-        }
+    ) -> Result<Self, IndexError> {
         let used_as_a_value = matches!(
             symbol.kind,
             DefinitionKind::Constant | DefinitionKind::Function | DefinitionKind::Method
         );
-        if candidates.sites.is_empty() && used_as_a_value {
+        let may_be_used = candidates.sites.iter().any(|site| site.meaning != Meaning::SeemsAnother);
+        let definitions = if used_as_a_value && !may_be_used {
             let found =
                 head.definitions_named(store, &symbol.name, MAX_DEFINITIONS_PER_NAME + 1)?;
-            if found.len() <= MAX_DEFINITIONS_PER_NAME {
-                let definitions = found
+            (found.len() <= MAX_DEFINITIONS_PER_NAME).then_some(found)
+        } else {
+            None
+        };
+        let search = match (definitions, &symbol.change) {
+            (Some(found), _) => CallerSearch::Grep {
+                definitions: found
                     .into_iter()
                     .map(|Located { path, item }| Located { path, item: item.lines })
-                    .collect();
-                return subject(CallerSearch::Grep { definitions });
-            }
-        }
-        subject(match symbol.change {
-            SymbolChange::Removed { .. } => CallerSearch::IndexAfterRemoval(candidates),
-            _ => CallerSearch::Index(candidates),
+                    .collect(),
+                indexed: candidates,
+            },
+            (None, SymbolChange::Removed { .. }) => CallerSearch::IndexAfterRemoval(candidates),
+            (None, _) => CallerSearch::Index(candidates),
+        };
+        Ok(Subject {
+            name: &symbol.name,
+            home: file.path(),
+            named,
+            defined_on: Some(changed_lines(symbol)),
+            search,
         })
     }
 
@@ -791,11 +852,15 @@ impl<'a> Subject<'a> {
         Subject {
             name: function.name,
             home: file.path(),
+            named: None,
             defined_on: function
                 .own_lines
                 .clone()
                 .map(|lines| ChangedLines { side: Side::New, lines }),
-            search: CallerSearch::Grep { definitions: definitions.into_iter().collect() },
+            search: CallerSearch::Grep {
+                definitions: definitions.into_iter().collect(),
+                indexed: Candidates { sites: Vec::new(), cut: false },
+            },
         }
     }
 
@@ -809,13 +874,19 @@ impl<'a> Subject<'a> {
     ) -> Result<Candidates, IndexError> {
         let mut candidates = match &self.search {
             CallerSearch::Index(found) | CallerSearch::IndexAfterRemoval(found) => found.clone(),
-            CallerSearch::Grep { definitions } => grepped_candidates(grepped, self, definitions),
+            CallerSearch::Grep { definitions, indexed } => {
+                let Candidates { mut sites, cut } = grepped_candidates(grepped, self, definitions);
+                let known: HashSet<(&str, u32)> =
+                    indexed.sites.iter().map(|site| (site.path.as_str(), site.line)).collect();
+                sites.retain(|site| !known.contains(&(site.path.as_str(), site.line)));
+                let mut sites =
+                    uses::judged(store, head, reader, self.named.as_ref(), sites, true)?;
+                sites.extend(indexed.sites.iter().cloned());
+                Candidates { sites, cut: cut || indexed.cut }
+            }
         };
         let folder = folder_of(self.home);
         candidates.sites.sort_by(|a, b| site_rank(a, folder).cmp(&site_rank(b, folder)));
-        if let CallerSearch::Grep { .. } = self.search {
-            candidates.sites = without_imports(store, head, reader, candidates.sites)?;
-        }
         Ok(candidates)
     }
 
@@ -868,10 +939,12 @@ fn indexed_candidates(
         .filter(|found| {
             own_path != Some(found.path.as_str()) || !symbol.lines.contains(&found.item.line)
         })
+        .filter(|found| path_skip_reason(&found.path).is_none())
         .map(|Located { path, item }| Site {
             path,
             line: item.line,
             call: item.kind == ReferenceKind::Call,
+            meaning: Meaning::Unknown,
         })
         .collect();
     Ok(Candidates { sites, cut })
@@ -925,50 +998,27 @@ fn grepped_candidates(
         .lines
         .iter()
         .filter(|found| !defines(&found.path, found.line))
-        .map(|found| Site { path: found.path.clone(), line: found.line, call: false })
+        .filter(|found| path_skip_reason(&found.path).is_none())
+        .map(|found| Site {
+            path: found.path.clone(),
+            line: found.line,
+            call: false,
+            meaning: Meaning::Unknown,
+        })
         .collect();
     Candidates { sites, cut: found.cut }
 }
 
-/// `sites`, best first, without those on a line that only imports the name, looked for until
-/// enough others are found to show.
-fn without_imports(
-    store: &Store,
-    head: &IndexedTree,
-    reader: &mut SiteReader<'_>,
-    sites: Vec<Site>,
-) -> Result<Vec<Site>, IndexError> {
-    let mut uses = Vec::with_capacity(sites.len());
-    for (at, site) in sites.into_iter().enumerate() {
-        let wanted = uses.len() < MAX_SITES && at < MAX_SITES_TRIED;
-        if !wanted || !is_import(store, head, reader, &site)? {
-            uses.push(site);
-        }
-    }
-    Ok(uses)
-}
-
-/// Whether `site` is on a line of an import, as the index knows them.
-fn is_import(
-    store: &Store,
-    head: &IndexedTree,
-    reader: &mut SiteReader<'_>,
-    site: &Site,
-) -> Result<bool, IndexError> {
-    let imports = head.imports_of(store, &site.path)?;
-    if imports.iter().any(|import| import.line == site.line) {
-        return Ok(true);
-    }
-    // JavaScript's `import {`, its names on lines of their own, and `} from "module"`, which
-    // is the line the index records.
-    let Some(end) = imports.iter().map(|import| import.line).find(|line| *line > site.line) else {
-        return Ok(false);
-    };
-    Ok(reader.is_in_braces_closed_on(&site.path, site.line, end))
-}
-
-fn site_rank<'s>(site: &'s Site, folder: &str) -> (bool, bool, bool, &'s str, u32) {
-    (is_test_path(&site.path), folder_of(&site.path) != folder, !site.call, &site.path, site.line)
+fn site_rank<'s>(site: &'s Site, folder: &str) -> impl Ord + use<'s> {
+    (
+        site.meaning,
+        !is_program(&site.path),
+        is_test_path(&site.path),
+        folder_of(&site.path) != folder,
+        !site.call,
+        &site.path,
+        site.line,
+    )
 }
 
 fn folder_of(path: &str) -> &str {
@@ -1737,6 +1787,227 @@ src/routes.js:8
             sites,
             ["src/a.rs:1", "src/use0.rs:1", "src/use1.rs:1", "src/use2.rs:1", "src/use3.rs:1"]
         );
+    }
+
+    /// The places shown as callers of what a change to `home`, whose old and new contents are
+    /// given, changes, when the repository also holds `others`.
+    fn sites_used_in(home: &str, contents: [&str; 2], others: &[(&str, &str)]) -> Vec<String> {
+        let mut before = vec![(home, contents[0])];
+        before.extend(others);
+        let context = gathered(&before, &[(home, Some(contents[1]))]);
+        shown(&context, Source::Callers)
+            .iter()
+            .flat_map(|(_, text)| text.lines().skip(1))
+            .filter(|line| !line.contains('\t'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const SERVERS: [&str; 2] = [
+        "impl Server {\n    pub fn new() -> Server {\n        Server(1)\n    }\n}\n",
+        "impl Server {\n    pub fn new() -> Server {\n        Server(2)\n    }\n}\n",
+    ];
+    /// Uses of `new` that seem to mean another one than `Server::new`.
+    const OTHER_NEWS: [(&str, &str); 5] = [
+        ("src/b.rs", "fn b() { Limiter::new(); }\n"),
+        ("src/d.rs", "use std::process::Command;\nfn d() { Command::new(); }\n"),
+        ("src/i.rs", "fn i() { std::sync::Mutex::new(1); }\n"),
+        ("src/j.rs", "impl Limiter {\n    fn twice() { Self::new(); }\n}\n"),
+        ("src/k.rs", "use crate::server::Server as Http;\nfn k() { Http::new(); }\n"),
+    ];
+
+    #[test]
+    fn a_rust_path_through_the_symbols_type_comes_first_and_one_through_another_is_counted() {
+        let mut others = OTHER_NEWS.to_vec();
+        others.extend([
+            ("src/a.rs", "fn a() { <Server>::new(); }\n"),
+            ("src/z.rs", "fn z() { Server::new(); }\n"),
+        ]);
+        let mut before = vec![("src/server.rs", SERVERS[0])];
+        before.extend(&others);
+        let context = gathered(&before, &[("src/server.rs", Some(SERVERS[1]))]);
+        let callers = shown(&context, Source::Callers);
+
+        assert_eq!(sites_used_in("src/server.rs", SERVERS, &others), ["src/z.rs:1", "src/a.rs:1"]);
+        assert!(callers[0].1.contains("(5 more by name not shown)"), "{}", callers[0].1);
+    }
+
+    #[test]
+    fn places_that_seem_to_mean_another_symbol_are_shown_when_there_is_no_better_one() {
+        assert_eq!(
+            sites_used_in("src/server.rs", SERVERS, &OTHER_NEWS),
+            ["src/b.rs:1", "src/d.rs:2", "src/i.rs:1", "src/j.rs:2", "src/k.rs:2"]
+        );
+    }
+
+    #[test]
+    fn places_that_are_only_counted_are_reported_when_the_diff_shows_the_only_better_one() {
+        let caller = "fn a(count: u32) {\n    Server::new();\n}\n";
+        let changed = caller.replace("u32", "u64");
+        let context = gathered(
+            &[("src/server.rs", SERVERS[0]), ("src/a.rs", caller), OTHER_NEWS[0]],
+            &[("src/server.rs", Some(SERVERS[1])), ("src/a.rs", Some(&changed))],
+        );
+
+        assert_eq!(
+            shown(&context, Source::Callers),
+            [(
+                "Callers of new (src/server.rs)",
+                "The name new is also found in 1 other place, not shown, which may mean another new."
+            )]
+        );
+    }
+
+    #[test]
+    fn a_use_past_hundreds_of_another_symbols_is_still_found() {
+        let calls = "fn b() { Limiter::new(); }\n".repeat(300);
+        let sites = sites_used_in(
+            "src/server.rs",
+            SERVERS,
+            &[("src/b.rs", &calls), ("src/z.rs", "fn z() { Server::new(); }\n")],
+        );
+
+        assert_eq!(sites, ["src/z.rs:1"]);
+    }
+
+    #[test]
+    fn a_function_passed_as_a_value_is_found_when_the_index_knows_only_anothers_calls() {
+        let sites = sites_used_in(
+            "src/server.rs",
+            SERVERS,
+            &[
+                ("src/b.rs", "fn b() { Limiter::new(); }\n"),
+                ("src/c.rs", "fn c(v: Vec<u8>) { v.iter().map(Server::new); }\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["src/c.rs:1"]);
+    }
+
+    #[test]
+    fn a_path_through_the_implemented_trait_may_mean_the_symbol() {
+        let sites = sites_used_in(
+            "src/server.rs",
+            [
+                "impl Default for Server {\n    fn default() -> Server {\n        Server(1)\n    }\n}\n",
+                "impl Default for Server {\n    fn default() -> Server {\n        Server(2)\n    }\n}\n",
+            ],
+            &[
+                ("src/a.rs", "fn a() -> Server { Default::default() }\n"),
+                ("src/b.rs", "fn b() { String::default(); }\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["src/a.rs:1"]);
+    }
+
+    #[test]
+    fn a_removed_method_is_told_from_another_types_by_the_block_it_was_in() {
+        let sites = sites_used_in(
+            "src/server.rs",
+            [SERVERS[0], "impl Server {\n}\n"],
+            &[
+                ("src/a.rs", "fn a() { Server::new(); }\n"),
+                ("src/b.rs", "fn b() { Limiter::new(); }\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["src/a.rs:1"]);
+    }
+
+    #[test]
+    fn a_go_package_other_than_the_functions_own_comes_last() {
+        let go = |import: &str, call: &str| {
+            format!("package main\n\nimport {import}\n\nvar a = {call}\n")
+        };
+        let own = go("\"acme.dev/shop/limiter\"", "limiter.New()");
+        let aliased = go("errs \"acme.dev/shop/limiter\"", "errs.New()");
+        let errors = go("\"errors\"", "errors.New(\"b\")");
+        let contents = [
+            "package limiter\n\nfunc New() int {\n\treturn 1\n}\n",
+            "package limiter\n\nfunc New() int {\n\treturn 2\n}\n",
+        ];
+
+        let sites = sites_used_in(
+            "limiter/limiter.go",
+            contents,
+            &[("a.go", &aliased), ("b.go", &errors), ("c.go", &own)],
+        );
+        let only_errors = sites_used_in("limiter/limiter.go", contents, &[("b.go", &errors)]);
+
+        assert_eq!(sites, ["c.go:5", "a.go:5"]);
+        assert_eq!(only_errors, ["b.go:5"]);
+    }
+
+    #[test]
+    fn a_module_of_another_package_and_a_javascript_global_come_last() {
+        let codec = ["def loads(text):\n    return 1\n", "def loads(text):\n    return 2\n"];
+        let python = sites_used_in(
+            "shop/codec.py",
+            codec,
+            &[
+                ("a.py", "import shop\n\nshop.loads(1)\n"),
+                ("b.py", "import json\n\njson.loads(1)\n"),
+                ("c.py", "from shop import codec\n\ncodec.loads(1)\n"),
+            ],
+        );
+        let under_an_alias = sites_used_in(
+            "shop/codec.py",
+            codec,
+            &[
+                ("b.py", "codec.loads(1)\n"),
+                (
+                    "a.py",
+                    "try:\n    import shop.codec as json\nexcept ImportError:\n    import json\n\n\
+                 json.loads(1)\n",
+                ),
+            ],
+        );
+        let javascript = sites_used_in(
+            "src/codec.js",
+            [
+                "export function parse(text) {\n  return 1;\n}\n",
+                "export function parse(text) {\n  return 2;\n}\n",
+            ],
+            &[("a.js", "parse(1);\n"), ("b.ts", "JSON.parse(1);\n"), ("c.js", "codec.parse(1);\n")],
+        );
+
+        assert_eq!(python, ["c.py:3", "a.py:3"]);
+        assert_eq!(under_an_alias, ["b.py:1", "a.py:6"]);
+        assert_eq!(javascript, ["c.js:1", "a.js:1"]);
+    }
+
+    #[test]
+    fn a_line_that_requires_or_renames_a_value_is_a_use() {
+        let sites = sites_used_in(
+            "auth.js",
+            [
+                "export function verify(req) {\n  return 1;\n}\n",
+                "export function verify(req) {\n  return 2;\n}\n",
+            ],
+            &[
+                ("a.js", "module.exports.handler = require('./auth').verify;\n"),
+                ("b.js", "import { verify as check } from './auth';\ncheck(1);\n"),
+                ("c.js", "const { verify } = require('./auth');\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["a.js:1", "b.js:1"]);
+    }
+
+    #[test]
+    fn code_comes_before_text_and_vendored_files_are_left_out() {
+        let sites = sites_used_in(
+            "src/cfg.rs",
+            ["pub const MAX_CONN: u32 = 5;\n", "pub const MAX_CONN: u32 = 6;\n"],
+            &[
+                ("A.md", "MAX_CONN\n"),
+                ("vendor/x/use.rs", "fn f() { g(MAX_CONN) }\n"),
+                ("zed/use.rs", "fn f() { g(MAX_CONN) }\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["zed/use.rs:1", "A.md:1"]);
     }
 
     const SHOP_BEFORE: &str = "\

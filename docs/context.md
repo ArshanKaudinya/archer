@@ -36,7 +36,7 @@ left out from the bottom of this order up (see
 | `intent` | What the change was meant to do | [Intent](#intent): your latest requests to the agent, the commit messages, the branch name and, if you turn it on, the linked issue |
 | `notes` | Notes whose scope covers a changed file | [Notes](#notes) |
 | `changed_symbols` | The functions, methods and types the change touches, and any signature that changed | The code index, before and after the change |
-| `callers` | Up to 5 places that use each changed symbol, with 3 lines either side | The code index; `git grep -w` for other languages, and for a constant or function the index finds no use of |
+| `callers` | Up to 5 places that use each changed symbol, with 3 lines either side | The code index; `git grep -w` for other languages, and for a constant or function the index finds no likely use of |
 | `rules` | The rules from instruction files that cover the changed files | [Instruction files](#instruction-files) |
 | `static_analysis` | Warnings that linters report on the changed lines | [Analyzers](#analyzers) |
 | `past_findings` | Open and rejected findings on the changed files, with the reasons given, except the change's own | [Past findings](#past-findings) |
@@ -163,8 +163,16 @@ the names it uses and what it imports.
   function, and the other code sources are left out.
 - The index records calls and uses of types. Other uses, of a constant or of a function
   passed as a value, such as `pool.submit(handler)`, are found with `git grep -w` too: for
-  each changed constant, function or method the index finds no use of, unless its name is
-  defined in more than 5 places. Lines that only import the name are not shown.
+  each changed constant, function or method for which the index finds no use, or only uses
+  that seem to mean another symbol, unless its name is defined in more than 5 places. Code
+  comes before other text. Lines that only import the name are not shown, unless they give
+  it another name.
+- Uses are found by name, so some may mean another symbol of the same name. Those whose
+  text qualifies the name with the symbol's own type or module, such as `Server::new`, come
+  first. Those that seem to mean another symbol, such as `Limiter::new` when `Server::new`
+  changed, `errors.New`, `json.loads` or `JSON.parse`, are shown only when there is no
+  better one, and are counted among those not shown otherwise, since an alias or a re-export
+  can make that guess wrong. Vendored files and lockfiles are left out.
 
 ## Notes
 
