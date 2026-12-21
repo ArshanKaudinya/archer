@@ -47,6 +47,7 @@ const CORRECT: &str = "def total(prices):\n    result = 0\n    for price in pric
 const BUGGY: &str = "def total(prices):\n    result = 0\n    for price in prices[1:]:\n        result += price\n    return result\n";
 const EVIDENCE: &str = "for price in prices[1:]:";
 const BUG_LINE: u32 = 3;
+const REQUEST: &str = "Add up every price, the first one included";
 const TITLE: &str = "The first price is left out of the total";
 
 /// A git repository, a home, XDG directories and a Codex folder of its own, and a `claude`
@@ -120,6 +121,10 @@ impl Sandbox {
             .env("CODEX_HOME", self.codex_home())
             .env("ARCHER_MODEL_URL", &self.model_url)
             .env_remove("ARCHER_MODEL")
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_CI")
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -137,7 +142,19 @@ impl Sandbox {
     }
 
     fn git(&self, args: &[&str]) -> String {
-        let output = self.isolated(&mut Command::new("git")).args(args).output().unwrap();
+        Self::run_git(self.isolated(&mut Command::new("git")), args)
+    }
+
+    /// [`Sandbox::git`] in the environment Claude Code gives its Bash commands.
+    fn git_in_claude(&self, args: &[&str]) -> String {
+        let mut git = Command::new("git");
+        let git =
+            self.isolated(&mut git).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", SESSION);
+        Self::run_git(git, args)
+    }
+
+    fn run_git(git: &mut Command, args: &[&str]) -> String {
+        let output = git.args(args).output().unwrap();
         assert!(
             output.status.success(),
             "git {args:?}: {}",
@@ -327,6 +344,18 @@ printf '[mcp_servers.%s]\ncommand = "%s"\nargs = [%s]\n' "$name" "$command" "$ar
             "tool_use_id": "toolu_01ABC123",
             "duration_ms": ran_for,
         })
+    }
+
+    /// The transcript of a Claude Code session whose user asked for [`REQUEST`].
+    fn transcript(&self) -> PathBuf {
+        let path = self.root.join("transcript.jsonl");
+        let line = json!({
+            "type": "user",
+            "timestamp": "2025-01-01T00:00:00.000Z",
+            "message": { "role": "user", "content": REQUEST },
+        });
+        fs::write(&path, format!("{line}\n")).unwrap();
+        path
     }
 
     fn stop_input(&self) -> Value {
@@ -651,6 +680,75 @@ fn an_agent_commit_is_reviewed_and_its_finding_reaches_claude() {
     assert_eq!(sandbox.log(), "");
 }
 
+/// Whether `chat` asks for `pass` with [`REQUEST`] in its prompt.
+fn asks_with_the_request(chat: &Value, pass: &str) -> bool {
+    let user = chat["messages"][1]["content"].as_str().unwrap();
+    user.contains(REQUEST) && user.contains(&format!("\n<task pass=\"{pass}\">\n"))
+}
+
+#[test]
+fn a_claude_commit_waits_for_claudes_report_and_is_reviewed_against_the_request() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let mut engine = sandbox.start_engine();
+    engine.wait_for("model ready line", |line| line["kind"] == "model_ready");
+
+    let started = Instant::now();
+    fs::write(sandbox.repo().join(FILE), BUGGY).unwrap();
+    sandbox.git_in_claude(&["commit", "-q", "-am", "Skip the header row"]);
+    engine.wait_for("the git hook's report", |line| line["kind"] == "event_accepted");
+    // Longer than an idle engine takes to notice a job that is due.
+    thread::sleep(Duration::from_millis(1500));
+    assert!(!engine.output().contains("job_started"), "{}", engine.output());
+    let status = sandbox.archer(&["status", "--json"], "");
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["queue"], json!({ "queued": 1, "running": 0, "failed": 0 }));
+    let mut input = sandbox.tool_use_input("git commit -am 'Skip the header row'", started);
+    input["transcript_path"] = json!(sandbox.transcript());
+    let hook = sandbox.claude_hook("post-tool-use", &input);
+
+    assert_eq!(hook.status.code(), Some(2), "{}\n{}", stderr(&hook), engine.output());
+    let reviews = model.reviews();
+    for pass in ["correctness", "intent"] {
+        assert!(
+            reviews.iter().any(|chat| asks_with_the_request(chat, pass)),
+            "{pass}: {reviews:?}"
+        );
+    }
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn commits_of_one_claude_command_are_reviewed_as_one_range_against_the_request() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let base = sandbox.git(&["rev-parse", "HEAD"]);
+    let mut engine = sandbox.start_engine();
+    engine.wait_for("model ready line", |line| line["kind"] == "model_ready");
+
+    let started = Instant::now();
+    fs::write(sandbox.repo().join("tax.py"), "def tax(price):\n    return price / 5\n").unwrap();
+    sandbox.git(&["add", "tax.py"]);
+    sandbox.git_in_claude(&["commit", "-q", "-m", "Add the tax"]);
+    fs::write(sandbox.repo().join(FILE), BUGGY).unwrap();
+    sandbox.git_in_claude(&["commit", "-q", "-am", "Skip the header row"]);
+    let head = sandbox.git(&["rev-parse", "HEAD"]);
+    let mut input = sandbox.tool_use_input("git commit -m a && git commit -am b", started);
+    input["transcript_path"] = json!(sandbox.transcript());
+    let hook = sandbox.claude_hook("post-tool-use", &input);
+
+    assert_eq!(hook.status.code(), Some(2), "{}\n{}", stderr(&hook), engine.output());
+    let range = format!("{base}..{head}");
+    engine.wait_for("both commits joined into one range", |line| {
+        line["kind"] == "commits_joined" && line["target"] == range && line["commits"] == 2
+    });
+    let reviews = model.reviews();
+    assert!(reviews.iter().any(|chat| asks_with_the_request(chat, "intent")), "{reviews:?}");
+    assert_eq!(sandbox.log(), "");
+}
+
 #[test]
 fn an_agent_commit_is_reviewed_and_its_finding_reaches_codex() {
     let model = StubModel::start();
@@ -826,7 +924,7 @@ fn queue_as_claudes(sandbox: &Sandbox, commits: &[&str]) {
             priority: Priority::AgentCommit,
             agent: Some(Agent::Claude),
             session: Some(SESSION.to_owned()),
-            transcript: None,
+            transcript: Some(PathBuf::from("/home/ana/.claude/projects/shop/5f1c.jsonl")),
             requested: Request::Event,
         };
         assert!(matches!(queue::enqueue(&mut store, &job, now).unwrap(), Enqueued::New(_)));

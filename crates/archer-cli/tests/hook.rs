@@ -238,7 +238,7 @@ fn seed_job(
         priority: if session.is_some() { Priority::AgentCommit } else { Priority::UserCommit },
         agent: session.map(|(agent, _)| agent),
         session: session.map(|(_, session)| session.to_owned()),
-        transcript: None,
+        transcript: session.map(|(_, session)| format!("/home/ana/{session}.jsonl").into()),
         requested: Request::Event,
     };
     let (Enqueued::New(job)

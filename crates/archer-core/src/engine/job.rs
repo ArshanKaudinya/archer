@@ -274,9 +274,10 @@ pub(super) fn record(
 }
 
 /// Assembles `job`'s context from the same request `archer context` makes for its target, so
-/// that the review reads exactly what `archer context` shows. The calls are planned with the
-/// bytes per token the job planned with before, which it keeps the first time, so that a job
-/// run again sends the same prompts and the call cache answers them.
+/// that the review reads exactly what `archer context` shows. The transcript is read from the
+/// queue, because the agent may have reported it since the job was claimed. The calls are
+/// planned with the bytes per token the job planned with before, which it keeps the first
+/// time, so that a job run again sends the same prompts and the call cache answers them.
 fn context_of(
     store: &mut Store,
     reviewer: &Reviewer<'_>,
@@ -287,12 +288,13 @@ fn context_of(
     now: Timestamp,
 ) -> Result<Context, Failure> {
     let planned_ratio = queue::planned_ratio(store, job.id)?;
+    let transcript = queue::transcript(store, job.id)?;
     let config = reviewer.config;
     let embedder = || note_embedder(config);
     let request = Request {
         repo,
         target: &job.target,
-        transcript: job.transcript.as_deref(),
+        transcript: transcript.as_deref(),
         config,
         config_warnings: reviewer.config_warnings,
         reviewer: Ok(reviewer.backend),
@@ -1434,6 +1436,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::agent::Agent;
     use crate::finding::{
         Actor, Category, Filter, Finding, MinConfidence, NewFinding, Pass, Severity, Verdict,
     };
@@ -1960,6 +1963,39 @@ mod tests {
     fn review_requests(backend: &Recorded) -> usize {
         let requests = backend.requests.lock().unwrap();
         requests.iter().filter(|(_, user, _)| !user.starts_with("<instruction-file>")).count()
+    }
+
+    #[test]
+    fn a_transcript_reported_after_the_job_was_claimed_is_still_read() {
+        const REQUEST: &str = "Total every item, the last one included";
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let transcript = dir.path().join(".git/s1.jsonl");
+        let line = json!({
+            "type": "user",
+            "timestamp": "2025-01-01T00:00:00.000Z",
+            "message": { "role": "user", "content": REQUEST },
+        });
+        fs::write(&transcript, format!("{line}\n")).unwrap();
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second.clone()));
+        let report = NewJob {
+            repo,
+            worktree: dir.path().to_owned(),
+            target: Target::Commit(second),
+            priority: Priority::AgentCommit,
+            agent: Some(Agent::Claude),
+            session: Some("s1".to_owned()),
+            transcript: Some(transcript),
+            requested: JobRequest::Event,
+        };
+        queue::enqueue(&mut store, &report, T0).unwrap();
+        let backend = Recorded { replay: Replay::new(MODEL, []), requests: Mutex::default() };
+
+        Setting::new().run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let requests = backend.requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        assert!(requests.iter().all(|(_, user, _)| user.contains(REQUEST)), "{requests:?}");
     }
 
     #[test]

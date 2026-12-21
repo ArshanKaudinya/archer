@@ -678,7 +678,7 @@ trust     not trusted · see `archer trust`
 | --- | --- |
 | `engine` | `running`, or `` not running · start it with `archer` `` |
 | `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
-| `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty` |
+| `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued |
 | `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
 | `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`; `none yet` before the first review; or `not in a repository` |
 | `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC; `` not trusted · see `archer trust` ``; `` not trusted · trusted before, but this is a different repository at the same path; run `archer trust` again `` when the repository there was made again after you trusted it; or `` not trusted · this folder's `.git` file names the git directory of a trusted repository, but it is not one of that repository's worktrees `` |
@@ -1511,6 +1511,11 @@ The git hooks `archer init` installs run it: `post-commit` runs `notify commit`,
 `post-rewrite` runs `notify rewrite`, passing git's `<old> <new>` lines on stdin. It saves
 the event, then wakes the engine if it is running, so the cost is the same either way.
 `--agent` and `--session` name the agent and session that caused it, for agent adapters.
+Without either, a git command run by Claude Code is recorded as Claude's: Claude Code sets
+`CLAUDECODE=1` and `CLAUDE_CODE_SESSION_ID` for the commands it runs. A program you started
+from one of them, such as an editor, passes both on, so commits made there count as Claude's
+too. Codex run by Claude Code passes them on as well, so with `CODEX_THREAD_ID` or `CODEX_CI`
+set the commit is left for Codex's hook to tag. A session id an [event](data-model.md#events) may not carry is left out.
 How an event reaches the engine is in
 [data-model.md](data-model.md#getting-an-event-to-the-engine).
 

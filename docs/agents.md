@@ -18,13 +18,18 @@ cannot know, and carry findings back:
 
 - **Who made a commit.** When an agent commits, its hook reports the same commit again,
   tagged with the agent and its session. The two reports merge into one job, which then
-  runs before commits you made yourself.
+  runs before commits you made yourself. Git's hook tags a commit made in a Claude Code
+  command itself, from the environment Claude Code gives its commands, unless Codex made it
+  there.
 - **When a turn ends.** The agent's uncommitted changes are reviewed too.
 - **What the agent was asked.** Both reports carry the path of the session's transcript.
   The hook passes only the path and never reads the file. The review reads your latest
   requests to the agent from it as the change's intent (see
-  [context.md](context.md#intent)). Only Claude Code's transcript format is understood, so
-  a Codex session's requests do not reach the review.
+  [context.md](context.md#intent)). Claude's hook reports a commit only once the command
+  that made it has ended, so the review of a session's first commit waits for that, at most
+  10 seconds, as every commit does when Claude Code does not name its session (see
+  [data-model.md](data-model.md#waiting-for-the-transcript)). Only Claude Code's transcript
+  format is understood, so a Codex session's requests do not reach the review.
 - **Delivery.** Findings reach the session through the hooks: a commit's findings as soon
   as its review finishes, and any the session has not seen at the end of its turn and with
   your next prompt.

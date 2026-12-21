@@ -60,7 +60,7 @@ a single line of JSON, at most 64 KiB.
 | `target` | object | What to review; see below. Absent for `rewrite` |
 | `force` | boolean, optional | Only for `review`: review again even if already done |
 | `rewrites` | array of `[old, new]` commit pairs | Only for `rewrite`, from git's `post-rewrite` input. At most 256 pairs; a longer rewrite is sent as several events |
-| `agent` | `claude` · `codex` · `cursor` · `gemini`, optional | The agent that caused it, when an adapter knows |
+| `agent` | `claude` · `codex` · `cursor` · `gemini`, optional | The agent that caused it, when an adapter knows, or when git ran in one of its commands (see [commands.md](commands.md#archer-notify)) |
 | `session` | string, optional | The agent's session id: at most 256 bytes, no control characters |
 | `transcript` | string, optional | Absolute path of the agent session's transcript file, as the agent's hook reports it: at most 4096 bytes, no control characters. Only with `agent`, and never on `rewrite` |
 | `at` | integer | When it happened |
@@ -674,10 +674,14 @@ the range instead, and stays cancelled.
 Enqueueing a job that already exists merges into the existing row instead of failing:
 
 - `priority` becomes the lower (more urgent) of the two values.
-- `agent`, `session` and `transcript` are filled in if they are still empty. A git hook and
-  an agent adapter often report the same commit, and the agent's report must win. A session
-  and a transcript are taken only from the job's own agent, and a transcript only from its
-  own session, so a job never pairs one session with another's transcript.
+- `agent`, `session` and `transcript` are filled in if they are still empty, whatever the
+  job's state. A git hook and an agent adapter often report the same commit, and the git
+  hook knows less. A session and a transcript are taken only from the job's own agent, and a
+  transcript only from its own session, so a job never pairs one session with another's
+  transcript. A transcript the request itself carries replaces one the same session reported
+  before, whose file may have moved. For a commit joined into a range, the range's job is filled in too.
+- A `queued` job that was never claimed becomes due when the new request is due, if that is
+  sooner and the request names an agent or is yours (see [Waiting for the transcript](#waiting-for-the-transcript)).
 - A `review` event, which comes from you, puts a `failed` or `cancelled` job back to
   `queued`. A `done` job stays done unless the command was given `--force`. It also sets
   `requested` to `review`, and a commit joined into a range is answered by its range (see
@@ -693,22 +697,54 @@ Enqueueing a job that already exists merges into the existing row instead of fai
 | Uncommitted changes | 2 | `turn_end` |
 
 A `rewrite` event cancels the still-`queued` commit jobs of its old commits and, in the same
-transaction, enqueues each of their new commits with a commit event's priority and agent.
+transaction, enqueues each of their new commits with the priority, agent, session and
+transcript of the job it replaces: a rebase does not change whose work a commit is.
 A running job is left to finish. An event naming a new commit that does not exist is
 rejected whole. A pair whose old commit had no queued job enqueues nothing:
 
 - An amend's new commit is already reported by `post-commit`.
 - A commit already reviewed does not need reviewing again because it was rebased.
 
+### Waiting for the transcript
+
+Claude Code's hook reports a commit, with the session's transcript, only once the whole
+Bash command that made it has ended. Git's hook reports it as soon as it is made, and an
+idle engine would review it at once, without your request. So a job waits for the
+transcript, as `queued` with `next_attempt_at` 10 seconds after the engine took the event,
+when all of this holds:
+
+- it is a `commit` job, and a hook asked for it, not you;
+- its agent is `claude`, the only agent whose transcript a review reads;
+- the event has no transcript, and no earlier job of the session has one to take. A session
+  has one transcript, so once it is reported, the session's commits are not held up. A
+  commit without a session id cannot be matched to earlier jobs, so each waits, up to its own
+  report.
+
+It ends sooner when any event reports the session's transcript: the commit's own report, the
+report of a later commit of the same command, or the end of the turn. That event gives the
+transcript to all of the session's `queued` and `running` jobs without one, and makes those
+that waited due at once, together, so the commits of one command are joined. `archer
+review` of the commit ends the wait too.
+
+After 10 seconds the commit is reviewed without the request, so a command that commits and
+then tests for minutes, or an agent whose hook never reports, does not hold it up for long.
+A review reads its job's transcript from the database just before it assembles the context,
+so a report that comes between the claim and then still counts. The time due is stored, so a
+restart of the engine neither ends the wait nor starts it over. A waiting job counts as
+queued in `archer status`.
+
+A commit you make in a terminal has no agent and never waits, nor does Codex's.
+
 ### Joining queued commits
 
 When the worker claims a `commit` job, it looks for other `commit` jobs it can review in
 the same range:
 
-- queued and due, so a job waiting to retry is left out, and of the current
-  `pipeline_version`;
+- queued and due, so a job waiting to retry or for its transcript is left out, and of the
+  current `pipeline_version`;
 - from the same repository and worktree, with the same agent and session, or with none
-  when the claimed job has none;
+  when the claimed job has none. An agent's jobs without a session may come from different
+  sessions, so they are never joined;
 - queued by a hook: a job you asked for with `archer review` (`requested` is `review`) is
   never joined, nor joins others, because you asked for that commit;
 - on the claimed commit's chain, found with one `git rev-list --no-walk --parents` call:
@@ -726,8 +762,9 @@ transcript, and counts as many attempts as the joined commit claimed most often,
 claim included, so a commit that keeps failing keeps its backoff. Each cancelled job says
 `reviewed as part of the range 4abc2bb..3c697c4` in `error`, and names the range job in
 `joined_into`. The transaction checks every job again; when one has moved on since it was
-read, or a job for the range already exists, nothing is joined and the claimed job runs
-alone. Running and finished jobs are never joined.
+read, the claimed job's agent or session was reported since, or a job for the range already
+exists, nothing is joined and the claimed job runs alone. Running and finished jobs are
+never joined.
 
 A commit's review is its own job, or the range job its `joined_into` names:
 

@@ -387,6 +387,16 @@ your shell prompt, desktop notifications and git notes.
 
 ### Fixed
 
+- A review of Claude's commit reads your request even when the engine is idle. Git reports
+  the commit before Claude Code does, so its review used to start at once without the request
+  and skip the intent pass. Git's hook now recognises a commit made in a Claude Code command,
+  and the first such commit of a session waits for Claude Code's report, at most 10 seconds.
+  Your own commits are still reviewed at once.
+- A queued commit that is rebased keeps the agent and priority it had, so your commits do
+  not become Claude's when Claude rebases them.
+- Commits reviewed together as one range now take the agent, session and request the agent
+  reports after they were joined, so `delivery.max_rounds` counts their findings and Codex's
+  `Stop` hook waits for their review.
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.
 - Files whose names git quotes, such as `say "hi".rs`, are reviewed instead of failing the
   review.

@@ -20,7 +20,7 @@ use crate::store::Store;
 use crate::time::Timestamp;
 
 /// How long an idle worker waits for a wake-up before looking at the queue again, because
-/// a job retried later becomes due without any event.
+/// a job retried later, or done waiting for its agent's report, becomes due without any event.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 
 /// How long after one prune of the code index and the call cache the next is due. Wall-clock time, because a

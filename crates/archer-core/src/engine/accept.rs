@@ -50,8 +50,10 @@ pub(crate) enum AcceptError {
     },
 }
 
-/// Makes exactly the queue changes `event` calls for. The jobs record the canonical top
-/// level of the event's worktree, and commits are checked to exist before they are queued.
+/// Makes exactly the queue changes `event` calls for. A transcript it reports first goes to
+/// the session's other jobs, because the agent's hook reports only the last commit of a
+/// command. The jobs record the canonical top level of the event's worktree, and commits are
+/// checked to exist before they are queued.
 ///
 /// # Errors
 ///
@@ -77,6 +79,11 @@ pub(crate) fn accept(
 fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, Failure> {
     let repo = Repo::discover(event.worktree())?;
     let repo_id = queue::register_repo(store, repo.common_dir(), now)?;
+    if let (Some(agent), Some(session), Some(transcript)) =
+        (event.agent(), event.session(), event.transcript())
+    {
+        queue::share_transcript(store, agent, session, transcript, now)?;
+    }
     let job = |target, priority, requested| NewJob {
         repo: repo_id,
         worktree: repo.worktree().to_owned(),
@@ -120,13 +127,8 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
         EventKind::Rewrite(rewrites) => {
             let news: Vec<_> = rewrites.iter().map(|(_, new)| new.clone()).collect();
             repo.check_commits_exist(&news)?;
-            let replaced = queue::replace_queued_commits(
-                store,
-                repo_id,
-                rewrites,
-                |new| job(Target::Commit(new), commit_priority, Request::Event),
-                now,
-            )?;
+            let replaced =
+                queue::replace_queued_commits(store, repo_id, repo.worktree(), rewrites, now)?;
             return Ok(Accepted {
                 queued: replaced.queued,
                 cancelled: replaced.cancelled,
@@ -516,6 +518,25 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_end_with_the_transcript_ends_the_wait_of_the_sessions_commits() {
+        let (dir, _, head) = repo_with_two_commits();
+        let mut store = Store::open_in_memory().unwrap();
+        let from_session = |kind| {
+            event(dir.path(), kind).with_agent(Agent::Claude).with_session("s1".to_owned()).unwrap()
+        };
+        let accepted = accept_ok(&mut store, &from_session(EventKind::Commit(head)));
+        let waiting = the_one_job(&store, &accepted).id;
+        assert_eq!(queue::claim_next(&mut store, T0).unwrap(), None);
+
+        let transcript = PathBuf::from("/home/ana/.claude/s1.jsonl");
+        let turn_end = from_session(EventKind::TurnEnd).with_transcript(transcript.clone());
+        accept_ok(&mut store, &turn_end.unwrap());
+
+        let claimed = queue::claim_next(&mut store, T0).unwrap().unwrap();
+        assert_eq!((claimed.id, claimed.transcript), (waiting, Some(transcript)));
+    }
+
+    #[test]
     fn a_turn_end_after_the_changes_were_committed_cancels_their_queued_snapshot() {
         let (dir, _, _) = repo_with_two_commits();
         fs::write(dir.path().join("calc.py"), "total = 3\n").unwrap();
@@ -594,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrite_cancels_the_queued_old_commit_and_queues_the_new_one() {
+    fn a_rewrite_by_an_agent_queues_the_new_commit_as_whose_the_old_one_was() {
         let (dir, _, old) = repo_with_two_commits();
         let mut store = Store::open_in_memory().unwrap();
         let old_job = queue_commit(&mut store, dir.path(), &old);
@@ -610,8 +631,7 @@ mod tests {
         };
         let new_job = queue::get(&store, new_id).unwrap().unwrap();
         assert_eq!(new_job.target, Target::Commit(new));
-        assert_eq!(new_job.priority, Priority::AgentCommit);
-        assert_eq!(new_job.agent, Some(Agent::Claude));
+        assert_eq!((new_job.priority, new_job.agent), (Priority::UserCommit, None));
         assert_eq!(new_job.worktree, canonical(dir.path()));
         assert_eq!(queue::get(&store, old_job).unwrap().unwrap().state, JobState::Cancelled);
     }

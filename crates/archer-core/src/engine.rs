@@ -393,12 +393,10 @@ fn accept_and_wake(
     event: &Event,
 ) -> Result<Accepted, AcceptError> {
     let accepted = accept(store, event, Timestamp::now())?;
-    // A merge leaves a queued job as due as it was, and the worker polls for due jobs anyway.
-    if accepted
-        .queued
-        .iter()
-        .any(|(_, enqueued)| matches!(enqueued, Enqueued::New(_) | Enqueued::Requeued(_)))
-    {
+    let may_be_due = |enqueued: &Enqueued| {
+        matches!(enqueued, Enqueued::New(_) | Enqueued::Requeued(_) | Enqueued::Merged(_))
+    };
+    if accepted.queued.iter().any(|(_, enqueued)| may_be_due(enqueued)) {
         // A full channel already holds a wake-up, and a gone worker is noticed by the loop.
         let _ = wake.try_send(());
     }

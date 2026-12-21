@@ -266,7 +266,7 @@ mod tests {
                 priority: Priority::AgentCommit,
                 agent: Some(Agent::Claude),
                 session: Some("s1".to_owned()),
-                transcript: None,
+                transcript: Some(PathBuf::from("/home/ana/.claude/s1.jsonl")),
                 requested: Request::Event,
             }
         }

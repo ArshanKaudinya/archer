@@ -1,6 +1,6 @@
 //! The job queue: idempotent enqueueing, priorities, retries and cancellation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,6 +22,11 @@ pub(crate) const PIPELINE_VERSION: u32 = 9;
 
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+
+/// How long the review of a commit made by an agent's command waits for the agent's own hook
+/// to report the session's transcript, which it does only once the whole command has ended.
+/// Long enough for a push after the commit; a longer command is better reviewed while it runs.
+const TRANSCRIPT_WAIT: Duration = Duration::from_secs(10);
 
 const JOB_COLUMNS: &str = "id, repo_id, worktree, target_kind, target, priority, state, attempts, \
                            agent, session, transcript, error";
@@ -223,6 +228,17 @@ impl Request {
 }
 
 impl NewJob {
+    /// When a review of this job may start: at once, unless a report with the transcript of
+    /// the agent's session should follow soon, because git reported a commit of Claude
+    /// Code's, the only agent whose transcript a review reads.
+    fn due(&self, has_transcript: bool, now: Timestamp) -> Timestamp {
+        let expects_transcript = !has_transcript
+            && self.requested == Request::Event
+            && self.agent == Some(Agent::Claude)
+            && matches!(self.target, Target::Commit(_));
+        if expects_transcript { now.saturating_add(TRANSCRIPT_WAIT) } else { now }
+    }
+
     /// The states of an existing job with the same target that this request puts back in
     /// the queue. A snapshot revives a cancelled job because the worktree has returned to a
     /// state whose review was cancelled.
@@ -303,7 +319,7 @@ pub struct JobCost {
 /// How many jobs are in each state that needs attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobCounts {
-    /// Waiting to run, including those waiting for a retry.
+    /// Waiting to run, including those waiting for a retry or for their agent's report.
     pub queued: u32,
     /// Being reviewed now.
     pub running: u32,
@@ -404,6 +420,10 @@ pub fn find_repo(store: &Store, git_dir: &Path) -> Result<Option<RepoId>, QueueE
 /// pipeline version. A snapshot job also cancels every other queued snapshot job from the
 /// same worktree.
 ///
+/// A job without a transcript takes the one its agent's session reported before. While a
+/// commit of Claude Code's has none, its job is due 10 seconds from now, or as soon as a
+/// request of an agent's or yours that need not wait merges into it.
+///
 /// # Errors
 ///
 /// Fails if the worktree or transcript path is not UTF-8, the repository is not registered,
@@ -411,6 +431,50 @@ pub fn find_repo(store: &Store, git_dir: &Path) -> Result<Option<RepoId>, QueueE
 pub fn enqueue(store: &mut Store, job: &NewJob, now: Timestamp) -> Result<Enqueued, QueueError> {
     let paths = JobPaths::of(job)?;
     Ok(store.write(|tx| Ok(enqueue_in(tx, job, paths, now)?))?)
+}
+
+/// Gives `transcript`, which `agent` reported for its session `session`, to every unfinished
+/// job of that session that has none, and makes those that waited for it due.
+///
+/// # Errors
+///
+/// Fails if `transcript` is not UTF-8 or the database fails.
+pub(crate) fn share_transcript(
+    store: &mut Store,
+    agent: Agent,
+    session: &str,
+    transcript: &Path,
+    now: Timestamp,
+) -> Result<(), QueueError> {
+    let transcript = utf8(transcript)?;
+    Ok(store.write(|tx| {
+        tx.execute(
+            "UPDATE jobs SET transcript = ?3,
+                 next_attempt_at = CASE WHEN state = 'queued' AND attempts = 0
+                                        THEN min(next_attempt_at, ?4) ELSE next_attempt_at END
+             WHERE state IN ('queued', 'running') AND agent = ?1 AND session = ?2
+               AND transcript IS NULL",
+            params![agent.as_str(), session, transcript, now.as_millis()],
+        )?;
+        Ok(())
+    })?)
+}
+
+/// The transcript job `id` has now, which its agent may have reported after it was claimed.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn transcript(store: &Store, id: JobId) -> Result<Option<PathBuf>, StoreError> {
+    store.read(|conn| {
+        Ok(conn
+            .query_row("SELECT transcript FROM jobs WHERE id = ?1", [id.0], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .map(PathBuf::from))
+    })
 }
 
 /// Cancels the queued snapshot jobs of `repo` that came from `worktree`, and returns them.
@@ -439,36 +503,53 @@ pub(crate) struct Replaced {
 }
 
 /// For each `(old, new)` pair whose old commit has a queued job in `repo`, cancels that job
-/// and enqueues `replacement(new)`. Both happen in one transaction, so an old commit is
-/// never cancelled without its new commit being queued. A pair whose old commit has no
-/// queued job changes nothing, and a new commit shared by several pairs is enqueued once.
-/// An old commit joined into a range that is still queued counts as queued: the range is
-/// cancelled, and the other commits it joined go back in the queue on their own.
+/// and enqueues one for the new commit in `worktree`, with the cancelled job's priority,
+/// agent, session and transcript, because a rebase does not change whose work a commit is.
+/// Both happen in one transaction, so an old commit is never cancelled without its new
+/// commit being queued. A pair whose old commit has no queued job changes nothing, and a new
+/// commit shared by several pairs is enqueued once, for the first of them. An old commit
+/// joined into a range that is still queued counts as queued: the range is cancelled, and
+/// the other commits it joined go back in the queue on their own.
 ///
 /// # Errors
 ///
-/// Fails if a replacement's worktree or transcript path is not UTF-8 or the database fails;
-/// then nothing is changed.
+/// Fails if `worktree` is not UTF-8 or the database fails; then nothing is changed.
 pub(crate) fn replace_queued_commits(
     store: &mut Store,
     repo: RepoId,
+    worktree: &Path,
     rewrites: &[(CommitId, CommitId)],
-    replacement: impl Fn(CommitId) -> NewJob,
     now: Timestamp,
 ) -> Result<Replaced, QueueError> {
     let olds: Vec<CommitId> = rewrites.iter().map(|(old, _)| old.clone()).collect();
-    let replacements: Vec<NewJob> =
-        rewrites.iter().map(|(_, new)| replacement(new.clone())).collect();
-    let paths = replacements.iter().map(JobPaths::of).collect::<Result<Vec<_>, _>>()?;
+    let worktree_text = utf8(worktree)?;
     Ok(store.write(|tx| {
         let ranges = cancel_queued_ranges_joining(tx, repo, &olds, now)?;
         let cancelled = cancel_queued_commits_in(tx, repo, &olds, now)?;
-        let replaced: HashSet<&CommitId> = cancelled.iter().map(|(_, old)| old).collect();
+        let replaced: HashMap<&CommitId, &CancelledCommit> =
+            cancelled.iter().map(|cancelled| (&cancelled.commit, cancelled)).collect();
         let mut enqueued_news = HashSet::new();
         let mut queued = Vec::new();
-        for (((old, new), job), paths) in rewrites.iter().zip(&replacements).zip(paths) {
-            if replaced.contains(old) && enqueued_news.insert(new) {
-                let enqueued = enqueue_in(tx, job, paths, now)?;
+        for (old, new) in rewrites {
+            if let Some(cancelled) = replaced.get(old)
+                && enqueued_news.insert(new)
+            {
+                let old_job = cancelled.job.as_ref();
+                let job = NewJob {
+                    repo,
+                    worktree: worktree.to_owned(),
+                    target: Target::Commit(new.clone()),
+                    priority: old_job.map_or(Priority::UserCommit, |job| job.priority),
+                    agent: old_job.and_then(|job| job.agent),
+                    session: old_job.and_then(|job| job.session.clone()),
+                    transcript: old_job.and_then(|job| job.transcript.clone()),
+                    requested: Request::Event,
+                };
+                let paths = JobPaths {
+                    worktree: worktree_text,
+                    transcript: job.transcript.as_deref().and_then(Path::to_str),
+                };
+                let enqueued = enqueue_in(tx, &job, paths, now)?;
                 let (Enqueued::New(id)
                 | Enqueued::Requeued(id)
                 | Enqueued::Merged(id)
@@ -477,7 +558,7 @@ pub(crate) fn replace_queued_commits(
                 queued.push((id, enqueued));
             }
         }
-        let cancelled = ranges.into_iter().chain(cancelled.into_iter().map(|(id, _)| id));
+        let cancelled = ranges.into_iter().chain(cancelled.iter().map(|cancelled| cancelled.id));
         Ok(Replaced { cancelled: cancelled.collect(), queued })
     })?)
 }
@@ -550,7 +631,13 @@ fn enqueue_in(
     paths: JobPaths<'_>,
     now: Timestamp,
 ) -> rusqlite::Result<Enqueued> {
-    let JobPaths { worktree, transcript } = paths;
+    let worktree = paths.worktree;
+    let transcript = match paths.transcript {
+        Some(transcript) => Some(transcript.to_owned()),
+        None => session_transcript(tx, job)?,
+    };
+    let transcript = transcript.as_deref();
+    let due = job.due(transcript.is_some(), now);
     let kind = job.target.kind();
     let target = job.target.encode();
     let revives = job.revives();
@@ -580,6 +667,8 @@ fn enqueue_in(
         && !forced
         && !revives_state(range_state)
     {
+        fill_in(tx, *own, job, transcript)?;
+        fill_in(tx, *range, job, transcript)?;
         return Ok(match range_state.as_str() {
             "done" => Enqueued::AlreadyDone(*range),
             "failed" | "cancelled" => Enqueued::Unchanged(*own),
@@ -590,20 +679,17 @@ fn enqueue_in(
         "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version, priority,
                            state, next_attempt_at, agent, session, transcript, requested,
                            created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?14, ?7, ?7)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?16, ?8, ?9, ?10, ?14, ?7, ?7)
          ON CONFLICT (repo_id, target_kind, target, pipeline_version) DO UPDATE SET
-             priority = min(priority, excluded.priority),
-             agent = coalesce(agent, excluded.agent),
-             session = CASE WHEN session IS NULL AND (agent IS NULL OR agent = excluded.agent)
-                            THEN excluded.session ELSE session END,
-             transcript = CASE WHEN transcript IS NULL
-                                    AND (agent IS NULL OR agent = excluded.agent)
-                                    AND (session IS NULL OR session = excluded.session)
-                               THEN excluded.transcript ELSE transcript END,
              state = CASE WHEN state IN (?11, ?12, ?13) THEN 'queued' ELSE state END,
              attempts = CASE WHEN state IN (?11, ?12, ?13) THEN 0 ELSE attempts END,
              next_attempt_at = CASE WHEN state IN (?11, ?12, ?13)
-                                    THEN excluded.next_attempt_at ELSE next_attempt_at END,
+                                    THEN excluded.next_attempt_at
+                                    WHEN state = 'queued' AND attempts = 0
+                                         AND (excluded.agent IS NOT NULL
+                                              OR excluded.requested = 'review')
+                                    THEN min(next_attempt_at, excluded.next_attempt_at)
+                                    ELSE next_attempt_at END,
              joined_into = CASE WHEN state IN (?11, ?12, ?13) THEN NULL ELSE joined_into END,
              token_ratio = CASE WHEN ?15 AND state IN (?11, ?12, ?13)
                                 THEN NULL ELSE token_ratio END,
@@ -626,10 +712,12 @@ fn enqueue_in(
             revivable(2),
             job.requested.stored(),
             forced,
+            due.as_millis(),
         ],
         |row| row.get(0),
     )?;
     let id = JobId(id);
+    fill_in(tx, id, job, transcript)?;
     if let Target::Snapshot(_) = job.target {
         cancel_queued_snapshots_in(tx, job.repo, worktree, Some(id), now)?;
     }
@@ -640,6 +728,53 @@ fn enqueue_in(
         Some("failed" | "cancelled") => Enqueued::Unchanged(id),
         Some(_) => Enqueued::Merged(id),
     })
+}
+
+/// The transcript the agent's session of `job` reported with an earlier job, if any.
+fn session_transcript(tx: &Connection, job: &NewJob) -> rusqlite::Result<Option<String>> {
+    let (Some(agent), Some(session)) = (job.agent, &job.session) else {
+        return Ok(None);
+    };
+    tx.prepare_cached(
+        "SELECT transcript FROM jobs
+         WHERE agent = ?1 AND session = ?2 AND transcript IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+    )?
+    .query_row(params![agent.as_str(), session], |row| row.get(0))
+    .optional()
+}
+
+/// Raises the priority of the existing job `id` to that of `job`, and fills in what is still
+/// empty of its agent, session and transcript, never pairing one session with another's
+/// transcript. A transcript that `job` itself carries, rather than takes from an earlier job,
+/// replaces that of the same session, whose file may have moved.
+fn fill_in(
+    tx: &Connection,
+    id: JobId,
+    job: &NewJob,
+    transcript: Option<&str>,
+) -> rusqlite::Result<usize> {
+    tx.prepare_cached(
+        "UPDATE jobs SET
+             priority = min(priority, ?2),
+             agent = coalesce(agent, ?3),
+             session = CASE WHEN session IS NULL AND (agent IS NULL OR agent = ?3)
+                            THEN ?4 ELSE session END,
+             transcript = CASE WHEN ?6 AND agent = ?3 AND session = ?4 THEN ?5
+                               WHEN transcript IS NULL
+                                    AND (agent IS NULL OR agent = ?3)
+                                    AND (session IS NULL OR session = ?4)
+                               THEN ?5 ELSE transcript END
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        id.0,
+        job.priority.value(),
+        job.agent.map(Agent::as_str),
+        job.session,
+        transcript,
+        job.transcript.is_some(),
+    ])
 }
 
 fn cancel_queued_snapshots_in(
@@ -661,24 +796,31 @@ fn cancel_queued_snapshots_in(
     .collect()
 }
 
+/// A queued commit job that was cancelled.
+struct CancelledCommit {
+    id: JobId,
+    commit: CommitId,
+    /// The job as it was, unless its row is malformed.
+    job: Option<Job>,
+}
+
 fn cancel_queued_commits_in(
     tx: &Connection,
     repo: RepoId,
     commits: &[CommitId],
     now: Timestamp,
-) -> rusqlite::Result<Vec<(JobId, CommitId)>> {
-    let mut cancel = tx.prepare_cached(
+) -> rusqlite::Result<Vec<CancelledCommit>> {
+    let mut cancel = tx.prepare_cached(&format!(
         "UPDATE jobs SET state = 'cancelled', updated_at = ?3
          WHERE repo_id = ?1 AND target_kind = 'commit' AND target = ?2 AND state = 'queued'
-         RETURNING id",
-    )?;
+         RETURNING {JOB_COLUMNS}"
+    ))?;
     let mut cancelled = Vec::new();
     for commit in commits {
-        let ids = cancel.query_map(params![repo.0, commit.as_str(), now.as_millis()], |row| {
-            row.get(0).map(JobId)
-        })?;
-        for id in ids {
-            cancelled.push((id?, commit.clone()));
+        let args = params![repo.0, commit.as_str(), now.as_millis()];
+        for row in cancel.query_map(args, read_job)? {
+            let (id, job) = row?;
+            cancelled.push(CancelledCommit { id, commit: commit.clone(), job: job.ok() });
         }
     }
     Ok(cancelled)
@@ -686,11 +828,13 @@ fn cancel_queued_commits_in(
 
 /// What makes job `j` one that can join job `c`, which was claimed, into one range: `j` is
 /// a commit job queued by a hook, of the same pipeline version, repository, worktree, agent
-/// and session as `c`, and neither job is one you asked for with `archer review`.
+/// and session as `c`, and neither job is one you asked for with `archer review`. An agent's
+/// jobs without a session may come from different ones, so they join nothing.
 const JOINS_CLAIMED: &str = "j.id != c.id AND j.target_kind = 'commit' AND j.state = 'queued'
      AND j.requested = 'event' AND c.requested = 'event'
      AND j.pipeline_version = c.pipeline_version AND j.repo_id = c.repo_id
-     AND j.worktree = c.worktree AND j.agent IS c.agent AND j.session IS c.session";
+     AND j.worktree = c.worktree AND j.agent IS c.agent AND j.session IS c.session
+     AND (c.agent IS NULL OR c.session IS NOT NULL)";
 
 /// The queued commit jobs that could be reviewed in one range with `claimed`, due by `now`,
 /// oldest first: see [`JOINS_CLAIMED`]. A job whose commit cannot be read is left out, to
@@ -730,9 +874,9 @@ pub(crate) fn joinable_commits(
 /// transcript of `claimed`, and counts as many attempts as the joined job claimed most
 /// often, this claim included, so a commit that keeps failing keeps its backoff.
 ///
-/// Changes nothing and returns `None` when `claimed` is no longer running, one of `joined`
-/// can no longer join it (see [`JOINS_CLAIMED`]) or is not due, or a job for the range
-/// already exists.
+/// Changes nothing and returns `None` when `claimed` is no longer running or was given an
+/// agent or session since it was claimed, one of `joined` can no longer join it (see
+/// [`JOINS_CLAIMED`]) or is not due, or a job for the range already exists.
 ///
 /// # Errors
 ///
@@ -762,8 +906,8 @@ pub(crate) fn join_into_range(
             .query_row(
                 "SELECT attempts FROM jobs
                  WHERE id = ?1 AND state = 'running' AND target_kind = 'commit'
-                   AND requested = 'event'",
-                [claimed.id.0],
+                   AND requested = 'event' AND agent IS ?2 AND session IS ?3",
+                params![claimed.id.0, claimed.agent.map(Agent::as_str), claimed.session],
                 |row| row.get::<_, u32>(0),
             )
             .optional()?
@@ -1362,7 +1506,8 @@ mod tests {
         commits: &[CommitId],
         now: Timestamp,
     ) -> Result<Vec<(JobId, CommitId)>, StoreError> {
-        store.write(|tx| Ok(cancel_queued_commits_in(tx, repo, commits, now)?))
+        let cancelled = store.write(|tx| Ok(cancel_queued_commits_in(tx, repo, commits, now)?))?;
+        Ok(cancelled.into_iter().map(|cancelled| (cancelled.id, cancelled.commit)).collect())
     }
 
     fn setup() -> (Store, RepoId) {
@@ -1539,7 +1684,7 @@ mod tests {
     }
 
     #[test]
-    fn merging_fills_the_transcript_once_and_never_overwrites_it() {
+    fn a_session_reporting_a_new_transcript_path_replaces_the_one_it_reported_before() {
         let (mut store, repo) = setup();
         let mut job = new_job(repo, Target::Commit(commit('a')));
         let id = id_of(enqueue(&mut store, &job, T0).unwrap());
@@ -1552,11 +1697,77 @@ mod tests {
         let filled = self::job(&store, id).transcript;
         assert_eq!(filled.as_deref(), Some(Path::new("/home/ana/.claude/s1.jsonl")));
 
-        job.transcript = Some(PathBuf::from("/home/ana/.claude/other.jsonl"));
-        enqueue(&mut store, &job, T0).unwrap();
         job.transcript = None;
         enqueue(&mut store, &job, T0).unwrap();
         assert_eq!(self::job(&store, id).transcript, filled);
+        job.transcript = Some(PathBuf::from("/home/ana/moved/s1.jsonl"));
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(self::job(&store, id).transcript, job.transcript);
+    }
+
+    #[test]
+    fn a_commits_own_report_replaces_the_transcript_its_session_reported_before() {
+        let (mut store, repo) = setup();
+        enqueue(&mut store, &agent_commit(repo, 'a'), T0).unwrap();
+        let id = id_of(enqueue(&mut store, &commit_in_claude(repo, 'b'), T0).unwrap());
+        let moved = Some(PathBuf::from("/home/ana/moved/s1.jsonl"));
+
+        let report = NewJob { transcript: moved.clone(), ..agent_commit(repo, 'b') };
+        enqueue(&mut store, &report, at(1)).unwrap();
+
+        assert_eq!(job(&store, id).transcript, moved);
+    }
+
+    #[test]
+    fn a_rebased_commit_keeps_the_agent_session_transcript_and_priority_it_had() {
+        let (mut store, repo) = setup();
+        let yours = new_job(repo, Target::Commit(commit('a')));
+        for job in [&yours, &agent_commit(repo, 'b')] {
+            enqueue(&mut store, job, T0).unwrap();
+        }
+        let rewrites = [(commit('a'), commit('c')), (commit('b'), commit('d'))];
+
+        let replaced =
+            replace_queued_commits(&mut store, repo, Path::new("/src/shop"), &rewrites, at(1))
+                .unwrap();
+
+        let [(yours, _), (claudes, _)] = replaced.queued[..] else {
+            panic!("expected two new jobs, got {:?}", replaced.queued);
+        };
+        let claimed = [(); 2].map(|()| claim_next(&mut store, at(1)).unwrap().unwrap());
+        assert_eq!(claimed.each_ref().map(|job| job.id), [claudes, yours], "neither waits");
+        let [claudes, yours] = claimed;
+        assert!(claudes.is_from_session(Agent::Claude, "s1"), "{claudes:?}");
+        assert_eq!(claudes.transcript, agent_commit(repo, 'b').transcript);
+        assert_eq!(claudes.priority, Priority::AgentCommit);
+        assert_eq!((yours.agent, yours.session, yours.transcript), (None, None, None));
+        assert_eq!(yours.priority, Priority::UserCommit);
+    }
+
+    #[test]
+    fn claudes_amend_of_your_queued_commit_still_waits_for_its_transcript() {
+        let (mut store, repo) = setup();
+        enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap();
+        enqueue(&mut store, &commit_in_claude(repo, 'b'), T0).unwrap();
+
+        let amend = [(commit('a'), commit('b'))];
+        replace_queued_commits(&mut store, repo, Path::new("/src/shop"), &amend, at(1)).unwrap();
+
+        assert_eq!(claim_next(&mut store, at(1)).unwrap(), None);
+    }
+
+    #[test]
+    fn an_agents_commits_without_a_session_are_never_joined() {
+        let (mut store, repo) = setup();
+        for c in ['a', 'b'] {
+            let job = NewJob { session: None, ..commit_in_claude(repo, c) };
+            enqueue(&mut store, &job, T0).unwrap();
+        }
+        let due = at(millis(TRANSCRIPT_WAIT));
+
+        let claimed = claim_next(&mut store, due).unwrap().unwrap();
+
+        assert_eq!(joinable_commits(&store, &claimed, due).unwrap(), []);
     }
 
     #[test]
@@ -1585,6 +1796,99 @@ mod tests {
             (filled.session.as_deref(), filled.transcript.as_deref()),
             (Some("s1"), Some(Path::new("/home/ana/.claude/s1.jsonl")))
         );
+    }
+
+    /// A commit as git's hook reports it from a command Claude Code runs.
+    fn commit_in_claude(repo: RepoId, c: char) -> NewJob {
+        NewJob { transcript: None, ..agent_commit(repo, c) }
+    }
+
+    fn millis(duration: Duration) -> i64 {
+        i64::try_from(duration.as_millis()).unwrap()
+    }
+
+    #[test]
+    fn a_claude_commit_waits_for_its_transcript_but_no_longer_than_the_limit() {
+        let limit = millis(TRANSCRIPT_WAIT);
+        let (mut store, repo) = setup();
+        enqueue(&mut store, &commit_in_claude(repo, 'a'), T0).unwrap();
+        enqueue(&mut store, &commit_in_claude(repo, 'a'), at(5)).unwrap();
+
+        assert_eq!(claim_next(&mut store, at(limit - 1)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(limit)).unwrap().unwrap().transcript, None);
+    }
+
+    #[test]
+    fn a_waiting_claude_commit_is_due_at_once_when_it_is_reported_or_asked_for() {
+        let (_, repo) = setup();
+        let waiting = commit_in_claude(repo, 'a');
+        let report = agent_commit(repo, 'a');
+        let requested = Request::Review { force: false };
+        let asked = NewJob { requested, ..new_job(repo, waiting.target.clone()) };
+        for (first, second) in [
+            (waiting.clone(), &report),
+            (NewJob { session: None, ..waiting.clone() }, &report),
+            (waiting, &asked),
+        ] {
+            let (mut store, _) = setup();
+            let id = id_of(enqueue(&mut store, &first, T0).unwrap());
+
+            assert_eq!(enqueue(&mut store, second, at(1)).unwrap(), Enqueued::Merged(id));
+
+            let claimed = claim_next(&mut store, at(1)).unwrap().unwrap();
+            assert_eq!((claimed.id, &claimed.transcript), (id, &second.transcript));
+        }
+    }
+
+    #[test]
+    fn only_a_claude_commit_waits_for_a_transcript() {
+        let (mut store, repo) = setup();
+        let claude = commit_in_claude(repo, 'a');
+        for job in [
+            new_job(repo, Target::Commit(commit('b'))),
+            NewJob { agent: Some(Agent::Codex), ..commit_in_claude(repo, 'c') },
+            NewJob { requested: Request::Review { force: false }, ..commit_in_claude(repo, 'd') },
+            NewJob { target: snapshot(Some('a'), 'e'), ..claude },
+        ] {
+            let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+            assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, id);
+        }
+    }
+
+    #[test]
+    fn a_later_commit_of_a_session_takes_its_transcript_and_does_not_wait() {
+        let (mut store, repo) = setup();
+        run_to_done(&mut store, &agent_commit(repo, 'a'));
+        let other = NewJob { session: Some("s2".to_owned()), ..commit_in_claude(repo, 'c') };
+
+        enqueue(&mut store, &other, T0).unwrap();
+        let later = id_of(enqueue(&mut store, &commit_in_claude(repo, 'b'), T0).unwrap());
+
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        assert_eq!((claimed.id, claimed.transcript), (later, agent_commit(repo, 'a').transcript));
+        assert_eq!(claim_next(&mut store, T0).unwrap(), None, "the other session's still waits");
+    }
+
+    #[test]
+    fn a_shared_transcript_reaches_the_sessions_unfinished_jobs_and_keeps_a_retrys_backoff() {
+        let (mut store, repo) = setup();
+        let ids = ['a', 'b', 'c']
+            .map(|c| id_of(enqueue(&mut store, &commit_in_claude(repo, c), T0).unwrap()));
+        let [retrying, running, waiting] = ids;
+        let expired = at(millis(TRANSCRIPT_WAIT));
+        assert_eq!(claim_next(&mut store, expired).unwrap().unwrap().id, retrying);
+        let retry_at = retry_later(&mut store, retrying, "busy", expired).unwrap();
+        assert_eq!(claim_next(&mut store, expired).unwrap().unwrap().id, running);
+        let path = Path::new("/home/ana/.claude/s1.jsonl");
+
+        share_transcript(&mut store, Agent::Claude, "s1", path, T0).unwrap();
+
+        for id in ids {
+            assert_eq!(transcript(&store, id).unwrap().as_deref(), Some(path));
+        }
+        assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, waiting);
+        assert_eq!(claim_next(&mut store, expired).unwrap(), None);
+        assert_eq!(claim_next(&mut store, retry_at).unwrap().unwrap().id, retrying);
     }
 
     #[test]
@@ -1803,14 +2107,9 @@ mod tests {
             (commit('d'), commit('1')),
         ];
 
-        let replaced = replace_queued_commits(
-            &mut store,
-            repo,
-            &rewrites,
-            |new| new_job(repo, Target::Commit(new)),
-            at(1),
-        )
-        .unwrap();
+        let replaced =
+            replace_queued_commits(&mut store, repo, Path::new("/src/shop"), &rewrites, at(1))
+                .unwrap();
 
         assert_eq!(replaced.cancelled, [squashed_first, squashed_second]);
         let [(id, Enqueued::New(new_id))] = replaced.queued[..] else {
@@ -2389,6 +2688,32 @@ mod tests {
     }
 
     #[test]
+    fn an_agents_report_of_a_joined_commit_reaches_its_range() {
+        let (mut store, repo) = setup();
+        for c in ['a', 'b', 'c'] {
+            enqueue(&mut store, &new_job(repo, Target::Commit(commit(c))), T0).unwrap();
+        }
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        let waiting: Vec<JobId> =
+            joinable_commits(&store, &claimed, T0).unwrap().into_iter().map(|(id, _)| id).collect();
+        let range = join_into_range(&mut store, &claimed, &waiting, commit('0'), commit('c'), T0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((range.agent, &range.session, &range.transcript), (None, &None, &None));
+
+        let report = agent_commit(repo, 'c');
+        assert_eq!(enqueue(&mut store, &report, at(1)).unwrap(), Enqueued::Merged(range.id));
+
+        let own = find_job(&store, repo, &report.target).unwrap().unwrap().id;
+        for id in [range.id, own] {
+            let told = job(&store, id);
+            assert_eq!(told.priority, Priority::AgentCommit);
+            assert!(told.is_from_session(Agent::Claude, "s1"), "{told:?}");
+            assert_eq!(told.transcript, report.transcript);
+        }
+    }
+
+    #[test]
     fn a_forced_review_of_a_joined_commit_revives_its_own_job() {
         let (mut store, repo) = setup();
         joined_abc(&mut store, repo);
@@ -2534,8 +2859,8 @@ mod tests {
         let replaced = replace_queued_commits(
             &mut store,
             repo,
+            Path::new("/src/shop"),
             &[(commit('c'), commit('d'))],
-            |new| agent_commit(repo, new.as_str().chars().next().unwrap()),
             T0,
         )
         .unwrap();
@@ -2558,8 +2883,8 @@ mod tests {
         let replaced = replace_queued_commits(
             &mut store,
             repo,
+            Path::new("/src/shop"),
             &[(commit('c'), commit('d'))],
-            |new| agent_commit(repo, new.as_str().chars().next().unwrap()),
             T0,
         )
         .unwrap();
@@ -2589,6 +2914,25 @@ mod tests {
         let claimed = claim_next(&mut store, T0).unwrap().unwrap();
         assert_eq!(claimed.id, b);
         assert_eq!(joinable_commits(&store, &claimed, T0).unwrap(), []);
+    }
+
+    #[test]
+    fn a_job_whose_agent_was_reported_since_it_was_claimed_is_not_joined() {
+        let (mut store, repo) = setup();
+        for c in ['a', 'b'] {
+            enqueue(&mut store, &new_job(repo, Target::Commit(commit(c))), T0).unwrap();
+        }
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        let [(b, _)] = joinable_commits(&store, &claimed, T0).unwrap()[..] else {
+            panic!("expected one commit to join");
+        };
+        for c in ['a', 'b'] {
+            enqueue(&mut store, &agent_commit(repo, c), T0).unwrap();
+        }
+
+        let range = join_into_range(&mut store, &claimed, &[b], commit('0'), commit('b'), T0);
+
+        assert_eq!(range.unwrap(), None);
     }
 
     #[test]
