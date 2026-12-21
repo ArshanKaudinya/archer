@@ -56,6 +56,13 @@ pub(crate) struct Screen {
     mode: Mode,
     /// The outcome of the last change, or why the findings could not be read again.
     status: Option<String>,
+    /// The finding you just asked to change, until the findings are read again, so that its
+    /// leaving the list is known to be your doing.
+    changing: Option<FindingId>,
+    /// The finding that was selected when it was resolved elsewhere, which moved the selection
+    /// to another. The next action key was meant for it, so that key acts on nothing, unless
+    /// you move first.
+    resolved_elsewhere: Option<FindingId>,
     /// The furthest a finding shown in full can scroll at the terminal's current size.
     scroll_limit: u16,
 }
@@ -63,7 +70,16 @@ pub(crate) struct Screen {
 impl Screen {
     /// A list of `findings`, read at `read_at`, with the first selected.
     pub(crate) fn new(findings: Vec<Finding>, read_at: Timestamp) -> Screen {
-        Screen { findings, read_at, selected: 0, mode: Mode::List, status: None, scroll_limit: 0 }
+        Screen {
+            findings,
+            read_at,
+            selected: 0,
+            mode: Mode::List,
+            status: None,
+            changing: None,
+            resolved_elsewhere: None,
+            scroll_limit: 0,
+        }
     }
 
     pub(crate) fn findings(&self) -> &[Finding] {
@@ -83,8 +99,20 @@ impl Screen {
         &self.mode
     }
 
-    pub(crate) fn status(&self) -> Option<&str> {
-        self.status.as_deref()
+    /// What the status line says: the outcome of the last change, or else that the selection
+    /// moved because its finding was resolved elsewhere.
+    pub(crate) fn status(&self) -> Option<String> {
+        self.status.clone().or_else(|| {
+            let gone = self.resolved_elsewhere?;
+            Some(match self.selected_id() {
+                Some(id) => format!("#{gone} was resolved elsewhere. Now on #{id}."),
+                None => format!("#{gone} was resolved elsewhere."),
+            })
+        })
+    }
+
+    fn selected_id(&self) -> Option<FindingId> {
+        self.findings.get(self.selected).map(|finding| finding.id)
     }
 
     /// The finding `id`, if it is still listed.
@@ -110,18 +138,24 @@ impl Screen {
     }
 
     fn on_list_key(mut self, key: Key) -> (Screen, Option<Effect>) {
-        let id = self.findings.get(self.selected).map(|finding| finding.id);
-        match (key, id) {
+        match (key, self.selected_id()) {
             (Key::Char('q') | Key::Esc, _) => return (self, Some(Effect::Quit)),
-            (Key::Up | Key::Char('k'), _) => self.selected = self.selected.saturating_sub(1),
-            (Key::Down | Key::Char('j'), _) => {
-                self.selected = (self.selected + 1).min(self.findings.len().saturating_sub(1));
+            (Key::Up | Key::Char('k'), _) => self.select(self.selected.saturating_sub(1)),
+            (Key::Down | Key::Char('j'), _) => self.select(self.selected + 1),
+            (Key::Enter, Some(id)) => {
+                self.resolved_elsewhere = None;
+                self.mode = Mode::Detail { id, scroll: 0 };
             }
-            (Key::Enter, Some(id)) => self.mode = Mode::Detail { id, scroll: 0 },
             (_, Some(id)) => return self.act(id, key),
             (_, None) => {}
         }
         (self, None)
+    }
+
+    /// Selects `row`, or the last one there is, as you asked.
+    fn select(&mut self, row: usize) {
+        self.selected = row.min(self.findings.len().saturating_sub(1));
+        self.resolved_elsewhere = None;
     }
 
     fn on_detail_key(mut self, id: FindingId, scroll: u16, key: Key) -> (Screen, Option<Effect>) {
@@ -150,6 +184,7 @@ impl Screen {
             Key::Enter => {
                 let change =
                     Change::Verdict { id, verdict: Verdict::Rejected, reason: Some(input) };
+                self.changing = Some(id);
                 return (self, Some(Effect::Change(change)));
             }
             Key::Esc => return (self, None),
@@ -163,9 +198,18 @@ impl Screen {
         (self, None)
     }
 
-    /// What an action key does to finding `id`: records a change, or asks for a reason.
-    /// Any other key does nothing.
+    /// What an action key does to finding `id`: records a change, or asks for a reason, but
+    /// nothing when it was meant for a finding resolved elsewhere. Any other key does nothing.
     fn act(mut self, id: FindingId, key: Key) -> (Screen, Option<Effect>) {
+        if let (Key::Char(pressed @ ('a' | 'f' | 'r' | 's' | 'S')), Some(gone)) =
+            (key, self.resolved_elsewhere)
+        {
+            self.resolved_elsewhere = None;
+            self.status = Some(format!(
+                "#{gone} was resolved elsewhere. Now on #{id}: press {pressed} again to act on it."
+            ));
+            return (self, None);
+        }
         let change = match key {
             Key::Char('a') => Change::Verdict { id, verdict: Verdict::Accepted, reason: None },
             Key::Char('f') => Change::Verdict { id, verdict: Verdict::Fixed, reason: None },
@@ -177,6 +221,7 @@ impl Screen {
             }
             _ => return (self, None),
         };
+        self.changing = Some(id);
         (self, Some(Effect::Change(change)))
     }
 
@@ -189,21 +234,25 @@ impl Screen {
     }
 
     /// The screen with `findings`, read again at `read_at`. The selection stays on the same
-    /// finding while it is listed, and on the same row otherwise. A finding shown in full
-    /// that is no longer listed goes back to the list, saying so.
+    /// finding while it is listed, and on the same row otherwise. When a finding other than
+    /// the one you just changed left the list from under the selection, the status line says
+    /// so, and the next action key acts on nothing. A finding shown in full that is no longer
+    /// listed goes back to the list.
     pub(crate) fn reread(mut self, findings: Vec<Finding>, read_at: Timestamp) -> Screen {
-        let selected_id = self.findings.get(self.selected).map(|finding| finding.id);
+        let selected = self.selected_id();
+        let changed = self.changing.take();
         self.findings = findings;
         self.read_at = read_at;
-        self.selected = selected_id
-            .and_then(|id| self.findings.iter().position(|finding| finding.id == id))
-            .unwrap_or(self.selected)
-            .min(self.findings.len().saturating_sub(1));
+        let row = selected.and_then(|id| self.findings.iter().position(|found| found.id == id));
+        self.selected = row.unwrap_or(self.selected).min(self.findings.len().saturating_sub(1));
+        if row.is_none() && selected.is_some() && selected != changed {
+            self.resolved_elsewhere = selected;
+            self.status = None;
+        }
         if let Mode::Detail { id, .. } = self.mode
             && self.finding(id).is_none()
         {
             self.mode = Mode::List;
-            self.status = Some(format!("#{id} is no longer to act on."));
         }
         self
     }
@@ -232,6 +281,8 @@ mod tests {
 
     use super::*;
     use crate::command::ui::fixture::Fixture;
+
+    const T_AFTER: Timestamp = Timestamp::from_millis(1_765_532_405_000);
 
     fn screen(fixture: &Fixture) -> Screen {
         Screen::new(fixture.findings(), Timestamp::now())
@@ -443,7 +494,7 @@ mod tests {
         let (screen, effect) = screen.on_key(Key::Tab);
 
         assert_eq!(effect, None);
-        assert_eq!(screen.status(), Some("#2 is fixed, which is final."));
+        assert_eq!(screen.status().as_deref(), Some("#2 is fixed, which is final."));
         assert_eq!(screen.selected(), Some(0));
     }
 
@@ -452,7 +503,7 @@ mod tests {
         let fixture = three();
 
         let screen = screen(&fixture).changed("#2 is fixed, which is final.".to_owned());
-        assert_eq!(screen.status(), Some("#2 is fixed, which is final."));
+        assert_eq!(screen.status().as_deref(), Some("#2 is fixed, which is final."));
         let (screen, _) = screen.on_key(Key::Down);
         assert_eq!(screen.status(), None);
     }
@@ -486,6 +537,117 @@ mod tests {
         assert_eq!(kept.mode(), &Mode::Detail { id: all[0].id, scroll: 0 });
         let gone = screen.reread(all[1..].to_vec(), Timestamp::now());
         assert_eq!(gone.mode(), &Mode::List);
-        assert_eq!(gone.status(), Some(format!("#{} is no longer to act on.", all[0].id).as_str()));
+        assert_eq!(gone.status().as_deref(), Some("#1 was resolved elsewhere. Now on #2."));
+        assert_eq!(gone.on_key(Key::Char('f')).1, None, "it was meant for #1");
+    }
+
+    /// The first of three findings was selected when it was resolved elsewhere, which left
+    /// the second selected.
+    fn resolved_elsewhere(fixture: &Fixture) -> Screen {
+        screen(fixture).reread(fixture.findings()[1..].to_vec(), Timestamp::now())
+    }
+
+    #[test]
+    fn an_action_key_pressed_as_the_selected_finding_is_resolved_elsewhere_acts_on_nothing() {
+        let fixture = three();
+        let moved = resolved_elsewhere(&fixture);
+        assert_eq!(moved.status().as_deref(), Some("#1 was resolved elsewhere. Now on #2."));
+
+        for key in ['a', 'f', 'r', 's', 'S'] {
+            let (held, effect) = moved.clone().on_key(Key::Char(key));
+            assert_eq!((held.mode(), effect), (&Mode::List, None), "{key}");
+            assert_eq!(
+                held.status(),
+                Some(format!(
+                    "#1 was resolved elsewhere. Now on #2: press {key} again to act on it."
+                ))
+            );
+        }
+
+        let (_, effect) = press(moved, &[Key::Char('f'), Key::Char('f')]);
+        let id = fixture.findings()[1].id;
+        let fixed = Change::Verdict { id, verdict: Verdict::Fixed, reason: None };
+        assert_eq!(effect, Some(Effect::Change(fixed)), "pressed again, it is meant for #2");
+    }
+
+    #[test]
+    fn moving_or_opening_a_finding_after_one_was_resolved_elsewhere_lets_keys_act_again() {
+        let fixture = three();
+        let all = fixture.findings();
+
+        for (key, acts_on) in
+            [(Key::Up, all[1].id), (Key::Down, all[2].id), (Key::Enter, all[1].id)]
+        {
+            let (_, effect) = press(resolved_elsewhere(&fixture), &[key, Key::Char('a')]);
+            let accepted =
+                Change::Verdict { id: acts_on, verdict: Verdict::Accepted, reason: None };
+            assert_eq!(effect, Some(Effect::Change(accepted)), "{key:?}");
+        }
+        let (tabbed, _) = press(resolved_elsewhere(&fixture), &[Key::Tab]);
+        assert_eq!(tabbed.on_key(Key::Char('f')).1, None);
+    }
+
+    #[test]
+    fn several_findings_resolved_elsewhere_in_a_row_still_hold_the_next_key() {
+        let fixture = three();
+        let last = fixture.findings()[2..].to_vec();
+
+        let moved = resolved_elsewhere(&fixture).reread(last, Timestamp::now());
+
+        assert_eq!(moved.status().as_deref(), Some("#2 was resolved elsewhere. Now on #3."));
+        assert_eq!(moved.clone().on_key(Key::Char('f')).1, None);
+        let none = moved.reread(Vec::new(), Timestamp::now());
+        assert_eq!(none.status().as_deref(), Some("#3 was resolved elsewhere."));
+    }
+
+    #[test]
+    fn your_own_verdict_moves_on_and_the_next_key_acts_at_once() {
+        let fixture = three();
+        let all = fixture.findings();
+
+        let (screen, _) = press(screen(&fixture), &[Key::Char('f')]);
+        let screen =
+            screen.changed("Marked #1 as fixed.".to_owned()).reread(all[1..].to_vec(), T_AFTER);
+        assert_eq!(screen.status().as_deref(), Some("Marked #1 as fixed."));
+
+        let fixed = Change::Verdict { id: all[1].id, verdict: Verdict::Fixed, reason: None };
+        assert_eq!(screen.on_key(Key::Char('f')).1, Some(Effect::Change(fixed)));
+    }
+
+    #[test]
+    fn a_finding_that_stayed_after_your_change_was_refused_can_still_be_resolved_elsewhere() {
+        let fixture = three();
+        let all = fixture.findings();
+        let (screen, _) = press(screen(&fixture), &[Key::Char('r'), Key::Enter]);
+        let refused = screen.changed("Rejecting #1 needs a reason.".to_owned());
+
+        let kept = refused.reread(all.clone(), T_AFTER);
+        assert_eq!(kept.status().as_deref(), Some("Rejecting #1 needs a reason."));
+        let moved = kept.reread(all[1..].to_vec(), T_AFTER);
+
+        assert_eq!(moved.status().as_deref(), Some("#1 was resolved elsewhere. Now on #2."));
+        assert_eq!(moved.on_key(Key::Char('f')).1, None);
+    }
+
+    #[test]
+    fn a_finding_resolved_elsewhere_while_its_rejection_is_typed_keeps_the_question() {
+        let fixture = three();
+        let all = fixture.findings();
+        let (asking, _) = press(screen(&fixture), &[Key::Char('r'), Key::Char('n')]);
+
+        let asking = asking.reread(all[1..].to_vec(), Timestamp::now());
+        assert_eq!(asking.mode(), &Mode::Reason { id: all[0].id, input: "n".to_owned() });
+        let (typed, _) = press(asking, &[Key::Char('o')]);
+
+        let (cancelled, _) = typed.clone().on_key(Key::Esc);
+        assert_eq!(cancelled.status().as_deref(), Some("#1 was resolved elsewhere. Now on #2."));
+        assert_eq!(cancelled.on_key(Key::Char('f')).1, None);
+        let (sent, effect) = typed.on_key(Key::Enter);
+        assert!(
+            matches!(effect, Some(Effect::Change(Change::Verdict { id, .. })) if id == all[0].id)
+        );
+        let refused = sent.changed("#1 is fixed, which is final.".to_owned());
+        assert_eq!(refused.status().as_deref(), Some("#1 is fixed, which is final."));
+        assert_eq!(refused.on_key(Key::Char('f')).1, None, "the selection moved unseen");
     }
 }

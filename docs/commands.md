@@ -928,8 +928,13 @@ Archer: 2 findings to act on in ~/src/shop
   `no reason given`.
 - After each change, and whenever the database changed or a snooze ended, checked every
   2 seconds, it reads the findings again, so a review that finishes or an agent's verdict
-  shows up. The selection stays on its finding while it is listed. A finding shown in full
-  that leaves the list goes back to the list, saying so.
+  shows up. The selection stays on its finding while it is listed. When the selected
+  finding, or the one shown in full, leaves the list because of someone else, such as an
+  agent that fixed it, the selection moves to the finding now in its place and the line
+  above the keys says so: `#43 was resolved elsewhere. Now on #44.` The next key that would
+  change a finding was meant for #43, so it does nothing but say that pressing it again acts
+  on #44. Moving, or opening a finding, lets the keys act at once again. After your own
+  verdict the next key acts on the next finding straight away.
 - Text from the model and paths are shown escaped, as the other commands show them. No
   color is used, only bold, dim and reverse video, so `NO_COLOR` needs nothing more.
 - It restores the terminal however it ends: on a key that quits, on an error, on a crash,

@@ -426,3 +426,8 @@ your shell prompt, desktop notifications and git notes.
 - A small change in a class, `impl` or function too large for one call takes only the calls
   that show a changed line. Archer used to review every part of the definition, so a one-line
   edit in a 400-method class took 4 calls instead of 1.
+- On the screens of `archer` and `archer ui`, a key can no longer mark the wrong finding.
+  When an agent resolved the selected finding, the selection moved to its neighbour, and an
+  `f` pressed at that moment marked the neighbour fixed, which is final. The status line now
+  says `#8 was resolved elsewhere. Now on #9.`, and the next such key does nothing until you
+  move or press it again.
