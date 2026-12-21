@@ -1785,23 +1785,16 @@ index 1111111..2222222 100644
     }
 
     #[test]
-    fn drops_evidence_outside_the_claimed_lines_as_ungrounded() {
+    fn corrects_claimed_lines_far_from_evidence_shown_once() {
         let review = review_one_call(
             REFUND_DIFF,
-            &[answer(&[claim("payments/refund.py", 46, 46, "raise NotCaptured(order.id)")])],
+            &[answer(&[claim("payments/refund.py", 60, 60, "raise NotCaptured(order.id)")])],
         )
         .unwrap();
 
-        assert!(review.findings.is_empty());
-        assert_eq!(
-            review.dropped,
-            [Dropped::Ungrounded(candidate(
-                "payments/refund.py",
-                46,
-                46,
-                "raise NotCaptured(order.id)"
-            ))]
-        );
+        let [finding] = findings(&review)[..] else { panic!("{review:?}") };
+        assert_eq!((finding.line_start, finding.line_end), (42, 42));
+        assert!(review.dropped.is_empty());
     }
 
     #[test]

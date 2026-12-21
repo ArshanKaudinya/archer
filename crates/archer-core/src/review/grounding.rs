@@ -2,11 +2,13 @@
 
 use std::ops::RangeInclusive;
 
-use crate::diff::{Change, FileDiff, Hunk, Line, escape_for_prompt, escape_path};
+use crate::diff::{Change, FileDiff, Hunk, Line, LineKind, escape_for_prompt, escape_path};
+use crate::finding::normalize_evidence;
 
 /// Lines of slack on each side of the claimed range, to absorb small miscounts.
 const SLACK_LINES: u32 = 3;
-/// Shorter evidence matches too much code by accident to prove anything.
+/// Shorter evidence matches too much code by accident to prove anything, even as a whole line,
+/// such as `return` or `else {`.
 pub(super) const MIN_EVIDENCE_CHARS: usize = 8;
 
 /// Where a finding's evidence is.
@@ -16,7 +18,8 @@ pub(super) enum Location {
     Found(Grounded),
     /// No file in the chunk is shown under the finding's path.
     UnknownPath,
-    /// The evidence is too short, or is not near the claimed lines.
+    /// The evidence is too short, or is neither near the claimed lines nor at only one place
+    /// in the file.
     NotFound,
 }
 
@@ -33,40 +36,99 @@ pub(super) struct Grounded {
     pub(super) evidence: String,
 }
 
+/// Which lines of a hunk a quote is looked for in. Code the model quotes may have lines
+/// between its own that are only on the other side of the change.
+#[derive(Clone, Copy)]
+enum Side {
+    /// Every line, in the order shown.
+    AsShown,
+    /// The lines the file has after the change.
+    New,
+    /// The lines the file had before the change.
+    Old,
+}
+
+/// The sides in the order they are tried.
+const SIDES: [Side; 3] = [Side::AsShown, Side::New, Side::Old];
+
+/// The file and the positions of the first and last lines of a quote.
+type Place<'a> = (&'a FileDiff, u32, u32);
+
 /// Looks for `evidence` within the lines of `path` in `chunk` whose shown number lies in
-/// `claimed`, widened by [`SLACK_LINES`] on each side.
+/// `claimed`, widened by [`SLACK_LINES`] on each side, and failing that, in every line of
+/// `path` in `chunk`, where it counts only when it is at one place.
 ///
 /// `path` is compared with each path as the prompt showed it, so a renamed file is found
 /// under its old path too. Lines are compared in the escaped form the model saw, joined by
 /// line breaks, with every run of whitespace counted as one space. A match lies within one
-/// hunk. Of several matches, the one starting closest to the claimed first line wins.
+/// hunk, on one of [`SIDES`]. Of several matches near the claimed lines, the one starting
+/// closest to the first of them wins.
 ///
-/// Evidence that does not match is tried once more with control characters escaped, because
-/// a model may decode a `\n` it saw in code into a real line break. Text that is not in the
-/// window still cannot match.
+/// Every form of the evidence that [`quote_forms`] gives is tried. Text that was not shown
+/// still cannot match.
 pub(super) fn locate(
     chunk: &[FileDiff],
     path: &str,
     claimed: RangeInclusive<u32>,
     evidence: &str,
 ) -> Location {
-    let files: Vec<&FileDiff> = chunk.iter().filter(|file| is_shown_as(file, path)).collect();
+    let files = shown_under(chunk, path);
     if files.is_empty() {
         return Location::UnknownPath;
     }
-    let escaped = escape_for_prompt(evidence);
-    let attempts = [Some(evidence), (escaped != evidence).then_some(&*escaped)];
-    for evidence in attempts.into_iter().flatten() {
-        if let Some((file, line_start, line_end)) = search(&files, &claimed, evidence) {
-            return Location::Found(Grounded {
-                path: file.path().to_owned(),
-                line_start,
-                line_end,
-                evidence: evidence.to_owned(),
-            });
+    let forms = quote_forms(evidence);
+    let near = forms.iter().find_map(|form| Some((form, nearest(&files, &claimed, form)?)));
+    let found =
+        near.or_else(|| forms.iter().find_map(|form| Some((form, only_place(&files, form)?))));
+    match found {
+        Some((form, (file, line_start, line_end))) => Location::Found(Grounded {
+            path: file.path().to_owned(),
+            line_start,
+            line_end,
+            evidence: form.clone(),
+        }),
+        None => Location::NotFound,
+    }
+}
+
+/// Whether `chunk` shows `evidence`, as [`locate`] stored it, at `lines` of `path`. The same
+/// code anywhere else in the file does not count.
+pub(super) fn shows(
+    chunk: &[FileDiff],
+    path: &str,
+    lines: &RangeInclusive<u32>,
+    evidence: &str,
+) -> bool {
+    nearest(&shown_under(chunk, path), lines, evidence).is_some()
+}
+
+/// `evidence` in each form it is looked for in, in order: as the model wrote it; with control
+/// characters escaped, because a model may decode a `\n` it saw in code into a real line
+/// break; and both again without the line numbers and markers it may have copied.
+fn quote_forms(evidence: &str) -> Vec<String> {
+    let code_only = evidence.lines().map(without_line_prefix).collect::<Vec<_>>().join("\n");
+    let mut forms: Vec<String> = Vec::new();
+    for text in [evidence, &code_only] {
+        for form in [text, &*escape_for_prompt(text)] {
+            if !forms.iter().any(|known| known == form) {
+                forms.push(form.to_owned());
+            }
         }
     }
-    Location::NotFound
+    forms
+}
+
+/// `line` without the number, marker and tab that the prompt shows before each line of code,
+/// or `line` itself when it does not start with a number or a marker and a tab.
+fn without_line_prefix(line: &str) -> &str {
+    let Some((prefix, code)) = line.split_once('\t') else { return line };
+    let unnumbered = prefix.trim_start().trim_start_matches(|c: char| c.is_ascii_digit());
+    let is_prefix = !prefix.trim().is_empty() && matches!(unnumbered.trim(), "" | "+" | "-");
+    if is_prefix { code } else { line }
+}
+
+fn shown_under<'a>(chunk: &'a [FileDiff], path: &str) -> Vec<&'a FileDiff> {
+    chunk.iter().filter(|file| is_shown_as(file, path)).collect()
 }
 
 fn is_shown_as(file: &FileDiff, path: &str) -> bool {
@@ -77,32 +139,69 @@ fn is_shown_as(file: &FileDiff, path: &str) -> bool {
     escape_path(file.path()) == path || old_path_shown
 }
 
-/// The file and the first and last line positions of the best match of `evidence`.
-fn search<'a>(
+/// `evidence` as it is compared with code, or `None` when it is too short to prove anything.
+fn needle(evidence: &str) -> Option<String> {
+    let needle = normalize_evidence(evidence);
+    let chars = needle.chars().filter(|c| !c.is_whitespace()).count();
+    (chars >= MIN_EVIDENCE_CHARS).then_some(needle)
+}
+
+/// The place of `evidence` that starts closest to the first of the `claimed` lines, within
+/// [`SLACK_LINES`] of them, on the first side that has one.
+fn nearest<'a>(
     files: &[&'a FileDiff],
     claimed: &RangeInclusive<u32>,
     evidence: &str,
-) -> Option<(&'a FileDiff, u32, u32)> {
-    let needle = evidence.split_whitespace().collect::<Vec<_>>().join(" ");
-    if needle.chars().filter(|c| !c.is_whitespace()).count() < MIN_EVIDENCE_CHARS {
-        return None;
-    }
+) -> Option<Place<'a>> {
+    let needle = needle(evidence)?;
     let window =
         claimed.start().saturating_sub(SLACK_LINES)..=claimed.end().saturating_add(SLACK_LINES);
-    let mut best: Option<(u32, &FileDiff, u32, u32)> = None;
+    SIDES.into_iter().find_map(|side| {
+        places(files, side, &window, &needle)
+            .into_iter()
+            .min_by_key(|(_, first, _)| first.abs_diff(*claimed.start()))
+    })
+}
+
+/// The place of `evidence` in `files`, when it is at only one, whichever side it is on.
+fn only_place<'a>(files: &[&'a FileDiff], evidence: &str) -> Option<Place<'a>> {
+    let needle = needle(evidence)?;
+    let mut found =
+        SIDES.into_iter().flat_map(|side| places(files, side, &(0..=u32::MAX), &needle));
+    let (file, first, last) = found.next()?;
+    found
+        .all(|other| std::ptr::eq(other.0, file) && (other.1, other.2) == (first, last))
+        .then_some((file, first, last))
+}
+
+/// Every place of `needle` on `side` of the hunks of `files`, among the lines whose position
+/// is in `window`, in the order shown.
+fn places<'a>(
+    files: &[&'a FileDiff],
+    side: Side,
+    window: &RangeInclusive<u32>,
+    needle: &str,
+) -> Vec<Place<'a>> {
+    let mut places = Vec::new();
     for &file in files {
         for hunk in &file.hunks {
-            let lines: Vec<(u32, &Line)> =
-                positioned(file, hunk).filter(|(position, _)| window.contains(position)).collect();
-            for (first, last) in matches(&lines, &needle) {
-                let distance = first.abs_diff(*claimed.start());
-                if best.is_none_or(|(closest, ..)| distance < closest) {
-                    best = Some((distance, file, first, last));
-                }
-            }
+            let lines: Vec<(u32, &Line)> = positioned(file, hunk)
+                .filter(|(position, line)| window.contains(position) && is_on(side, line.kind))
+                .collect();
+            places.extend(
+                matches(&lines, needle).into_iter().map(|(first, last)| (file, first, last)),
+            );
         }
     }
-    best.map(|(_, file, first, last)| (file, first, last))
+    places
+}
+
+fn is_on(side: Side, kind: LineKind) -> bool {
+    match side {
+        Side::AsShown => true,
+        Side::New => kind != LineKind::Removed,
+        Side::Old => kind != LineKind::Added,
+    }
 }
 
 /// Each line of `hunk` with its position: its shown number, or for a removed line in a file
@@ -187,10 +286,54 @@ mod tests {
             span(&locate_in(MODIFIED, "calc.py", 13..=13, "subtotal = sum(items)")),
             Some((10, 10))
         );
-        assert_eq!(
-            locate_in(MODIFIED, "calc.py", 14..=14, "subtotal = sum(items)"),
-            Location::NotFound
-        );
+    }
+
+    const REPEATED: &str = "diff --git a/load.go b/load.go\n--- a/load.go\n+++ b/load.go\n\
+        @@ -1,6 +1,6 @@\n a, err := load()\n if err != nil {\n-\treturn nil\n+\treturn err\n }\n\
+        \x20b, err := parse(a)\n if err != nil {\n";
+
+    #[test]
+    fn corrects_lines_far_off_when_the_evidence_is_at_only_one_place() {
+        let far = locate_in(MODIFIED, "calc.py", 40..=41, "subtotal = sum(items)");
+
+        assert_eq!(span(&far), Some((10, 10)));
+        assert_eq!(locate_in(REPEATED, "load.go", 40..=40, "if err != nil {"), Location::NotFound);
+    }
+
+    #[test]
+    fn finds_code_of_either_side_with_lines_of_the_other_between() {
+        let diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,4 +1,4 @@\n\
+            \x20rows = load(user)\n-check(user)\n+audit(user)\n-rows.sort()\n+rows.reverse()\n\
+            \x20return rows\n";
+
+        let new = locate_in(diff, "a.py", 1..=3, "rows = load(user)\naudit(user)\nrows.reverse()");
+        let old = locate_in(diff, "a.py", 1..=3, "check(user)\nrows.sort()\nreturn rows");
+        let mixed = locate_in(diff, "a.py", 1..=3, "check(user)\nrows.reverse()");
+
+        assert_eq!(span(&new), Some((1, 3)));
+        assert_eq!(span(&old), Some((2, 4)));
+        assert_eq!(mixed, Location::NotFound);
+    }
+
+    #[test]
+    fn strips_line_numbers_and_markers_copied_with_the_code() {
+        let copied = "10  \t    subtotal = sum(items)\n11 +\t    return subtotal * TAX_RATE";
+
+        let location = locate_in(MODIFIED, "calc.py", 10..=11, copied);
+
+        let Location::Found(grounded) = location else { panic!("{location:?}") };
+        assert_eq!((grounded.line_start, grounded.line_end), (10, 11));
+        assert_eq!(grounded.evidence, "    subtotal = sum(items)\n    return subtotal * TAX_RATE");
+        let removed = locate_in(MODIFIED, "calc.py", 11..=11, "   -\t    return subtotal * 1.2");
+        assert_eq!(span(&removed), Some((11, 11)));
+    }
+
+    #[test]
+    fn only_the_lines_a_finding_is_at_count_as_showing_its_evidence() {
+        let files = parse(MODIFIED).unwrap();
+
+        assert!(shows(&files, "calc.py", &(10..=10), "subtotal = sum(items)"));
+        assert!(!shows(&files, "calc.py", &(40..=40), "subtotal = sum(items)"));
     }
 
     #[test]
@@ -246,13 +389,9 @@ mod tests {
 
     #[test]
     fn takes_the_repeat_closest_to_the_claimed_first_line() {
-        let diff = "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n\
-            @@ -1,6 +1,6 @@\n a, err := load()\n if err != nil {\n-\treturn nil\n+\treturn err\n }\n\
-            \x20b, err := parse(a)\n if err != nil {\n";
-
-        assert_eq!(span(&locate_in(diff, "main.go", 5..=5, "if err != nil {")), Some((6, 6)));
-        assert_eq!(span(&locate_in(diff, "main.go", 3..=3, "if err != nil {")), Some((2, 2)));
-        assert_eq!(span(&locate_in(diff, "main.go", 4..=4, "if err != nil {")), Some((2, 2)));
+        assert_eq!(span(&locate_in(REPEATED, "load.go", 5..=5, "if err != nil {")), Some((6, 6)));
+        assert_eq!(span(&locate_in(REPEATED, "load.go", 3..=3, "if err != nil {")), Some((2, 2)));
+        assert_eq!(span(&locate_in(REPEATED, "load.go", 4..=4, "if err != nil {")), Some((2, 2)));
     }
 
     #[test]

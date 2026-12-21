@@ -419,3 +419,7 @@ your shell prompt, desktop notifications and git notes.
   last definition before each region it shows, which is the wrong one when the region starts
   at the changed function, so the name is shown only when the region starts inside it. A part
   of a definition too large for one call names that definition.
+- Fewer correct findings are dropped as not grounded in the diff. A quote of several lines is
+  found when lines of the other side of the change stand between them, with line numbers and
+  markers copied along, and at the wrong line numbers when its code is at only one place in
+  the file's diff.

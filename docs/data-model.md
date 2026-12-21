@@ -816,13 +816,23 @@ Categories in version 1: `logic`, `error_handling`, `resource_leak`, `contract`,
 Before a finding is stored, its `evidence` must be found in the diff of the model call that
 reported it, not in its context items or the rest of the prompt.
 
-- Line-number columns and diff `+`, `-` and space markers are stripped first.
 - Whitespace runs are ignored when matching.
 - The match need not start or end at a word boundary. On one run of each eval set, every
   stored finding's evidence began and ended at one (75 of 75), so a boundary rule would drop
   nothing, and it could drop a quote that starts just after an escape the prompt shows.
+- The match must lie within one hunk. Each hunk is searched as shown, then its lines after the
+  change alone, then those before it alone, so that correct code is found when lines of the
+  other side stand between its own.
+- Evidence found nowhere is tried again without the line number, marker and tab the model may
+  have copied from the start of each line. What is stored is the code alone, so its
+  [fingerprint](#fingerprint) is that of the same code quoted without them.
 - The match must lie within `line_start..=line_end`, widened by 3 lines on each side to
-  absorb small miscounts.
+  absorb small miscounts. Failing that, it may lie anywhere in the file's lines shown to that
+  call, when it is at only one place there, whichever side it is on. At several places,
+  nothing says which one was meant.
+- Evidence of fewer than 8 characters besides whitespace is never found, even when it is a
+  whole line: most lines that short, such as `return` or `else {`, prove nothing, and as
+  fingerprints they would make unrelated findings in one file the same.
 - The stored line range is corrected to where the evidence actually is.
 - A finding whose evidence is not found is dropped.
 

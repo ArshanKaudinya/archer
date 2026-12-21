@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::grounding::{self, Location, MIN_EVIDENCE_CHARS};
+use super::grounding::{self, MIN_EVIDENCE_CHARS};
 use super::{
     Asked, Asking, Deadline, Found, Model, Prompt, Review, ReviewError, SYSTEM_PROMPT, SentCall,
     Stage, ask, context_message, delimited_task, fills_window,
@@ -315,10 +315,8 @@ fn plan(
 fn showing(sent: &[SentCall], finding: &NewFinding) -> Option<usize> {
     let path = escape_path(&finding.path);
     let lines = finding.line_start..=finding.line_end;
-    let holds_evidence = |call: &SentCall| {
-        let location = grounding::locate(&call.files, &path, lines.clone(), &finding.evidence);
-        matches!(location, Location::Found(_))
-    };
+    let holds_evidence =
+        |call: &SentCall| grounding::shows(&call.files, &path, &lines, &finding.evidence);
     let shows_file = |call: &SentCall| call.files.iter().any(|file| file.path() == finding.path);
     sent.iter().position(holds_evidence).or_else(|| sent.iter().position(shows_file))
 }
