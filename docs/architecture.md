@@ -162,6 +162,9 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   it. Its embedding counterpart, `ReplayEmbedder`, and the `ModelError::NoRecording` it
   returns are public only behind `archer-core`'s `test-support` feature, which only
   `archer-cli`'s dev-dependencies enable, so the shipped binary carries neither.
+  A backend answers a prompt with JSON (`chat`) or a yes or no question with the probability
+  of yes (`ask_yes_no`). The second is refused by default, for a backend that cannot see
+  probabilities.
 - **Model output is checked by deserializing it** into strict types: unknown fields are
   rejected and values are range-checked. Each pass also sends its JSON schema to the model.
 - **Dependencies for the core loop:** `clap`, `rusqlite` (bundled SQLite), `serde` and

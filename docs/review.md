@@ -752,12 +752,35 @@ decides only what is pushed, and a later review decides it again, as the severit
 when it was added; and `review.refute` was already yours to turn off without a new version.
 Commits already reviewed keep their findings and gates.
 
+## Yes or no questions
+
+`Backend::ask_yes_no` asks a question whose answer is one word, and returns how probable the
+model found yes instead of the word. No pass uses it yet. Ollama is asked for one token at
+temperature 0, without `format`, and for the 20 most probable tokens with their logprobs.
+The probability of yes is the summed probability of every token that reads `yes`, ignoring
+case and surrounding space, divided by the same sum for `yes` and `no` together. An answer
+in which neither word appears (`Neither`) and a server that reports no logprobs
+(`NoLogprobs`) are answers of their own, never a made-up 0.5. A logprob that is not finite
+or is above 0 makes the reply unreadable, like any malformed one.
+
+- A question must use the job's window size, because another `num_ctx` reloads the model.
+- The reply always ends at its token limit, which here is not a cut answer, so it has no
+  stop reason and is never `capped`.
+- A cut prompt is found as [above](#one-prompt-several-passes), from the prompt tokens of the
+  reply, but compared with the full answer's room, not with the one token the answer takes:
+  a prompt that lost its system message is shorter than the window by that message.
+
 ## The call cache
 
 The cache is a `Backend` wrapper, `model::Cached`. Each answer is stored under the
 request's identity: `model::request_key` (system, user, schema, temperature, seed, window and
 answer cap), plus the model's exact digest. It stores the raw answer, invalid ones included,
 its token counts and why the model stopped, and the review validates it again on read.
+
+A yes or no question is stored under `model::yes_no_key` (system, user and window) and the
+digest. What is stored is the probability, not the logprobs, so a change to how it is
+computed must change the key's tag. `NoLogprobs` is not stored, because it says what the
+server can do, not what the model thinks, and a newer server would answer.
 
 As a result:
 - a prompt edit changes the request, so only the calls it touches are made again;

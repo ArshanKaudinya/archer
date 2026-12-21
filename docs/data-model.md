@@ -494,6 +494,11 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   cut off at its cap is cut off again when it is replayed. A hit sets `used_at` at most once a
   day, and the engine deletes the answers unused for 30 days with the code index, when it
   starts and then once a day. [review.md](review.md#the-call-cache) says how it is used.
+- **A yes or no question is kept in the same table,** under `model::yes_no_key`, whose own
+  domain tag keeps it from ever meeting a request for JSON. `answer` is then the probability
+  of yes, in the digits that read back as the same number, or `neither` when the model found
+  neither word probable, and `stop` is always `finished`, since the one token is the whole
+  answer.
 - `jobs.joined_into` is set only on a `cancelled` commit job whose commit a range job
   reviews with others; see [Joining queued commits](#joining-queued-commits).
 - `jobs.requested` becomes `review` when you ask for its target with `archer review`, and

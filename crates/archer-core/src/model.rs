@@ -63,6 +63,65 @@ pub struct ChatResponse {
     pub(crate) answered_by: AnsweredBy,
 }
 
+/// One prompt that ends in a question whose answer is the single word yes or no. The model
+/// writes one token, and what comes back is how probable it found yes, not the word.
+#[derive(Debug, Clone, Copy)]
+pub struct YesNoQuestion<'a> {
+    /// The system message.
+    pub(crate) system: &'a str,
+    /// The user message.
+    pub(crate) user: &'a str,
+    /// Size of the context window in tokens. Ollama reloads the model when it differs from
+    /// the last call's.
+    pub(crate) context_tokens: u32,
+    /// As [`ChatRequest::time_limit`].
+    pub(crate) time_limit: Option<Duration>,
+}
+
+/// What came back for a [`YesNoQuestion`] and what it cost. It has no [`StopReason`]: the
+/// one token it takes is the whole answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct YesNoReply {
+    /// The model's answer.
+    pub(crate) answer: YesNoAnswer,
+    /// Tokens the model read. A prompt that was cut shows here as it does in
+    /// [`ChatResponse::prompt_tokens`], if compared with the same room for an answer: a
+    /// prompt that lost its system message falls short of the window by more than one token.
+    pub(crate) prompt_tokens: u32,
+    /// Tokens the model wrote.
+    pub(crate) output_tokens: u32,
+    /// Whether the model answered now, or the call cache kept the answer from earlier.
+    pub(crate) answered_by: AnsweredBy,
+}
+
+/// How a model answered a [`YesNoQuestion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum YesNoAnswer {
+    /// The probability of yes, out of yes and no alone.
+    ProbabilityOfYes(Probability),
+    /// Neither yes nor no was among the tokens the model found most probable, or it answered
+    /// nothing.
+    Neither,
+    /// The server did not say how probable the token it answered was, as an older one does
+    /// not.
+    NoLogprobs,
+}
+
+/// A number from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub(crate) struct Probability(f64);
+
+impl Probability {
+    /// `value` as a probability, or `None` when it is not from 0 to 1.
+    pub(crate) fn new(value: f64) -> Option<Self> {
+        (0.0..=1.0).contains(&value).then_some(Self(value))
+    }
+
+    pub(crate) fn get(self) -> f64 {
+        self.0
+    }
+}
+
 /// What gave an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnsweredBy {
@@ -95,7 +154,7 @@ pub(crate) struct Timings {
     pub(crate) output: Option<Duration>,
 }
 
-/// Something that answers a prompt with structured JSON.
+/// Something that answers a prompt with structured JSON, or a question with yes or no.
 pub trait Backend: Send + Sync {
     /// Sends one request and waits for the whole answer. Never retries.
     ///
@@ -107,6 +166,21 @@ pub trait Backend: Send + Sync {
     /// The answer to `request` the backend already holds, as a cache does, without asking
     /// the model; `None` for a backend that holds none.
     fn kept_answer(&self, _request: &ChatRequest<'_>) -> Option<ChatResponse> {
+        None
+    }
+
+    /// Asks one yes or no question and waits for the answer. Never retries. A backend that
+    /// cannot say how probable its answer was keeps this default, which refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ModelError`] saying why no answer was obtained.
+    fn ask_yes_no(&self, _question: &YesNoQuestion<'_>) -> Result<YesNoReply, ModelError> {
+        Err(ModelError::YesNoUnsupported { model: self.model_id().to_owned() })
+    }
+
+    /// As [`Backend::kept_answer`], for a yes or no question.
+    fn kept_yes_no(&self, _question: &YesNoQuestion<'_>) -> Option<YesNoReply> {
         None
     }
 
@@ -224,13 +298,19 @@ pub enum ModelError {
         /// What was wrong with it.
         detail: String,
     },
+    /// The backend cannot give the probability of a yes or no answer.
+    #[error("model `{model}` cannot be asked how probable a yes or no answer is")]
+    YesNoUnsupported {
+        /// The exact model.
+        model: String,
+    },
     /// A replay backend has no recording for a request.
     #[cfg(any(test, feature = "test-support"))]
     #[error(
         "no recorded model response for request key {key}: a test fixture is missing; record one for this request"
     )]
     NoRecording {
-        /// The request's [`request_key`], or for an embedding, the blake3 of the text.
+        /// The request's [`request_key`], the question's [`yes_no_key`], or for an embedding, the blake3 of the text.
         key: String,
     },
 }
@@ -258,6 +338,7 @@ impl ModelError {
             // request.
             ModelError::Http { status, .. } => *status == 429 || *status >= 500,
             ModelError::InvalidResponse { .. }
+            | ModelError::YesNoUnsupported { .. }
             // A backend's URL does not change while it runs.
             | ModelError::InvalidUrl { .. } => false,
             // A replay backend answers the same request the same way.
@@ -276,15 +357,35 @@ pub(crate) fn request_key(request: &ChatRequest<'_>) -> String {
     let schema = canonical_json(request.schema).to_string();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"archer.request_key.v2\0");
-    for field in [request.system.as_bytes(), request.user.as_bytes(), schema.as_bytes()] {
-        hasher.update(&(field.len() as u64).to_le_bytes());
-        hasher.update(field);
+    for field in [request.system, request.user, &schema] {
+        hash_with_length(&mut hasher, field);
     }
     hasher.update(&request.sampling.temperature.to_bits().to_le_bytes());
     hasher.update(&request.sampling.seed.to_le_bytes());
     hasher.update(&request.sampling.context_tokens.to_le_bytes());
     hasher.update(&request.sampling.answer_tokens.to_le_bytes());
     hasher.finalize().to_hex().to_string()
+}
+
+/// The identity of a yes or no question, as [`request_key`] is of a request. Its own domain
+/// tag keeps the two apart.
+///
+/// The call cache stores the probability under this key, so bump the tag when changing the
+/// encoding below, what the backend sends for a question, or how it computes the probability.
+#[must_use]
+pub(crate) fn yes_no_key(question: &YesNoQuestion<'_>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"archer.yes_no_key.v1\0");
+    hash_with_length(&mut hasher, question.system);
+    hash_with_length(&mut hasher, question.user);
+    hasher.update(&question.context_tokens.to_le_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Hashes `field` after its length, so that no two lists of fields hash the same bytes.
+fn hash_with_length(hasher: &mut blake3::Hasher, field: &str) {
+    hasher.update(&(field.len() as u64).to_le_bytes());
+    hasher.update(field.as_bytes());
 }
 
 /// Rebuilds objects with sorted keys, so the encoding does not depend on whether
@@ -388,6 +489,66 @@ mod tests {
             key_of("s", "u", &forward.into(), SAMPLING),
             key_of("s", "u", &backward.into(), SAMPLING),
         );
+    }
+
+    const QUESTION: YesNoQuestion<'_> = YesNoQuestion {
+        system: "You review code.",
+        user: "Is this a bug?",
+        context_tokens: 8192,
+        time_limit: None,
+    };
+
+    #[test]
+    fn yes_no_key_encoding_is_pinned() {
+        // If this fails, every cached probability is invalidated: bump the tag.
+        assert_eq!(
+            yes_no_key(&QUESTION),
+            "9f5f036047ec94ab5d52170430676686b8880c35859332a7bb49db0afbc26c88"
+        );
+    }
+
+    #[test]
+    fn yes_no_key_changes_with_every_field_but_the_time_limit() {
+        let base = yes_no_key(&QUESTION);
+        let others = [
+            YesNoQuestion { system: "other", ..QUESTION },
+            YesNoQuestion { user: "other", ..QUESTION },
+            YesNoQuestion { context_tokens: 4096, ..QUESTION },
+            YesNoQuestion { system: "You review code.I", user: "s this a bug?", ..QUESTION },
+        ];
+        for other in others {
+            assert_ne!(base, yes_no_key(&other), "{other:?}");
+        }
+        let limited = YesNoQuestion { time_limit: Some(Duration::from_secs(12)), ..QUESTION };
+        assert_eq!(base, yes_no_key(&limited));
+    }
+
+    #[test]
+    fn a_probability_is_a_number_from_0_to_1() {
+        for value in [0.0, 0.25, 1.0] {
+            assert_eq!(Probability::new(value).map(Probability::get), Some(value));
+        }
+        for value in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            assert_eq!(Probability::new(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_backend_without_probabilities_refuses_a_yes_no_question() {
+        struct JsonOnly;
+        impl Backend for JsonOnly {
+            fn chat(&self, _: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+                Err(ModelError::InvalidResponse { detail: "not asked".to_owned() })
+            }
+            fn model_id(&self) -> &'static str {
+                "json-only"
+            }
+        }
+
+        let error = JsonOnly.ask_yes_no(&QUESTION).unwrap_err();
+
+        assert!(matches!(&error, ModelError::YesNoUnsupported { model } if model == "json-only"));
+        assert!(!error.may_pass());
     }
 
     #[test]
