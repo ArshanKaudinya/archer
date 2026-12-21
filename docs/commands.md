@@ -458,7 +458,8 @@ a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
 - **Findings to act on** lists the findings of every repository as
   [`archer ui`](#archer-ui) lists one repository's, most severe first, naming each one's
   repository while the list holds findings of more than one, and its keys work as they do there: ↑ ↓ or `k` `j` move, Enter shows a
-  finding in full, `a` accepts, `f` marks fixed, `r` rejects with a reason you type, and `s`
+  finding in full, over the activity, `n` and `p` then show the next and the previous one,
+  `a` accepts, `f` marks fixed, `r` rejects with a reason you type, and `s`
   and `S` snooze for a day or a week, each recorded as your verdict.
 - **Activity** is what plain mode prints, newest at the bottom, with what the agents did
   with findings since the screen started, read from the database: a finding sent into an
@@ -806,21 +807,37 @@ archer show <id> [--json]
 Prints one finding in full:
 
 ```text
-#43 Refund can exceed the captured amount
-payments/refund.py:88-91
-Repository ~/src/shop
-Severity high, confidence 0.82, category logic, state snoozed
-Snoozed until 2026-12-19 14:03 UTC
-Commit 9fceb02, model qwen2.5-coder:14b@sha256:…
+high  #43  Refund can exceed the captured amount
+payments/refund.py:88
 
 `amount` is compared with the order total, not with `captured`.
 
-Evidence:
-    if amount <= order.total:
+  84 │ def refund(order, amount):
+  85 │     """Refund `amount` cents of `order`."""
+  86 │     if amount <= 0:
+  87 │         raise ValueError("amount must be positive")
+> 88 │     if amount <= order.total:
+  89 │         gateway.refund(order.charge_id, amount)
+  90 │         order.refunded += amount
+  91 │         return True
+  92 │     return False
+
+State snoozed, confidence 0.82, category logic
+Snoozed until 2026-12-19 14:03 UTC
+Repository ~/src/shop, commit 9fceb02
+Model qwen2.5-coder:14b@0a8c26691023
 ```
 
+What is wrong, where and why comes first, then the code, and last where the finding came
+from. The code is the finding's own lines, marked `>`, at most 24 of them, with 4 lines on
+each side, without the indentation they all have. It is read from the reviewed commit, never
+from your worktree, so that the numbers match. For uncommitted changes, when the commit or the
+file (over 2 MiB, for one) cannot be read, or when the finding is about lines the commit
+removed, the code the finding quotes is printed under `Evidence:` instead. The model's digest
+is cut to the 12 characters `ollama list` shows; `--json` has all of it.
+
 The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` once the
-time has passed. A report-only finding's severity line ends with `, report only`. A
+time has passed. A report-only finding's state line ends with `, report only`. A
 finding marked dictated, whose title and body came from a claim whose title, or a long run
 of whose body, a review read word for word as a planted instruction would dictate it, has a
 line after it: `Not pushed to agents, because text a review read dictated its wording`. It
@@ -914,6 +931,7 @@ a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit
 | Key | What it does |
 | --- | --- |
 | ↑ ↓, `k` `j` | Move the selection; on a finding shown in full, scroll |
+| `n`, `p` | On a finding shown in full, show the next or the previous one |
 | Enter | Show the selected finding in full, as [`archer show`](#archer-show) prints it; Enter or Esc goes back |
 | `a` | Accept the finding |
 | `f` | Mark it fixed |
@@ -929,6 +947,9 @@ a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit
 - `→` marks a finding that was sent to an agent, `○` one that is
   [report-only](review.md#gate), so it is listed here and never sent, and `z` one whose
   snooze has ended.
+- From 110 columns on, the selected finding is shown in full beside the list, with its code,
+  and Enter lets the arrows scroll it. On a narrow screen a line of code around the finding's
+  own is cut where one of its own is wrapped.
 - The last line lists the keys that work now, as many as fit, and always `? help` and
   `q quit`.
 - The keys that change a finding work on the selected one, or on the one shown in full.

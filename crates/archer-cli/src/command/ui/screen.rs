@@ -127,6 +127,17 @@ impl Screen {
         self.findings.iter().find(|finding| finding.id == id)
     }
 
+    /// The finding to draw in full: the one shown alone, or else, where the list has room
+    /// beside it, the one a key would act on.
+    pub(crate) fn in_full(&self, beside_the_list: bool) -> Option<&Finding> {
+        match self.mode {
+            Mode::Detail { id, .. } => self.finding(id),
+            Mode::Reason { id, .. } if beside_the_list => self.finding(id),
+            Mode::List if beside_the_list => self.findings.get(self.selected),
+            Mode::List | Mode::Reason { .. } => None,
+        }
+    }
+
     /// The screen after `key`, and what the caller must do for it. Any key but Tab, which
     /// means nothing here, clears the status line, which says what the key before it did. The
     /// help page takes the key that closes it.
@@ -178,12 +189,25 @@ impl Screen {
             Key::Down | Key::Char('j') => {
                 Mode::Detail { id, scroll: scroll.saturating_add(1).min(self.scroll_limit) }
             }
+            Key::Char('n') => self.beside(id, scroll, self.selected.checked_add(1)),
+            Key::Char('p') => self.beside(id, scroll, self.selected.checked_sub(1)),
             _ => {
                 self.mode = Mode::Detail { id, scroll };
                 return self.act(id, key);
             }
         };
         (self, None)
+    }
+
+    /// The finding at `row` in full and selected, or `id` as it was when there is no such row.
+    fn beside(&mut self, id: FindingId, scroll: u16, row: Option<usize>) -> Mode {
+        match row.and_then(|row| Some((row, self.findings.get(row)?.id))) {
+            Some((row, next)) => {
+                self.select(row);
+                Mode::Detail { id: next, scroll: 0 }
+            }
+            None => Mode::Detail { id, scroll },
+        }
     }
 
     fn on_reason_key(
@@ -405,6 +429,37 @@ mod tests {
         assert_eq!(screen.mode(), &Mode::Detail { id, scroll: 0 });
         let (screen, _) = press(screen, &[Key::Down, Key::Down]);
         assert_eq!(screen.with_scroll_limit(1).mode(), &Mode::Detail { id, scroll: 1 });
+    }
+
+    #[test]
+    fn n_and_p_show_the_next_and_previous_finding_in_full_from_its_top() {
+        let fixture = three();
+        let all = fixture.findings();
+        let (screen, _) = press(screen(&fixture).with_scroll_limit(2), &[Key::Enter, Key::Down]);
+
+        let (next, effect) = press(screen, &[Key::Char('n')]);
+        assert_eq!((next.mode(), effect), (&Mode::Detail { id: all[1].id, scroll: 0 }, None));
+        assert_eq!(next.selected(), Some(1));
+        let (last, _) = press(next, &[Key::Char('n'), Key::Down, Key::Char('n')]);
+        assert_eq!(last.mode(), &Mode::Detail { id: all[2].id, scroll: 1 }, "there is no next");
+        let (first, _) = press(last, &[Key::Char('p'), Key::Char('p'), Key::Char('p')]);
+        assert_eq!(first.mode(), &Mode::Detail { id: all[0].id, scroll: 0 });
+        assert_eq!(press(first, &[Key::Esc]).0.selected(), Some(0));
+    }
+
+    #[test]
+    fn the_finding_in_full_is_the_one_a_key_acts_on() {
+        let fixture = three();
+        let all = fixture.findings();
+        let id = |screen: &Screen, beside| screen.in_full(beside).map(|finding| finding.id);
+
+        let (list, _) = press(screen(&fixture), &[Key::Down]);
+        assert_eq!((id(&list, false), id(&list, true)), (None, Some(all[1].id)));
+        let (asking, _) = press(list.clone(), &[Key::Char('r')]);
+        assert_eq!((id(&asking, false), id(&asking, true)), (None, Some(all[1].id)));
+        let (detail, _) = press(list, &[Key::Enter]);
+        assert_eq!((id(&detail, false), id(&detail, true)), (Some(all[1].id), Some(all[1].id)));
+        assert_eq!(id(&Screen::new(Vec::new(), T_AFTER), true), None);
     }
 
     #[test]

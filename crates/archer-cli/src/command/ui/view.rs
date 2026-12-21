@@ -14,7 +14,13 @@ use ratatui::widgets::{HighlightSpacing, List, ListState, Paragraph, Wrap};
 use super::keys::{self, Hint};
 use super::screen::{Mode, Screen};
 use super::{fit, rows};
-use crate::command::show;
+use crate::command::show::{self, Shown};
+use crate::command::snippet::Snippet;
+
+/// From this many columns on, the selected finding is drawn in full beside the list.
+const SIDE_BY_SIDE_COLUMNS: u16 = 110;
+/// A list beside a finding is no wider, since its rows then take two lines each.
+const MAX_LIST_COLUMNS: u16 = 56;
 
 /// Before the selected row, which is also in reverse video.
 const SELECTED: &str = "> ";
@@ -35,8 +41,14 @@ impl View {
         View { worktree, findings: FindingsView::default() }
     }
 
-    /// Draws `screen`, and says how far a finding shown in full can scroll at this size.
-    pub(super) fn draw(&mut self, frame: &mut Frame<'_>, screen: &Screen) -> u16 {
+    /// Draws `screen`, with the code `snippet` of the finding in full, and says how far that
+    /// can scroll at this size.
+    pub(super) fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        screen: &Screen,
+        snippet: Option<&Snippet>,
+    ) -> u16 {
         let [header, body, status, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
@@ -54,7 +66,7 @@ impl View {
             frame.render_widget(keys::of(keys::HELP), keys);
             return 0;
         }
-        let scroll_limit = self.findings.draw(frame, screen, body);
+        let scroll_limit = self.findings.draw(frame, screen, snippet, body);
         draw_status(frame, screen, status);
         let hints = match screen.mode() {
             Mode::List => keys::line(keys::LIST, keys.width),
@@ -72,6 +84,11 @@ impl View {
     }
 }
 
+/// Whether a screen `width` columns wide shows the list and the selected finding at once.
+fn shows_both(width: u16) -> bool {
+    width >= SIDE_BY_SIDE_COLUMNS
+}
+
 /// The list of findings, or one of them in full, as every screen of findings draws it.
 #[derive(Default)]
 pub(crate) struct FindingsView {
@@ -81,16 +98,46 @@ pub(crate) struct FindingsView {
 }
 
 impl FindingsView {
-    /// Draws the list, or the finding shown in full, in `area`, and says how far a finding
-    /// shown in full can scroll there.
-    pub(crate) fn draw(&mut self, frame: &mut Frame<'_>, screen: &Screen, area: Rect) -> u16 {
-        match screen.mode() {
-            Mode::List | Mode::Reason { .. } => {
-                self.draw_list(frame, screen, area);
-                0
-            }
-            Mode::Detail { id, scroll } => draw_detail(frame, screen, *id, *scroll, area),
+    /// Draws the list, or the finding shown in full with the code `snippet`, in `area`, or
+    /// both side by side where it is wide enough, and says how far a finding shown in full can
+    /// scroll there.
+    pub(crate) fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        screen: &Screen,
+        snippet: Option<&Snippet>,
+        area: Rect,
+    ) -> u16 {
+        let beside = shows_both(area.width);
+        let scroll = match screen.mode() {
+            Mode::Detail { scroll, .. } => Some(*scroll),
+            Mode::List | Mode::Reason { .. } => None,
+        };
+        let Some(finding) = screen.in_full(beside) else {
+            self.draw_list(frame, screen, area);
+            return 0;
+        };
+        let lines = show::describe(finding, snippet, screen.read_at());
+        let detail = if beside { self.draw_list_beside(frame, screen, area) } else { area };
+        if let Some(scroll) = scroll {
+            return draw_detail(frame, lines, scroll, detail);
         }
+        draw_start(frame, lines, detail);
+        0
+    }
+
+    /// Draws the list on the left of `area` and a rule after it, and gives what is left.
+    fn draw_list_beside(&mut self, frame: &mut Frame<'_>, screen: &Screen, area: Rect) -> Rect {
+        let [list, rule, rest] = Layout::horizontal([
+            Constraint::Length((area.width * 2 / 5).min(MAX_LIST_COLUMNS)),
+            Constraint::Length(3),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        self.draw_list(frame, screen, list);
+        let bar = Line::styled(" │", faint());
+        frame.render_widget(Paragraph::new(vec![bar; usize::from(rule.height)]), rule);
+        rest
     }
 
     fn draw_list(&mut self, frame: &mut Frame<'_>, screen: &Screen, area: Rect) {
@@ -120,24 +167,63 @@ pub(crate) fn draw_status(frame: &mut Frame<'_>, screen: &Screen, area: Rect) {
     }
 }
 
-/// Draws finding `id` in full from row `scroll`, and says how far it can scroll.
-fn draw_detail(
-    frame: &mut Frame<'_>,
-    screen: &Screen,
-    id: FindingId,
-    scroll: u16,
-    area: Rect,
-) -> u16 {
-    let Some(finding) = screen.finding(id) else {
-        return 0;
-    };
-    let lines: Vec<Line<'_>> =
-        show::describe(finding, screen.read_at()).into_iter().map(Line::from).collect();
-    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-    let rows = paragraph.line_count(area.width);
+/// Draws `lines`, a finding in full, from row `scroll`, and says how far they can scroll.
+fn draw_detail(frame: &mut Frame<'_>, lines: Vec<Shown>, scroll: u16, area: Rect) -> u16 {
+    let (paragraph, rows) = in_full(lines, area.width);
     let limit = u16::try_from(rows.saturating_sub(usize::from(area.height))).unwrap_or(u16::MAX);
     frame.render_widget(paragraph.scroll((scroll.min(limit), 0)), area);
     limit
+}
+
+/// Draws as many of `lines`, a finding in full, as fit in `area`, and says how to read the
+/// rest when they do not all fit.
+fn draw_start(frame: &mut Frame<'_>, lines: Vec<Shown>, area: Rect) {
+    let (paragraph, rows) = in_full(lines, area.width);
+    if rows <= usize::from(area.height) {
+        frame.render_widget(paragraph, area);
+        return;
+    }
+    let [start, more] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+    frame.render_widget(paragraph, start);
+    let hidden = rows - usize::from(start.height);
+    let more_text = format!("↓ {hidden} more rows, enter to scroll");
+    frame.render_widget(Line::styled(more_text, faint()), more);
+}
+
+/// `lines`, a finding in full, wrapped to `width`, and how many rows they take. Its own code is
+/// shown whole, going on under its start and not under the line's number, and a line around it
+/// is cut.
+fn in_full(lines: Vec<Shown>, width: u16) -> (Paragraph<'static>, usize) {
+    let mut drawn = Vec::new();
+    for line in lines {
+        match line {
+            Shown::Title(title) => {
+                drawn.push(Line::styled(title, Style::new().add_modifier(Modifier::BOLD)));
+            }
+            Shown::Place(text) | Shown::Body(text) => drawn.push(Line::raw(text)),
+            Shown::About(text) => drawn.push(Line::styled(text, faint())),
+            Shown::Code { gutter, code, of_finding } => {
+                let gutter_width = fit::width(&gutter);
+                let room = usize::from(width).saturating_sub(gutter_width);
+                if !of_finding {
+                    let code = fit::cut(&code, room);
+                    drawn.push(Line::styled(format!("{gutter}{code}"), faint()));
+                    continue;
+                }
+                for (i, piece) in fit::wrapped(&code, room).into_iter().enumerate() {
+                    let gutter = if i == 0 { gutter.clone() } else { " ".repeat(gutter_width) };
+                    drawn.push(Line::raw(format!("{gutter}{piece}")));
+                }
+            }
+        }
+    }
+    let paragraph = Paragraph::new(Text::from(drawn)).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(width);
+    (paragraph, rows)
+}
+
+fn faint() -> Style {
+    Style::new().add_modifier(Modifier::DIM)
 }
 
 /// Draws the question of why finding `id` is rejected, with the answer typed so far and the
@@ -159,6 +245,7 @@ mod tests {
     use ratatui::buffer::{Buffer, Cell};
 
     use super::*;
+    use crate::command::snippet::CodeLine;
     use crate::command::ui::fixture::{Fixture, WORKTREE};
     use crate::command::ui::screen::Key;
 
@@ -179,7 +266,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
         let mut view = View::new(WORKTREE.to_owned());
         let mut limit = 0;
-        terminal.draw(|frame| limit = view.draw(frame, screen)).unwrap();
+        terminal.draw(|frame| limit = view.draw(frame, screen, None)).unwrap();
         (terminal.backend().buffer().clone(), limit)
     }
 
@@ -233,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_is_shown_in_full_as_archer_show_prints_it_and_scrolls() {
+    fn a_finding_is_shown_in_full_with_its_evidence_when_there_is_no_code_and_scrolls() {
         let fixture = shop();
         let screen = press(Screen::new(fixture.findings(), Timestamp::now()), &[Key::Enter]);
 
@@ -243,30 +330,95 @@ mod tests {
             rows,
             [
                 "Archer: 2 findings to act on in /src/shop",
-                "#1 Refund can exceed the captured amount",
+                "high  #1  Refund can exceed the captured amount",
                 "payments/refund.py:88",
-                "Repository /src/shop",
-                "Severity high, confidence 0.80, category logic, state open",
-                "Commit 9fceb02, model qwen2.5-coder:14b",
                 "",
-                "a accept  f fixed  r reject  esc back  s snooze  ↑↓ scroll  ? help  q quit",
+                "Why Refund can exceed the captured amount.",
+                "",
+                "",
+                "a accept  f fixed  r reject  n/p next  esc back  s snooze  ? help  q quit",
             ]
         );
-        // `show` prints 10 lines, and 5 rows show them.
-        assert_eq!(limit, 5);
+        // `show` prints 11 lines, and 5 rows show them.
+        assert_eq!(limit, 6);
 
         let scrolled = press(screen.with_scroll_limit(limit), &[Key::Down; 9]);
         let (rows, _) = drawn(&scrolled, 8);
         assert_eq!(
             rows[1..6],
             [
-                "",
-                "Why Refund can exceed the captured amount.",
-                "",
-                "Evidence:",
                 "    evidence of Refund can exceed the captured amount",
+                "",
+                "State open, confidence 0.80, category logic",
+                "Repository /src/shop, commit 9fceb02",
+                "Model qwen2.5-coder:14b",
             ]
         );
+    }
+
+    fn code() -> Snippet {
+        let line = |number, text: &str| CodeLine {
+            number,
+            text: text.to_owned(),
+            of_finding: number == 100,
+        };
+        Snippet {
+            lines: vec![
+                line(99, "def refund(order, amount, card, reason, requested_by):"),
+                line(100, "    if amount <= order.total and order.currency == card.currency:"),
+            ],
+        }
+    }
+
+    fn drawn_with_code(screen: &Screen, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut view = View::new(WORKTREE.to_owned());
+        terminal
+            .draw(|frame| {
+                view.draw(frame, screen, Some(&code()));
+            })
+            .unwrap();
+        text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn the_code_has_line_numbers_and_only_the_finding_s_own_lines_are_wrapped() {
+        let fixture = shop();
+        let screen = press(Screen::new(fixture.findings(), Timestamp::now()), &[Key::Enter]);
+
+        let rows = drawn_with_code(&screen, 50, 12);
+
+        assert_eq!(
+            rows[6..9],
+            [
+                "   99 │ def refund(order, amount, card, reason, r…",
+                "> 100 │     if amount <= order.total and order.cur",
+                "        rency == card.currency:",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wide_screen_shows_the_selected_finding_beside_the_list() {
+        let fixture = shop();
+        let list = Screen::new(fixture.findings(), Timestamp::now());
+
+        let rows = drawn_with_code(&list, 110, 15);
+        assert_eq!(
+            rows[1..3],
+            [
+                "> high  Refund can exceed the captured amou… │ high  #1  Refund can exceed the captured amount",
+                "  #1    payments/refund.py:88                │ payments/refund.py:88",
+            ]
+        );
+        assert!(rows[7].contains("│ > 100 │     if amount <= order.total"));
+        let moved = drawn_with_code(&press(list.clone(), &[Key::Down]), 110, 15);
+        assert!(moved[1].ends_with("│ low  #2  Install step names the wrong binary"), "{moved:?}");
+
+        let short = drawn_with_code(&list, 110, 8);
+        assert!(short[5].ends_with("│ ↓ 8 more rows, enter to scroll"), "{short:?}");
+        let narrow = drawn_with_code(&list, 109, 15);
+        assert!(!narrow[1].contains('│'), "{narrow:?}");
     }
 
     #[test]
@@ -281,7 +433,7 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                view.draw(frame, &screen);
+                view.draw(frame, &screen, None);
             })
             .unwrap();
 
@@ -295,11 +447,11 @@ mod tests {
         let fixture = shop();
         let screen = press(Screen::new(fixture.findings(), Timestamp::now()), &[Key::Char('?')]);
 
-        let (rows, _) = drawn(&screen, 11);
+        let (rows, _) = drawn(&screen, 15);
 
         assert_eq!(rows[1], "↑↓ j k  move, or scroll the finding shown");
-        assert_eq!(rows[8], "q       quit; on the list, esc does too");
-        assert_eq!(rows[10], "any key goes back");
+        assert_eq!(rows[9], "q       quit; on the list, esc does too");
+        assert_eq!(rows[14], "any key goes back");
     }
 
     #[test]
@@ -323,6 +475,9 @@ mod tests {
         let (detail, _) = drawn(&press(screen, &[Key::Enter]), 6);
 
         assert_eq!(rows[1], "> high  #1  Wipes \\u{001B}[2J the screen  src/a\\u{001B}[2J.rs:88");
-        assert_eq!(detail[1..3], ["#1 Wipes \\u{001B}[2J the screen", "src/a\\u{001B}[2J.rs:88"]);
+        assert_eq!(
+            detail[1..3],
+            ["high  #1  Wipes \\u{001B}[2J the screen", "src/a\\u{001B}[2J.rs:88"]
+        );
     }
 }

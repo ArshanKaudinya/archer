@@ -15,6 +15,7 @@ use ratatui::widgets::Paragraph;
 
 use super::state::{EngineState, Focus, Live, ModelState, Running, ScrollLimits};
 use crate::command::engine::clock;
+use crate::command::snippet::Snippet;
 use crate::command::ui::fit;
 use crate::command::ui::keys::{self, Hint};
 use crate::command::ui::rows::repository_name;
@@ -55,11 +56,13 @@ impl View {
         View { model, findings: FindingsView::default() }
     }
 
-    /// Draws `live` as it is at `now`, and says how far its parts can scroll at this size.
+    /// Draws `live` as it is at `now`, with the code `snippet` of the finding in full, and says
+    /// how far its parts can scroll at this size.
     pub(super) fn draw(
         &mut self,
         frame: &mut Frame<'_>,
         live: &Live,
+        snippet: Option<&Snippet>,
         now: Instant,
     ) -> ScrollLimits {
         let [header, now_title, now_body, body, status, keys_area] = Layout::vertical([
@@ -85,7 +88,7 @@ impl View {
         let mut limits = ScrollLimits::default();
         match screen.mode() {
             Mode::Detail { .. } => {
-                limits.detail = self.findings.draw(frame, screen, body);
+                limits.detail = self.findings.draw(frame, screen, snippet, body);
             }
             Mode::List | Mode::Reason { .. } => {
                 let [findings_title, findings, activity_title, activity] = Layout::vertical([
@@ -101,7 +104,7 @@ impl View {
                     section_title(title, live.focus() == Focus::Findings),
                     findings_title,
                 );
-                self.findings.draw(frame, screen, findings);
+                self.findings.draw(frame, screen, snippet, findings);
                 let focused = live.focus() == Focus::Activity;
                 frame.render_widget(section_title("Activity".to_owned(), focused), activity_title);
                 limits.activity = draw_activity(frame, live, activity);
@@ -294,7 +297,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut view = View::new("qwen2.5-coder:14b".to_owned());
         let mut limits = ScrollLimits::default();
-        terminal.draw(|frame| limits = view.draw(frame, live, now)).unwrap();
+        terminal.draw(|frame| limits = view.draw(frame, live, None, now)).unwrap();
         (terminal.backend().buffer().clone(), limits)
     }
 
@@ -480,17 +483,13 @@ mod tests {
         let rows = text(&buffer);
         assert_eq!(
             rows[4..7],
-            [
-                "#1 Refund can exceed the captured amount",
-                "payments/refund.py:88",
-                "Repository /src/shop"
-            ]
+            ["high  #1  Refund can exceed the captured amount", "payments/refund.py:88", ""]
         );
         assert_eq!(
             rows[11],
-            "a accept  f fixed  r reject  esc back  s snooze  ↑↓ scroll  ? help  q quit"
+            "a accept  f fixed  r reject  n/p next  esc back  s snooze  ? help  q quit"
         );
-        assert_eq!(limits.detail, 4, "`show` prints 10 lines, and 6 rows show them");
+        assert_eq!(limits.detail, 5, "`show` prints 11 lines, and 6 rows show them");
     }
 
     #[test]
@@ -522,7 +521,7 @@ mod tests {
         let rows = drawn(&live, 80, 18, Instant::now());
 
         assert_eq!(rows[1], "↑↓ j k  move, or scroll the finding shown");
-        assert_eq!(rows[10], "ctrl-c  stop at once, even during a review");
+        assert_eq!(rows[11], "ctrl-c  stop at once, even during a review");
         assert_eq!(rows[17], "any key goes back");
     }
 

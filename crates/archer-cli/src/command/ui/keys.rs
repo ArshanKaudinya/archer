@@ -27,7 +27,8 @@ pub(crate) const MOVE: Hint = Hint("↑↓", "move");
 pub(crate) const SCROLL: Hint = Hint("↑↓", "scroll");
 
 pub(crate) const LIST: &[Hint] = &[ACCEPT, FIXED, REJECT, SHOW, SNOOZE, MOVE];
-pub(crate) const DETAIL: &[Hint] = &[ACCEPT, FIXED, REJECT, Hint("esc", "back"), SNOOZE, SCROLL];
+pub(crate) const DETAIL: &[Hint] =
+    &[ACCEPT, FIXED, REJECT, Hint("n/p", "next"), Hint("esc", "back"), SNOOZE, SCROLL];
 pub(crate) const REASON: &[Hint] = &[Hint("enter", "reject"), Hint("esc", "cancel")];
 
 pub(crate) const HELP: &[Hint] = &[Hint("any key", "goes back")];
@@ -36,6 +37,7 @@ pub(crate) const HELP: &[Hint] = &[Hint("any key", "goes back")];
 pub(crate) const FINDINGS_HELP: &[Hint] = &[
     Hint("↑↓ j k", "move, or scroll the finding shown"),
     Hint("enter", "show the finding; enter or esc goes back"),
+    Hint("n p", "the next or previous, while one is shown"),
     Hint("a", "accept it: it is real, and still to fix"),
     Hint("f", "mark it fixed, which is final"),
     Hint("r", "reject it, with a reason you type"),

@@ -37,7 +37,7 @@ use self::state::{Effect, Live, Read};
 use self::view::View;
 use super::ui::screen::Key;
 use super::ui::terminal::{self, Guard, StopSignals, Waited};
-use super::ui::{self, Database, REREAD_EVERY, exit_status_after};
+use super::ui::{self, Database, REREAD_EVERY, Snippets, exit_status_after};
 use crate::output::{Failure, Message};
 
 /// How often the screen is drawn while nothing changes, so the time a review has run ticks.
@@ -161,6 +161,7 @@ impl Session {
             terminal::never_dropped(Terminal::new(CrosstermBackend::new(io::stdout()))?);
         let mut next_reread = Instant::now() + REREAD_EVERY;
         let mut next_draw = Instant::now();
+        let mut snippets = Snippets::default();
         loop {
             let mut engine_said = false;
             let mut next =
@@ -203,9 +204,10 @@ impl Session {
             }
             if now >= next_draw {
                 let mut limits = state::ScrollLimits::default();
-                terminal.draw(|frame| limits = view.draw(frame, &live, now))?;
+                let (code, code_due) = snippets.of(live.findings().in_full(true), now);
+                terminal.draw(|frame| limits = view.draw(frame, &live, code, now))?;
                 live = live.with_scroll_limits(limits);
-                next_draw = now + TICK;
+                next_draw = code_due.unwrap_or(now + TICK);
             }
         }
     }

@@ -37,6 +37,21 @@ pub(crate) fn start(text: &str, room: usize) -> &str {
     &text[..end]
 }
 
+/// `text` in pieces of at most `room` columns, one at least.
+pub(crate) fn wrapped(text: &str, room: usize) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    loop {
+        let piece = start(rest, room);
+        if piece.len() == rest.len() || piece.is_empty() {
+            pieces.push(rest);
+            return pieces;
+        }
+        pieces.push(piece);
+        rest = &rest[piece.len()..];
+    }
+}
+
 /// The longest end of `text` that takes at most `room` columns.
 fn end(text: &str, room: usize) -> &str {
     let span = Span::raw(text);
@@ -99,7 +114,7 @@ pub(crate) fn joined(parts: &[String], separator: &str, room: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cut, joined, padded, shortened_path, start, width};
+    use super::{cut, joined, padded, shortened_path, start, width, wrapped};
 
     #[test]
     fn text_that_fits_is_kept_and_longer_text_ends_in_a_mark_within_the_room() {
@@ -119,6 +134,13 @@ mod tests {
     #[test]
     fn an_accent_stays_with_its_letter() {
         assert_eq!(start("e\u{301}te", 1), "e\u{301}");
+    }
+
+    #[test]
+    fn text_is_wrapped_at_the_last_character_that_fits() {
+        assert_eq!(wrapped("abcde", 2), ["ab", "cd", "e"]);
+        assert_eq!(wrapped("注文x", 3), ["注", "文x"]);
+        assert_eq!((wrapped("", 3), wrapped("注文", 1)), (vec![""], vec!["注文"]));
     }
 
     #[test]

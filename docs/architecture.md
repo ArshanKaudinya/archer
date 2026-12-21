@@ -294,7 +294,9 @@ above:
   turns the screen's state into the next state and an effect, in a pure function, and the
   command carries the effect out, so the screen holds no logic. It reads the findings again
   after each change, and when SQLite's `data_version` changed or a snooze ended, checked
-  every 2 seconds, on one connection it keeps open. A guard enters raw mode and the
+  every 2 seconds, on one connection it keeps open. The code around the finding shown is read
+  by the command from the reviewed commit, once the keys have rested on it for 40 ms, so that a
+  slow git never holds up a key, and is passed to the drawing. A guard enters raw mode and the
   alternate screen and leaves them when dropped, a panic hook leaves them too, and SIGTERM,
   SIGHUP, SIGINT and SIGQUIT end the screen as its quit key does, so every exit restores the
   terminal. Without a terminal, in the terminal's background, or with `--json`, it prints

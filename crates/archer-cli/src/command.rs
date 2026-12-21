@@ -14,6 +14,7 @@ pub(crate) mod notify;
 pub(crate) mod resolve;
 pub(crate) mod review;
 pub(crate) mod show;
+pub(crate) mod snippet;
 pub(crate) mod snooze;
 pub(crate) mod status;
 pub(crate) mod trust;

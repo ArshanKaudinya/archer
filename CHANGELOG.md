@@ -364,6 +364,13 @@ your shell prompt, desktop notifications and git notes.
   two lines. `archer findings` prints the columns it did, and wide characters in a path no
   longer push the title out of line.
 
+- `archer show`, and a finding shown in full on the screens, leads with what matters: the
+  severity, the title, the location and the explanation, then the code, with line numbers, 4
+  lines around the finding's own and those marked, read from the reviewed commit. The state,
+  the commit and the model, its digest cut short, come last. On the screens `n` and `p` show
+  the next and the previous finding, and from 110 columns on the selected finding is shown
+  beside the list.
+
 ### Fixed
 
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.

@@ -7,7 +7,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 
 use super::{
-    GitError, InvalidObjectId, ObjectId, Repo, parse_id, spawn_failed, stdout_naming, unexpected,
+    CommitId, GitError, InvalidObjectId, ObjectId, Repo, parse_id, spawn_failed, stdout_naming,
+    unexpected,
 };
 use crate::process;
 
@@ -168,6 +169,30 @@ impl Repo {
             };
         }
         Ok(None)
+    }
+
+    /// The bytes of the regular file at `path` in `commit`, or `None` when there is none to
+    /// show: no regular file is there, its blob is missing, as in a partial clone, or it is
+    /// larger than `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when the repository has no such commit, or another
+    /// [`GitError`] when git cannot be run.
+    pub fn file_at(
+        &self,
+        commit: &CommitId,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, GitError> {
+        let Some(oid) = self.blob_at(commit.as_str(), path)? else {
+            return Ok(None);
+        };
+        match self.blobs()?.read(&oid, max_bytes) {
+            Ok(Blob::Content(bytes)) => Ok(Some(bytes)),
+            Ok(Blob::TooLarge { .. }) | Err(BlobError::NotFound { .. }) => Ok(None),
+            Err(BlobError::Git(error)) => Err(error),
+        }
     }
 
     /// Starts one `git cat-file --batch` process that reads any number of blobs.
@@ -456,6 +481,29 @@ mod tests {
             Blob::Content(bytes) => bytes,
             Blob::TooLarge { size } => panic!("expected content, got a blob of {size} bytes"),
         }
+    }
+
+    #[test]
+    fn file_at_reads_a_commit_s_file_whatever_the_worktree_holds_now() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "src/a [1].rs", "one\n");
+        symlink("a [1].rs", dir.path().join("src/link.rs")).expect("symlink");
+        commit_all(dir.path());
+        let commit = repo.resolve_commit("HEAD").expect("commit");
+        write(dir.path(), "src/a [1].rs", "changed since\n");
+
+        let read = |path, max_bytes| repo.file_at(&commit, path, max_bytes).expect("git runs");
+
+        assert_eq!(read("src/a [1].rs", 4).as_deref(), Some(&b"one\n"[..]));
+        assert_eq!(read("src/a [1].rs", 3), None, "larger than asked for");
+        for path in ["src", "src/link.rs", "src/gone.rs"] {
+            assert_eq!(read(path, 1024), None, "{path}");
+        }
+        let unknown = "9fceb02d0ae598e95dc970b74767f19372d61af8".parse().expect("id");
+        assert!(matches!(
+            repo.file_at(&unknown, "src/a [1].rs", 1024),
+            Err(GitError::UnknownRevision { .. })
+        ));
     }
 
     #[test]
