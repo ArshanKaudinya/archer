@@ -11,7 +11,7 @@ use serde::Deserialize;
 use super::intent::cut;
 use crate::diff::escape_for_prompt;
 use crate::escape;
-use crate::git::Repo;
+use crate::git::{REPOSITORY_ENV_VARS, Repo};
 use crate::process::{self, Failure, Limits};
 
 /// How long `gh` may take to answer.
@@ -177,15 +177,15 @@ fn issue_number(digits: &str) -> Option<u64> {
 
 /// Fetches issue `number` with `gh issue view`, run in `repo`'s worktree so that gh picks
 /// the repository from its remote. `gh` is looked for in `search_path` as the analyzers
-/// are, never in a folder of the repository.
+/// are, never in a folder of the repository, and finds the `git` it runs in the same folders.
 pub(super) fn fetch(
     number: u64,
     repo: &Repo,
     search_path: &OsStr,
     time_limit: Duration,
 ) -> Result<Issue, IssueError> {
-    let Some(gh) = process::find_program("gh", search_path, &[repo.worktree(), repo.common_dir()])
-    else {
+    let folders = process::search_folders(search_path, &[repo.worktree(), repo.common_dir()]);
+    let Some(gh) = process::find_in("gh", &folders) else {
         return Err(IssueError::NotInstalled { number });
     };
     let mut command = Command::new(gh);
@@ -193,9 +193,15 @@ pub(super) fn fetch(
         .args(["issue", "view", &number.to_string(), "--json", "number,title,body,state"])
         .current_dir(repo.worktree())
         .stdin(Stdio::null())
+        // Only a folder whose name holds the separator cannot be joined, and it cannot be on
+        // a `PATH` either.
+        .env("PATH", std::env::join_paths(&folders).unwrap_or_default())
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1");
+    for variable in REPOSITORY_ENV_VARS {
+        command.env_remove(variable);
+    }
     let limits =
         Limits { time: time_limit, stdout_bytes: MAX_STDOUT_BYTES, stderr_bytes: MAX_STDERR_BYTES };
     let finished = process::run(&mut command, None, limits).map_err(|failure| match failure {
@@ -400,6 +406,7 @@ mod tests {
                 .current_dir(repo_dir.path())
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -445,6 +452,40 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
     }
 
     #[test]
+    fn gh_finds_no_program_in_the_repository_and_no_other_repository() {
+        let fixture = Fixture::new(
+            r#"printf '%s\n' "$PATH" "${GIT_DIR-unset}" > "$0.env"
+printf '%s' '{"number":12,"title":"t","body":"b","state":"OPEN"}'"#,
+        );
+        let inside = fixture.repo_dir.path().join("bin");
+        fs::create_dir(&inside).unwrap();
+        let search_path =
+            std::env::join_paths([Path::new("bin"), &inside, fixture.bin.path()]).unwrap();
+
+        fetch(12, &fixture.repo, &search_path, LONG_ENOUGH).unwrap();
+
+        let env = fs::read_to_string(fixture.bin.path().join("gh.env")).unwrap();
+        let outside = fixture.bin.path().canonicalize().unwrap();
+        assert_eq!(env, format!("{}\nunset\n", outside.display()));
+    }
+
+    #[test]
+    fn gh_ignores_an_inherited_git_directory() {
+        // Setting the variable in this process would need `unsafe`, which the workspace
+        // forbids, so another test runs in a child process that inherits it.
+        let child = "context::issue::tests::\
+                     gh_finds_no_program_in_the_repository_and_no_other_repository";
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([child, "--exact", "--test-threads=1"])
+            .env("GIT_DIR", "/nonexistent")
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
     fn an_unknown_issue_gives_the_start_of_gh_error() {
         let fixture = Fixture::new(
             "echo 'GraphQL: Could not resolve to an issue or pull request with the number of 404. (repository.issue)' >&2\n\
@@ -474,7 +515,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
 
     #[test]
     fn gh_that_does_not_answer_in_time_is_stopped() {
-        let fixture = Fixture::new("exec sleep 30");
+        let fixture = Fixture::new("exec /bin/sleep 30");
         let started = Instant::now();
 
         let error = fixture.fetch(12, Duration::from_millis(100)).unwrap_err();

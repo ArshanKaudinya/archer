@@ -114,8 +114,9 @@ The reviewer is told what the change was meant to do, so it can tell a bug from 
 - **The linked issue,** only if you set `context.github_issues = true` in your global
   configuration: the issue the newest commit message closes or mentions (`Fixes #12`,
   `#12`, `GH-12`), or failing that the number in the branch name (`12-refund-limit`). Archer
-  runs `gh issue view` in your worktree, waits at most 10 seconds, and gives the reviewer
-  the issue's title, state and the first 4 KiB of its body. This is the only network use of
+  runs `gh issue view` in your worktree, with only the folders of your `PATH` outside the
+  repository, so that `gh` never runs a `git` the repository holds, waits at most 10
+  seconds, and gives the reviewer the issue's title, state and the first 4 KiB of its body. This is the only network use of
   the context engine, so it is off by default, and a repository's own configuration cannot
   turn it on.
 

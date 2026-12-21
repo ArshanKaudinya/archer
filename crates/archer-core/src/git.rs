@@ -41,7 +41,7 @@ pub(crate) const ARCHER_NOTES_REF: &str = "refs/notes/archer";
 
 /// Variables that point git at a repository other than its working directory. An engine
 /// started from inside a git hook would otherwise inherit them and act on the wrong repository.
-const REPOSITORY_ENV_VARS: &[&str] = &[
+pub(crate) const REPOSITORY_ENV_VARS: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_ATTR_SOURCE",
     "GIT_COMMON_DIR",

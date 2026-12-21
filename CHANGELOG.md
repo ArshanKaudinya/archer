@@ -404,6 +404,10 @@ your shell prompt, desktop notifications and git notes.
   agent requested or the hook at the end of its turn, started from inside that folder,
   followed the settings in it. Archer now refuses such a folder, and says to run it from a
   worktree outside it.
+- With `context.github_issues` on, `gh` runs with only the folders of your `PATH` outside the
+  repository, as `gh` itself was already found, and without variables such as `GIT_DIR`. It
+  runs `git` by name, and could have run one committed to the repository, or asked about
+  another repository.
 - git never fetches: in a partial clone, what a review cannot read is left out instead of
   downloaded.
 - A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`,
