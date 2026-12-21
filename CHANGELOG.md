@@ -476,8 +476,8 @@ your shell prompt, desktop notifications and git notes.
   one call names that definition, and is titled as a part even when it is the only one.
 - Fewer correct findings are dropped as not grounded in the diff. A quote of several lines is
   found when lines of the other side of the change stand between them, with line numbers and
-  markers copied along, and at the wrong line numbers when its code is at only one place in
-  the file's diff.
+  markers copied along, and at the wrong line numbers when its code, not split within a word,
+  is at only one place in the file's diff. Code the change only indents counts as one place.
 - A small change in a class, `impl` or function too large for one call takes only the calls
   that show a changed line. Archer used to review every part of the definition, so a one-line
   edit in a 400-method class took 4 calls instead of 1.

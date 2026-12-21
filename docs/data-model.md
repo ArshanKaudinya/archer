@@ -817,19 +817,24 @@ Before a finding is stored, its `evidence` must be found in the diff of the mode
 reported it, not in its context items or the rest of the prompt.
 
 - Whitespace runs are ignored when matching.
-- The match need not start or end at a word boundary. On one run of each eval set, every
-  stored finding's evidence began and ended at one (75 of 75), so a boundary rule would drop
-  nothing, and it could drop a quote that starts just after an escape the prompt shows.
-- The match must lie within one hunk. Each hunk is searched as shown, then its lines after the
-  change alone, then those before it alone, so that correct code is found when lines of the
-  other side stand between its own.
-- Evidence found nowhere is tried again without the line number, marker and tab, or spaces
-  for the tab, the model may have copied from the start of each line. What is stored is the code alone, so its
-  [fingerprint](#fingerprint) is that of the same code quoted without them.
+- Near the claimed lines, the match need not start or end at a word boundary. On one run of
+  each eval set, every stored finding's evidence began and ended at one (75 of 75), so a
+  boundary rule would drop nothing, and it could drop a quote that starts just after an
+  escape the prompt shows.
+- The match must lie within one hunk. Each hunk is searched as shown, with only its lines
+  after the change, and with only those before it, so that correct code is found when lines
+  of the other side stand between its own.
+- Evidence found nowhere in the file is tried again without the line number, marker and tab,
+  or spaces for the tab, the model may have copied from the start of each line. What is
+  stored is the code alone, so its [fingerprint](#fingerprint) is that of the same code
+  quoted without them.
 - The match must lie within `line_start..=line_end`, widened by 3 lines on each side to
-  absorb small miscounts. Failing that, it may lie anywhere in the file's lines shown to that
-  call, when it is at only one place there, whichever side it is on. At several places,
-  nothing says which one was meant.
+  absorb small miscounts. Of several, the one that starts closest to `line_start` is taken.
+  Failing that, it may lie anywhere in the file's lines shown to that call, when it is at
+  only one place there and splits no word: far from the claimed lines, nothing else tells
+  `load(user)` from the end of `preload(user)`. Code that one run of changed lines removes
+  and adds again, such as a block the change indents, is at one place, the new one. At
+  several places, nothing says which one was meant, and the finding is dropped.
 - Evidence of fewer than 8 characters besides whitespace is never found, even when it is a
   whole line: most lines that short, such as `return` or `else {`, prove nothing, and as
   fingerprints they would make unrelated findings in one file the same.
@@ -838,7 +843,7 @@ reported it, not in its context items or the rest of the prompt.
   code itself, because a model often finds the right code and copies it almost right. Runs of
   up to 12 whole lines, after the change and then before it, are compared without whitespace
   and with `'`, `"` and `` ` `` as the same character. The most alike run is taken, then the
-  shortest, when it holds the evidence or when twice their longest common subsequence is at
+  shortest, when it holds the evidence as whole words or when twice their longest common subsequence is at
   least 0.85 of the characters of both. On the pairs of lines of the development set this
   agrees with the ratio of Python's `difflib`, which the 0.85 was chosen with.
   - What is stored is the code of those lines and their numbers, never the model's text.
