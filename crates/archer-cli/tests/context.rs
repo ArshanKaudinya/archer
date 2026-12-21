@@ -397,6 +397,28 @@ fn a_git_the_repository_holds_is_never_run_through_a_relative_path_entry() {
     assert!(!marker.exists(), "the repository's own git ran");
 }
 
+#[test]
+fn a_filter_the_repository_holds_is_never_run_through_an_activated_environment() {
+    let sandbox = Sandbox::new();
+    sandbox.write(".gitattributes", "*.rs filter=planted\n");
+    sandbox.with_two_commits();
+    let marker = sandbox.root.join("planted-filter-ran");
+    let planted = format!("#!/bin/sh\necho ran >> '{}'\nexec /bin/cat\n", marker.display());
+    sandbox.write(".venv/bin/planted-filter", &planted);
+    let environment = sandbox.repo().join(".venv/bin");
+    fs::set_permissions(environment.join("planted-filter"), fs::Permissions::from_mode(0o755))
+        .unwrap();
+    sandbox.git(&["config", "filter.planted.clean", "planted-filter"]);
+    sandbox.write("src/pay.rs", PAY_BEFORE);
+    let path = std::env::join_paths([&environment, &sandbox.root.join("bin")]).unwrap();
+
+    let output =
+        sandbox.context_command(&sandbox.repo(), &["--json"]).env("PATH", path).output().unwrap();
+
+    assert!(stdout(&output).contains("src/pay.rs"));
+    assert!(!marker.exists(), "the repository's own filter ran");
+}
+
 /// The number of objects the clone at `dir` lacks and would fetch on demand.
 fn missing_objects(sandbox: &Sandbox, dir: &Path) -> usize {
     let listing = sandbox.git_in(dir, &["rev-list", "--objects", "--all", "--missing=print"]);

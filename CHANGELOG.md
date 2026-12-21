@@ -461,6 +461,11 @@ your shell prompt, desktop notifications and git notes.
   agent requested or the hook at the end of its turn, started from inside that folder,
   followed the settings in it. Archer now refuses such a folder, and says to run it from a
   worktree outside it.
+- Git runs with only the folders of your `PATH` outside the repository, as `git` itself was
+  already found. A filter your git settings name without a path, such as `git-lfs`, could
+  have run from an activated `.venv/bin` or `node_modules/.bin` in the worktree. One
+  installed only there is no longer found, and git reads the files without it, or fails if
+  the filter is set as required.
 - With `context.github_issues` on, `gh` runs with only the folders of your `PATH` outside the
   repository, as `gh` itself was already found, and without variables such as `GIT_DIR`. It
   runs `git` by name, and could have run one committed to the repository, or asked about

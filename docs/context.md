@@ -407,8 +407,9 @@ trusted repository's own eslint and tsc: the `node_modules/.bin/eslint` or
 `node_modules/.bin/tsc` nearest to the changed file, from its folder up to the root of the
 worktree, comes before `PATH`, because it is the version you trusted. It must lead to an
 executable file inside the worktree; one that leads out of it is not used. `cargo-clippy`
-always comes from `PATH`. Archer finds `git` the same way, once each time it starts, so a
-repository's own `git` never runs in place of yours either.
+always comes from `PATH`. Archer finds `git` the same way, in the
+`PATH` it started with, and git gets the same folders to find what it runs, such as a
+`git-lfs` filter, so a repository's own never runs in place of yours either.
 
 Analyzers run with only a few of your environment variables: `HOME`, `USER`, `LOGNAME`,
 `LANG`, `LC_*`, `TMPDIR`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN` and

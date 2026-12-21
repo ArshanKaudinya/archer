@@ -9,7 +9,7 @@ mod grep;
 mod history;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -919,9 +919,9 @@ impl Repo {
             args.extend(pathspecs.iter().cloned());
         }
         let worktree = EmptyFolder::beside(&attributes.index.path)?;
-        let program = git_program(&[&self.worktree, &self.common_dir])?;
+        let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
         let mut command =
-            git(program, &worktree.path, &args.iter().map(String::as_str).collect::<Vec<_>>());
+            git(&installed, &worktree.path, &args.iter().map(String::as_str).collect::<Vec<_>>());
         command
             .env("GIT_DIR", self.git_dir()?)
             .env("GIT_WORK_TREE", &worktree.path)
@@ -1160,8 +1160,8 @@ impl Repo {
         // `worktree list` takes the main worktree to be the folder holding the git directory,
         // so one that `core.worktree` puts elsewhere, as for a submodule, only git run in the
         // git directory itself can name.
-        let program = git_program(&[&self.worktree, &self.common_dir])?;
-        let mut command = git(program, &self.common_dir, &["rev-parse", "--show-toplevel"]);
+        let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
+        let mut command = git(&installed, &self.common_dir, &["rev-parse", "--show-toplevel"]);
         let configured = output(&mut command)?;
         Ok(configured.status.success()
             && utf8_path(configured.stdout)
@@ -1174,8 +1174,8 @@ impl Repo {
     ///
     /// A [`GitError`] when git cannot be run.
     pub(crate) fn has_main_worktree(&self) -> Result<bool, GitError> {
-        let program = git_program(&[&self.worktree, &self.common_dir])?;
-        let mut command = git(program, &self.common_dir, &["config", "--bool", "core.bare"]);
+        let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
+        let mut command = git(&installed, &self.common_dir, &["config", "--bool", "core.bare"]);
         let configured = output(&mut command)?;
         Ok(!(configured.status.success() && configured.stdout.starts_with(b"true")))
     }
@@ -1251,8 +1251,8 @@ impl Repo {
     }
 
     fn git(&self, args: &[&str]) -> Result<Command, GitError> {
-        let program = git_program(&[&self.worktree, &self.common_dir])?;
-        Ok(git_finding_repository(program, &self.worktree, args))
+        let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
+        Ok(git_finding_repository(&installed, &self.worktree, args))
     }
 }
 
@@ -1425,7 +1425,7 @@ fn discovery_git(path: &Path, args: &[&str]) -> Result<Command, GitError> {
             }
         }
     }
-    Ok(git_finding_repository(git_program(repository.as_slice())?, path, args))
+    Ok(git_finding_repository(&InstalledGit::outside(repository.as_slice())?, path, args))
 }
 
 /// Whether git could take `folder` for a git directory: it holds a `HEAD`, and either its
@@ -1436,40 +1436,42 @@ fn is_git_directory(folder: &Path) -> bool {
             || (folder.join("objects").exists() && folder.join("refs").exists()))
 }
 
-/// The first `git` on Archer's `PATH` that is outside all of `repository`, the canonical
-/// folders of the repository it is to work on.
-fn git_program(repository: &[impl AsRef<Path>]) -> Result<&'static Path, GitError> {
-    static INSTALLED: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    let installed = INSTALLED.get_or_init(|| {
-        let search_path = std::env::var_os("PATH").unwrap_or_default();
-        installed_gits(&search_path)
-    });
-    installed
-        .iter()
-        .find(|program| !repository.iter().any(|folder| program.starts_with(folder.as_ref())))
-        .map(PathBuf::as_path)
-        .ok_or(GitError::GitNotFound)
+/// The `git` Archer runs, and the `PATH` it runs with, on which git finds the programs the
+/// user's settings name, such as a `git-lfs` filter.
+struct InstalledGit {
+    program: PathBuf,
+    search_path: OsString,
 }
 
-/// Every executable `git` in the folders of `search_path` a program may come from, in order.
-fn installed_gits(search_path: &OsStr) -> Vec<PathBuf> {
-    process::search_folders(search_path, &[])
-        .into_iter()
-        .map(|folder| folder.join("git"))
-        .filter(|program| process::is_executable_file(program))
-        .collect()
+impl InstalledGit {
+    /// The first `git` on Archer's `PATH` that is outside all of `repository`, the canonical
+    /// folders of the repository it is to work on, with the folders of `PATH` outside them.
+    fn outside(repository: &[impl AsRef<Path>]) -> Result<InstalledGit, GitError> {
+        static FOLDERS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+        let folders = FOLDERS.get_or_init(|| {
+            process::search_folders(&std::env::var_os("PATH").unwrap_or_default(), &[])
+        });
+        let folders: Vec<PathBuf> = folders
+            .iter()
+            .filter(|folder| !repository.iter().any(|inside| folder.starts_with(inside.as_ref())))
+            .cloned()
+            .collect();
+        let program = process::find_in("git", &folders).ok_or(GitError::GitNotFound)?;
+        Ok(InstalledGit { program, search_path: process::path_of(&folders) })
+    }
 }
 
 /// [`git`], looking for the repository from `cwd` up.
-fn git_finding_repository(program: &Path, cwd: &Path, args: &[&str]) -> Command {
-    git(program, cwd, &[&REFUSE_UNNAMED_GIT_DIRECTORY[..], args].concat())
+fn git_finding_repository(installed: &InstalledGit, cwd: &Path, args: &[&str]) -> Command {
+    git(installed, cwd, &[&REFUSE_UNNAMED_GIT_DIRECTORY[..], args].concat())
 }
 
-fn git(program: &Path, cwd: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(program);
+fn git(installed: &InstalledGit, cwd: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(&installed.program);
     command
         .args(args)
         .current_dir(cwd)
+        .env("PATH", &installed.search_path)
         // In a partial clone git would otherwise download each missing object from the remote.
         .env("GIT_NO_LAZY_FETCH", "1")
         // A replace ref would let a repository rewrite a commit's parents, and so what
