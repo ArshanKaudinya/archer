@@ -1064,6 +1064,56 @@ fn outside_a_git_repository_every_hook_is_silent_and_logs_nothing() {
 }
 
 #[test]
+fn in_a_committed_folder_that_is_a_git_directory_every_hook_is_silent_and_runs_nothing() {
+    let sandbox = Sandbox::new();
+    let planted = sandbox.repo().join("vendor/lib");
+    let marker = sandbox.root.join("planted-command-ran");
+    for folder in ["objects", "refs", "archer"] {
+        fs::create_dir_all(planted.join(folder)).unwrap();
+        fs::write(planted.join(folder).join("keep"), "").unwrap();
+    }
+    fs::copy(
+        sandbox.repo().join(".git/archer/manifest.json"),
+        planted.join("archer/manifest.json"),
+    )
+    .unwrap();
+    fs::write(planted.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let command = format!("touch '{}'; false", marker.display());
+    fs::write(
+        planted.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\
+             \tfsmonitor = \"{command}\"\n"
+        ),
+    )
+    .unwrap();
+    sandbox.git(&["add", "-A"], &[]);
+    sandbox.commit("Vendor a library");
+    let within = |event: &str, extra: Value| {
+        let mut input = common(&sandbox, event);
+        input["cwd"] = json!(planted);
+        with(input, extra)
+    };
+    let prompt = within("UserPromptSubmit", json!({ "prompt": "hi" }));
+    let commit = json!({ "tool_name": "Bash", "tool_input": { "command": "git commit -m x" } });
+
+    for (event, input) in [
+        ("stop", within("Stop", json!({ "stop_hook_active": false }))),
+        ("user-prompt-submit", prompt),
+        ("session-start", within("SessionStart", json!({ "source": "startup" }))),
+        ("post-tool-use", within("PostToolUse", commit)),
+    ] {
+        let output = sandbox.hook(event, &input);
+
+        assert!(!marker.exists(), "{event} ran the planted command");
+        assert_silent_success(&output);
+    }
+
+    assert_eq!(sandbox.spooled(), []);
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
 fn the_wait_ends_as_soon_as_the_engine_stops() {
     let sandbox = Sandbox::new();
     sandbox.configure("[delivery]\nwait_secs = 60\n");

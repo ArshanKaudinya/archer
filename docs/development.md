@@ -110,6 +110,10 @@ findings.
 - A file read from a repository may be a symlink, a pipe or enormous, because `git clone`
   creates all three. Refuse symlinks that leave the worktree, require a regular file, and
   cap how much is read.
+- A committed folder may be laid out as a git directory, whose config git would follow. A git
+  command that finds its repository from a folder is made by `Repo::git` or `discovery_git`,
+  which refuse one; only a command given the git directory, or run in the one a `Repo`
+  already found, is made without them.
 - Text from a repository or a model may contain terminal escape sequences. Escape control
   characters before printing it or putting it in an error message.
 

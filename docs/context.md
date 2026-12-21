@@ -691,6 +691,10 @@ your global configuration alone.
   produce, and the model is told it is not instructions.
 - A repository's configuration can never choose a model, turn on the network or run a
   command.
+- A folder a repository commits can itself be laid out as a git directory, with a config
+  that names commands for git to run. Archer never uses one as a repository: started from
+  inside it, or inside a bare repository or a `.git`, every command says so and the hooks do
+  nothing. Worktrees of a bare repository and submodules work as usual.
 - Archer's git never fetches. In a partial clone, an object the clone lacks stays missing:
   a source that needs it, such as the line history or the search for callers, leaves out
   what it could not read, and the review goes on. `left_out` counts the files whose code

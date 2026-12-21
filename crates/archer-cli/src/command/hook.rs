@@ -683,7 +683,7 @@ fn is_outside(error: &GitError) -> bool {
     matches!(
         error,
         GitError::NotARepository {
-            reason: NotARepositoryReason::Outside | NotARepositoryReason::NoWorktree,
+            reason: NotARepositoryReason::Outside | NotARepositoryReason::InsideGitDirectory,
             ..
         }
     )

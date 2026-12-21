@@ -399,6 +399,11 @@ your shell prompt, desktop notifications and git notes.
   status` says why.
 - git is found on `PATH` as the analyzers are, so a `git` committed to a repository never
   runs through a relative entry such as `.`.
+- A cloned repository can no longer make Archer's git run a command. A folder in it could be
+  laid out as a git directory of its own, and `archer review`, `archer context`, a review an
+  agent requested or the hook at the end of its turn, started from inside that folder,
+  followed the settings in it. Archer now refuses such a folder, and says to run it from a
+  worktree outside it.
 - git never fetches: in a partial clone, what a review cannot read is left out instead of
   downloaded.
 - A repository's `.archer/config.toml` can only lower `analyzers.timeout_secs`,

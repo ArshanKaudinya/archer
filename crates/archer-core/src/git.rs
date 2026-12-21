@@ -52,6 +52,11 @@ const REPOSITORY_ENV_VARS: &[&str] = &[
     "GIT_WORK_TREE",
 ];
 
+/// Makes git refuse a folder that is itself a git directory, whose config may name commands,
+/// unless a `.git` leads there. A clone can commit such a folder but never a `.git`. Git
+/// before 2.38 ignores this, so [`discovery_git`] refuses one too.
+const REFUSE_UNNAMED_GIT_DIRECTORY: [&str; 2] = ["-c", "safe.bareRepository=explicit"];
+
 /// Variables that change how git reads pathspecs, which [`Repo::diff`] writes with magic.
 const PATHSPEC_ENV_VARS: &[&str] =
     &["GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"];
@@ -164,8 +169,9 @@ pub enum GitError {
 pub enum NotARepositoryReason {
     /// The path is not inside any git repository, or does not exist.
     Outside,
-    /// The path is inside a git directory, such as a bare repository, with no worktree.
-    NoWorktree,
+    /// The path is in a git directory rather than a worktree: a `.git`, a bare repository,
+    /// or a folder of a clone laid out as one.
+    InsideGitDirectory,
     /// The repository belongs to another user, so git refuses to use it.
     DubiousOwnership,
 }
@@ -174,8 +180,10 @@ impl NotARepositoryReason {
     fn from_stderr(stderr: &str) -> Option<Self> {
         if stderr.contains("not a git repository") {
             Some(Self::Outside)
-        } else if stderr.contains("must be run in a work tree") {
-            Some(Self::NoWorktree)
+        } else if stderr.contains("must be run in a work tree")
+            || stderr.contains("cannot use bare repository")
+        {
+            Some(Self::InsideGitDirectory)
         } else if stderr.contains("dubious ownership") {
             Some(Self::DubiousOwnership)
         } else {
@@ -188,9 +196,9 @@ impl fmt::Display for NotARepositoryReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Outside => "is not a directory inside a git worktree; run Archer from inside one",
-            Self::NoWorktree => {
-                "is inside a git directory with no worktree, such as a bare repository; run \
-                 Archer from inside a worktree"
+            Self::InsideGitDirectory => {
+                "is in a git directory, such as a bare repository or a folder laid out as one, \
+                 not in a worktree; run Archer from a worktree, outside that folder"
             }
             Self::DubiousOwnership => {
                 "is in a repository owned by another user, so git refuses to use it; if you \
@@ -1178,7 +1186,8 @@ impl Repo {
     }
 
     fn git(&self, args: &[&str]) -> Result<Command, GitError> {
-        Ok(git(git_program(&[&self.worktree, &self.common_dir])?, &self.worktree, args))
+        let program = git_program(&[&self.worktree, &self.common_dir])?;
+        Ok(git_finding_repository(program, &self.worktree, args))
     }
 }
 
@@ -1334,14 +1343,31 @@ fn discovery_output(path: &Path, command: &mut Command) -> Result<Output, GitErr
 
 /// git run from `path` to find out which repository holds it. Until git says, the
 /// repository is taken to be the nearest folder holding a `.git`, from `path` up, which is
-/// where git itself looks first.
+/// where git itself looks first. A git directory met on the way there is refused before git
+/// runs, because git would take it for the repository and follow its config.
 fn discovery_git(path: &Path, args: &[&str]) -> Result<Command, GitError> {
-    let repository = fs::canonicalize(path).ok().and_then(|path| {
-        path.ancestors()
-            .find(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())
-            .map(Path::to_owned)
-    });
-    Ok(git(git_program(repository.as_slice())?, path, args))
+    let mut repository = None;
+    if let Ok(canonical) = fs::canonicalize(path) {
+        for folder in canonical.ancestors() {
+            if fs::symlink_metadata(folder.join(".git")).is_ok() {
+                repository = Some(folder.to_owned());
+                break;
+            }
+            if is_git_directory(folder) {
+                let reason = NotARepositoryReason::InsideGitDirectory;
+                return Err(GitError::NotARepository { path: path.to_owned(), reason });
+            }
+        }
+    }
+    Ok(git_finding_repository(git_program(repository.as_slice())?, path, args))
+}
+
+/// Whether git could take `folder` for a git directory: it holds a `HEAD`, and either its
+/// objects and refs or a `commondir` file saying where they are.
+fn is_git_directory(folder: &Path) -> bool {
+    fs::symlink_metadata(folder.join("HEAD")).is_ok()
+        && (folder.join("commondir").exists()
+            || (folder.join("objects").exists() && folder.join("refs").exists()))
 }
 
 /// The first `git` on Archer's `PATH` that is outside all of `repository`, the canonical
@@ -1366,6 +1392,11 @@ fn installed_gits(search_path: &OsStr) -> Vec<PathBuf> {
         .map(|folder| folder.join("git"))
         .filter(|program| process::is_executable_file(program))
         .collect()
+}
+
+/// [`git`], looking for the repository from `cwd` up.
+fn git_finding_repository(program: &Path, cwd: &Path, args: &[&str]) -> Command {
+    git(program, cwd, &[&REFUSE_UNNAMED_GIT_DIRECTORY[..], args].concat())
 }
 
 fn git(program: &Path, cwd: &Path, args: &[&str]) -> Command {
@@ -1802,9 +1833,113 @@ mod tests {
             assert!(
                 matches!(
                     error,
-                    GitError::NotARepository { reason: NotARepositoryReason::NoWorktree, .. }
+                    GitError::NotARepository {
+                        reason: NotARepositoryReason::InsideGitDirectory,
+                        ..
+                    }
                 ),
                 "{error:?}"
+            );
+        }
+    }
+
+    /// A folder of `dir`'s own files that is laid out as a git directory, whose config sets
+    /// `core.worktree` to `worktree` and names a command that creates the returned marker.
+    fn plant_git_directory(dir: &Path, worktree: &str) -> (PathBuf, PathBuf) {
+        let planted = dir.join("vendor/lib");
+        fs::create_dir_all(planted.join("src")).expect("mkdir");
+        for folder in ["objects", "refs"] {
+            fs::create_dir(planted.join(folder)).expect("mkdir");
+            write(&planted, &format!("{folder}/keep"), "");
+        }
+        let marker = dir.join("planted-command-ran");
+        write(&planted, "HEAD", "ref: refs/heads/main\n");
+        write(
+            &planted,
+            "config",
+            &format!(
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {worktree}\n\
+                 \tfsmonitor = \"touch '{}'; false\"\n",
+                marker.display()
+            ),
+        );
+        (fs::canonicalize(planted).expect("canonical"), marker)
+    }
+
+    #[test]
+    fn a_committed_folder_that_is_a_git_directory_is_never_used_as_a_repository() {
+        for worktree in [".", "../.."] {
+            let dir = new_repo();
+            let (planted, marker) = plant_git_directory(dir.path(), worktree);
+            commit_all(dir.path(), "Vendor a library");
+
+            for path in [planted.clone(), planted.join("src")] {
+                for found in
+                    [Repo::discover(&path), Repo::discover_with_head(&path).map(|(repo, _)| repo)]
+                {
+                    let read = found.and_then(|repo| repo.uncommitted_changes());
+
+                    assert!(!marker.exists(), "the planted command ran in {}", path.display());
+                    assert!(
+                        matches!(
+                            read,
+                            Err(GitError::NotARepository {
+                                reason: NotARepositoryReason::InsideGitDirectory,
+                                ..
+                            })
+                        ),
+                        "{read:?}"
+                    );
+                }
+            }
+            assert_eq!(Repo::discover(dir.path()).unwrap().uncommitted_changes().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_worktree_that_became_a_git_directory_after_it_was_found_is_refused_by_git() {
+        let dir = new_repo();
+        let (planted, marker) = plant_git_directory(dir.path(), ".");
+        let repo = Repo { worktree: planted.clone(), common_dir: planted };
+
+        let error = repo.uncommitted_changes().expect_err("refused");
+
+        assert!(!marker.exists(), "the planted command ran");
+        assert!(error.to_string().contains("cannot use bare repository"), "{error}");
+    }
+
+    #[test]
+    fn git_directories_elsewhere_still_serve_their_worktrees() {
+        let source = new_repo();
+        write(source.path(), "a.txt", "a\n");
+        commit_all(source.path(), "First");
+        let from = source.path().to_str().expect("utf-8 path");
+        let dir = TempDir::new().expect("temp dir");
+        run_git(dir.path(), &["clone", "-q", "--bare", from, "bare.git"]);
+        let bare = dir.path().join("bare.git");
+        run_git(&bare, &["worktree", "add", "-q", "../beside"]);
+        run_git(&bare, &["worktree", "add", "-q", "inside"]);
+        run_git(dir.path(), &["init", "-q", "outer"]);
+        let outer = dir.path().join("outer");
+        let allow_file = ["-c", "protocol.file.allow=always"];
+        run_git(&outer, &[&allow_file[..], &["submodule", "add", "-q", from, "sub"]].concat());
+
+        for (worktree, has_main) in [
+            (dir.path().join("beside"), false),
+            (bare.join("inside"), false),
+            (outer.join("sub"), true),
+        ] {
+            let (repo, _) = Repo::discover_with_head(&worktree).expect("discover");
+
+            assert_eq!(repo.worktree(), fs::canonicalize(&worktree).expect("canonical"));
+            assert!(repo.is_own_worktree().unwrap(), "{}", worktree.display());
+            assert_eq!(repo.has_main_worktree().unwrap(), has_main);
+            assert_eq!(repo.uncommitted_changes().unwrap(), None);
+            write(&worktree, "new.txt", "new\n");
+            let snapshot = repo.uncommitted_changes().unwrap().expect("a change");
+            assert_eq!(
+                repo.diff_paths(&DiffSpec::Snapshot(snapshot)).unwrap(),
+                [DiffPath { old_path: None, new_path: Some("new.txt".to_owned()) }]
             );
         }
     }
