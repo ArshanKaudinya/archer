@@ -42,7 +42,7 @@ left out from the bottom of this order up (see
 | `past_findings` | Open and rejected findings on the changed files, with the reasons given, except the change's own | [Past findings](#past-findings) |
 | `tests` | The tests that cover the changed files, and whether this change touched them | Test file naming, imports and references in the code index |
 | `related_notes` | Notes linked from the scoped ones, and notes found by search | [Notes](#notes) |
-| `definitions` | The functions and types the changed lines use: whole and numbered when they are at most 12 lines and the diff does not already show them, otherwise by signature. Up to 10 per file | The code index |
+| `definitions` | The functions and types the changed lines use: whole and numbered when they are at most 12 lines, otherwise by signature. Up to 10 per file, none that the call's diff already shows | The code index |
 | `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range and 8 per file |
 | `lookup` | Only in the [whole-change pass](review.md#whole-change-pass)'s answer: a file, the uses of a name, notes or line history that its plan asked for | The reviewed commit, the code index, the notes and `git log -L`, as the sources above read them |
 
@@ -455,8 +455,8 @@ that part of the change is not reviewed.
 A review is split into model calls, each with its own piece of the diff and the context
 about that piece: for the code index's sources, the symbols whose lines the piece shows,
 their callers and the definitions its added lines use, and for the others, what is about
-its files. A caller on a line the piece shows is left out, and the next best takes its
-place. Several files or hunks share a call while their diff takes at
+its files. A caller or a definition that the piece shows is left out, and the next best
+takes its place. Several files or hunks share a call while their diff takes at
 most half of the room the instructions leave, because a diff's context is usually about
 as long as the diff. A hunk larger than that gets a call of its own, as large as the room
 the items that are never dropped leave it. A hunk larger still, such as a large new file,

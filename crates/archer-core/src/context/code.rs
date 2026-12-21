@@ -53,7 +53,8 @@ pub(super) const MAX_DEFINITIONS_PER_NAME: usize = 5;
 pub(super) const MAX_DEFINITIONS_PER_FILE: usize = 10;
 /// A definition of at most this many lines is shown whole, and a longer one by its signature.
 const MAX_LINES_SHOWN_WHOLE: usize = 12;
-/// Names whose definitions are looked up per changed file: enough to fill the definitions
+/// Names whose definitions are looked up per changed file, besides those the change itself
+/// defines, which most calls already show: enough to fill the definitions
 /// even when many names are defined outside the repository or are too ambiguous.
 pub(super) const MAX_NAMES_PER_FILE: usize = 30;
 /// How long `git grep` may search for the callers the index does not know, those of every
@@ -376,8 +377,8 @@ pub(crate) enum CodeError {
 ///   around the changed lines are guessed from the hunks and found with `git grep` too.
 /// - **Definitions:** one item per changed file, with at most 10 definitions of names the
 ///   lines the call adds to it use, the closest first: in the same file, then the same folder, then
-///   anywhere. One of at most 12 lines that the diff does not already show is shown whole,
-///   and any other by its signature. Names changed by this change, and names defined in more than 5 places,
+///   anywhere. One of at most 12 lines is shown whole, and any other by its signature. Those
+///   the call's diff already shows, and names defined in more than 5 places,
 ///   are left out.
 ///
 /// Failures that leave out part of the context, such as one file that cannot be read, are
@@ -1018,7 +1019,7 @@ fn definitions(
     let mut used: Vec<(String, Vec<u32>)> = Vec::new();
     let mut at_name: HashMap<String, usize> = HashMap::new();
     for reference in head.references_in(store, path, first..=last)? {
-        if !added.contains(&reference.line) || changed_names.contains(reference.name.as_str()) {
+        if !added.contains(&reference.line) {
             continue;
         }
         let at = *at_name.entry(reference.name.clone()).or_insert(used.len());
@@ -1027,10 +1028,17 @@ fn definitions(
         }
         used[at].1.push(reference.line);
     }
-    if used.len() > MAX_NAMES_PER_FILE {
-        let count = used.len() - MAX_NAMES_PER_FILE;
-        reader.left_out.push(LeftOut::Names { path: path.to_owned(), count });
-        used.truncate(MAX_NAMES_PER_FILE);
+    let (mut unchanged, mut not_looked_up) = (0, 0);
+    used.retain(|(name, _)| {
+        if changed_names.contains(name.as_str()) {
+            return true;
+        }
+        unchanged += 1;
+        not_looked_up += usize::from(unchanged > MAX_NAMES_PER_FILE);
+        unchanged <= MAX_NAMES_PER_FILE
+    });
+    if not_looked_up > 0 {
+        reader.left_out.push(LeftOut::Names { path: path.to_owned(), count: not_looked_up });
     }
 
     let mut names = Vec::new();
@@ -1671,6 +1679,25 @@ src/routes.js:8
     }
 
     #[test]
+    fn a_definition_the_change_makes_is_left_out_only_of_the_call_whose_diff_shows_it() {
+        let context = gathered(
+            &[("src/two.rs", &two_functions("", ""))],
+            &[("src/two.rs", Some(&two_functions("step();", "first();")))],
+        );
+        let [file] = &context.files[..] else { panic!("one file") };
+        let second = [FileDiff { hunks: vec![file.hunks[1].clone()], ..file.clone() }];
+
+        assert_eq!(shown(&context, Source::Definitions), []);
+        assert_eq!(
+            of_source(&context.code.items.about(&second, &second), Source::Definitions),
+            [(
+                "Definitions used in src/two.rs",
+                "src/two.rs:1\n1  \tfn first() {\n2  \t    step();\n3  \t}"
+            )]
+        );
+    }
+
+    #[test]
     fn a_caller_is_left_out_only_of_the_call_whose_diff_shows_it() {
         let uses: Vec<String> = (0..6).map(|n| format!("src/use{n}.rs")).collect();
         let mut before =
@@ -1828,7 +1855,7 @@ Not shown, each defined in more than 5 places: new"
     }
 
     #[test]
-    fn a_short_definition_the_diff_does_not_show_is_shown_whole_and_a_long_one_by_its_signature() {
+    fn a_short_definition_is_shown_whole_and_a_long_one_by_its_signature_unless_the_diff_has_it() {
         let long = format!("pub fn audit() {{\n{}}}\n", "    step();\n".repeat(11));
         let context = gathered(
             &[
@@ -1851,7 +1878,6 @@ Not shown, each defined in more than 5 places: new"
             [(
                 "Definitions used in src/pay.rs",
                 "\
-src/pay.rs:1  fn cap() -> u32
 src/fields.rs:1
 1  \tpub struct Fields {
 2  \t    pub card: String,
@@ -1870,8 +1896,8 @@ src/audit.rs:1  pub fn audit()"
         let helpers =
             (0..12).map(|n| format!("fn h{n:02}() -> u32 {{ 0 }}\n")).collect::<Vec<_>>().concat();
         let calls: String = (0..12).map(|n| format!("h{n:02}()")).collect::<Vec<_>>().join(" + ");
-        let before = format!("{helpers}fn total() -> u32 {{\n    0\n}}\n");
-        let after = format!("{helpers}fn total() -> u32 {{\n    {calls}\n}}\n");
+        let before = format!("{helpers}\n\n\nfn total() -> u32 {{\n    0\n}}\n");
+        let after = format!("{helpers}\n\n\nfn total() -> u32 {{\n    {calls}\n}}\n");
 
         let context =
             gathered(&[("src/sum.rs", before.as_str())], &[("src/sum.rs", Some(after.as_str()))]);

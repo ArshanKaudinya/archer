@@ -408,8 +408,9 @@ struct Selected<'d> {
 }
 
 impl FileDefinitions {
-    /// What the lines that `reviewed` adds to the file use, nearest definition first.
-    fn selected(&self, reviewed: &[FileDiff], _shown: &[FileDiff]) -> Selected<'_> {
+    /// What the lines that `reviewed` adds to the file use, nearest definition first, without
+    /// what `shown` already holds.
+    fn selected(&self, reviewed: &[FileDiff], shown: &[FileDiff]) -> Selected<'_> {
         let added: HashSet<u32> = reviewed
             .iter()
             .filter(|file| file.path() == self.path)
@@ -425,7 +426,8 @@ impl FileDefinitions {
         for used in used {
             match &used.defined {
                 Defined::At(definitions) => {
-                    found.extend(definitions.iter().map(|found| (used.name.as_str(), found)));
+                    let hidden = definitions.iter().filter(|found| !found.is_in(shown));
+                    found.extend(hidden.map(|found| (used.name.as_str(), found)));
                 }
                 Defined::InTooManyPlaces => ambiguous.push(used.name.as_str()),
             }
@@ -445,7 +447,7 @@ impl FileDefinitions {
             return None;
         }
         let mut lines: Vec<String> =
-            selected.shown.iter().map(|definition| definition.describe(shown)).collect();
+            selected.shown.iter().map(|definition| definition.describe()).collect();
         if !selected.ambiguous.is_empty() {
             let names: Vec<_> =
                 selected.ambiguous.iter().map(|name| escape_for_prompt(name)).collect();
@@ -464,18 +466,24 @@ impl FileDefinitions {
 }
 
 impl FoundDefinition {
-    /// The definition whole when it is short and `shown` does not already hold it, or its
-    /// signature.
-    fn describe(&self, shown: &[FileDiff]) -> String {
+    /// Whether `shown` holds all that [`FoundDefinition::describe`] would show.
+    fn is_in(&self, shown: &[FileDiff]) -> bool {
+        let first = *self.lines.start();
+        let described = if self.whole.is_some() { self.lines.clone() } else { first..=first };
+        shows(shown, &self.path, &described)
+    }
+
+    /// The definition whole when it is short, or its signature.
+    fn describe(&self) -> String {
         let mut text = format!("{}:{}", escape_path(&self.path), self.lines.start());
         match &self.whole {
-            Some(lines) if !shows(shown, &self.path, &self.lines) => {
+            Some(lines) => {
                 push_numbered(
                     &mut text,
                     lines.iter().map(|line| (line.number, line.text.as_str())),
                 );
             }
-            _ => {
+            None => {
                 let _ = write!(text, "  {}", escape_for_prompt(&self.signature));
             }
         }
