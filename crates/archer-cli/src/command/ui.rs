@@ -6,6 +6,7 @@
 
 pub(crate) mod fit;
 pub(crate) mod keys;
+pub(crate) mod palette;
 pub(crate) mod rows;
 pub(crate) mod screen;
 pub(crate) mod terminal;
@@ -31,6 +32,7 @@ use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
+use self::palette::Palette;
 use self::screen::{Change, Effect, Fitted, Screen};
 use self::terminal::Waited;
 use self::view::View;
@@ -70,7 +72,7 @@ pub(crate) fn run(out: &mut Output) -> Result<ExitCode, Failure> {
     let mut database = Database::new(store, Scope::Repository(repo_id));
     let now = Timestamp::now();
     let screen = Screen::new(database.read(now)?, now);
-    let view = View::new(display_worktree(repo.worktree()));
+    let view = View::new(display_worktree(repo.worktree()), Palette::from_env());
 
     let signals = terminal::StopSignals::register()?;
     let guard = terminal::Guard::enter()?;

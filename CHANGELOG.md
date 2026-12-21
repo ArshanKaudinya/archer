@@ -106,7 +106,7 @@ your shell prompt, desktop notifications and git notes.
   shows their message. The list follows new reviews and verdicts within a couple of seconds.
   It restores the terminal however it ends, even on a crash or on SIGTERM, SIGHUP, SIGINT or
   SIGQUIT, which exit with 128 plus the signal's number, exits as soon as its terminal
-  closes, uses no color, and without a terminal, in the background (`archer ui &`), or with
+  closes, and without a terminal, in the background (`archer ui &`), or with
   `--json`, prints what `archer findings` prints.
 - `archer` in a terminal shows a live screen instead of a scrolling log: a header with the
   model, the queue and what the engine does; the review in progress, with its commit's
@@ -375,6 +375,9 @@ your shell prompt, desktop notifications and git notes.
   severity and says which is selected and how many are out of sight, Page Up, Page Down, `g`,
   `G`, Home and End move further, `o` hides or shows report-only findings, and `/` lists only
   those with a text in their title or path.
+
+- The screens color the severity of a finding, with your terminal's own colors: critical in
+  reverse red, high red, medium yellow, low cyan. With `NO_COLOR` set they use no color.
 
 ### Fixed
 

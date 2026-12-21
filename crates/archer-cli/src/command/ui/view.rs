@@ -1,16 +1,17 @@
 //! Drawing a [`Screen`]. It decides nothing: the list holds the findings `archer findings`
 //! prints, in rows fitted to the width, and a finding in full is what `archer show` prints.
-//! Both escape text from outside Archer, as this escapes the reason being typed. No color is
-//! used, so `NO_COLOR` holds; the selection is shown in reverse video.
+//! Both escape text from outside Archer, as this escapes the reason being typed. Only the
+//! severity is colored, unless `NO_COLOR` is set; the selection is shown in reverse video.
 
 use archer_core::escape;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Text};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{HighlightSpacing, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::keys::{self, Hint};
+use super::palette::Palette;
 use super::screen::{Fitted, Mode, Screen};
 use super::title::{self, Unseen};
 use super::{fit, rows};
@@ -33,12 +34,13 @@ const OWN_HELP: &[Hint] =
 pub(super) struct View {
     /// The worktree whose repository's findings are shown, as people read it.
     worktree: String,
+    palette: Palette,
     findings: FindingsView,
 }
 
 impl View {
-    pub(super) fn new(worktree: String) -> View {
-        View { worktree, findings: FindingsView::default() }
+    pub(super) fn new(worktree: String, palette: Palette) -> View {
+        View { worktree, palette, findings: FindingsView::new(palette) }
     }
 
     /// Draws `screen`, with the code `snippet` of the finding in full, and says what fits at
@@ -59,13 +61,13 @@ impl View {
 
         let about = Some(self.worktree.as_str());
         if screen.shows_help() {
-            title::draw(frame, screen, Unseen::default(), bold(), about, header);
+            title::draw(frame, screen, Unseen::default(), bold(), about, self.palette, header);
             keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP, keys::MARKS_HELP], body);
             frame.render_widget(keys::of(keys::HELP), keys);
             return Fitted::default();
         }
         let (fitted, unseen) = self.findings.draw(frame, screen, snippet, body);
-        title::draw(frame, screen, unseen, bold(), about, header);
+        title::draw(frame, screen, unseen, bold(), about, self.palette, header);
         draw_status(frame, screen, status);
         let hints = match screen.mode() {
             Mode::List => keys::line(keys::LIST, keys.width),
@@ -84,14 +86,18 @@ fn shows_both(width: u16) -> bool {
 }
 
 /// The list of findings, or one of them in full, as every screen of findings draws it.
-#[derive(Default)]
 pub(crate) struct FindingsView {
+    palette: Palette,
     /// Where the list is scrolled to, which ratatui keeps so that it scrolls only when the
     /// selection leaves the rows shown.
     list: ListState,
 }
 
 impl FindingsView {
+    pub(crate) fn new(palette: Palette) -> FindingsView {
+        FindingsView { palette, list: ListState::default() }
+    }
+
     /// Draws the list, or the finding shown in full with the code `snippet`, in `area`, or
     /// both side by side where it is wide enough, and says what fits there and what does not.
     pub(crate) fn draw(
@@ -111,7 +117,7 @@ impl FindingsView {
         };
         let lines = show::describe(finding, snippet, screen.read_at());
         if !beside {
-            return draw_detail(frame, lines, scroll.unwrap_or_default(), area);
+            return draw_detail(frame, lines, scroll.unwrap_or_default(), self.palette, area);
         }
         let [list, rule, detail] = Layout::horizontal([
             Constraint::Length((area.width * 2 / 5).min(MAX_LIST_COLUMNS)),
@@ -123,9 +129,9 @@ impl FindingsView {
         let bar = Line::styled(" │", faint());
         frame.render_widget(Paragraph::new(vec![bar; usize::from(rule.height)]), rule);
         if let Some(scroll) = scroll {
-            return draw_detail(frame, lines, scroll, detail);
+            return draw_detail(frame, lines, scroll, self.palette, detail);
         }
-        draw_start(frame, lines, detail);
+        draw_start(frame, lines, self.palette, detail);
         of_list
     }
 
@@ -142,7 +148,7 @@ impl FindingsView {
             return (Fitted::default(), Unseen::default());
         }
         let room = usize::from(area.width).saturating_sub(fit::width(SELECTED));
-        let rows = rows::rows(&listed, screen.read_at(), room);
+        let rows = rows::rows(&listed, screen.read_at(), room, self.palette);
         let row_height = rows.first().map_or(1, ListItem::height);
         let selected = Style::new().add_modifier(Modifier::REVERSED).remove_modifier(Modifier::DIM);
         let list = List::new(rows)
@@ -191,9 +197,10 @@ fn draw_detail(
     frame: &mut Frame<'_>,
     lines: Vec<Shown>,
     scroll: u16,
+    palette: Palette,
     area: Rect,
 ) -> (Fitted, Unseen) {
-    let (paragraph, rows) = in_full(lines, area.width);
+    let (paragraph, rows) = in_full(lines, area.width, palette);
     let limit = u16::try_from(rows.saturating_sub(usize::from(area.height))).unwrap_or(u16::MAX);
     let scroll = scroll.min(limit);
     frame.render_widget(paragraph.scroll((scroll, 0)), area);
@@ -203,8 +210,8 @@ fn draw_detail(
 
 /// Draws as many of `lines`, a finding in full, as fit in `area`, and says how to read the
 /// rest when they do not all fit.
-fn draw_start(frame: &mut Frame<'_>, lines: Vec<Shown>, area: Rect) {
-    let (paragraph, rows) = in_full(lines, area.width);
+fn draw_start(frame: &mut Frame<'_>, lines: Vec<Shown>, palette: Palette, area: Rect) {
+    let (paragraph, rows) = in_full(lines, area.width, palette);
     if rows <= usize::from(area.height) {
         frame.render_widget(paragraph, area);
         return;
@@ -219,12 +226,13 @@ fn draw_start(frame: &mut Frame<'_>, lines: Vec<Shown>, area: Rect) {
 /// `lines`, a finding in full, wrapped to `width`, and how many rows they take. Its own code is
 /// shown whole, going on under its start and not under the line's number, and a line around it
 /// is cut.
-fn in_full(lines: Vec<Shown>, width: u16) -> (Paragraph<'static>, usize) {
+fn in_full(lines: Vec<Shown>, width: u16, palette: Palette) -> (Paragraph<'static>, usize) {
     let mut drawn = Vec::new();
     for line in lines {
         match line {
-            Shown::Title(title) => {
-                drawn.push(Line::styled(title, Style::new().add_modifier(Modifier::BOLD)));
+            Shown::Title { severity, rest } => {
+                let severity = Span::styled(severity.as_str(), palette.severity(severity));
+                drawn.push(Line::from(vec![severity, Span::raw(rest)]).style(bold()));
             }
             Shown::Place(text) | Shown::Body(text) => drawn.push(Line::raw(text)),
             Shown::About(text) => drawn.push(Line::styled(text, faint())),
@@ -272,6 +280,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::{Buffer, Cell};
+    use ratatui::style::Color;
 
     use super::*;
     use crate::command::snippet::CodeLine;
@@ -293,7 +302,7 @@ mod tests {
 
     fn draw(screen: &Screen, height: u16) -> (Buffer, Fitted) {
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
-        let mut view = View::new(WORKTREE.to_owned());
+        let mut view = View::new(WORKTREE.to_owned(), Palette::Colored);
         let mut fitted = Fitted::default();
         terminal.draw(|frame| fitted = view.draw(frame, screen, None)).unwrap();
         (terminal.backend().buffer().clone(), fitted)
@@ -340,6 +349,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_severity_is_colored_and_without_color_the_text_is_the_same() {
+        let fixture = shop();
+        let list = Screen::new(fixture.findings(), Timestamp::now());
+        let draw = |screen: &Screen, palette| {
+            let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
+            let mut view = View::new(WORKTREE.to_owned(), palette);
+            terminal.draw(|frame| _ = view.draw(frame, screen, Some(&code()))).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let colored_text = |buffer: &Buffer, color| -> String {
+            let cells = buffer.content.iter().filter(|cell| cell.fg == color);
+            cells.map(Cell::symbol).collect()
+        };
+
+        for screen in [list.clone(), press(list, &[Key::Enter])] {
+            let colored = draw(&screen, Palette::Colored);
+            let plain = draw(&screen, Palette::Plain);
+
+            assert_eq!(colored_text(&colored, Color::Red), "highhighhigh", "count, row and title");
+            assert_eq!(colored_text(&colored, Color::Cyan), "lowlow", "count and row");
+            assert_eq!(text(&colored), text(&plain));
+            assert!(plain.content.iter().all(|cell| cell.fg == Color::Reset));
+        }
+    }
+
+    #[test]
     fn an_empty_list_says_there_is_nothing_to_act_on() {
         let screen = Screen::new(Vec::new(), Timestamp::now());
 
@@ -355,7 +390,7 @@ mod tests {
         let mut findings = fixture.findings();
         findings[4].gate = Gate::Report;
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, 6)).unwrap();
-        let mut view = View::new(WORKTREE.to_owned());
+        let mut view = View::new(WORKTREE.to_owned(), Palette::Colored);
         let screen = press(Screen::new(findings, Timestamp::now()), &[Key::End]);
         terminal.draw(|frame| _ = view.draw(frame, &screen, None)).unwrap();
         assert!(text(terminal.backend().buffer())[0].ends_with("↑2  5/5"));
@@ -453,7 +488,7 @@ mod tests {
 
     fn drawn_with_code(screen: &Screen, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let mut view = View::new(WORKTREE.to_owned());
+        let mut view = View::new(WORKTREE.to_owned(), Palette::Colored);
         terminal
             .draw(|frame| {
                 view.draw(frame, screen, Some(&code()));
@@ -510,7 +545,7 @@ mod tests {
             &[Key::Char('r'), Key::Char('n'), Key::Char('o')],
         );
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, 5)).unwrap();
-        let mut view = View::new(WORKTREE.to_owned());
+        let mut view = View::new(WORKTREE.to_owned(), Palette::Colored);
 
         terminal
             .draw(|frame| {

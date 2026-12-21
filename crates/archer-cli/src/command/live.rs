@@ -36,6 +36,7 @@ use signal_hook::consts::SIGINT;
 use self::state::{Effect, Live, Read};
 use self::view::View;
 use super::snippet;
+use super::ui::palette::Palette;
 use super::ui::screen::Key;
 use super::ui::terminal::{self, Guard, StopSignals, Waited};
 use super::ui::{self, Database, REREAD_EVERY, exit_status_after};
@@ -71,7 +72,7 @@ pub(crate) fn run(engine: Engine, paths: &Paths, model: String) -> Result<ExitCo
     let engine = spawn_engine(move |report| engine.run(report), sender.clone())?;
     terminal::read_on_a_thread(sender, Input::Terminal)?;
     let session = Session { database, since, inputs, signals, stop };
-    let ending = session.interact(live, View::new(model));
+    let ending = session.interact(live, View::new(model, Palette::from_env()));
     drop(guard);
 
     match ending? {

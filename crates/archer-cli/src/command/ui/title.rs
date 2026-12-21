@@ -8,6 +8,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
+use super::palette::Palette;
 use super::screen::Screen;
 use super::{fit, rows};
 use crate::command::findings::severity_label;
@@ -28,6 +29,7 @@ pub(crate) fn draw(
     unseen: Unseen,
     style: Style,
     about: Option<&str>,
+    palette: Palette,
     area: Rect,
 ) {
     let position = position(screen, unseen);
@@ -39,7 +41,7 @@ pub(crate) fn draw(
     ])
     .areas(area);
     let mut rest = left_out(screen);
-    rest.extend(by_severity(screen));
+    rest.extend(by_severity(screen, palette));
     rest.extend(report_only(screen));
     rest.extend(about.map(|about| Line::raw(about.to_owned())));
     let count = Span::styled(count(screen), style);
@@ -70,7 +72,7 @@ fn left_out(screen: &Screen) -> Vec<Line<'static>> {
 
 /// How many of the findings listed have each severity, as one part, so that a count that does
 /// not fit is never missed.
-fn by_severity(screen: &Screen) -> Option<Line<'static>> {
+fn by_severity(screen: &Screen, palette: Palette) -> Option<Line<'static>> {
     let listed = screen.listed();
     let mut spans = Vec::new();
     for severity in Severity::ALL.into_iter().rev() {
@@ -81,7 +83,8 @@ fn by_severity(screen: &Screen) -> Option<Line<'static>> {
         if !spans.is_empty() {
             spans.push(fit::separator());
         }
-        spans.push(Span::raw(format!("{count} {}", severity_label(severity))));
+        spans.push(Span::raw(format!("{count} ")));
+        spans.push(Span::styled(severity_label(severity), palette.severity(severity)));
     }
     (!spans.is_empty()).then(|| Line::from(spans))
 }
@@ -132,7 +135,15 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
         terminal
             .draw(|frame| {
-                draw(frame, screen, unseen, Style::new(), Some("~/src/shop"), frame.area());
+                draw(
+                    frame,
+                    screen,
+                    unseen,
+                    Style::new(),
+                    Some("~/src/shop"),
+                    Palette::Plain,
+                    frame.area(),
+                );
             })
             .unwrap();
         let cells = &terminal.backend().buffer().content;

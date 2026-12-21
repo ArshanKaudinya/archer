@@ -155,7 +155,11 @@ with its `crossterm` backend.
   restored; Ctrl-C and the stop signals leave at once, as the plain lines do on Ctrl-C.
 - When stdin or stdout is not a terminal it falls back to plain lines: those of
   `archer findings` for `archer ui`, and one per activity for `archer`.
-- It respects `NO_COLOR` by using no color at all, only bold, dim and reverse video.
+- Color is only for a finding's severity, and only repeats what the word says: red in reverse
+  video for critical, red for high, yellow for medium and cyan for low, from the terminal's own
+  16 colors so that they suit its theme. Everything else is told apart by bold, dim and reverse
+  video, which are all that is left when `NO_COLOR` is set and not empty. A new color needs a
+  place in `Palette`, which every screen draws with.
 - It restores the terminal on every exit path, including a crash and a signal: raw mode
   and the alternate screen are entered through a guard that leaves both when dropped, a
   panic hook leaves them before the panic's message is printed, and SIGTERM, SIGHUP, SIGINT

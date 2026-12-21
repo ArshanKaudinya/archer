@@ -4,7 +4,7 @@ use std::fmt;
 
 use archer_core::actionable::is_snooze_running;
 use archer_core::escape;
-use archer_core::finding::{self, Finding, FindingId, Gate, State};
+use archer_core::finding::{self, Finding, FindingId, Gate, Severity, State};
 use archer_core::time::Timestamp;
 
 use super::snippet::{self, CodeLine, Snippet};
@@ -47,7 +47,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
 /// One line of a finding in full, by what it says, so that a screen can draw each its way.
 pub(super) enum Shown {
     /// The severity, number and title.
-    Title(String),
+    Title { severity: Severity, rest: String },
     /// The file and lines it is about.
     Place(String),
     /// Its explanation, and the blank lines between the parts.
@@ -66,9 +66,8 @@ pub(super) enum Shown {
 impl fmt::Display for Shown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Shown::Title(text) | Shown::Place(text) | Shown::Body(text) | Shown::About(text) => {
-                f.write_str(text)
-            }
+            Shown::Title { severity, rest } => write!(f, "{severity}{rest}"),
+            Shown::Place(text) | Shown::Body(text) | Shown::About(text) => f.write_str(text),
             Shown::Code { gutter, code, .. } => f.write_str(format!("{gutter}{code}").trim_end()),
         }
     }
@@ -80,7 +79,7 @@ impl fmt::Display for Shown {
 pub(super) fn describe(finding: &Finding, snippet: Option<&Snippet>, now: Timestamp) -> Vec<Shown> {
     let title = escape::for_display(&finding.title);
     let mut lines = vec![
-        Shown::Title(format!("{}  #{}  {title}", finding.severity, finding.id)),
+        Shown::Title { severity: finding.severity, rest: format!("  #{}  {title}", finding.id) },
         Shown::Place(location(finding)),
         Shown::Body(String::new()),
     ];

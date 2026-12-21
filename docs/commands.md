@@ -475,7 +475,7 @@ a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
   restores the terminal, says why, and exits 1.
 - Like `archer ui`, it reads the database again whenever it changed or a snooze ended,
   checked every 2 seconds and after each line the engine reports, shows text from outside
-  Archer escaped, uses no color, only bold, dim and reverse video, redraws when the
+  Archer escaped, colors only the severity of a finding, redraws when the
   terminal is resized, leaves out what does not fit a small one, and restores the terminal
   however it ends.
 - The stage a review is in is shown only here: plain mode prints no line for it, and
@@ -974,8 +974,9 @@ a accept  f fixed  r reject  enter show  s snooze  / filter  ? help  q quit
   change a finding was meant for #43, so it does nothing but say that pressing it again acts
   on #44. Moving, or opening a finding, lets the keys act at once again. After your own
   verdict the next key acts on the next finding straight away.
-- Text from the model and paths are shown escaped, as the other commands show them. No
-  color is used, only bold, dim and reverse video, so `NO_COLOR` needs nothing more.
+- Text from the model and paths are shown escaped, as the other commands show them. Only
+  the severity is colored, with the terminal's own colors, and `NO_COLOR` set to anything
+  leaves bold, dim and reverse video.
 - It restores the terminal however it ends: on a key that quits, on an error, on a crash,
   and when SIGTERM, SIGHUP (its terminal closed), SIGINT sent by another process or SIGQUIT
   stops it, which it notices

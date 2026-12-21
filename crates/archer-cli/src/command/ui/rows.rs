@@ -12,6 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::ListItem;
 
 use super::fit;
+use super::palette::Palette;
 use crate::command::findings::severity_label;
 use crate::command::line_suffix;
 
@@ -32,6 +33,7 @@ pub(super) const SNOOZE_ENDED: &str = "z";
 /// What the row of one finding says, before it is fitted.
 struct Cells {
     severity: &'static str,
+    severity_style: Style,
     id: String,
     mark: Option<&'static str>,
     title: String,
@@ -42,12 +44,18 @@ struct Cells {
 }
 
 /// A row for each of `findings` at `now`, in `width` columns.
-pub(super) fn rows(findings: &[&Finding], now: Timestamp, width: usize) -> Vec<ListItem<'static>> {
+pub(super) fn rows(
+    findings: &[&Finding],
+    now: Timestamp,
+    width: usize,
+    palette: Palette,
+) -> Vec<ListItem<'static>> {
     let several = findings.windows(2).any(|pair| pair[0].repo != pair[1].repo);
     let cells: Vec<Cells> = findings
         .iter()
         .map(|finding| Cells {
             severity: severity_label(finding.severity),
+            severity_style: palette.severity(finding.severity),
             id: format!("#{}", finding.id),
             mark: mark(finding, now),
             title: escape::for_display(&finding.title).into_owned(),
@@ -78,8 +86,8 @@ fn on_one_line(cells: Vec<Cells>, width: usize) -> Vec<ListItem<'static>> {
         .into_iter()
         .map(|cells| {
             let mut spans = vec![
-                severity(&cells, SEVERITY_COLUMNS),
-                Span::raw(GAP),
+                severity(&cells),
+                Span::raw(after_severity(&cells, SEVERITY_COLUMNS)),
                 faint(fit::padded(&cells.id, ids)),
                 Span::raw(GAP),
                 Span::raw(fit::padded(cells.mark.unwrap_or_default(), marks)),
@@ -104,8 +112,8 @@ fn on_two_lines(cells: Vec<Cells>, width: usize) -> Vec<ListItem<'static>> {
         .into_iter()
         .map(|cells| {
             let title = vec![
-                severity(&cells, first),
-                Span::raw(GAP),
+                severity(&cells),
+                Span::raw(after_severity(&cells, first)),
                 Span::raw(fit::cut(&cells.title, room).into_owned()),
             ];
             let mark = cells.mark.map(|mark| format!("{GAP}{mark}")).unwrap_or_default();
@@ -137,8 +145,14 @@ fn repository_width(cells: &Cells) -> usize {
     cells.repository.as_deref().map_or(0, |name| fit::width(name) + GAP.len())
 }
 
-fn severity(cells: &Cells, columns: usize) -> Span<'static> {
-    Span::raw(fit::padded(cells.severity, columns))
+fn severity(cells: &Cells) -> Span<'static> {
+    Span::styled(cells.severity, cells.severity_style)
+}
+
+/// The space between a severity in `columns` columns and what comes after it, which takes none
+/// of the severity's style.
+fn after_severity(cells: &Cells, columns: usize) -> String {
+    " ".repeat(columns.saturating_sub(cells.severity.len()) + GAP.len())
 }
 
 fn faint(text: String) -> Span<'static> {
@@ -182,7 +196,8 @@ mod tests {
     fn drawn(findings: &[Finding], width: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
         let findings: Vec<&Finding> = findings.iter().collect();
-        let list = List::new(rows(&findings, Timestamp::now(), usize::from(width)));
+        let list =
+            List::new(rows(&findings, Timestamp::now(), usize::from(width), Palette::Colored));
         terminal.draw(|frame| frame.render_widget(list, frame.area())).unwrap();
         let mut lines: Vec<String> = terminal
             .backend()

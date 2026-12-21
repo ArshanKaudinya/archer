@@ -1,7 +1,7 @@
 //! Drawing a [`Live`] screen. It decides nothing: the findings are drawn as `archer ui` draws
 //! them, with each row's repository, the activity lines are those plain mode prints, and
-//! text from outside Archer is escaped. Like `archer ui` it uses no color, only bold, dim
-//! and reverse video, and it draws at any size, leaving out what does not fit.
+//! text from outside Archer is escaped. Like `archer ui` it colors only the severity of
+//! a finding, and it draws at any size, leaving out what does not fit.
 
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use crate::command::engine::clock;
 use crate::command::snippet::Snippet;
 use crate::command::ui::fit;
 use crate::command::ui::keys::{self, Hint};
+use crate::command::ui::palette::Palette;
 use crate::command::ui::rows::repository_name;
 use crate::command::ui::screen::Mode;
 use crate::command::ui::title;
@@ -50,12 +51,13 @@ const OWN_HELP: &[Hint] = &[
 pub(super) struct View {
     /// The model that reviews, as the config names it, escaped.
     model: String,
+    palette: Palette,
     findings: FindingsView,
 }
 
 impl View {
-    pub(super) fn new(model: String) -> View {
-        View { model, findings: FindingsView::default() }
+    pub(super) fn new(model: String, palette: Palette) -> View {
+        View { model, palette, findings: FindingsView::new(palette) }
     }
 
     /// Draws `live` as it is at `now`, with the code `snippet` of the finding in full, and says
@@ -104,7 +106,7 @@ impl View {
         let (fitted, unseen) = self.findings.draw(frame, screen, snippet, findings);
         limits.findings = fitted;
         let style = section_style(live.focus() == Focus::Findings);
-        title::draw(frame, screen, unseen, style, None, findings_title);
+        title::draw(frame, screen, unseen, style, None, self.palette, findings_title);
         let style = section_style(live.focus() == Focus::Activity);
         frame.render_widget(Span::styled("Activity", style), activity_title);
         limits.activity = draw_activity(frame, live, activity);
@@ -292,7 +294,7 @@ mod tests {
 
     fn draw(live: &Live, width: u16, height: u16, now: Instant) -> (Buffer, ScrollLimits) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let mut view = View::new("qwen2.5-coder:14b".to_owned());
+        let mut view = View::new("qwen2.5-coder:14b".to_owned(), Palette::Colored);
         let mut limits = ScrollLimits::default();
         terminal.draw(|frame| limits = view.draw(frame, live, None, now)).unwrap();
         (terminal.backend().buffer().clone(), limits)
