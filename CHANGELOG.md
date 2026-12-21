@@ -243,6 +243,9 @@ your shell prompt, desktop notifications and git notes.
 - `archer-evals sweep <report.json>` shows the recall, false findings and precision a report
   would have had at other minimums of confidence, without asking the model. Reports now keep
   each finding's `severity`, `confidence` and `dictated`, and the minimums the run used.
+- `archer-evals --resume <work>` finishes an interrupted eval suite. Each result is kept in
+  the work folder's `results.jsonl` as its review ends, and only the reviews without one are
+  done. It refuses a different set, model, stage, case or `archer` binary.
 - Reviews read the code around each change: changed symbols, their callers, definitions and
   tests, and line history.
 - A code index for Python, JavaScript, TypeScript, TSX, Go and Rust, built on demand and

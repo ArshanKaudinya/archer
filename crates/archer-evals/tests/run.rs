@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,30 +41,29 @@ keywords = ["first price"]
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// An Ollama server on 127.0.0.1 that has [`MODEL`], answers every chat with one finding on
-/// the planted line, or with [`StubModel::stalling`] never answers one, and keeps the user
-/// message of each chat. It stops when dropped.
+/// the planted line until it has answered as many as it may, leaves the rest unanswered, and
+/// keeps the user message of each chat. It stops when dropped.
 struct StubModel {
     url: String,
+    answers: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     users: Arc<Mutex<Vec<String>>>,
 }
 
 impl StubModel {
     fn start() -> Self {
-        Self::serving(false)
+        Self::answering(usize::MAX)
     }
 
-    fn stalling() -> Self {
-        Self::serving(true)
-    }
-
-    fn serving(stall_chats: bool) -> Self {
+    fn answering(answers: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let users = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&users);
+        let answers = Arc::new(AtomicUsize::new(answers));
+        let left = Arc::clone(&answers);
         thread::spawn(move || {
             let mut stalled = Vec::new();
             for stream in listener.incoming() {
@@ -72,13 +71,17 @@ impl StubModel {
                     return;
                 }
                 if let Ok(stream) = stream
-                    && let Some(chat) = answer(stream, &heard, stall_chats)
+                    && let Some(chat) = answer(stream, &heard, &left)
                 {
                     stalled.push(chat);
                 }
             }
         });
-        Self { url, stop, users }
+        Self { url, answers, stop, users }
+    }
+
+    fn answer_all(&self) {
+        self.answers.store(usize::MAX, Ordering::Relaxed);
     }
 
     /// The user message of every chat so far.
@@ -95,8 +98,12 @@ impl Drop for StubModel {
 }
 
 /// Reads one request from `stream` and answers it as Ollama would, then closes it, or
-/// returns it unanswered when it is a chat and `stall_chats` holds.
-fn answer(stream: TcpStream, users: &Mutex<Vec<String>>, stall_chats: bool) -> Option<TcpStream> {
+/// returns it unanswered when it is a chat after the first `answers`.
+fn answer(
+    stream: TcpStream,
+    users: &Mutex<Vec<String>>,
+    answers: &AtomicUsize,
+) -> Option<TcpStream> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let clone = stream.try_clone().ok()?;
     let mut reader = BufReader::new(clone);
@@ -127,8 +134,9 @@ fn answer(stream: TcpStream, users: &Mutex<Vec<String>>, stall_chats: bool) -> O
         ["POST", "/api/chat"] => {
             let chat: Value = serde_json::from_slice(&body).unwrap_or_default();
             let user = chat["messages"][1]["content"].as_str().unwrap_or_default();
-            users.lock().unwrap().push(user.to_owned());
-            if stall_chats {
+            let mut users = users.lock().unwrap();
+            users.push(user.to_owned());
+            if users.len() > answers.load(Ordering::Relaxed) {
                 return Some(stream);
             }
             (200, chat_reply(user))
@@ -373,7 +381,7 @@ enum Recipient {
 /// a pipe: a process another test spawns at the same moment may inherit the pipe and hold
 /// it open.
 fn assert_signal_stops_the_engine(signal: Signal, recipient: Recipient) {
-    let model = StubModel::stalling();
+    let model = StubModel::answering(0);
     let root = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(root.path()).unwrap();
     let work = root.join("w");
@@ -493,4 +501,93 @@ fn a_printed_report_can_be_compared_and_swept() {
     assert_eq!(missing.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("could not read absent.json"), "{stderr}");
+}
+
+/// `report` without what differs between two runs of the same suite: times.
+fn without_times(report: &[u8]) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|key, _| !["job_ms", "p50_ms", "p90_ms"].contains(&key.as_str()));
+                fields.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut report = serde_json::from_slice(report).unwrap();
+    strip(&mut report);
+    report
+}
+
+#[test]
+fn a_killed_suite_is_finished_with_the_report_an_uninterrupted_one_prints() {
+    // The first review asks the model twice, so the runner is killed inside the second.
+    let model = StubModel::answering(3);
+    let root = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(root.path()).unwrap();
+    let work = root.join("w");
+    let results = work.join("results.jsonl");
+    let args = ["--runs", "2", "--json", "--work", work.to_str().unwrap()];
+    let mut runner = archer_evals_command(&root, CASE, &args, &model.url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while model.users().len() < 4 {
+        assert!(Instant::now() < deadline, "the second review never stalled");
+        assert!(runner.try_wait().unwrap().is_none(), "the runner ended too soon");
+        thread::sleep(Duration::from_millis(50));
+    }
+    runner.kill().unwrap();
+    runner.wait().unwrap();
+    let first = fs::read_to_string(&results).unwrap();
+    assert_eq!(first.lines().count(), 1, "{first}");
+    fs::write(&results, format!("{first}{{\"case\":\"tot")).unwrap();
+    model.answer_all();
+    let resume = |more: &[&str]| {
+        let args = [&["--json", "--resume", work.to_str().unwrap()], more].concat();
+        archer_evals(&root, &args, &model.url)
+    };
+
+    for (option, value) in [("--set", "heldout"), ("--model", "other"), ("--with", "refutation")] {
+        let refused = resume(&[option, value]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&format!("did not begin with that {option}")), "{stderr}");
+    }
+    let plan = fs::read_to_string(work.join("suite.json")).unwrap();
+    let archer = serde_json::from_str::<Value>(&plan).unwrap()["archer"].clone();
+    let other = plan.replace(archer.as_str().unwrap(), &"0".repeat(40));
+    fs::write(work.join("suite.json"), other).unwrap();
+    let refused = resume(&[]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("the archer binary is not the one it began with"), "{stderr}");
+    assert!(!work.join("r1").exists(), "a refused resume leaves nothing behind");
+    fs::write(work.join("suite.json"), plan).unwrap();
+
+    let resumed = resume(&[]);
+    let again = resume(&[]);
+    let whole = root.join("v");
+    let whole = archer_evals(
+        &root,
+        &["--runs", "2", "--json", "--work", whole.to_str().unwrap()],
+        &model.url,
+    );
+
+    let stderr = String::from_utf8_lossy(&resumed.stderr);
+    assert!(resumed.status.success(), "{stderr}");
+    assert!(stderr.contains("resuming after 1 of 2 reviews"), "{stderr}");
+    assert!(!stderr.contains("run 1/2"), "the first review is not done again: {stderr}");
+    assert_eq!(without_times(&resumed.stdout), without_times(&whole.stdout));
+    let lines = fs::read_to_string(&results).unwrap();
+    assert!(lines.starts_with(&first), "{lines}");
+    let lines: Vec<Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let report: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(report["results"], json!(lines));
+    assert_eq!(again.stdout, resumed.stdout, "a finished suite only prints its report again");
+    assert!(!work.join("r2").exists(), "a finished suite starts no engine");
+    assert!(!engine_running(&work.join("r1")), "the runner left the engine running");
 }

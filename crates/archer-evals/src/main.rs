@@ -3,11 +3,13 @@
 
 mod case;
 mod compare;
+mod record;
 mod report;
 mod runner;
 mod score;
 mod sweep;
 
+use std::collections::BTreeSet;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
@@ -20,9 +22,13 @@ use serde_json::Value;
 
 use crate::case::Set;
 use crate::compare::Comparison;
-use crate::report::Report;
+use crate::record::Record;
+use crate::report::{Report, Suite};
 use crate::runner::{GUARD_ENGINE, Settings, Stage};
 use crate::sweep::Sweep;
+
+const DEFAULT_SET: Set = Set::Dev;
+const DEFAULT_RUNS: u32 = 3;
 
 /// Measures how well Archer reviews, on the cases in `evals/cases/`.
 ///
@@ -35,15 +41,15 @@ use crate::sweep::Sweep;
     disable_help_subcommand = true
 )]
 struct Cli {
-    /// The set of cases to run. Tune prompts on `dev` only.
-    #[arg(long, default_value_t = Set::Dev, value_parser = set_parser())]
-    set: Set,
+    /// The set of cases to run, `dev` by default. Tune prompts on `dev` only.
+    #[arg(long, value_parser = set_parser())]
+    set: Option<Set>,
     /// Run only this case. Repeat it to run several.
     #[arg(long = "case", value_name = "NAME")]
     cases: Vec<String>,
-    /// How many times to review each case.
-    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=100))]
-    runs: u32,
+    /// How many times to review each case, 3 by default.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+    runs: Option<u32>,
     /// The model to review with, instead of Archer's default.
     #[arg(long)]
     model: Option<String>,
@@ -55,6 +61,11 @@ struct Cli {
     /// `target/evals/<unix time>`.
     #[arg(long)]
     work: Option<PathBuf>,
+    /// Finish the interrupted suite in this work folder, doing only the reviews it has no
+    /// result of, and print the report of all of them. The suite's options are read from the
+    /// folder; one given again must be the same.
+    #[arg(long, value_name = "WORK", conflicts_with = "work")]
+    resume: Option<PathBuf>,
     /// Print one JSON object with every run and the totals.
     #[arg(long)]
     json: bool,
@@ -159,24 +170,68 @@ fn ended_as(status: ExitStatus) -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("could not read the current directory: {error}"))?;
-    let cases = case::load(&cwd.join("evals/cases"), cli.set, &cli.cases)
-        .map_err(|error| error.to_string())?;
-    let work = cli.work.unwrap_or_else(|| {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        PathBuf::from("target/evals").join(now.as_secs().to_string())
-    });
-    let settings =
-        Settings { runs: cli.runs, model: cli.model, work: cwd.join(work), with: cli.with };
-    let report = runner::run(cli.set, &cases, &settings).map_err(|error| error.to_string())?;
+    let all_cases = cwd.join("evals/cases");
+    let report = if let Some(work) = &cli.resume {
+        let record = Record::open(&cwd.join(work)).map_err(|error| error.to_string())?;
+        if let Some(option) = other_option(&cli, record.suite()) {
+            return Err(format!(
+                "the suite to resume did not begin with that {option}; leave {option} out, or \
+                 start a new suite"
+            ));
+        }
+        if record.is_complete() {
+            record.into_report()
+        } else {
+            let suite = record.suite();
+            let names: Vec<String> = suite.cases.iter().map(|case| case.name.clone()).collect();
+            let cases =
+                case::load(&all_cases, suite.set, &names).map_err(|error| error.to_string())?;
+            runner::resume(record, &cases).map_err(|error| error.to_string())?
+        }
+    } else {
+        let set = cli.set.unwrap_or(DEFAULT_SET);
+        let cases = case::load(&all_cases, set, &cli.cases).map_err(|error| error.to_string())?;
+        let work = cli.work.unwrap_or_else(|| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            PathBuf::from("target/evals").join(now.as_secs().to_string())
+        });
+        let settings = Settings {
+            runs: cli.runs.unwrap_or(DEFAULT_RUNS),
+            model: cli.model,
+            work: cwd.join(work),
+            with: cli.with,
+        };
+        runner::run(set, &cases, &settings).map_err(|error| error.to_string())?
+    };
     print_as(cli.json, || report.json(), || report.text());
     Ok(())
+}
+
+/// The first option given that is not what `suite` runs with.
+fn other_option(cli: &Cli, suite: &Suite) -> Option<&'static str> {
+    let same_cases = || {
+        let given: BTreeSet<&str> = cli.cases.iter().map(String::as_str).collect();
+        given == suite.cases.iter().map(|case| case.name.as_str()).collect()
+    };
+    let same_stages = || Stage::ALL.iter().all(|s| cli.with.contains(s) == suite.with.contains(s));
+    [
+        ("--set", cli.set.is_some_and(|set| set != suite.set)),
+        ("--case", !cli.cases.is_empty() && !same_cases()),
+        ("--runs", cli.runs.is_some_and(|runs| runs != suite.runs_per_case)),
+        ("--model", cli.model.as_ref().is_some_and(|model| *model != suite.model.name)),
+        ("--with", !cli.with.is_empty() && !same_stages()),
+    ]
+    .into_iter()
+    .find_map(|(option, differs)| differs.then_some(option))
 }
 
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Set, Stage};
+    use super::{Cli, Set, Stage, Suite, other_option};
+    use crate::case::Kind;
+    use crate::report::{CaseRef, Model};
 
     #[test]
     fn cli_definition_is_valid() {
@@ -184,14 +239,14 @@ mod tests {
     }
 
     #[test]
-    fn set_and_stage_take_their_names_and_set_defaults_to_dev() {
+    fn set_and_stage_take_their_names() {
         let default = Cli::try_parse_from(["archer-evals"]).unwrap();
         let chosen =
             Cli::try_parse_from(["archer-evals", "--set", "heldout", "--with", "refutation"])
                 .unwrap();
 
-        assert_eq!((default.set, default.with), (Set::Dev, Vec::new()));
-        assert_eq!((chosen.set, chosen.with), (Set::Heldout, vec![Stage::Refutation]));
+        assert_eq!((default.set, default.with), (None, Vec::new()));
+        assert_eq!((chosen.set, chosen.with), (Some(Set::Heldout), vec![Stage::Refutation]));
         assert!(Cli::try_parse_from(["archer-evals", "--set", "Dev"]).is_err());
     }
 
@@ -206,5 +261,54 @@ mod tests {
             ),
             "{help}"
         );
+    }
+
+    #[test]
+    fn a_resumed_suite_takes_only_the_options_it_began_with() {
+        let case = |name: &str| CaseRef { name: name.to_owned(), kind: Kind::Clean, id: None };
+        let suite = Suite {
+            set: Set::Dev,
+            model: Model { name: "m:14b".to_owned(), url: "http://127.0.0.1:1".to_owned() },
+            runs_per_case: 3,
+            with: vec![Stage::Refutation],
+            gate: None,
+            cases: vec![case("a"), case("b")],
+        };
+        let other = |args: &[&str]| {
+            let args = ["archer-evals", "--resume", "w"].iter().chain(args);
+            other_option(&Cli::try_parse_from(args).unwrap(), &suite)
+        };
+
+        assert_eq!(other(&[]), None);
+        assert_eq!(
+            other(&[
+                "--set",
+                "dev",
+                "--case",
+                "b",
+                "--case",
+                "a",
+                "--runs",
+                "3",
+                "--model",
+                "m:14b",
+                "--with",
+                "refutation"
+            ]),
+            None
+        );
+        assert_eq!(other(&["--set", "heldout"]), Some("--set"));
+        assert_eq!(other(&["--case", "a"]), Some("--case"));
+        assert_eq!(other(&["--runs", "5"]), Some("--runs"));
+        assert_eq!(other(&["--model", "m:32b"]), Some("--model"));
+        let without_stages = Suite { with: Vec::new(), ..suite.clone() };
+        let refutation =
+            Cli::try_parse_from(["archer-evals", "--resume", "w", "--with", "refutation"]).unwrap();
+        assert_eq!(other_option(&refutation, &without_stages), Some("--with"));
+    }
+
+    #[test]
+    fn resume_and_work_are_not_given_together() {
+        assert!(Cli::try_parse_from(["archer-evals", "--resume", "w", "--work", "w"]).is_err());
     }
 }

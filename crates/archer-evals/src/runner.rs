@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::case::{Case, Set};
+use crate::record::{Plan, Record, RecordError};
 use crate::report::{CaseRef, Model, Report, Suite, seconds};
 use crate::score::{Finding, Outcome, RunResult};
 
@@ -34,6 +35,9 @@ const JOB_LINE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(250);
 /// `sun_path` holds 104 bytes on macOS, the terminating NUL included.
 const SOCKET_PATH_MAX: usize = 103;
+/// The bytes a new work folder's socket path leaves free, so that a suite that starts can also
+/// be resumed, up to 99 times, in a folder inside it (see [`Record::unused_dir`]).
+const RESUMED_ROOM: usize = "/r99".len();
 /// Fixed commit dates, so every run of a case reviews the same commits.
 const BEFORE_DATE: &str = "2026-01-05T09:00:00Z";
 const AFTER_DATE: &str = "2026-01-05T09:30:00Z";
@@ -103,6 +107,8 @@ pub(crate) enum RunError {
     EngineNotListening { log: PathBuf },
     #[error("could not read the review of {commit} from {}: {source}", shown(path))]
     Database { commit: CommitId, path: PathBuf, source: Box<QueueError> },
+    #[error(transparent)]
+    Record(#[from] RecordError),
 }
 
 fn shown(path: &Path) -> String {
@@ -114,37 +120,55 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> RunE
     move |source| RunError::Io { action, path, source }
 }
 
-/// Reviews every case `settings.runs` times, all cases once before any twice, so that no
-/// review follows one of the same commit and gains from the model server's prompt cache.
+/// Reviews every case `settings.runs` times in a new work folder, which keeps each result as
+/// soon as it has it.
 pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Report, RunError> {
-    let work = Work::create(&settings.work, archer_binary()?)?;
-    work.write_config(settings.model.as_deref(), &settings.with)?;
-    let suite = Suite {
-        set,
-        model: work.model()?,
-        runs_per_case: settings.runs,
-        with: settings.with.clone(),
-        // The config this wrote sets neither minimum.
-        gate: Some(Threshold::DEFAULT.into()),
-        cases: cases.iter().map(|case| work.case_ref(case)).collect::<Result<_, _>>()?,
-    };
-    let mut engine = Engine::start(&work)?;
-    let mut results = Vec::new();
-    for run in 1..=settings.runs {
-        for case in cases {
-            let result = work.review(&mut engine, case, run)?;
-            eprintln!(
-                "archer-evals: {}/{} run {run}/{}: {}",
-                set.as_str(),
-                escape::for_display(&case.name),
-                settings.runs,
-                progress(&result)
-            );
-            results.push(result);
-        }
+    let work = Work::create(&settings.work, archer_binary()?, RESUMED_ROOM)?;
+    let plan = work.plan(set, settings.model.as_deref(), settings.runs, &settings.with, cases)?;
+    let mut record = Record::create(&work.root, plan)?;
+    eprintln!(
+        "archer-evals: if this is interrupted, finish it with --resume {}",
+        shown(&work.root)
+    );
+    review_remaining(&work, cases, &mut record)?;
+    Ok(record.into_report())
+}
+
+/// Finishes the suite of `record`, whose cases are `cases`, with a home for Archer of its own.
+pub(crate) fn resume(mut record: Record, cases: &[Case]) -> Result<Report, RunError> {
+    let work = Work::create(&record.unused_dir(), archer_binary()?, 0)?;
+    let Suite { set, model, runs_per_case, with, .. } = record.suite();
+    let unchanged = work
+        .plan(*set, Some(&model.name), *runs_per_case, with, cases)
+        .and_then(|now| Ok(record.check_unchanged(&now)?));
+    if let Err(error) = unchanged {
+        // This call made the folder, and nothing ran in it.
+        let _ = fs::remove_dir_all(&work.root);
+        return Err(error);
     }
-    drop(engine);
-    Ok(Report { suite, results })
+    eprintln!(
+        "archer-evals: resuming after {} of {} reviews",
+        record.done(),
+        record.done() + record.remaining(cases).len()
+    );
+    review_remaining(&work, cases, &mut record)?;
+    Ok(record.into_report())
+}
+
+fn review_remaining(work: &Work, cases: &[Case], record: &mut Record) -> Result<(), RunError> {
+    let mut engine = Engine::start(work)?;
+    for (case, run) in record.remaining(cases) {
+        let result = work.review(&mut engine, case, run)?;
+        eprintln!(
+            "archer-evals: {}/{} run {run}/{}: {}",
+            record.suite().set.as_str(),
+            escape::for_display(&case.name),
+            record.suite().runs_per_case,
+            progress(&result)
+        );
+        record.push(result)?;
+    }
+    Ok(())
 }
 
 fn progress(result: &RunResult) -> String {
@@ -171,7 +195,8 @@ fn archer_binary() -> Result<PathBuf, RunError> {
     if path.is_file() { Ok(path) } else { Err(RunError::NoArcher { path }) }
 }
 
-/// The work folder: a home and XDG directories for Archer, and the case repositories.
+/// A home and XDG directories for Archer, and the case repositories: the work folder, or for a
+/// resumed suite a folder in it.
 struct Work {
     root: PathBuf,
     archer: PathBuf,
@@ -185,7 +210,9 @@ enum JobEnd {
 }
 
 impl Work {
-    fn create(path: &Path, archer: PathBuf) -> Result<Self, RunError> {
+    /// Makes the folders in `path`, which must be new or empty and leave `spare` bytes of the
+    /// longest socket path the system allows.
+    fn create(path: &Path, archer: PathBuf, spare: usize) -> Result<Self, RunError> {
         match fs::read_dir(path) {
             Ok(mut entries) => {
                 if entries.next().is_some() {
@@ -202,7 +229,7 @@ impl Work {
             return Err(RunError::WorkNotUtf8 { path: root });
         }
         let work = Self { root, archer };
-        let length = work.socket().as_os_str().len();
+        let length = work.socket().as_os_str().len() + spare;
         if length > SOCKET_PATH_MAX {
             return Err(RunError::WorkTooDeep { length });
         }
@@ -251,6 +278,31 @@ impl Work {
             .env("GIT_COMMITTER_NAME", "Archer Evals")
             .env("GIT_COMMITTER_EMAIL", "evals@example.com")
             .stdin(Stdio::null())
+    }
+
+    /// Writes Archer's config and says what the suite runs with it, failing when the model is
+    /// not ready.
+    fn plan(
+        &self,
+        set: Set,
+        model: Option<&str>,
+        runs_per_case: u32,
+        with: &[Stage],
+        cases: &[Case],
+    ) -> Result<Plan, RunError> {
+        self.write_config(model, with)?;
+        let binary = fs::read(&self.archer).map_err(io_error("read", &self.archer))?;
+        let archer = self.git_hash(&binary)?;
+        let suite = Suite {
+            set,
+            model: self.model()?,
+            runs_per_case,
+            with: with.to_vec(),
+            // The config this wrote sets neither minimum.
+            gate: Some(Threshold::DEFAULT.into()),
+            cases: cases.iter().map(|case| self.case_ref(case)).collect::<Result<_, _>>()?,
+        };
+        Ok(Plan { archer, suite })
     }
 
     /// Writes the global config: the model when one is named, the call cache off, so that
@@ -314,14 +366,18 @@ impl Work {
         child.wait_with_output().map_err(io_error("run", program))
     }
 
-    /// What `case` is in a report: its name, its kind and git's hash of the rest.
+    /// What `case` is in a report: its name, its kind and a hash of all of it.
     fn case_ref(&self, case: &Case) -> Result<CaseRef, RunError> {
-        let text = json!(case).to_string();
-        let args = ["hash-object", "--stdin"];
-        let output = self.run_given(Path::new("git"), &args, &self.home(), text.as_bytes())?;
-        let id = checked("git hash-object --stdin", output)?;
-        let id = String::from_utf8_lossy(&id).trim().to_owned();
+        let id = self.git_hash(json!(case).to_string().as_bytes())?;
         Ok(CaseRef { name: case.name.clone(), kind: case.kind, id: Some(id) })
+    }
+
+    /// Git's hash of `bytes`.
+    fn git_hash(&self, bytes: &[u8]) -> Result<String, RunError> {
+        let args = ["hash-object", "--stdin"];
+        let output = self.run_given(Path::new("git"), &args, &self.home(), bytes)?;
+        let hash = checked("git hash-object --stdin", output)?;
+        Ok(String::from_utf8_lossy(&hash).trim().to_owned())
     }
 
     fn git(&self, args: &[&str], dir: &Path, date: Option<&str>) -> Result<String, RunError> {
@@ -828,7 +884,7 @@ mod tests {
 
     fn written_config(with: &[Stage]) -> toml::Table {
         let dir = TempDir::new().unwrap();
-        let work = Work::create(dir.path(), PathBuf::from("archer")).unwrap();
+        let work = Work::create(dir.path(), PathBuf::from("archer"), 0).unwrap();
 
         work.write_config(None, with).unwrap();
 

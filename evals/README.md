@@ -28,6 +28,7 @@ measures the code it was built from.
 | `--model <name>` | Archer's default | The model to review with |
 | `--with refutation` | | Reviews with [refutation](../docs/review.md#refutation), which Archer leaves off by default, by writing `review.refute = true` into Archer's config, to measure what it adds. The report's first line ends `· with refutation`, and its JSON lists it under `with`. Without it the suite measures Archer's defaults |
 | `--work <dir>` | `target/evals/<unix time>` | A new or empty folder for the repositories and Archer's home |
+| `--resume <dir>` | | Finishes the interrupted suite in this work folder ([below](#finishing-an-interrupted-run)) |
 | `--json` | | One JSON object with every run's raw result and the totals |
 
 `ARCHER_MODEL_URL` is passed on to Archer, so the suite can use another model server.
@@ -61,6 +62,33 @@ and the runner's own wait, with its time limit and its check that the engine sti
 decides when a review has taken too long. A finding the hook delivered still counts:
 `archer findings --all` lists it. The config also turns `delivery.desktop_notifications`
 off, so a critical finding never shows a desktop notification while the suite runs.
+
+## Finishing an interrupted run
+
+A suite can take hours, so each result is written to `results.jsonl` in the work folder as
+soon as its review ends, one line per review, as the report's `results` hold it. When a
+suite is stopped, by Ctrl-C, a crash or a power cut, finish it with:
+
+```sh
+target/release/archer-evals --resume target/evals/1765532461
+```
+
+The runner prints the `--resume` to use as it starts. A resumed suite does only the reviews
+without a result, and prints the report of all of them, as an uninterrupted run does.
+Resuming a finished suite runs nothing and prints its report again, so a suite printed as
+text can be had as `--json` later.
+
+- **The suite stays the one it was.** `suite.json` in the work folder holds its set, cases,
+  runs, model and stages, so none need be given again. An option that is given and differs
+  is refused, and so is resuming when the model or its server, a case or the `archer` binary
+  is not the same, since half of the results would then measure something else.
+- **The review that was cut off starts again**, in a home and repositories of its own under
+  `r1/` in the work folder, `r2/` the next time, so nothing of the interrupted engine's is
+  reused. Everything before it stays where it was. The model server may still hold that
+  review's prompt, which can make its time a little short.
+- **A result is final.** A review that failed or timed out is not done again, just as in an
+  uninterrupted run. If the model server was down for some of them, start a new suite.
+- Two runners never share a work folder: the second is refused while the first runs.
 
 ## Reading the output
 
@@ -118,19 +146,23 @@ may be luck. Save each run's `--json` report, then:
 target/release/archer-evals compare before.json after.json
 ```
 
+Part of what it prints, with made-up numbers:
+
 ```text
 66 cases × 1 runs             before                after
 recall                        17/44 (38%)           20/44 (45%)
 …
 
 changed cases, over 1 runs each
-  export-path-traversal  bug        gained: found in 0 → 1
+  cart-cookie-restore     bug        lost: found in 1 → 0
+  csv-field-quoting       clean      new false finding: false 0 → 1
+  ledger-fee-entry        bug        gained: found in 0 → 1
   …
 
 significance, by an exact two-sided sign test with one vote per case
   defects found, bug cases      5 better, 2 worse of 44  p = 0.453  within noise
   false findings, no-bug cases  0 better, 1 worse of 22  p = 1.000  within noise, as any split of fewer than 6 changed cases is
-  false findings, bug cases     3 better, 3 worse of 44  p = 1.000  within noise
+  false findings, bug cases     0 better, 0 worse of 44  p = 1.000  no case changed
 
 The reports do not show a real difference: all of it is within noise.
 ```
@@ -142,8 +174,8 @@ The reports do not show a real difference: all of it is within noise.
   *worse* by its total over its runs, and one whose total did not change does not vote.
   `p` is how often tosses of a fair coin would split the votes at least this unevenly. With
   one run and one defect per case this is McNemar's exact test.
-- **Under 0.05 is called a real difference**, which takes at least 6 changed cases, all one
-  way. *Within noise* means the reports cannot tell, not that nothing changed. The three
+- **Under 0.05 is called a real difference**, which takes at least 6 changed cases, and
+  with only 6 they must all go one way. *Within noise* means the reports cannot tell, not that nothing changed. The three
   tests each have that 1 in 20 chance of a false alarm, and so does every variant you try:
   confirm a win you picked out of several with a fresh run.
 - **Precision and time have no test.** Precision follows from the three outcomes tested.
@@ -168,16 +200,18 @@ A report holds the findings that were only reported too, so what another
 target/release/archer-evals sweep report.json
 ```
 
+With made-up numbers again:
+
 ```text
 dev · 66 cases × 1 runs · qwen2.5-coder:14b at http://127.0.0.1:11434
 findings of at least medium severity, as the run required
 
 min_confidence  recall            false per no-bug run  precision
-0.8             17/44 (38%)       0.18 (4 in 22)        18/50 (36%)
+0.8             17/44 (38%)       0.18 (4 in 22)        18/48 (37%)
 0.9             17/44 (38%)       0.14 (3 in 22)        18/37 (48%)  the run's
-0.95            6/44 (13%)        0.05 (1 in 22)        6/14 (42%)
+0.95            6/44 (13%)        0.05 (1 in 22)        6/7 (85%)
 
-delivered at no minimum: 3 not severe enough; 1 with a dictated title or body
+delivered at no minimum: 1 with a dictated title or body; 1 not severe enough
 ```
 
 There is a row for each confidence a finding has, and one for the run's own minimum, which
