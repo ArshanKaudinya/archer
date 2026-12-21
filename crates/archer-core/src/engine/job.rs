@@ -3181,7 +3181,7 @@ mod tests {
             ("The total leaves out the last item", finding::Severity::High)
         );
         assert_eq!(stored.body, "One is subtracted.\n\nAlso flagged by ruff B018.");
-        assert!((stored.confidence - 0.95).abs() < 1e-9, "{}", stored.confidence);
+        assert!((stored.confidence - 0.85).abs() < 1e-9, "{}", stored.confidence);
     }
 
     #[test]
@@ -3406,7 +3406,7 @@ mod tests {
                 "body": "The token lets anyone register a runner.",
                 "category": "security",
                 "severity": "high",
-                "confidence": 0.85,
+                "confidence": 0.9,
             }]})
             .to_string(),
             _ => nothing(),
@@ -3545,9 +3545,9 @@ mod tests {
 
         assert_eq!((summary.inserted, summary.merged, summary.report_only), (1, 1, 1));
         assert_eq!((summary.calls, summary.refuted), (2, 0), "no refutation was asked");
-        assert_eq!((stored.severity, stored.gate), (finding::Severity::High, Gate::Report));
-        assert!((stored.confidence - 0.85).abs() < 1e-9, "{}", stored.confidence);
-        assert_eq!(stored.title, "A high security finding");
+        assert_eq!((stored.severity, stored.gate), (finding::Severity::Low, Gate::Report));
+        assert!((stored.confidence - 0.95).abs() < 1e-9, "{}", stored.confidence);
+        assert_eq!(stored.title, "A low logic finding");
     }
 
     #[test]

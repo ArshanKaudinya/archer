@@ -249,12 +249,12 @@ with two others joins them into one group. The merged finding:
 
 - covers the union of the line ranges;
 - takes the severity, confidence, title, body and evidence, pass and prompt version of one
-  claim, as one pass made it: of those that pass the [gate](#gate) on their own, or of all
-  of them when none does, the one with the highest severity, then confidence, then the
-  earliest pass (`correctness`, `security`, `intent`, `whole_change`), then the earliest
-  lines. So a merged finding passes the gate only when one of its claims does: a `high`
-  finding at 0.85 merged with a `low` one at 0.95 is not delivered, and one merged with a
-  `medium` one at 0.9 is delivered as that `medium` claim;
+  claim, never a mix of two. Of the claims that pass the [gate](#gate) on their own, it is
+  the most severe, then the most confident; when none passes, it is the most confident, then
+  the most severe. The earliest pass (`correctness`, `security`, `intent`, `whole_change`),
+  then the earliest lines settle a tie. So a merged finding passes the gate only when one of its claims does: with
+  the default minimums, a `high` finding at 0.85 merged with a `low` one at 0.95 is not
+  delivered, and one merged with a `medium` one at 0.9 is delivered as that `medium` claim;
 - takes its category by a fixed precedence: `security` > `intent` > `error_handling` >
   `resource_leak` > `contract` > `logic` > `test_gap` > `rule`.
 
@@ -279,23 +279,13 @@ attached when one row of a table in `review/merge.rs` gives its kind:
 The body ends with `Also flagged by <analyzer> <rule>.` for each such rule, once. A rule is
 named only when the analyzer wrote it and its id is 1 to 64 letters, digits, `.`, `_`, `/`
 or `-`; otherwise the mention reads `Also flagged by <analyzer>.`, because the body reaches
-the agent and the repository may have chosen the id. Before merging, the confidence of each
-finding rises by 0.1, at most to 1, once, when a warning on its own lines is of its own
-category, for example a security rule on a security finding, and the analyzer wrote the
-rule. semgrep runs only the repository's own rules; gitleaks runs them whenever the
-repository has a `.gitleaks.toml`; and ruff's rules are the repository's for a file when a
-`.ruff.toml`, a `ruff.toml` or a `pyproject.toml` with `[tool.ruff]` is in its folder or one
-above it, since those settings choose which rules fire and where, such as the folders
-`S108` takes for temporary ones. A rule the change under review may have written or aimed
-cannot vouch for a finding, so such a warning is mentioned but raises nothing. eslint, tsc
-and clippy run only in a repository you trust, whose code already runs as you, so their
-rules count as theirs. The warning raises the claim
-it corroborates, which may then be the one the merged finding takes, and never the merged
-finding's confidence as a blend. Each report keeps the confidence the pass gave. A warning
-no row covers, such
-as a style or formatting rule, is neither mentioned nor raises the confidence. clippy's
-lint ids do not name their group, so its correctness lints cannot be told from its style
-lints, and none is attached.
+the agent and the repository may have chosen the id. A warning no row covers, such as a style
+or formatting rule, is not mentioned. clippy's lint ids do not name their group, so its
+correctness lints cannot be told from its style lints, and none is attached.
+
+**Decision: agreement does not raise the confidence.** An analyzer's warning once added 0.1.
+A confidence is one claim's own number, and a fixed sum on top of it means nothing anyone
+measured. The model reads the warnings before it answers, so they already count.
 
 **Fingerprints** no longer include the category. A defect reported as `logic` by one pass
 and `security` by another is the same defect, so rejecting it once must suppress both. The
@@ -427,10 +417,8 @@ The gate runs before refutation, so refutation is only spent on findings that co
 delivered. A finding passes it when its severity is at least `delivery.min_severity`
 (default `medium`) and its confidence at least `delivery.min_confidence` (default 0.9).
 Both are read from the finding as merged, which holds one claim's severity and confidence
-(see [Merge](#merge)), so a finding is delivered only when one claim, as one pass made it,
-an analyzer's warning raising its confidence, passes on its own; a confidence that such a
-sum leaves a hair under the minimum, as 0.7 + 0.1 is under 0.8 in floating point, counts
-as reaching it. One function, `Gate::decide`, makes the decision everywhere.
+(see [Merge](#merge)), so a finding is delivered only when one claim passes on its own. One
+function, `Gate::decide`, makes the decision everywhere.
 When refutation is on, at most 5 per job go on to it, by severity, then confidence.
 
 A finding that does not pass is stored as `open` with `gate = 'report'`. It shows in

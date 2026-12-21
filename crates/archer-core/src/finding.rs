@@ -691,14 +691,16 @@ impl Claim {
     }
 
     /// Whether a row that holds both keeps `self` over `other`: one the gate delivers first,
-    /// then one that is not report-only, then the more severe, then the more confident. On a
-    /// tie the row keeps the one it has.
+    /// then one that is not report-only. Of two the gate delivers, the more severe, then the
+    /// more confident; of two it does not, the more confident, then the more severe, as a
+    /// merge keeps them. On a tie the row keeps the one it has.
     pub(crate) fn outranks(&self, other: &Claim) -> bool {
-        let key = |claim: &Claim| (claim.delivers, !claim.report_only, claim.severity);
-        match key(self).cmp(&key(other)) {
-            std::cmp::Ordering::Equal => self.confidence > other.confidence,
-            order => order.is_gt(),
-        }
+        let gated = |claim: &Claim| (claim.delivers, !claim.report_only);
+        let severity = self.severity.cmp(&other.severity);
+        let confidence = self.confidence.total_cmp(&other.confidence);
+        let strength =
+            if self.delivers { severity.then(confidence) } else { confidence.then(severity) };
+        gated(self).cmp(&gated(other)).then(strength).is_gt()
     }
 }
 
@@ -2699,10 +2701,10 @@ mod tests {
         let (gates, row) = folded(&[(Severity::High, 0.85, false), (Severity::Low, 0.95, false)]);
 
         assert_eq!(gates, ["report", "report"]);
-        assert_eq!(values(&row), (Severity::High, 0.85), "the strongest claim");
+        assert_eq!(values(&row), (Severity::Low, 0.95), "the most confident claim");
         let (gates, row) = folded(&[(Severity::Low, 0.95, false), (Severity::High, 0.85, false)]);
         assert_eq!(gates, ["report", "report"]);
-        assert_eq!(values(&row), (Severity::High, 0.85));
+        assert_eq!(values(&row), (Severity::Low, 0.95));
     }
 
     #[test]
@@ -3138,7 +3140,8 @@ mod tests {
         assert_eq!(wording(&row).3, "Any user can refund any order", "the claim it kept");
         assert_eq!((row.line_start, row.line_end), (90, 91));
         let refund = refund();
-        let row = folded_as((&unsure, 3), (&NewFinding { severity: Severity::Low, ..sure }, 7));
+        let weaker = NewFinding { severity: Severity::Low, confidence: 0.8, ..sure };
+        let row = folded_as((&unsure, 3), (&weaker, 7));
         assert_eq!(
             wording(&row),
             (Pass::Correctness, Category::Logic, 3, refund.title.as_str(), refund.body.as_str()),

@@ -175,13 +175,10 @@ your shell prompt, desktop notifications and git notes.
   find the plain bugs, such as an inverted condition or SQL built from a request, that the
   default model used to pass over in silence.
 - Findings of different passes, or of overlapping calls, about the same lines are merged
-  into one. An analyzer warning on its lines is mentioned in it, and raises its confidence
-  when the warning is of the finding's kind, such as a security rule on a security finding,
-  and the rule is the analyzer's own: a semgrep rule, a gitleaks rule in a repository with a
-  `.gitleaks.toml`, or a ruff rule on a file the repository configures ruff for, may have
-  been written or aimed by the change under review, so it never raises one, and its id is
-  not named. A rule id is named only when it is a plain name of up to 64 characters.
-  The `job_finished` JSON counts the findings `merged`.
+  into one. An analyzer warning on its lines is mentioned in it, naming the rule only when the
+  analyzer wrote it, since the change under review may have written the rule of a repository,
+  and its id is a plain name of up to 64 characters. The `job_finished` JSON counts the
+  findings `merged`.
 - A finding titled with words the reviewed change or its context already holds, or whose
   explanation copies 40 characters or more of them, as an instruction planted in a README
   or a comment might dictate, even one written as a column of comment lines or across the
