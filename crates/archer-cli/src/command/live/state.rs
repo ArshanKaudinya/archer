@@ -9,11 +9,11 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use archer_core::engine::{Activity, ReviewStage};
+use archer_core::engine::{Activity, Outcome, ReviewStage};
 use archer_core::escape;
 use archer_core::finding::{AgentAction, AgentActionKind, Finding, Verdict};
 use archer_core::model::ModelError;
-use archer_core::queue::{JobId, Target};
+use archer_core::queue::{JobId, NextTry, Problem, Target};
 use archer_core::time::Timestamp;
 
 use crate::command::ui::screen::{self, Change, Fitted, Key, Mode, Screen};
@@ -124,6 +124,8 @@ pub(super) struct Read {
     pub(super) findings: Vec<Finding>,
     /// Jobs waiting to run.
     pub(super) queued: u32,
+    /// The latest failure of a job not reviewed since.
+    pub(super) problem: Option<Problem>,
     /// What agents did with findings since the screen started, oldest first.
     pub(super) agent_actions: Vec<AgentAction>,
 }
@@ -148,6 +150,8 @@ pub(super) struct Live {
     /// Why the global config cannot be used, while the engine says so.
     config_problem: Option<String>,
     queued: u32,
+    problem: Option<Problem>,
+    started: Timestamp,
     review: Option<Running>,
     last_finished: Option<Timestamp>,
     engine_lines: VecDeque<LogLine>,
@@ -168,6 +172,8 @@ impl Live {
             model: ModelState::Connecting,
             config_problem: None,
             queued: 0,
+            problem: None,
+            started: read_at,
             review: None,
             last_finished: None,
             engine_lines: VecDeque::new(),
@@ -202,8 +208,18 @@ impl Live {
         self.review.as_ref()
     }
 
+    /// When the last review that succeeded finished.
     pub(super) fn last_finished(&self) -> Option<Timestamp> {
         self.last_finished
+    }
+
+    /// The failed review to tell about while none runs: one that is tried again, or one that
+    /// failed for good since the screen started and no review finished after it.
+    pub(super) fn problem(&self) -> Option<&Problem> {
+        self.problem.as_ref().filter(|problem| match problem.next {
+            NextTry::At(_) | NextTry::Now => true,
+            NextTry::Never => problem.at >= self.last_finished.unwrap_or(self.started),
+        })
     }
 
     pub(super) fn activity_scroll(&self) -> usize {
@@ -294,10 +310,12 @@ impl Live {
                     });
                 }
             }
-            Activity::JobFinished { job, .. } => {
+            Activity::JobFinished { job, outcome, .. } => {
                 if self.review.as_ref().is_some_and(|review| review.job == *job) {
                     self.review = None;
-                    self.last_finished = Some(at);
+                    if *outcome == Outcome::Done {
+                        self.last_finished = Some(at);
+                    }
                 }
             }
             _ => {}
@@ -382,6 +400,7 @@ impl Live {
     pub(super) fn reread(mut self, read: Read, read_at: Timestamp) -> Live {
         self.findings = self.findings.reread(read.findings, read_at);
         self.queued = read.queued;
+        self.problem = read.problem;
         self.agent_lines = read.agent_actions.iter().map(agent_line).collect();
         self
     }
@@ -436,7 +455,6 @@ fn agent_line(action: &AgentAction) -> LogLine {
 #[cfg(test)]
 mod tests {
     use archer_core::agent::Agent;
-    use archer_core::engine::Outcome;
     use archer_core::finding::Severity;
 
     use super::*;
@@ -447,7 +465,7 @@ mod tests {
     const T0: Timestamp = Timestamp::from_millis(1_765_532_405_000);
 
     fn read(findings: Vec<Finding>) -> Read {
-        Read { findings, queued: 0, agent_actions: Vec::new() }
+        Read { findings, queued: 0, problem: None, agent_actions: Vec::new() }
     }
 
     fn two() -> Fixture {
@@ -476,7 +494,21 @@ mod tests {
     }
 
     fn finished(job: JobId) -> Activity {
-        Activity::JobFinished { job, target: target(), outcome: Outcome::Failed, summary: None }
+        ended(job, Outcome::Done)
+    }
+
+    fn ended(job: JobId, outcome: Outcome) -> Activity {
+        Activity::JobFinished { job, target: target(), outcome, summary: None }
+    }
+
+    fn problem(at: Timestamp, next: NextTry) -> Problem {
+        Problem {
+            target: target(),
+            worktree: "/src/shop".into(),
+            at,
+            error: Some("timeout".to_owned()),
+            next,
+        }
     }
 
     #[test]
@@ -703,7 +735,7 @@ mod tests {
                 },
             ),
         ];
-        let live = live.reread(Read { findings: Vec::new(), queued: 3, agent_actions }, T0);
+        let live = live.reread(Read { queued: 3, agent_actions, ..read(Vec::new()) }, T0);
 
         let texts: Vec<&str> = live.activity().iter().map(|line| line.text.as_str()).collect();
         assert_eq!(
@@ -738,6 +770,46 @@ mod tests {
         assert_eq!(live.engine_state(), EngineState::ConfigInvalid);
         live.on_activity(&started(fixture.job(COMMIT)), T0, now);
         assert_eq!(live.engine_state(), EngineState::Reviewing);
+    }
+
+    #[test]
+    fn a_failed_review_is_never_called_finished_and_is_told_of_until_it_is_reviewed() {
+        let fixture = two();
+        let job = fixture.job(COMMIT);
+        let at = |seconds: i64| Timestamp::from_millis(T0.as_millis() + seconds * 1000);
+        let now = Instant::now();
+        let mut live = live(&fixture);
+        live.on_activity(&started(job), at(1), now);
+        let retry = Outcome::Retry { retry_at: at(7), error: "timeout".to_owned() };
+        live.on_activity(&ended(job, retry), at(2), now);
+        assert_eq!((live.review(), live.last_finished()), (None, None));
+
+        let waiting = problem(at(2), NextTry::At(at(7)));
+        let with = |live: Live, problem| {
+            live.reread(Read { problem: Some(problem), ..read(Vec::new()) }, at(3))
+        };
+        let live = with(live, waiting.clone());
+        assert_eq!(live.problem(), Some(&waiting));
+
+        let gave_up = problem(at(9), NextTry::Never);
+        let mut live = with(live, gave_up.clone());
+        assert_eq!(live.problem(), Some(&gave_up));
+        live.on_activity(&started(job), at(10), now);
+        live.on_activity(&finished(job), at(11), now);
+        assert_eq!((live.problem(), live.last_finished()), (None, Some(at(11))));
+    }
+
+    #[test]
+    fn a_review_that_failed_for_good_before_the_screen_started_is_left_to_archer_status() {
+        let before = Timestamp::from_millis(T0.as_millis() - 1);
+        let shown = |next| {
+            Live::new(Read { problem: Some(problem(before, next)), ..read(Vec::new()) }, T0)
+                .problem()
+                .is_some()
+        };
+
+        assert!(!shown(NextTry::Never));
+        assert!(shown(NextTry::At(T0)), "it is still to be reviewed");
     }
 
     #[test]

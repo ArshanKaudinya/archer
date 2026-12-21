@@ -407,7 +407,7 @@ impl Work {
         }
         let command = "archer status --json";
         let status: Status = parse(command, &self.archer(&["status", "--json"], &self.home())?)?;
-        check_version(command, status.v)?;
+        check_version(command, status.v, 2)?;
         if !status.model.ready {
             let detail = status.model.detail.unwrap_or_default();
             return Err(RunError::ModelNotReady {
@@ -484,7 +484,7 @@ impl Work {
         let command = "archer review --json";
         let requested: Requested =
             parse(command, &self.archer(&["review", "--json", commit.as_str()], repo)?)?;
-        check_version(command, requested.v)?;
+        check_version(command, requested.v, 1)?;
         if requested.already_reviewed {
             return Err(RunError::Unexpected {
                 command: command.to_owned(),
@@ -629,7 +629,7 @@ impl Work {
         let command = "archer findings --all --json";
         let listing: Listing =
             parse(command, &self.archer(&["findings", "--all", "--json"], repo)?)?;
-        check_version(command, listing.v)?;
+        check_version(command, listing.v, 1)?;
         let findings: Vec<Finding> = listing
             .findings
             .into_iter()
@@ -734,13 +734,14 @@ fn parse<T: DeserializeOwned>(command: &str, stdout: &[u8]) -> Result<T, RunErro
     })
 }
 
-fn check_version(command: &str, version: u32) -> Result<(), RunError> {
-    if version == 1 {
+/// Refuses what `command` printed unless its `version` is the one read here, `known`.
+fn check_version(command: &str, version: u32, known: u32) -> Result<(), RunError> {
+    if version == known {
         Ok(())
     } else {
         Err(RunError::Unexpected {
             command: command.to_owned(),
-            detail: format!("version {version}, where archer-evals reads version 1"),
+            detail: format!("version {version}, where archer-evals reads version {known}"),
         })
     }
 }
@@ -932,9 +933,9 @@ mod tests {
     fn a_jobs_line_says_whether_its_time_budget_cut_anything() {
         let log = r#"{"v": 1, "kind": "listening", "socket": "/w/archer.sock", "at": 1}
 warning: a config warning, as text
-{"v": 1, "kind": "job_finished", "job": 3, "outcome": {"state": "retry", "retry_at": 9}, "summary": null, "at": 2}
-{"v": 1, "kind": "job_finished", "job": 3, "outcome": {"state": "done"}, "summary": {"calls": 2, "out_of_time": {"calls": 3, "whole_change": false}}, "at": 3}
-{"v": 1, "kind": "job_finished", "job": 4, "outcome": {"state": "done"}, "summary": {"calls": 6}, "at": 4}
+{"v": 2, "kind": "job_finished", "job": 3, "outcome": {"state": "retry", "retry_at": 9, "error": "timeout"}, "summary": null, "at": 2}
+{"v": 2, "kind": "job_finished", "job": 3, "outcome": {"state": "done"}, "summary": {"calls": 2, "out_of_time": {"calls": 3, "whole_change": false}}, "at": 3}
+{"v": 2, "kind": "job_finished", "job": 4, "outcome": {"state": "done"}, "summary": {"calls": 6}, "at": 4}
 "#;
 
         assert_eq!(reported_out_of_time(log, "3"), Some(true));

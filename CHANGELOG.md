@@ -397,6 +397,15 @@ your shell prompt, desktop notifications and git notes.
 - Commits reviewed together as one range now take the agent, session and request the agent
   reports after they were joined, so `delivery.max_rounds` counts their findings and Codex's
   `Stop` hook waits for their review.
+- A review that fails says why. The engine's line, the live screen and `archer status` show the
+  reason and when the review is tried again, the live screen no longer calls it finished, and
+  `archer status` counts the reviews to be tried again. In JSON, the outcome of
+  `job_finished` has the `error`, and `archer status` has `queue.retrying` and
+  `queue.last_problem` in place of `queue.last_failure`; both are version 2.
+- A review the model server keeps failing, by timing out or answering with an error, is no
+  longer tried again for ever: the 8th such failure ends it as failed, with its reason, and
+  `archer review` asks for it again. Reviews still wait as long as it takes for a server
+  that cannot be reached or a model that is not installed.
 - The live screen of `archer` no longer says `Watching for commits.` while no review can run.
   "Now" says why reviews are paused, how many wait, and the whole command to run, such as
   `ollama pull qwen2.5-coder:14b`, wrapped to the terminal's width.

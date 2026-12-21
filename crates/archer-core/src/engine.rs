@@ -789,7 +789,7 @@ mod tests {
         else {
             return false;
         };
-        (*finished, target, *outcome) == (job, &Target::Commit(commit.clone()), Outcome::Done)
+        (*finished, target, outcome) == (job, &Target::Commit(commit.clone()), &Outcome::Done)
             // One call of the diff, asked by the correctness and the security pass.
             && (summary.files, summary.calls, summary.inserted) == (1, 2, 1)
             && summary.context.items > 1
@@ -1240,7 +1240,7 @@ mod tests {
                 Activity::ModelReady { .. } => Some("ready"),
                 Activity::ModelUnavailable { .. } => Some("unavailable"),
                 Activity::JobStarted { .. } => Some("started"),
-                Activity::JobFinished { outcome: Outcome::RetryAt(_), .. } => Some("retry"),
+                Activity::JobFinished { outcome: Outcome::Retry { .. }, .. } => Some("retry"),
                 Activity::JobFinished { outcome: Outcome::Done, .. } => Some("done"),
                 _ => None,
             })
@@ -1286,7 +1286,7 @@ mod tests {
         else {
             panic!("{seen:?}");
         };
-        assert_eq!((*outcome, summary.files, summary.calls), (Outcome::Done, 1, 2));
+        assert_eq!((outcome, summary.files, summary.calls), (&Outcome::Done, 1, 2));
         engine.stop();
         assert_eq!(attempts_of(&paths, job), 1);
     }

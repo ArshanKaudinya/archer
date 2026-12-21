@@ -703,7 +703,8 @@ fn a_claude_commit_waits_for_claudes_report_and_is_reviewed_against_the_request(
     assert!(!engine.output().contains("job_started"), "{}", engine.output());
     let status = sandbox.archer(&["status", "--json"], "");
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status["queue"], json!({ "queued": 1, "running": 0, "failed": 0 }));
+    let queue = &status["queue"];
+    assert_eq!((&queue["queued"], &queue["running"]), (&json!(1), &json!(0)), "{queue}");
     let mut input = sandbox.tool_use_input("git commit -am 'Skip the header row'", started);
     input["transcript_path"] = json!(sandbox.transcript());
     let hook = sandbox.claude_hook("post-tool-use", &input);

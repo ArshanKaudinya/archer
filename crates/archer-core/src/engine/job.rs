@@ -84,16 +84,24 @@ pub(crate) struct NewCritical {
 }
 
 /// The outcome of a job, as recorded in the queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case", tag = "state", content = "retry_at")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
 pub enum Outcome {
     /// Reviewed, and every finding stored.
     Done,
-    /// Failed in a way that may pass; queued again for this time.
-    #[serde(rename = "retry")]
-    RetryAt(Timestamp),
-    /// Failed in a way a retry would repeat.
-    Failed,
+    /// Failed in a way that may pass, and queued again.
+    Retry {
+        /// When it is due again.
+        retry_at: Timestamp,
+        /// Why it failed.
+        error: String,
+    },
+    /// Failed in a way a retry would repeat, or for the last of the times the model server
+    /// may fail it.
+    Failed {
+        /// Why it failed, the last time.
+        error: String,
+    },
 }
 
 /// What a completed review covered, read, cost and stored.
@@ -195,8 +203,20 @@ pub struct JobError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Conclusion {
     Reviewed { summary: Box<ReviewSummary>, new_critical: Vec<NewCritical> },
-    MayPass { error: String, model_unreachable: bool },
+    MayPass { error: String, fault: Fault },
     WillRepeat { error: String },
+}
+
+/// Whose fault a failure that may pass is, which decides how often the job is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fault {
+    /// Nothing answers at the model server's address.
+    ServerUnreachable,
+    /// The model server was reached and failed: it timed out, broke the connection, or
+    /// answered with an error. Tried again only so many times.
+    Server,
+    /// Anything else, a model that is not installed included. Tried again until it passes.
+    Other,
 }
 
 /// Reviews what `job` targets with exactly the context [`context::assemble`] builds for it,
@@ -227,9 +247,7 @@ pub(crate) fn run(
         Err(failure) => {
             let error = escape::error_line(&failure);
             match kind(&failure) {
-                Kind::Transient => {
-                    Conclusion::MayPass { error, model_unreachable: is_unreachable(&failure) }
-                }
+                Kind::Transient => Conclusion::MayPass { error, fault: fault(&failure) },
                 Kind::Permanent => Conclusion::WillRepeat { error },
             }
         }
@@ -252,17 +270,22 @@ pub(super) fn record(
         Conclusion::Reviewed { summary, .. } => {
             queue::complete_triaged(store, job, &summary.triage, now).map(|()| Outcome::Done)
         }
-        Conclusion::MayPass { error, .. } => {
-            queue::retry_later(store, job, error, now).map(Outcome::RetryAt)
+        Conclusion::MayPass { error, fault: Fault::Server } => {
+            queue::retry_model_failure(store, job, error, now).map(|retry_at| match retry_at {
+                Some(retry_at) => Outcome::Retry { retry_at, error: error.clone() },
+                None => Outcome::Failed { error: error.clone() },
+            })
         }
+        Conclusion::MayPass { error, .. } => queue::retry_later(store, job, error, now)
+            .map(|retry_at| Outcome::Retry { retry_at, error: error.clone() }),
         Conclusion::WillRepeat { error } => {
-            queue::fail(store, job, error, now).map(|()| Outcome::Failed)
+            queue::fail(store, job, error, now).map(|()| Outcome::Failed { error: error.clone() })
         }
     };
     match recorded {
         Ok(outcome) => {
             let model_unreachable =
-                matches!(conclusion, Conclusion::MayPass { model_unreachable: true, .. });
+                matches!(conclusion, Conclusion::MayPass { fault: Fault::ServerUnreachable, .. });
             let (review, new_critical) = match conclusion {
                 Conclusion::Reviewed { summary, new_critical } => (Some(*summary), new_critical),
                 Conclusion::MayPass { .. } | Conclusion::WillRepeat { .. } => (None, Vec::new()),
@@ -1401,12 +1424,16 @@ fn store_kind(error: &StoreError) -> Kind {
     }
 }
 
-fn is_unreachable(failure: &Failure) -> bool {
-    matches!(
-        failure,
-        Failure::Review(ReviewError::Model(ModelError::Unreachable { .. }))
-            | Failure::ModelOutage(ModelError::Unreachable { .. })
-    )
+fn fault(failure: &Failure) -> Fault {
+    match failure {
+        Failure::Review(ReviewError::Model(error)) | Failure::ModelOutage(error) => match error {
+            ModelError::Unreachable { .. } => Fault::ServerUnreachable,
+            ModelError::ModelNotFound { .. } => Fault::Other,
+            _ => Fault::Server,
+        },
+        Failure::NoAnswerInTime => Fault::Server,
+        _ => Fault::Other,
+    }
 }
 
 fn is_io(error: &rusqlite::Error) -> bool {
@@ -2210,7 +2237,7 @@ mod tests {
 
         let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
 
-        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{ran:?}");
+        assert!(matches!(ran.outcome, Outcome::Retry { .. }), "{ran:?}");
         assert!(findings(&store).is_empty());
         let stages: Vec<(String, String)> =
             call_rows(&store, job.id).into_iter().map(|row| (row.stage, row.outcome)).collect();
@@ -2528,11 +2555,15 @@ mod tests {
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
 
         let first = setting.run(&mut store, &Unreachable, &job, &|| FINISHED).unwrap();
-        let Outcome::RetryAt(first_retry) = first.outcome else { panic!("{first:?}") };
+        let Outcome::Retry { retry_at: first_retry, .. } = first.outcome else {
+            panic!("{first:?}")
+        };
         let job = queue::claim_next(&mut store, first_retry).unwrap().unwrap();
         let second = setting.run(&mut store, &Unreachable, &job, &|| first_retry).unwrap();
 
-        let Outcome::RetryAt(second_retry) = second.outcome else { panic!("{second:?}") };
+        let Outcome::Retry { retry_at: second_retry, .. } = second.outcome else {
+            panic!("{second:?}")
+        };
         assert_eq!(first_retry.as_millis() - FINISHED.as_millis(), 5_000);
         assert_eq!(second_retry.as_millis() - first_retry.as_millis(), 10_000);
         assert_eq!((first.review, second.review), (None, None));
@@ -2586,7 +2617,7 @@ mod tests {
         let ran =
             Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
-        assert_eq!(ran.outcome, Outcome::Failed);
+        assert!(matches!(ran.outcome, Outcome::Failed { .. }), "{ran:?}");
     }
 
     #[test]
@@ -2954,7 +2985,8 @@ mod tests {
         );
         let job = claim(&mut store, repo, dir.path(), target.clone());
         let failed = setting.run(&mut store, &all_but_the_last, &job, &|| FINISHED).unwrap();
-        assert_eq!(failed.outcome, Outcome::Failed, "no recording for the last call");
+        let no_recording = matches!(failed.outcome, Outcome::Failed { .. });
+        assert!(no_recording, "no recording for the last call: {failed:?}");
         let outcomes = |store: &Store| -> Vec<String> {
             call_rows(store, job.id).into_iter().map(|row| row.outcome).collect()
         };
@@ -3135,7 +3167,7 @@ mod tests {
 
         let first = setting.run(&mut store, &down, &job, &|| FINISHED).unwrap();
 
-        let Outcome::RetryAt(retry_at) = first.outcome else { panic!("{first:?}") };
+        let Outcome::Retry { retry_at, .. } = first.outcome else { panic!("{first:?}") };
         assert!(first.model_unreachable);
         let error = job_row(&store, job.id).error.unwrap();
         assert!(error.contains("cannot connect to the model server"), "{error}");
@@ -3191,25 +3223,21 @@ mod tests {
         let ran =
             Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
+        let error = "`0123456789abcdef0123456789abcdef01234567` does not name a commit or tree \
+                     in this repository; check the name, or fetch it first"
+            .to_owned();
         assert_eq!(
             ran,
             Ran {
                 job: job.id,
-                outcome: Outcome::Failed,
+                outcome: Outcome::Failed { error: error.clone() },
                 review: None,
                 model_unreachable: false,
                 new_critical: Vec::new(),
             }
         );
         let row = job_row(&store, job.id);
-        assert_eq!(row.state, JobState::Failed);
-        assert_eq!(
-            row.error.as_deref(),
-            Some(
-                "`0123456789abcdef0123456789abcdef01234567` does not name a commit or tree in \
-                 this repository; check the name, or fetch it first"
-            )
-        );
+        assert_eq!((row.state, row.error), (JobState::Failed, Some(error)));
     }
 
     #[test]
@@ -3222,7 +3250,7 @@ mod tests {
         let ran =
             Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
-        assert_eq!(ran.outcome, Outcome::Failed);
+        assert!(matches!(ran.outcome, Outcome::Failed { .. }), "{ran:?}");
     }
 
     /// A model that answers each pass of the one call of `context` with what `answer` gives
@@ -3554,7 +3582,7 @@ mod tests {
 
         let ran = setting.run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
 
-        assert_eq!(ran.outcome, Outcome::Failed);
+        assert!(matches!(ran.outcome, Outcome::Failed { .. }), "{ran:?}");
         let error = job_row(&store, job.id).error.unwrap();
         assert!(error.contains("no recorded model response"), "{error}");
         let reported = setting.reported.lock().unwrap();
@@ -3838,7 +3866,8 @@ mod tests {
         let again = claim(&mut store, repo, dir.path(), target);
         let ran = setting.run(&mut store, &Replay::new(MODEL, []), &again, &|| FINISHED).unwrap();
 
-        assert_eq!((again.id, ran.outcome), (done.id, Outcome::Failed));
+        assert_eq!(again.id, done.id);
+        assert!(matches!(ran.outcome, Outcome::Failed { .. }), "{ran:?}");
         assert_eq!((rows_of(&store, "finding_reports"), rows_of(&store, "discarded")), kept);
         assert_eq!(call_rows(&store, done.id), calls, "the calls are still the reviewing run's");
         let error = job_row(&store, done.id).error.unwrap();
@@ -5697,7 +5726,7 @@ mod tests {
 
         let ran = setting.run_at(&mut store, &backend, &job, &now).unwrap();
 
-        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{:?}", ran.outcome);
+        assert!(matches!(ran.outcome, Outcome::Retry { .. }), "{:?}", ran.outcome);
         let outcomes: Vec<String> =
             call_rows(&store, job.id).into_iter().map(|row| row.outcome).collect();
         assert_eq!(outcomes, ["failed"]);
@@ -5737,7 +5766,7 @@ mod tests {
 
         let ran = setting.run_at(&mut store, &backend, &job, &now).unwrap();
 
-        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{:?}", ran.outcome);
+        assert!(matches!(ran.outcome, Outcome::Retry { .. }), "{:?}", ran.outcome);
         let outcomes: Vec<String> =
             call_rows(&store, job.id).into_iter().map(|row| row.outcome).collect();
         assert_eq!(outcomes, ["answered", "failed"]);
@@ -5815,7 +5844,7 @@ mod tests {
         let again = claim(&mut store, repo, dir.path(), target);
         let ran = setting.run_at(&mut store, &backend, &again, &now).unwrap();
 
-        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{:?}", ran.outcome);
+        assert!(matches!(ran.outcome, Outcome::Retry { .. }), "{:?}", ran.outcome);
         assert_eq!(backend.answered.load(Ordering::SeqCst), 1, "the second from the cache");
     }
 
@@ -5918,7 +5947,51 @@ mod tests {
 
         let ran = setting.run(&mut store, &ShortTimeout, &job, &|| FINISHED).unwrap();
 
-        assert!(matches!(ran.outcome, Outcome::RetryAt(_)), "{:?}", ran.outcome);
+        assert!(matches!(ran.outcome, Outcome::Retry { .. }), "{:?}", ran.outcome);
+    }
+
+    #[test]
+    fn a_job_the_model_server_times_out_on_again_and_again_ends_failed_saying_why() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let mut job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        let mut now = FINISHED;
+        let mut runs = 1;
+
+        let error = loop {
+            match setting.run(&mut store, &ShortTimeout, &job, &|| now).unwrap().outcome {
+                Outcome::Retry { retry_at, .. } => now = retry_at,
+                Outcome::Failed { error } => break error,
+                Outcome::Done => panic!("nothing answered"),
+            }
+            job = queue::claim_next(&mut store, now).unwrap().unwrap();
+            runs += 1;
+        };
+
+        assert_eq!(runs, 8);
+        assert!(error.starts_with("the model server did not answer within 60s"), "{error}");
+        let row = job_row(&store, job.id);
+        assert_eq!((row.state, row.error), (JobState::Failed, Some(error)));
+    }
+
+    #[test]
+    fn a_model_that_is_not_installed_is_waited_for_as_long_as_an_unreachable_server() {
+        let missing = || ModelError::ModelNotFound { model: "m".to_owned() };
+        let unreachable = || ModelError::Unreachable { url: "u".to_owned() };
+        let http = || ModelError::Http { status: 503, body: String::new() };
+
+        let of = |error| fault(&Failure::Review(ReviewError::Model(error)));
+        assert_eq!(
+            [of(missing()), of(unreachable()), of(http())],
+            [Fault::Other, Fault::ServerUnreachable, Fault::Server]
+        );
+        let while_reading = |error| fault(&Failure::ModelOutage(error));
+        assert_eq!(
+            [while_reading(missing()), while_reading(unreachable()), while_reading(http())],
+            [Fault::Other, Fault::ServerUnreachable, Fault::Server]
+        );
+        assert_eq!(fault(&Failure::NoAnswerInTime), Fault::Server);
     }
 
     #[test]

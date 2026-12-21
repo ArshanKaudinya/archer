@@ -1004,7 +1004,8 @@ keeping the pieces that were read, for a later review to finish (see
   [commands.md](commands.md#archer)).
 - **Out of time with no answer is a fault.** A job that ran out of time without one answer
   from the model server, a cached answer not counting, has met a stuck server, not a slow
-  review: it fails, keeps its calls as any failed run does, and is retried.
+  review: it fails, keeps its calls as any failed run does, and is retried, as often as
+  [the queue allows](data-model.md#states) a server that keeps failing.
 - **A later review pays only for the rest.** Every call that was answered is in the
   [call cache](#the-call-cache), so `archer review --force` of the same commit asks the
   model only for the calls not made.

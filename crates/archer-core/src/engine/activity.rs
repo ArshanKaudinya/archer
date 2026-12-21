@@ -244,11 +244,13 @@ impl Activity {
     }
 
     /// The version of this activity's JSON shape, for its `"v"`: 2 for
-    /// [`Activity::EventAccepted`], whose worktree version 1 called `repo`, and 1 for the rest.
+    /// [`Activity::EventAccepted`], whose worktree version 1 called `repo`, and for
+    /// [`Activity::JobFinished`], whose outcome lacked its `error` in version 1, and 1 for the
+    /// rest.
     #[must_use]
     pub fn json_version(&self) -> u32 {
         match self {
-            Activity::EventAccepted { .. } => 2,
+            Activity::EventAccepted { .. } | Activity::JobFinished { .. } => 2,
             _ => 1,
         }
     }
@@ -323,7 +325,7 @@ impl fmt::Display for Activity {
                 write!(f, "stage    {stage} of job {job}")
             }
             Activity::JobFinished { target, outcome, summary, .. } => {
-                finished(f, &target.short(), *outcome, summary.as_deref())
+                finished(f, &target.short(), outcome, summary.as_deref())
             }
             Activity::SnoozesReopened { count } => write!(
                 f,
@@ -416,17 +418,22 @@ fn queue_changes(
 fn finished(
     f: &mut fmt::Formatter<'_>,
     target: &str,
-    outcome: Outcome,
+    outcome: &Outcome,
     summary: Option<&ReviewSummary>,
 ) -> fmt::Result {
     match outcome {
         Outcome::Done => found(f, target, summary.unwrap_or(&ReviewSummary::default())),
-        Outcome::RetryAt(_) => {
-            write!(f, "retry    {target}  failed for now; it will be tried again")
-        }
-        Outcome::Failed => {
-            write!(f, "failed   {target}  the review failed and will not be retried")
-        }
+        Outcome::Retry { retry_at, error } => write!(
+            f,
+            "retry    {target}  failed, next try at {}: {}",
+            retry_at.utc_clock(),
+            for_display_truncated(error, MAX_DETAIL_CHARS)
+        ),
+        Outcome::Failed { error } => write!(
+            f,
+            "failed   {target}  the review failed and will not be retried: {}",
+            for_display_truncated(error, MAX_DETAIL_CHARS)
+        ),
     }
 }
 
@@ -743,17 +750,31 @@ mod tests {
     }
 
     #[test]
-    fn a_range_and_a_retry_render_their_short_ids() {
+    fn a_failed_review_says_why_and_when_it_is_tried_again_if_it_is() {
         let retried = Activity::JobFinished {
             job: JobId(7),
             target: Target::Range { base: SHA_A.parse().unwrap(), head: SHA_B.parse().unwrap() },
-            outcome: Outcome::RetryAt(Timestamp::from_millis(0)),
+            outcome: Outcome::Retry {
+                retry_at: Timestamp::from_millis(1_765_532_405_000),
+                error: "the model server answered with HTTP status 500: \u{1b}[2J".to_owned(),
+            },
+            summary: None,
+        };
+        let failed = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Failed { error: "the commit is gone".to_owned() },
             summary: None,
         };
 
         assert_eq!(
             retried.to_string(),
-            "retry    9fceb02..1b2e1d6  failed for now; it will be tried again"
+            "retry    9fceb02..1b2e1d6  failed, next try at 09:40:05Z: the model server answered \
+             with HTTP status 500: \\u{001B}[2J"
+        );
+        assert_eq!(
+            failed.to_string(),
+            "failed   9fceb02  the review failed and will not be retried: the commit is gone"
         );
     }
 
@@ -830,7 +851,10 @@ mod tests {
         let retried = Activity::JobFinished {
             job: JobId(8),
             target: commit(SHA_B),
-            outcome: Outcome::RetryAt(Timestamp::from_millis(1_765_532_405_000)),
+            outcome: Outcome::Retry {
+                retry_at: Timestamp::from_millis(1_765_532_405_000),
+                error: "timeout".to_owned(),
+            },
             summary: None,
         };
 
@@ -843,9 +867,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&retried).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":8,"target":"{SHA_B}","outcome":{{"state":"retry","retry_at":1765532405000}},"summary":null}}"#
+                r#"{{"kind":"job_finished","job":8,"target":"{SHA_B}","outcome":{{"state":"retry","retry_at":1765532405000,"error":"timeout"}},"summary":null}}"#
             )
         );
+        assert_eq!(retried.json_version(), 2);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use archer_core::git::Repo;
 use archer_core::ipc::EngineLock;
 use archer_core::model::{ModelError, Ollama};
 use archer_core::paths::Paths;
-use archer_core::queue::{self, JobCounts, Target};
+use archer_core::queue::{self, JobCounts, NextTry, Problem};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use archer_core::trust::Trust;
@@ -27,7 +27,7 @@ use crate::output::{Envelope, Failure, Message, Output};
 const MODEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// An error shown on a status line is cut to this many characters.
-const MAX_ERROR_CHARS: usize = 120;
+const MAX_ERROR_CHARS: usize = 300;
 
 /// Arguments of `archer status`.
 #[derive(Debug, clap::Args)]
@@ -53,13 +53,7 @@ struct Status {
 
 struct Queue {
     counts: JobCounts,
-    last_failure: Option<LastFailure>,
-}
-
-/// The job that failed most recently.
-struct LastFailure {
-    target: Target,
-    error: Option<String>,
+    last_problem: Option<Problem>,
 }
 
 enum Findings {
@@ -85,9 +79,7 @@ pub(crate) fn run(args: &Args, out: &mut Output) -> Result<(), Failure> {
     let store = if exists(&database)? { Some(Store::open(&database)?) } else { None };
     let queue = match &store {
         Some(store) => {
-            let last_failure = queue::last_failed(store)?
-                .map(|job| LastFailure { target: job.target, error: job.error });
-            Some(Queue { counts: queue::counts(store)?, last_failure })
+            Some(Queue { counts: queue::counts(store)?, last_problem: queue::last_problem(store)? })
         }
         None => None,
     };
@@ -176,8 +168,8 @@ fn to_lines(status: &Status) -> Vec<String> {
         ("model", model_text(&status.model, status.model_check.as_ref().err())),
         ("queue", queue_text(status.queue.as_ref())),
     ];
-    if let Some(failure) = status.queue.as_ref().and_then(|queue| queue.last_failure.as_ref()) {
-        rows.push(("last failure", failure_text(failure)));
+    if let Some(problem) = status.queue.as_ref().and_then(|queue| queue.last_problem.as_ref()) {
+        rows.push(("last problem", problem_text(problem, status.engine_running)));
     }
     rows.push(("findings", findings_text(&status.findings)));
     if let Some(trust) = status.trust {
@@ -224,21 +216,32 @@ fn model_text(model: &ModelConfig, error: Option<&ModelError>) -> String {
 
 fn queue_text(queue: Option<&Queue>) -> String {
     match queue.map(|queue| queue.counts) {
-        None | Some(JobCounts { queued: 0, running: 0, failed: 0 }) => "empty".to_owned(),
-        Some(JobCounts { queued, running, failed }) => {
-            format!("{running} running, {queued} queued, {failed} failed")
+        None | Some(JobCounts { queued: 0, running: 0, failed: 0, .. }) => "empty".to_owned(),
+        Some(JobCounts { queued, retrying, running, failed }) => {
+            let retrying = match retrying {
+                0 => String::new(),
+                retrying => format!(" ({retrying} to be tried again)"),
+            };
+            format!("{running} running, {queued} queued{retrying}, {failed} failed")
         }
     }
 }
 
-fn failure_text(failure: &LastFailure) -> String {
-    let target = failure.target.short();
-    match &failure.error {
-        Some(error) => {
-            format!("{target}: {}", escape::for_display_truncated(error, MAX_ERROR_CHARS))
+fn problem_text(problem: &Problem, engine_running: bool) -> String {
+    let mut text = problem.target.short();
+    match problem.next {
+        NextTry::Never => {}
+        NextTry::At(at) if engine_running => {
+            text.push_str(", next try at ");
+            text.push_str(&at.utc_clock());
         }
-        None => target,
+        NextTry::Now | NextTry::At(_) => text.push_str(", to be tried again"),
     }
+    if let Some(error) = &problem.error {
+        text.push_str(": ");
+        text.push_str(&escape::for_display_truncated(error, MAX_ERROR_CHARS));
+    }
+    text
 }
 
 fn findings_text(findings: &Findings) -> String {
@@ -250,7 +253,7 @@ fn findings_text(findings: &Findings) -> String {
 }
 
 /// The version of what `--json` prints.
-const STATUS_VERSION: u32 = 1;
+const STATUS_VERSION: u32 = 2;
 
 /// The body of what `--json` prints.
 fn to_json(status: &Status) -> Value {
@@ -266,14 +269,24 @@ fn to_json(status: &Status) -> Value {
     let counts = status
         .queue
         .as_ref()
-        .map_or(JobCounts { queued: 0, running: 0, failed: 0 }, |queue| queue.counts);
+        .map_or(JobCounts { queued: 0, retrying: 0, running: 0, failed: 0 }, |queue| queue.counts);
     let mut queue = json!({
         "queued": counts.queued,
+        "retrying": counts.retrying,
         "running": counts.running,
         "failed": counts.failed,
     });
-    if let Some(failure) = status.queue.as_ref().and_then(|queue| queue.last_failure.as_ref()) {
-        queue["last_failure"] = json!({ "target": failure.target, "error": failure.error });
+    if let Some(problem) = status.queue.as_ref().and_then(|queue| queue.last_problem.as_ref()) {
+        let retry_at = match problem.next {
+            NextTry::At(at) => Some(at),
+            NextTry::Never | NextTry::Now => None,
+        };
+        queue["last_problem"] = json!({
+            "target": problem.target,
+            "error": problem.error,
+            "retried": problem.next != NextTry::Never,
+            "retry_at": retry_at,
+        });
     }
 
     let findings = match status.findings {
@@ -302,13 +315,11 @@ mod tests {
 
     use archer_core::config::ModelConfig;
     use archer_core::model::ModelError;
-    use archer_core::queue::{JobCounts, Target};
+    use archer_core::queue::{JobCounts, NextTry, Problem, Target};
     use archer_core::time::Timestamp;
     use serde_json::json;
 
-    use super::{
-        Envelope, Findings, LastFailure, Queue, STATUS_VERSION, Status, Trust, to_json, to_lines,
-    };
+    use super::{Envelope, Findings, Queue, STATUS_VERSION, Status, Trust, to_json, to_lines};
 
     const SHA: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
 
@@ -327,8 +338,8 @@ mod tests {
             model: model(),
             model_check: Ok(()),
             queue: Some(Queue {
-                counts: JobCounts { queued: 2, running: 1, failed: 0 },
-                last_failure: None,
+                counts: JobCounts { queued: 2, retrying: 0, running: 1, failed: 0 },
+                last_problem: None,
             }),
             findings: Findings::ToActOn(3),
             trust: Some(Trust::Trusted(Timestamp::from_millis(1_765_532_400_000))),
@@ -343,6 +354,16 @@ mod tests {
             queue: None,
             findings: Findings::NoDatabase,
             trust: Some(Trust::NotTrusted),
+        }
+    }
+
+    fn problem(error: &str, next: NextTry) -> Problem {
+        Problem {
+            target: Target::Commit(SHA.parse().unwrap()),
+            worktree: "/src/shop".into(),
+            at: Timestamp::from_millis(0),
+            error: Some(error.to_owned()),
+            next,
         }
     }
 
@@ -379,11 +400,8 @@ mod tests {
     fn a_failure_adds_an_escaped_line_and_every_label_aligns_with_it() {
         let status = Status {
             queue: Some(Queue {
-                counts: JobCounts { queued: 0, running: 0, failed: 1 },
-                last_failure: Some(LastFailure {
-                    target: Target::Commit(SHA.parse().unwrap()),
-                    error: Some("git failed:\n\u{1b}[2Jgone".to_owned()),
-                }),
+                counts: JobCounts { queued: 0, retrying: 0, running: 0, failed: 1 },
+                last_problem: Some(problem("git failed:\n\u{1b}[2Jgone", NextTry::Never)),
             }),
             findings: Findings::NotInRepository,
             trust: None,
@@ -396,7 +414,7 @@ mod tests {
                 "engine        running",
                 "model         qwen2.5-coder:14b at http://127.0.0.1:11434 · ready",
                 "queue         0 running, 0 queued, 1 failed",
-                "last failure  9fceb02: git failed:\\n\\u{001B}[2Jgone",
+                "last problem  9fceb02: git failed:\\n\\u{001B}[2Jgone",
                 "findings      not in a repository",
             ]
         );
@@ -434,7 +452,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Envelope::new(STATUS_VERSION, to_json(&status))).unwrap(),
             json!({
-                "v": 1,
+                "v": 2,
                 "engine": { "running": false },
                 "model": {
                     "name": "qwen2.5-coder:14b",
@@ -443,7 +461,7 @@ mod tests {
                     "detail": "cannot connect to the model server at http://127.0.0.1:11434: is \
                                Ollama running? Start it with `ollama serve`",
                 },
-                "queue": { "queued": 0, "running": 0, "failed": 0 },
+                "queue": { "queued": 0, "retrying": 0, "running": 0, "failed": 0 },
                 "findings": null,
                 "trust": null,
             })
@@ -452,21 +470,61 @@ mod tests {
     }
 
     #[test]
-    fn json_names_the_last_failure_in_full() {
+    fn a_review_to_be_tried_again_is_counted_and_says_why_it_failed_and_when_it_runs() {
+        let retry_at = Timestamp::from_millis(1_765_532_405_000);
+        let retrying = |engine_running| Status {
+            engine_running,
+            queue: Some(Queue {
+                counts: JobCounts { queued: 2, retrying: 1, running: 0, failed: 0 },
+                last_problem: Some(problem("HTTP status 500", NextTry::At(retry_at))),
+            }),
+            ..healthy()
+        };
+
+        assert_eq!(
+            to_lines(&retrying(true))[2..4],
+            [
+                "queue         0 running, 2 queued (1 to be tried again), 0 failed",
+                "last problem  9fceb02, next try at 09:40:05Z: HTTP status 500",
+            ]
+        );
+        assert_eq!(
+            to_lines(&retrying(false))[3],
+            "last problem  9fceb02, to be tried again: HTTP status 500"
+        );
+        assert_eq!(
+            to_json(&retrying(true))["queue"],
+            json!({
+                "queued": 2,
+                "retrying": 1,
+                "running": 0,
+                "failed": 0,
+                "last_problem": {
+                    "target": SHA,
+                    "error": "HTTP status 500",
+                    "retried": true,
+                    "retry_at": 1_765_532_405_000_i64,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn json_names_the_last_problem_in_full() {
         let status = Status {
             queue: Some(Queue {
-                counts: JobCounts { queued: 0, running: 0, failed: 1 },
-                last_failure: Some(LastFailure {
-                    target: Target::Commit(SHA.parse().unwrap()),
-                    error: Some("gone".to_owned()),
-                }),
+                counts: JobCounts { queued: 0, retrying: 0, running: 0, failed: 1 },
+                last_problem: Some(problem("gone", NextTry::Never)),
             }),
             ..healthy()
         };
 
         let json = to_json(&status);
 
-        assert_eq!(json["queue"]["last_failure"], json!({ "target": SHA, "error": "gone" }));
+        assert_eq!(
+            json["queue"]["last_problem"],
+            json!({ "target": SHA, "error": "gone", "retried": false, "retry_at": null })
+        );
         assert_eq!(
             json["model"],
             json!({ "name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true })

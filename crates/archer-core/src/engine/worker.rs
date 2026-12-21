@@ -216,6 +216,7 @@ impl Worker {
             },
         };
         let next = if ran.model_unreachable { Next::LostModel } else { Next::Ran };
+        let done = ran.outcome == Outcome::Done;
         self.report(Activity::JobFinished {
             job: ran.job,
             target: job.target.clone(),
@@ -223,7 +224,7 @@ impl Worker {
             summary: ran.review.map(Box::new),
         });
         if loaded.config.delivery.git_notes
-            && ran.outcome == Outcome::Done
+            && done
             && let Err(error) = git_note::write(&self.store, &job, backend.model_id())
         {
             self.report(Activity::GitNoteFailed { job: ran.job, detail: error.to_string() });

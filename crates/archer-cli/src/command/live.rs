@@ -256,12 +256,13 @@ fn with_activity(mut live: Live, activity: &Activity, at: Timestamp) -> Live {
 }
 
 /// What the screen shows from the database at `now`: the findings to act on in every
-/// repository, the length of the queue, and what agents did since `since`.
+/// repository, the length of the queue, its latest failure, and what agents did since `since`.
 fn read(database: &mut Database, since: Timestamp, now: Timestamp) -> Result<Read, Failure> {
     let findings = database.read(now)?;
     let queued = queue::counts(&database.store)?.queued;
+    let problem = queue::last_problem(&database.store)?;
     let agent_actions = finding::agent_actions_since(&database.store, since, MAX_AGENT_ACTIONS)?;
-    Ok(Read { findings, queued, agent_actions })
+    Ok(Read { findings, queued, problem, agent_actions })
 }
 
 /// The subject line of the commit `target` reviews, or of a range's last, when it can be read.

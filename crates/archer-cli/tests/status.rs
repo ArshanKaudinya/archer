@@ -217,19 +217,22 @@ fn with_nothing_set_up_json_parses_and_says_the_same() {
 
     let json = sandbox.status_json();
 
-    assert_eq!(json["v"], 1);
+    assert_eq!(json["v"], 2);
     assert_eq!(json["engine"], serde_json::json!({ "running": false }));
     assert_eq!(json["model"]["name"], "qwen2.5-coder:14b");
     assert_eq!(json["model"]["url"], sandbox.model_url.as_str());
     assert_eq!(json["model"]["ready"], false);
     assert!(json["model"]["detail"].as_str().unwrap().contains("cannot connect"), "{json}");
-    assert_eq!(json["queue"], serde_json::json!({ "queued": 0, "running": 0, "failed": 0 }));
+    assert_eq!(
+        json["queue"],
+        serde_json::json!({ "queued": 0, "retrying": 0, "running": 0, "failed": 0 })
+    );
     assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 0 }));
     assert_eq!(json["trust"], serde_json::json!({ "trusted": false, "since": null }));
 }
 
 #[test]
-fn it_counts_jobs_and_findings_and_shows_the_last_failure_on_one_line() {
+fn it_counts_jobs_and_findings_and_shows_the_last_problem_on_one_line() {
     let sandbox = Sandbox::new();
     sandbox.seed_database("git failed:\nfatal: \u{1b}[31mbad object");
 
@@ -238,14 +241,14 @@ fn it_counts_jobs_and_findings_and_shows_the_last_failure_on_one_line() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "engine        not running · start it with `archer`");
     assert_eq!(lines[2], "queue         0 running, 0 queued, 1 failed");
-    assert_eq!(lines[3], r"last failure  9fceb02: git failed:\nfatal: \u{001B}[31mbad object");
+    assert_eq!(lines[3], r"last problem  9fceb02: git failed:\nfatal: \u{001B}[31mbad object");
     assert_eq!(lines[4], "findings      1 to act on in this repository");
     assert_eq!(lines[5], "trust         not trusted · see `archer trust`");
     assert_eq!(lines.len(), 6, "{text}");
 }
 
 #[test]
-fn json_with_a_database_carries_counts_the_last_failure_and_findings() {
+fn json_with_a_database_carries_counts_the_last_problem_and_findings() {
     let sandbox = Sandbox::new();
     sandbox.seed_database("gone");
 
@@ -255,9 +258,15 @@ fn json_with_a_database_carries_counts_the_last_failure_and_findings() {
         json["queue"],
         serde_json::json!({
             "queued": 0,
+            "retrying": 0,
             "running": 0,
             "failed": 1,
-            "last_failure": { "target": SHA_A, "error": "gone" },
+            "last_problem": {
+                "target": SHA_A,
+                "error": "gone",
+                "retried": false,
+                "retry_at": null,
+            },
         })
     );
     assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 1 }));
@@ -368,7 +377,7 @@ fn json_puts_a_config_warning_on_stderr_as_a_config_warning_line() {
         })
     );
     let status: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-    assert_eq!(status["v"], 1);
+    assert_eq!(status["v"], 2);
     assert_eq!(status["engine"], serde_json::json!({ "running": false }));
 }
 

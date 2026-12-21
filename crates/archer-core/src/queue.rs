@@ -28,6 +28,11 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
 /// Long enough for a push after the commit; a longer command is better reviewed while it runs.
 const TRANSCRIPT_WAIT: Duration = Duration::from_secs(10);
 
+/// How many runs of a job the model server may fail before the job fails for good, after
+/// about 11 minutes of waits between them: a server that answers but never manages a review
+/// would otherwise have it tried again for ever.
+const MAX_MODEL_FAILURES: u32 = 8;
+
 const JOB_COLUMNS: &str = "id, repo_id, worktree, target_kind, target, priority, state, attempts, \
                            agent, session, transcript, error";
 
@@ -321,10 +326,38 @@ pub struct JobCost {
 pub struct JobCounts {
     /// Waiting to run, including those waiting for a retry or for their agent's report.
     pub queued: u32,
+    /// Those of the queued that failed at least once and wait for a retry.
+    pub retrying: u32,
     /// Being reviewed now.
     pub running: u32,
     /// Ended with an error.
     pub failed: u32,
+}
+
+/// A failure of a job, as [`last_problem`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// What the job reviews.
+    pub target: Target,
+    /// Absolute path of the worktree it came from.
+    pub worktree: PathBuf,
+    /// When it failed, or was last put back in the queue since.
+    pub at: Timestamp,
+    /// Why it failed the last time, unless the database does not say.
+    pub error: Option<String>,
+    /// Whether it is tried again.
+    pub next: NextTry,
+}
+
+/// When a job that failed is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextTry {
+    /// It failed for good, until you ask for the review again.
+    Never,
+    /// It runs again now.
+    Now,
+    /// It is due at this time, and runs then or when the engine is next free.
+    At(Timestamp),
 }
 
 /// Why a queue operation failed.
@@ -683,6 +716,8 @@ fn enqueue_in(
          ON CONFLICT (repo_id, target_kind, target, pipeline_version) DO UPDATE SET
              state = CASE WHEN state IN (?11, ?12, ?13) THEN 'queued' ELSE state END,
              attempts = CASE WHEN state IN (?11, ?12, ?13) THEN 0 ELSE attempts END,
+             model_failures = CASE WHEN state IN (?11, ?12, ?13) THEN 0 ELSE model_failures END,
+             error = CASE WHEN state IN (?11, ?12, ?13) THEN NULL ELSE error END,
              next_attempt_at = CASE WHEN state IN (?11, ?12, ?13)
                                     THEN excluded.next_attempt_at
                                     WHEN state = 'queued' AND attempts = 0
@@ -902,28 +937,30 @@ pub(crate) fn join_into_range(
     };
     let paths = JobPaths::of(&range)?;
     let found = store.write(|tx| {
-        let Some(mut attempts) = tx
+        let counts = |row: &Row<'_>| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?));
+        let Some((mut attempts, mut model_failures)) = tx
             .query_row(
-                "SELECT attempts FROM jobs
+                "SELECT attempts, model_failures FROM jobs
                  WHERE id = ?1 AND state = 'running' AND target_kind = 'commit'
                    AND requested = 'event' AND agent IS ?2 AND session IS ?3",
                 params![claimed.id.0, claimed.agent.map(Agent::as_str), claimed.session],
-                |row| row.get::<_, u32>(0),
+                counts,
             )
             .optional()?
         else {
             return Ok(None);
         };
         let mut joinable = tx.prepare_cached(&format!(
-            "SELECT j.attempts FROM jobs AS j, jobs AS c
+            "SELECT j.attempts, j.model_failures FROM jobs AS j, jobs AS c
              WHERE c.id = ?1 AND j.id = ?2 AND j.next_attempt_at <= ?3 AND {JOINS_CLAIMED}"
         ))?;
         for id in joined {
             let args = params![claimed.id.0, id.0, now.as_millis()];
-            match joinable.query_row(args, |row| row.get::<_, u32>(0)).optional()? {
-                Some(earlier) => attempts = attempts.max(earlier.saturating_add(1)),
-                None => return Ok(None),
-            }
+            let Some((earlier, failures)) = joinable.query_row(args, counts).optional()? else {
+                return Ok(None);
+            };
+            attempts = attempts.max(earlier.saturating_add(1));
+            model_failures = model_failures.max(failures);
         }
         let range_exists: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM jobs WHERE repo_id = ?1 AND target_kind = ?2
@@ -943,10 +980,11 @@ pub(crate) fn join_into_range(
             | Enqueued::AlreadyDone(_) => return Ok(None),
         };
         let sql = format!(
-            "UPDATE jobs SET state = 'running', attempts = ?2, updated_at = ?3 WHERE id = ?1
-             RETURNING {JOB_COLUMNS}"
+            "UPDATE jobs SET state = 'running', attempts = ?2, model_failures = ?4, updated_at = ?3
+             WHERE id = ?1 RETURNING {JOB_COLUMNS}"
         );
-        let started = tx.query_row(&sql, params![id.0, attempts, now.as_millis()], read_job)?;
+        let args = params![id.0, attempts, now.as_millis(), model_failures];
+        let started = tx.query_row(&sql, args, read_job)?;
         let mut cancel = tx.prepare_cached(
             "UPDATE jobs SET state = 'cancelled', error = ?2, joined_into = ?3, updated_at = ?4
              WHERE id = ?1 AND state IN ('queued', 'running')",
@@ -1096,21 +1134,64 @@ pub(crate) fn retry_later(
                 |row| row.get(0),
             )
             .optional()?;
-        let Some(attempts) = attempts else {
-            return Ok(Err(current_state(tx, id)?));
-        };
-        let next_attempt_at = now.saturating_add(retry_delay(attempts));
-        let changed = tx.execute(
-            "UPDATE jobs SET state = 'queued', next_attempt_at = ?2, error = ?3, updated_at = ?4
-             WHERE id = ?1 AND state = 'running'",
-            params![id.0, next_attempt_at.as_millis(), error, now.as_millis()],
-        )?;
-        if changed == 0 {
-            return Ok(Err(current_state(tx, id)?));
+        match attempts {
+            Some(attempts) => Ok(Ok(retry_in(tx, id, attempts, error, now)?)),
+            None => Ok(Err(current_state(tx, id)?)),
         }
-        Ok(Ok(next_attempt_at))
     })?;
     outcome.map_err(|state| not_running(id, state.as_deref()))
+}
+
+/// As [`retry_later`], after the model server was reached and failed the job, which counts:
+/// the [`MAX_MODEL_FAILURES`]th such failure marks the job as failed for good, as [`fail`]
+/// does, and returns `None`.
+///
+/// # Errors
+///
+/// As [`retry_later`].
+pub(crate) fn retry_model_failure(
+    store: &mut Store,
+    id: JobId,
+    error: &str,
+    now: Timestamp,
+) -> Result<Option<Timestamp>, QueueError> {
+    let outcome = store.write(|tx| {
+        let counted: Option<(u32, u32)> = tx
+            .query_row(
+                "UPDATE jobs SET model_failures = model_failures + 1
+                 WHERE id = ?1 AND state = 'running' RETURNING attempts, model_failures",
+                [id.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match counted {
+            None => Ok(Err(current_state(tx, id)?)),
+            Some((_, failures)) if failures >= MAX_MODEL_FAILURES => {
+                fail_in(tx, id, error, now)?;
+                Ok(Ok(None))
+            }
+            Some((attempts, _)) => Ok(Ok(Some(retry_in(tx, id, attempts, error, now)?))),
+        }
+    })?;
+    outcome.map_err(|state| not_running(id, state.as_deref()))
+}
+
+/// Queues the running job `id` again for after the wait its `attempts` call for, which it
+/// returns the end of.
+fn retry_in(
+    tx: &Connection,
+    id: JobId,
+    attempts: u32,
+    error: &str,
+    now: Timestamp,
+) -> rusqlite::Result<Timestamp> {
+    let next_attempt_at = now.saturating_add(retry_delay(attempts));
+    tx.execute(
+        "UPDATE jobs SET state = 'queued', next_attempt_at = ?2, error = ?3, updated_at = ?4
+         WHERE id = ?1 AND state = 'running'",
+        params![id.0, next_attempt_at.as_millis(), error, now.as_millis()],
+    )?;
+    Ok(next_attempt_at)
 }
 
 /// Puts a running job back in the queue unrun, as if it had never been claimed: its attempt
@@ -1140,21 +1221,26 @@ pub(crate) fn release(store: &mut Store, id: JobId, now: Timestamp) -> Result<()
 /// does not exist, or another error if the database fails.
 pub fn fail(store: &mut Store, id: JobId, error: &str, now: Timestamp) -> Result<(), QueueError> {
     let refused = store.write(|tx| {
-        let changed = tx.execute(
-            "UPDATE jobs SET state = 'failed', error = ?3, updated_at = ?2
-             WHERE id = ?1 AND state = 'running'",
-            params![id.0, now.as_millis(), error],
-        )?;
-        if changed == 0 {
-            return Ok(Some(current_state(tx, id)?));
-        }
-        requeue_joined_in(tx, id, now)?;
-        Ok(None)
+        if fail_in(tx, id, error, now)? { Ok(None) } else { Ok(Some(current_state(tx, id)?)) }
     })?;
     match refused {
         None => Ok(()),
         Some(state) => Err(not_running(id, state.as_deref())),
     }
+}
+
+/// Fails job `id` as [`fail`] does, and says whether it was running, as it must be.
+fn fail_in(tx: &Connection, id: JobId, error: &str, now: Timestamp) -> rusqlite::Result<bool> {
+    let changed = tx.execute(
+        "UPDATE jobs SET state = 'failed', error = ?3, updated_at = ?2
+         WHERE id = ?1 AND state = 'running'",
+        params![id.0, now.as_millis(), error],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    requeue_joined_in(tx, id, now)?;
+    Ok(true)
 }
 
 /// Moves every queued or running job of an older [`PIPELINE_VERSION`] to the current one,
@@ -1367,29 +1453,57 @@ pub fn counts(store: &Store) -> Result<JobCounts, QueueError> {
     Ok(store.read(|conn| {
         Ok(conn.query_row(
             "SELECT count(*) FILTER (WHERE state = 'queued'),
+                    count(*) FILTER (WHERE state = 'queued' AND error IS NOT NULL),
                     count(*) FILTER (WHERE state = 'running'),
                     count(*) FILTER (WHERE state = 'failed')
              FROM jobs",
             [],
-            |row| Ok(JobCounts { queued: row.get(0)?, running: row.get(1)?, failed: row.get(2)? }),
+            |row| {
+                Ok(JobCounts {
+                    queued: row.get(0)?,
+                    retrying: row.get(1)?,
+                    running: row.get(2)?,
+                    failed: row.get(3)?,
+                })
+            },
         )?)
     })?)
 }
 
-/// The job that failed most recently, if any job is failed now.
+/// The most recent failure of a job that is not reviewed since: one that failed for good, or
+/// that is tried again.
 ///
 /// # Errors
 ///
 /// Fails if the database fails or the job's row is malformed.
-pub fn last_failed(store: &Store) -> Result<Option<Job>, QueueError> {
+pub fn last_problem(store: &Store) -> Result<Option<Problem>, QueueError> {
     let found = store.read(|conn| {
         let sql = format!(
-            "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'failed'
+            "SELECT {JOB_COLUMNS}, next_attempt_at, updated_at FROM jobs
+             WHERE state = 'failed' OR (state IN ('queued', 'running') AND error IS NOT NULL)
              ORDER BY updated_at DESC, id DESC LIMIT 1"
         );
-        Ok(conn.query_row(&sql, [], read_job).optional()?)
+        let read = |row: &Row<'_>| {
+            Ok((read_job(row)?, row.get("next_attempt_at")?, row.get("updated_at")?))
+        };
+        Ok(conn.query_row(&sql, [], read).optional()?)
     })?;
-    found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
+    let Some(((id, job), next_attempt_at, at)) = found else {
+        return Ok(None);
+    };
+    let job = job.map_err(|detail| QueueError::InvalidRow { id, detail })?;
+    let next = match job.state {
+        JobState::Queued => NextTry::At(Timestamp::from_millis(next_attempt_at)),
+        JobState::Running => NextTry::Now,
+        JobState::Failed | JobState::Done | JobState::Cancelled => NextTry::Never,
+    };
+    Ok(Some(Problem {
+        target: job.target,
+        worktree: job.worktree,
+        at: Timestamp::from_millis(at),
+        error: job.error,
+        next,
+    }))
 }
 
 fn interrupted_delay(attempts: u32) -> Duration {
@@ -2407,11 +2521,11 @@ mod tests {
     }
 
     #[test]
-    fn last_failed_is_the_job_that_failed_most_recently() {
+    fn the_last_problem_is_the_job_that_failed_most_recently_and_when_it_is_tried_again() {
         let (mut store, repo) = setup();
-        assert!(last_failed(&store).unwrap().is_none());
+        assert_eq!(last_problem(&store).unwrap(), None);
         run_to_done(&mut store, &new_job(repo, Target::Commit(commit('a'))));
-        assert!(last_failed(&store).unwrap().is_none());
+        assert_eq!(last_problem(&store).unwrap(), None);
 
         for (c, failed_at) in [('b', at(2_000)), ('c', at(1_000))] {
             let id =
@@ -2420,15 +2534,29 @@ mod tests {
             fail(&mut store, id, &format!("{c} is gone"), failed_at).unwrap();
         }
 
-        let last = last_failed(&store).unwrap().unwrap();
+        let last = last_problem(&store).unwrap().unwrap();
         assert_eq!(last.target, Target::Commit(commit('b')));
-        assert_eq!(last.error.as_deref(), Some("b is gone"));
+        assert_eq!((last.error.as_deref(), last.next), (Some("b is gone"), NextTry::Never));
+        assert_eq!(last.at, at(2_000));
+
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('d'))), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        let next = retry_later(&mut store, id, "timeout", at(3_000)).unwrap();
+        let last = last_problem(&store).unwrap().unwrap();
+        assert_eq!((last.error.as_deref(), last.next), (Some("timeout"), NextTry::At(next)));
+        claim_next(&mut store, next).unwrap().unwrap();
+        assert_eq!(last_problem(&store).unwrap().unwrap().next, NextTry::Now);
+        complete(&mut store, id, next).unwrap();
+        let last = last_problem(&store).unwrap().unwrap();
+        assert_eq!(last.error.as_deref(), Some("b is gone"), "the other is reviewed");
     }
 
     #[test]
     fn counts_report_queued_running_and_failed_jobs() {
         let (mut store, repo) = setup();
-        assert_eq!(counts(&store).unwrap(), JobCounts { queued: 0, running: 0, failed: 0 });
+        let none = JobCounts { queued: 0, retrying: 0, running: 0, failed: 0 };
+        assert_eq!(counts(&store).unwrap(), none);
         run_to_failure(&mut store, &new_job(repo, Target::Commit(commit('a'))));
         run_to_done(&mut store, &new_job(repo, Target::Commit(commit('b'))));
         enqueue(&mut store, &new_job(repo, Target::Commit(commit('c'))), T0).unwrap();
@@ -2436,7 +2564,103 @@ mod tests {
         enqueue(&mut store, &new_job(repo, Target::Commit(commit('d'))), T0).unwrap();
         enqueue(&mut store, &new_job(repo, Target::Commit(commit('e'))), at(60_000)).unwrap();
 
-        assert_eq!(counts(&store).unwrap(), JobCounts { queued: 2, running: 1, failed: 1 });
+        let counted = JobCounts { queued: 2, retrying: 0, running: 1, failed: 1 };
+        assert_eq!(counts(&store).unwrap(), counted);
+    }
+
+    #[test]
+    fn a_job_waiting_to_be_tried_again_counts_as_retrying_until_it_is_reviewed_or_asked_for() {
+        let (mut store, repo) = setup();
+        let wanted = NewJob {
+            requested: Request::Review { force: false },
+            ..new_job(repo, Target::Commit(commit('a')))
+        };
+        let id = id_of(enqueue(&mut store, &wanted, T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        let next = retry_later(&mut store, id, "timeout", T0).unwrap();
+        let waiting = counts(&store).unwrap();
+        assert_eq!((waiting.queued, waiting.retrying), (1, 1));
+
+        claim_next(&mut store, next).unwrap().unwrap();
+        assert_eq!(counts(&store).unwrap().retrying, 0);
+        fail(&mut store, id, "gone", next).unwrap();
+        enqueue(&mut store, &wanted, next).unwrap();
+
+        let asked_again = counts(&store).unwrap();
+        assert_eq!((asked_again.queued, asked_again.retrying), (1, 0));
+        assert_eq!(job(&store, id).error, None);
+    }
+
+    /// Claims job `id`, whose attempt is due by `now`, and has the model server fail it.
+    fn model_fails(store: &mut Store, id: JobId, now: Timestamp) -> Option<Timestamp> {
+        assert_eq!(claim_next(store, now).unwrap().unwrap().id, id);
+        retry_model_failure(store, id, "HTTP status 500", now).unwrap()
+    }
+
+    #[test]
+    fn a_job_the_model_server_failed_8_times_fails_for_good_until_you_ask_for_it_again() {
+        let (mut store, repo) = setup();
+        let new = new_job(repo, Target::Commit(commit('a')));
+        let id = id_of(enqueue(&mut store, &new, T0).unwrap());
+        let mut now = T0;
+
+        for _ in 0..7 {
+            now = model_fails(&mut store, id, now).expect("a retry");
+        }
+        assert_eq!(model_fails(&mut store, id, now), None);
+
+        assert_eq!(now.as_millis() - T0.as_millis(), 635_000);
+        let failed = job(&store, id);
+        assert_eq!(failed.state, JobState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("HTTP status 500"));
+
+        let review = NewJob { requested: Request::Review { force: false }, ..new };
+        assert_eq!(enqueue(&mut store, &review, now).unwrap(), Enqueued::Requeued(id));
+        assert!(model_fails(&mut store, id, now).is_some(), "it starts from none");
+    }
+
+    #[test]
+    fn losing_the_model_server_or_being_interrupted_never_uses_up_a_job_s_tries() {
+        let (mut store, repo) = setup();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let mut now = T0;
+        for _ in 0..20 {
+            claim_next(&mut store, now).unwrap().unwrap();
+            now = retry_later(&mut store, id, "cannot connect", now).unwrap();
+            claim_next(&mut store, now).unwrap().unwrap();
+            requeue_interrupted(&mut store, now).unwrap();
+            now = now.saturating_add(MAX_RETRY_DELAY);
+        }
+
+        for _ in 0..7 {
+            now = model_fails(&mut store, id, now).expect("a retry");
+        }
+        assert_eq!(model_fails(&mut store, id, now), None);
+    }
+
+    #[test]
+    fn a_range_the_model_server_keeps_failing_gives_its_commits_back_to_be_reviewed_alone() {
+        let (mut store, repo) = setup();
+        let (claimed, b, c) = three_queued_and_the_first_claimed(&mut store, repo);
+        store
+            .write(|tx| {
+                tx.execute("UPDATE jobs SET model_failures = 6 WHERE id = ?1", [c.0])?;
+                Ok(())
+            })
+            .unwrap();
+        let range = join_into_range(&mut store, &claimed, &[b, c], commit('0'), commit('c'), T0)
+            .unwrap()
+            .unwrap();
+
+        let next = retry_model_failure(&mut store, range.id, "timeout", T0).unwrap();
+        let next = next.expect("the 7th failure of commit c is retried");
+        assert_eq!(model_fails(&mut store, range.id, next), None);
+
+        assert_eq!(job_state(&store, range.id), JobState::Failed);
+        for commit in [claimed.id, b, c] {
+            assert_eq!(job_state(&store, commit), JobState::Queued);
+        }
     }
 
     #[test]

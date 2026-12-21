@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use archer_core::engine::ReviewStage;
 use archer_core::escape;
+use archer_core::queue::{NextTry, Problem};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -14,7 +15,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::state::{EngineState, Focus, Live, ModelState, Paused, Remedy, Running, ScrollLimits};
-use crate::command::engine::clock;
 use crate::command::snippet::Snippet;
 use crate::command::ui::fit;
 use crate::command::ui::keys::{self, Hint};
@@ -49,8 +49,12 @@ const OWN_HELP: &[Hint] = &[
 
 const RUN_ELSEWHERE: &str = "Run in another terminal:";
 
-/// The rows of "Now", which only grow while reviews are paused.
+/// The rows of "Now", which only grow while reviews are paused or one failed.
 const NOW_ROWS: u16 = 2;
+
+/// Why a review failed is cut to this many characters, so that a server's answer cannot push
+/// the findings off the screen.
+const MAX_REASON_CHARS: usize = 200;
 
 /// What stays the same from one frame to the next.
 pub(super) struct View {
@@ -172,16 +176,22 @@ fn section_style(focused: bool) -> Style {
 }
 
 /// What "Now" shows in `width` columns, and in how many rows: the review in progress, or
-/// why reviews are paused, wrapped so that none of it is cut off, or that none is running.
+/// else why reviews are paused or the last one failed, wrapped so that none of it is cut off,
+/// or that none is running.
 fn now_panel(live: &Live, now: Instant, width: u16) -> (Paragraph<'static>, u16) {
-    match live.paused() {
-        Some(paused) if live.review().is_none() => {
-            let panel = Paragraph::new(paused_lines(paused, width)).wrap(Wrap { trim: false });
-            let rows = u16::try_from(panel.line_count(width)).unwrap_or(u16::MAX);
-            (panel, rows.max(NOW_ROWS))
-        }
-        _ => (Paragraph::new(now_lines(live, now)), NOW_ROWS),
-    }
+    let trouble = if live.review().is_some() {
+        None
+    } else if let Some(paused) = live.paused() {
+        Some(paused_lines(paused, width))
+    } else {
+        live.problem().map(problem_lines)
+    };
+    let Some(lines) = trouble else {
+        return (Paragraph::new(now_lines(live, now)), NOW_ROWS);
+    };
+    let panel = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = u16::try_from(panel.line_count(width)).unwrap_or(u16::MAX);
+    (panel, rows.max(NOW_ROWS))
 }
 
 /// Why reviews are paused, then what ends it. A command that does not fit in `width` columns
@@ -206,7 +216,9 @@ fn paused_lines(paused: Paused, width: u16) -> Vec<Line<'static>> {
 fn now_lines(live: &Live, now: Instant) -> Vec<Line<'static>> {
     let Some(review) = live.review() else {
         let watching = match live.last_finished() {
-            Some(at) => format!("Watching for commits. The last review finished at {}.", clock(at)),
+            Some(at) => {
+                format!("Watching for commits. The last review finished at {}.", at.utc_clock())
+            }
             None => "Watching for commits.".to_owned(),
         };
         return vec![Line::raw(watching)];
@@ -217,6 +229,20 @@ fn now_lines(live: &Live, now: Instant) -> Vec<Line<'static>> {
         what.push_str(&escape::for_display(subject));
     }
     vec![Line::raw(what), Line::raw(progress(review, now))]
+}
+
+/// Which review failed and whether it is tried again, then why it failed.
+fn problem_lines(problem: &Problem) -> Vec<Line<'static>> {
+    let next = match problem.next {
+        NextTry::Never => "failed and will not be retried".to_owned(),
+        NextTry::Now => "failed, trying again now".to_owned(),
+        NextTry::At(at) => format!("failed, next try at {}", at.utc_clock()),
+    };
+    let what =
+        format!("{}  {}  {next}", repository_name(&problem.worktree), problem.target.short());
+    let why = problem.error.as_deref().unwrap_or_default();
+    let why = escape::for_display_truncated(why, MAX_REASON_CHARS).into_owned();
+    vec![Line::raw(what), Line::raw(why)]
 }
 
 /// The stage of `review`, how long it has run, its model calls and the time it has left.
@@ -284,7 +310,7 @@ fn draw_activity(frame: &mut Frame<'_>, live: &Live, area: Rect) -> usize {
     let end = lines.len() - live.activity_scroll().min(limit);
     let shown: Vec<Line<'_>> = lines[end.saturating_sub(rows)..end]
         .iter()
-        .map(|line| Line::raw(format!("{} {}", clock(line.at), line.text)))
+        .map(|line| Line::raw(format!("{} {}", line.at.utc_clock(), line.text)))
         .collect();
     frame.render_widget(Paragraph::new(shown), area);
     limit
@@ -322,8 +348,12 @@ mod tests {
     }
 
     fn live(fixture: &Fixture) -> Live {
-        let read = Read { findings: fixture.findings(), queued: 2, agent_actions: Vec::new() };
-        Live::new(read, T0)
+        Live::new(Read { queued: 2, ..read(fixture) }, T0)
+    }
+
+    fn read(fixture: &Fixture) -> Read {
+        let findings = fixture.findings();
+        Read { findings, queued: 0, problem: None, agent_actions: Vec::new() }
     }
 
     fn press(live: Live, keys: &[Key]) -> Live {
@@ -437,7 +467,7 @@ mod tests {
         let finished = Activity::JobFinished {
             job,
             target: Target::Commit(COMMIT.parse().unwrap()),
-            outcome: archer_core::engine::Outcome::Failed,
+            outcome: archer_core::engine::Outcome::Done,
             summary: None,
         };
         live.on_activity(&finished, at(3), start);
@@ -455,12 +485,7 @@ mod tests {
             ["Watching for commits. The last review finished at 09:40:08Z.", ""]
         );
         assert_eq!(
-            drawn(
-                &Live::new(Read { findings: Vec::new(), queued: 0, agent_actions: Vec::new() }, T0),
-                80,
-                12,
-                start
-            )[2],
+            drawn(&Live::new(read(&fixture), T0), 80, 12, start)[2],
             "Watching for commits."
         );
     }
@@ -488,6 +513,38 @@ mod tests {
                 "installed. 2 reviews wait.",
                 "Run in another terminal:",
                 "ollama pull qwen2.5-coder:14b",
+                "2 findings to act on · 1 high · 1 low          1/2",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_review_to_be_tried_again_says_when_and_why_it_failed_whole_at_any_width() {
+        let fixture = shop();
+        let problem = Problem {
+            target: Target::Commit(COMMIT.parse().unwrap()),
+            worktree: WORKTREE.into(),
+            at: at(0),
+            error: Some("the model server answered with HTTP status 500: \u{1b}[2J".to_owned()),
+            next: NextTry::At(at(5)),
+        };
+        let live = Live::new(Read { problem: Some(problem), ..read(&fixture) }, T0);
+
+        assert_eq!(
+            drawn(&live, 80, 12, Instant::now())[1..5],
+            [
+                "Now",
+                "shop  9fceb02  failed, next try at 09:40:10Z",
+                "the model server answered with HTTP status 500: \\u{001B}[2J",
+                "2 findings to act on · 1 high · 1 low                                        1/2",
+            ]
+        );
+        assert_eq!(
+            drawn(&live, 50, 20, Instant::now())[2..6],
+            [
+                "shop  9fceb02  failed, next try at 09:40:10Z",
+                "the model server answered with HTTP status 500:",
+                "\\u{001B}[2J",
                 "2 findings to act on · 1 high · 1 low          1/2",
             ]
         );
@@ -534,10 +591,7 @@ mod tests {
             at: at(7),
             kind: AgentActionKind::Delivered { session: None },
         };
-        let live = live.reread(
-            Read { findings: fixture.findings(), queued: 0, agent_actions: vec![delivered] },
-            T0,
-        );
+        let live = live.reread(Read { agent_actions: vec![delivered], ..read(&fixture) }, T0);
 
         let (buffer, limits) = draw(&live, 80, 12, Instant::now());
         let rows = text(&buffer);

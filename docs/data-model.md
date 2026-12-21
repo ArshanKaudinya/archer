@@ -622,6 +622,20 @@ CREATE TABLE instruction_rule_pieces (
   and its pieces deleted. A file read in one call never stores a piece. Pieces of a file
   that changed before they were all answered stay, as the cache of a file's rules does.
 
+### Schema version 7
+
+Counts the runs of a job that reached the model server and failed there, so that a job the
+server never manages ends instead of being retried for ever.
+
+```sql
+-- How many runs of the job reached the model server and failed there since it was last queued
+-- afresh; older rows read 0.
+ALTER TABLE jobs ADD COLUMN model_failures INTEGER NOT NULL DEFAULT 0;
+```
+
+`attempts` cannot tell: it also counts runs cut off by a stop, and those that lost the server.
+See [States](#states).
+
 ## Repositories
 
 A repository is identified by its git common directory, so every worktree of one clone
@@ -779,7 +793,8 @@ once, one transaction cancels every joined job, the claimed one too, and adds th
 `base..head` as `running`, where `base` is the parent of the oldest commit and `head` the
 newest. The range job takes the claimed job's worktree, priority, agent, session and
 transcript, and counts as many attempts as the joined commit claimed most often, this
-claim included, so a commit that keeps failing keeps its backoff. Each cancelled job says
+claim included, and as many `model_failures` as the one with most, so a commit that keeps
+failing keeps its backoff. Each cancelled job says
 `reviewed as part of the range 4abc2bb..3c697c4` in `error`, and names the range job in
 `joined_into`. The transaction checks every job again; when one has moved on since it was
 read, the claimed job's agent or session was reported since, or a job for the range already
@@ -807,9 +822,14 @@ A commit's review is its own job, or the range job its `joined_into` names:
 Job states move `queued → running → done | failed | cancelled`.
 
 - A failed attempt goes back to `queued`, with `next_attempt_at` pushed back
-  exponentially (5 s doubling, up to 10 minutes).
-- A job ends as `failed` only when its error cannot be retried, such as a commit that no
-  longer exists, or a change git could not list or print within its time limit.
+  exponentially (5 s doubling, up to 10 minutes), and the reason in `error`.
+- A job ends as `failed` when its error cannot be retried, such as a commit that no longer
+  exists or a change git could not list or print within its time limit, or when the model server has failed it 8 times: it answered the engine but then
+  timed out, broke the connection, or answered 429 or 5xx, in 8 runs of the job, about 11
+  minutes of waiting. `model_failures` counts those runs. A server that cannot be reached and a
+  model that is not installed are not counted, so a job waits for them as long as it takes.
+  Asking for the job again with `archer review` puts it back in the queue with `attempts`,
+  `model_failures` and `error` cleared.
 - When the engine starts, jobs still marked `running` were interrupted by a stop or a
   crash, and are set back to `queued`. A job interrupted for the first time is due at
   once, so a review stopped with Ctrl-C resumes on the next start. A job claimed *n* times

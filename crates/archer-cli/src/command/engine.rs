@@ -24,8 +24,6 @@ use super::ui::terminal::{Attached, Shown, shown};
 use super::{current_repo, live};
 use crate::output::{Envelope, Failure, Output};
 
-const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
-
 /// The version of the line `--json` prints when the engine is already running.
 const ALREADY_RUNNING_VERSION: u32 = 1;
 
@@ -107,15 +105,8 @@ fn show(out: &mut Output, activity: &Activity, at: Timestamp) -> io::Result<()> 
     } else if out.is_json() {
         out.json(&Envelope::new(activity.json_version(), ActivityLine { activity, at }))
     } else {
-        out.line(format_args!("{} {activity}", clock(at)))
+        out.line(format_args!("{} {activity}", at.utc_clock()))
     }
-}
-
-/// The time of day of `at` in UTC, as `HH:MM:SSZ`. The standard library cannot read the
-/// local time zone, and the `Z` says so rather than pass UTC off as local time.
-pub(crate) fn clock(at: Timestamp) -> String {
-    let seconds = at.as_millis().div_euclid(1000).rem_euclid(SECONDS_PER_DAY);
-    format!("{:02}:{:02}:{:02}Z", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }
 
 #[cfg(test)]
@@ -125,15 +116,8 @@ mod tests {
     use archer_core::engine::Activity;
     use archer_core::time::Timestamp;
 
-    use super::{ActivityLine, clock};
+    use super::ActivityLine;
     use crate::output::Envelope;
-
-    #[test]
-    fn the_clock_shows_utc_time_of_day() {
-        assert_eq!(clock(Timestamp::from_millis(0)), "00:00:00Z");
-        assert_eq!(clock(Timestamp::from_millis(1_765_532_405_999)), "09:40:05Z");
-        assert_eq!(clock(Timestamp::from_millis(-1)), "23:59:59Z");
-    }
 
     #[test]
     fn a_json_line_carries_the_version_the_activity_and_its_time() {

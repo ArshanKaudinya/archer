@@ -29,8 +29,8 @@ Every command:
   Every JSON document carries its version `v` first, and the version changes only when the
   document's shape does. All are at version 1 except these, at version 2: the
   [Context JSON](#archer-context) of `archer context --json`, the messages that
-  [`archer context --prompt`](#archer-context) prints, and the engine's
-  [`event_accepted`](#archer) line. The exceptions are
+  [`archer context --prompt`](#archer-context) prints, `archer status --json`, and the
+  engine's [`event_accepted` and `job_finished`](#archer) lines. The exceptions are
   [`archer mcp`](#archer-mcp) and [`archer lsp`](#archer-lsp), whose stdout already carries
   nothing but JSON-RPC messages, so `--json` is a usage error there. `archer ui --json`
   prints the document of `archer findings --json`, since a program cannot use a screen.
@@ -401,6 +401,20 @@ a `;` comes the first source it could not build, as `archer context` lists it un
 10:41:02Z found    1 new  in 4abc2bb (6 calls) with 31 items; out of time: 3 calls cut, whole-change pass skipped, 1 finding not refuted
 ```
 
+A review that fails is never called finished. When the reason may pass, its line says when it
+is tried again and why it failed:
+
+```text
+10:52:31Z retry    3c697c4  failed, next try at 10:52:36Z: the model server answered with HTTP status 500: …
+```
+
+It waits 5 seconds, then twice as long each time, up to 10 minutes. It waits for ever for a
+model server that cannot be reached or a model that is not installed, but a server that
+answers and then times out, breaks the connection or answers with an error 8 times fails the
+review for good, as does a reason that cannot pass, such as a commit that no longer exists:
+`failed   3c697c4  the review failed and will not be retried: …`.
+[`archer review 3c697c4`](#archer-review) asks for it again.
+
 A change with nothing to review is not reviewed, and its line says why instead:
 `skipped  nothing to review in 3c697c4: only prose changed`. The reasons read
 `no reviewable line changed`, `only whitespace changed` and `only prose changed`, the
@@ -454,7 +468,8 @@ a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
   read rules out of instruction files while it gathers context are not counted), and what
   is left of its
   [time budget](review.md#time). Between reviews it says `Watching for commits.` and when
-  the last review finished. While no review can run, because the model server does not
+  the last review finished, or, when a review failed, which one, when it is tried again and
+  why it failed, in as many rows as that takes. While no review can run, because the model server does not
   answer, the model is not installed or your global config is invalid, it says so instead,
   with how many reviews wait and what to do, and grows to as many rows as that takes:
 
@@ -511,7 +526,8 @@ line counts what the event did to the queue: `queued` new jobs, finished jobs fo
 target `requeued` (as a forced review does), jobs `merged` into the existing job for the
 same target, targets `already_reviewed` and not reviewed again, and queued jobs
 `cancelled`. Its `worktree` is the worktree the event came from. It is version 2, as
-version 1 named it `repo`; every other kind is version 1:
+version 1 named it `repo`, and so is `job_finished`, whose `outcome` had no `error` in
+version 1; every other kind is version 1:
 
 ```json
 {"v": 2, "kind": "event_accepted", "event": "commit", "worktree": "/Users/ana/src/shop", "queued": 0, "requeued": 0, "merged": 1, "already_reviewed": 0, "cancelled": 0, "at": 1765532104000}
@@ -559,7 +575,7 @@ whether the `whole_change` pass was skipped, and the findings `not_refuted`, as
 the `context` the review read; and its `triage`:
 
 ```json
-{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
+{"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and
@@ -570,8 +586,9 @@ the `context` the review read; and its `triage`:
   with nothing to review and why, what it touches, and how risky it is. A skipped change
   has `"calls": 0` and reads no context, but for `context.unavailable` saying that a
   broken `.archerignore` ignores nothing.
-- A failed or retried job has `"summary": null`, and a retry carries `retry_at`:
-  `"outcome": {"state": "retry", "retry_at": 1765532114000}`.
+- A failed or retried job has `"summary": null`, and its outcome says why, as `error`, and
+  when it is due again: `"outcome": {"state": "retry", "retry_at": 1765532114000, "error":
+  "…"}` or `"outcome": {"state": "failed", "error": "…"}`.
 
 A review that stored a new critical finding that is delivered, one it did not already have
 at critical, shows one desktop notification once its findings are stored, when
@@ -687,8 +704,8 @@ trust     not trusted · see `archer trust`
 | --- | --- |
 | `engine` | `running`, or `` not running · start it with `archer` `` |
 | `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
-| `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued |
-| `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
+| `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued. Queued jobs that failed before and wait for another try are counted too, as `2 queued (1 to be tried again)` |
+| `last problem` | Only when a job failed and has not been reviewed since: the most recent one's target and error, on one line, and when it is tried again, if it is, such as `3c697c4, next try at 10:52:36Z: the model server answered with HTTP status 500: …` |
 | `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`; `none yet` before the first review; or `not in a repository` |
 | `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC; `` not trusted · see `archer trust` ``; `` not trusted · trusted before, but this is a different repository at the same path; run `archer trust` again `` when the repository there was made again after you trusted it; or `` not trusted · this folder's `.git` file names the git directory of a trusted repository, but it is not one of that repository's worktrees `` |
 
@@ -697,12 +714,15 @@ It starts nothing, pulls no model, and creates no database or lock file.
 **JSON:**
 
 ```json
-{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "running": 0, "failed": 0}, "findings": {"to_act_on": 1}, "trust": {"trusted": false, "since": null}}
+{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0}, "findings": {"to_act_on": 1}, "trust": {"trusted": false, "since": null}}
 ```
 
 - `model.detail` is the error's message when `ready` is `false`.
-- `queue.last_failure` is `{"target": …, "error": …}` when a job has failed, with the
-  target as the database stores it.
+- `queue.retrying` counts those of the `queued` that failed before.
+- `queue.last_problem` is `{"target": …, "error": …, "retried": true, "retry_at": …}` when a
+  job failed and has not been reviewed since, with the target as the database stores it.
+  `retried` is `false` when it failed for good. `retry_at` is when it is due again, in Unix
+  milliseconds, or `null` when it is not retried or runs again now.
 - `findings` is `null` outside a repository, and `{"to_act_on": 0}` before the first review.
 - `trust` is `null` outside a repository. `since` is when the repository was trusted, in
   Unix milliseconds, or `null` when it is not. A trust that no longer applies, for a
