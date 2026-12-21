@@ -58,6 +58,10 @@ pub(crate) const REPOSITORY_ENV_VARS: &[&str] = &[
 /// before 2.38 ignores this, so [`discovery_git`] refuses one too.
 const REFUSE_UNNAMED_GIT_DIRECTORY: [&str; 2] = ["-c", "safe.bareRepository=explicit"];
 
+/// Keeps git from running hooks, as writing an index or a note otherwise does:
+/// `core.hooksPath` may name a folder the repository commits.
+const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+
 /// Variables that change how git reads pathspecs, which [`Repo::diff`] writes with magic.
 const PATHSPEC_ENV_VARS: &[&str] =
     &["GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"];
@@ -719,8 +723,14 @@ impl Repo {
         time_limit: Duration,
     ) -> Result<(), GitError> {
         let notes_ref = format!("--ref={ARCHER_NOTES_REF}");
-        let mut command =
-            self.git(&["notes", &notes_ref, "add", "--force", "--file=-", commit.as_str()])?;
+        let mut command = self.git_writing(&[
+            "notes",
+            &notes_ref,
+            "add",
+            "--force",
+            "--file=-",
+            commit.as_str(),
+        ])?;
         let limits = Limits { time: time_limit, stdout_bytes: 0, stderr_bytes: STDERR_LIMIT };
         let finished = match process::run(&mut command, Some(text.as_bytes()), limits) {
             Ok(finished) => finished,
@@ -780,28 +790,23 @@ impl Repo {
         let base = self.try_resolve_commit("HEAD")?;
         let index = self.index_path()?;
         let (temporary, stat) = TemporaryIndex::copy_of(&index, set_mtime)?;
-        // A split index would leave a new sharedindex file in the git dir on every snapshot.
-        let no_split_index = ["-c", "core.splitIndex=false"];
-
         if stat == StatData::Untrusted {
             // An index without stat data makes `add -A` hash every file: slower, but right.
             let base_tree = match &base {
                 Some(base) => self.tree_of(base)?,
                 None => self.empty_tree()?,
             };
-            let read_tree =
-                [&no_split_index[..], &["read-tree", "--end-of-options", base_tree.as_str()]]
-                    .concat();
-            let mut read_tree = self.git(&read_tree)?;
+            let mut read_tree =
+                self.git_writing(&["read-tree", "--end-of-options", base_tree.as_str()])?;
             read_tree.env("GIT_INDEX_FILE", &temporary.path);
             stdout(&mut read_tree)?;
         }
 
-        let mut add = self.git(&[&no_split_index[..], &["add", "-A", "--sparse"]].concat())?;
+        let mut add = self.git_writing(&["add", "-A", "--sparse"])?;
         add.env("GIT_INDEX_FILE", &temporary.path);
         stdout(&mut add)?;
 
-        let mut write_tree = self.git(&[&no_split_index[..], &["write-tree"]].concat())?;
+        let mut write_tree = self.git_writing(&["write-tree"])?;
         write_tree.env("GIT_INDEX_FILE", &temporary.path);
         let stdout = stdout_text(&mut write_tree)?;
         let tree = parse_id(&write_tree, stdout.trim_end())?;
@@ -992,9 +997,7 @@ impl Repo {
     /// A temporary index holding `tree`, a commit or tree id, leaving the user's index alone.
     fn index_of(&self, tree: &str) -> Result<TemporaryIndex, GitError> {
         let index = TemporaryIndex::beside(&self.index_path()?)?;
-        // A split index would leave a new sharedindex file in the git dir on every call.
-        let mut read_tree =
-            self.git(&["-c", "core.splitIndex=false", "read-tree", "--end-of-options", tree])?;
+        let mut read_tree = self.git_writing(&["read-tree", "--end-of-options", tree])?;
         read_tree.env("GIT_INDEX_FILE", &index.path);
         stdout_naming(&mut read_tree, &[tree])?;
         Ok(index)
@@ -1248,6 +1251,13 @@ impl Repo {
             return Err(unexpected(&command, &format!("empty {name} path")));
         }
         Ok(self.worktree.join(path))
+    }
+
+    /// [`Repo::git`] for a command that writes a temporary index, objects or a note.
+    fn git_writing(&self, args: &[&str]) -> Result<Command, GitError> {
+        // A split index would leave a new sharedindex file in the git dir on every call.
+        let no_split_index = ["-c", "core.splitIndex=false"];
+        self.git(&[&NO_HOOKS[..], &no_split_index, args].concat())
     }
 
     fn git(&self, args: &[&str]) -> Result<Command, GitError> {
@@ -1981,6 +1991,31 @@ mod tests {
 
         assert!(!marker.exists(), "the planted command ran");
         assert!(error.to_string().contains("cannot use bare repository"), "{error}");
+    }
+
+    #[test]
+    fn a_hook_the_repository_holds_never_runs_when_archer_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, repo, _, second) = repo_with_function_change();
+        let hooks = dir.path().join(".githooks");
+        fs::create_dir(&hooks).expect("mkdir");
+        let ran = hooks.join("ran");
+        for hook in ["post-index-change", "reference-transaction"] {
+            write(&hooks, hook, &format!("#!/bin/sh\necho {hook} >> '{}'\n", ran.display()));
+            fs::set_permissions(hooks.join(hook), fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        run_git(dir.path(), &["config", "core.hooksPath", ".githooks"]);
+        run_git(dir.path(), &["update-index", "--force-write-index"]);
+        assert_eq!(fs::read_to_string(&ran).expect("the hook works"), "post-index-change\n");
+        fs::remove_file(&ran).expect("remove");
+
+        repo.attributes_of(second.as_str()).expect("attributes");
+        repo.uncommitted_changes().expect("snapshot");
+        repo.set_archer_note(&second, "note", Duration::from_secs(60)).expect("note");
+
+        assert_eq!(fs::read_to_string(&ran).unwrap_or_default(), "");
+        assert_eq!(repo.hooks_dir().expect("hooks"), repo.worktree().join(".githooks"));
     }
 
     #[test]

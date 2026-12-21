@@ -466,6 +466,10 @@ your shell prompt, desktop notifications and git notes.
   have run from an activated `.venv/bin` or `node_modules/.bin` in the worktree. One
   installed only there is no longer found, and git reads the files without it, or fails if
   the filter is set as required.
+- Archer's git runs no hooks when it records your uncommitted changes, loads the
+  `.gitattributes` a review follows or writes a git note. With `core.hooksPath` naming a
+  folder of the repository, as husky sets it, each review ran that folder's
+  `post-index-change` hook.
 - With `context.github_issues` on, `gh` runs with only the folders of your `PATH` outside the
   repository, as `gh` itself was already found, and without variables such as `GIT_DIR`. It
   runs `git` by name, and could have run one committed to the repository, or asked about

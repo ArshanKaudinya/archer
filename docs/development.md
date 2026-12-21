@@ -113,7 +113,8 @@ findings.
 - A committed folder may be laid out as a git directory, whose config git would follow. A git
   command that finds its repository from a folder is made by `Repo::git` or `discovery_git`,
   which refuse one; only a command given the git directory, or run in the one a `Repo`
-  already found, is made without them.
+  already found, is made without them. One that writes is made by `Repo::git_writing`, so
+  that it runs no hooks.
 - Text from a repository or a model may contain terminal escape sequences, or characters
   drawn as nothing that hide text. Pass it through `archer_core::escape` before printing it
   or putting it in an error message.
