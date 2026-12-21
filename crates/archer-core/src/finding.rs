@@ -1202,7 +1202,8 @@ pub(crate) fn reopen_due_snoozes(store: &mut Store, now: Timestamp) -> Result<us
     Ok(store.write(|tx| {
         Ok(tx.execute(
             "UPDATE findings SET state = 'open', snoozed_until = NULL, updated_at = ?1
-             WHERE state = 'snoozed' AND snoozed_until <= ?1",
+             WHERE repo_id IN (SELECT id FROM repos)  -- so that `findings_by_state` finds them
+               AND state = 'snoozed' AND snoozed_until <= ?1",
             [now.as_millis()],
         )?)
     })?)
@@ -1263,18 +1264,20 @@ pub fn list(store: &Store, filter: &Filter) -> Result<Vec<Finding>, FindingError
     } else {
         format!("f.state IN ({})", sql_list(&filter.states))
     };
+    // `f.repo_id` is always compared, so that `findings_by_state` finds the rows: with
+    // `?1 IS NULL OR f.repo_id = ?1` SQLite would read every finding ever stored. Any
+    // `LIMIT`, even -1 for none, makes it sort in a B-tree, slower than sorting without one.
+    let limit = filter.limit.map(|limit| format!("LIMIT {limit}")).unwrap_or_default();
     let sql = format!(
         "{FINDING_QUERY}
-         WHERE (?1 IS NULL OR f.repo_id = ?1) AND {states}
+         WHERE f.repo_id IN (SELECT id FROM repos WHERE ?1 IS NULL OR id = ?1) AND {states}
          ORDER BY {} DESC, f.confidence DESC, f.id
-         LIMIT ?2",
+         {limit}",
         severity_rank("f.severity")
     );
-    // SQLite treats a negative limit as no limit.
-    let limit = filter.limit.map_or(-1, i64::from);
     let rows = store.read(|conn| {
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![filter.repo.map(|repo| repo.0), limit], read_finding)?;
+        let rows = stmt.query_map([filter.repo.map(|repo| repo.0)], read_finding)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     rows.into_iter()

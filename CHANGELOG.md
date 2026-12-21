@@ -349,6 +349,8 @@ your shell prompt, desktop notifications and git notes.
   resolve` refuse any other with that list. An unknown agent or analyzer is reported like
   every other unknown value, as `` `aider` is not a valid agent; expected one of claude,
   codex, cursor, gemini ``.
+- `archer findings`, `archer ui` and an idle engine no longer read every finding ever
+  stored, so they stay fast as findings build up.
 
 - The screens of `archer` and `archer ui` fit narrow terminals. The line of keys always shows
   `? help` and `q quit`, and as many others as fit, verdicts first, where 80 columns used to
