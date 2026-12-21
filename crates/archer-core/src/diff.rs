@@ -428,41 +428,49 @@ fn render_file(out: &mut String, file: &FileDiff) {
     }
 }
 
-/// The section git named for `hunk`, when the hunk starts inside it.
+/// The section git named for `hunk`, when the hunk and its first change are inside it.
 ///
 /// Git names the last definition before the hunk. A hunk of whole functions mostly starts at
 /// the definition it changes, so that name is of the one before, which has nothing to do with
-/// the change. It is left out when the hunk starts at an unindented line, or when a line
-/// before the first change starts a definition of its own.
+/// the change. It is left out when the hunk or its first change starts at an unindented line,
+/// or when a line up to that change starts a definition of its own.
 fn enclosing_section(hunk: &Hunk) -> Option<&str> {
     let section = hunk.section.as_str();
-    let is_blank = |line: &Line| line.text.trim().is_empty();
-    let first_word_line = hunk.lines.iter().find(|line| line.text.contains(char::is_alphabetic));
-    if section.is_empty() || first_word_line.is_some_and(|line| !starts_inside(&line.text)) {
+    let first_line = hunk.lines.iter().find(|line| !is_only_brackets(&line.text));
+    if section.is_empty()
+        || continues_definition(section)
+        || first_line.is_some_and(|line| is_outermost(&line.text))
+    {
         return None;
     }
     let first_change = hunk.lines.iter().position(|line| line.kind != LineKind::Context);
     let (before, rest) = hunk.lines.split_at(first_change.unwrap_or(hunk.lines.len()));
-    let depth = rest
-        .iter()
-        .find(|line| line.kind != LineKind::Context && !is_blank(line))
-        .map_or(usize::MAX, |line| indentation(&line.text));
+    let changed_line =
+        rest.iter().find(|line| line.kind != LineKind::Context && !line.text.trim().is_empty());
+    let depth = changed_line.map_or(usize::MAX, |line| indentation(&line.text));
     // A method does not enclose the next one, but a class does.
     let names_function =
         function_name(section).is_some() && !section.split_whitespace().any(|word| word == "class");
-    let shows_own_definition = before.iter().any(|line| {
+    let shows_own_definition = before.iter().chain(changed_line).any(|line| {
         starts_definition(&line.text)
             || (names_function
                 && indentation(&line.text) <= depth
                 && function_name(&line.text).is_some())
     });
-    (!shows_own_definition).then_some(section)
+    let changes_outside = changed_line.is_some_and(|line| is_outermost(&line.text));
+    (!shows_own_definition && !changes_outside).then_some(section)
 }
 
-/// Whether `text`, the first line of a hunk with a word in it, belongs to a definition that
-/// starts before the hunk.
-fn starts_inside(text: &str) -> bool {
-    text.starts_with([' ', '\t', ')', ']', '}']) || continues_definition(text)
+/// Whether `text` is an unindented line that neither continues nor closes what is above it.
+pub(crate) fn is_outermost(text: &str) -> bool {
+    !text.starts_with([' ', '\t', ')', ']', '}'])
+        && !is_only_brackets(text)
+        && !continues_definition(text)
+}
+
+/// Whether `text` holds nothing but whitespace, brackets and separators, if anything.
+fn is_only_brackets(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || "{}()[];,".contains(c))
 }
 
 /// Whether `text` starts a top-level definition, by git's own rule: a line that starts with a
@@ -1596,6 +1604,19 @@ mod tests {
             ("fn a() {", &["     x", " }", " fn b() {", "-    y", "+    z"]),
             ("import (", &[" )", " ", " type Counter struct {", "-\tmu int", "+\tn  int"]),
             ("import os", &["-from a import b", "+from a import c"]),
+            ("function a() {", &["+/**", "+ * Adds b.", "+ */", "+function b() {}"]),
+            ("def a(x):", &["     return x", " ", "-def b(y):", "+def b(y, z):", "     return y"]),
+            (
+                "def a(self):",
+                &["         return 1", " ", "-    def b(self):", "+    def b(self, x):"],
+            ),
+            (
+                "func A() int {",
+                &[" \treturn 1", " }", " ", "+// B doubles b.", " func B(b int) int {"],
+            ),
+            ("function sleep(ms) {", &["   return later(ms);", " }", " ", "+function retry() {}"]),
+            ("def total(items)", &["   items.sum", " end", " ", "+def mean(items)"]),
+            ("public:", &["   int size() {", "-    return 1;", "+    return 2;"]),
             (
                 "pub fn advance(&mut self) {",
                 &[
@@ -1629,8 +1650,6 @@ mod tests {
                 ] as &[&str],
             ),
             ("class Store {", &[" public:", "   int size() {", "-    return 1;", "+    return 2;"]),
-            ("function sleep(ms) {", &["   return later(ms);", " }", " ", "+function retry() {}"]),
-            ("def total(items)", &["   items.sum", " end", " ", "+def mean(items)"]),
             ("def total(items):", &["     if not items:", "-        a()", "+        b()"]),
             ("class Session:", &["     def expired(self):", "-        a()", "+        b()"]),
             ("class Session(Base):", &["     def expired(self):", "-        a()", "+        b()"]),

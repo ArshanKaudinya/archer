@@ -466,13 +466,14 @@ your shell prompt, desktop notifications and git notes.
 - A finding titled as an instruction planted in a file name, or in a file or note the
   whole-change pass looked up, is kept from your agent like one planted in the diff. Archer
   used to send it, because it looked for the title in neither.
-- The reviewer sees the code between two changes in one file that are up to 10 lines apart.
+- The reviewer sees the code between two changes in one file that are up to 16 lines apart.
   Git used to cut out a function between them, even when it held the check the new code
   lacked. Commits reviewed before are reviewed again when you ask for them.
 - The reviewer is no longer told that a change is in the function before it. Git names the
   last definition before each region it shows, which is the wrong one when the region starts
-  at the changed function, so the name is shown only when the region starts inside it. A part
-  of a definition too large for one call names that definition.
+  at the changed function or its comment, or changes its signature, so the name is shown only
+  when the region and its first change are inside it. A part of a definition too large for
+  one call names that definition, and is titled as a part even when it is the only one.
 - Fewer correct findings are dropped as not grounded in the diff. A quote of several lines is
   found when lines of the other side of the change stand between them, with line numbers and
   markers copied along, and at the wrong line numbers when its code is at only one place in

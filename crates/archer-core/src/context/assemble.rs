@@ -1633,9 +1633,10 @@ fn numbered(
 fn diff_item(files: &[FileDiff], pieces: &[&FileDiff], piece: &FileDiff) -> Item {
     let path = piece.path();
     let parts: Vec<&&FileDiff> = pieces.iter().filter(|other| other.path() == path).collect();
-    let whole = files.iter().find(|file| file.path() == path).map_or(0, |file| file.hunks.len());
+    let line_count = |file: &FileDiff| file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+    let whole: usize = files.iter().find(|file| file.path() == path).map_or(0, line_count);
     let mut title = escape_path(path).into_owned();
-    if parts.len() > 1 || piece.hunks.len() < whole {
+    if parts.len() > 1 || line_count(piece) < whole {
         let part =
             parts.iter().position(|other| std::ptr::eq(**other, piece)).map_or(1, |at| at + 1);
         let _ = write!(title, ", part {part} of {}", parts.len());
@@ -2384,6 +2385,22 @@ mod tests {
             );
             file
         })
+    }
+
+    #[test]
+    fn the_only_part_of_a_file_with_a_change_is_titled_as_a_part() {
+        let line = |n: u32| format!("+line {n}\n");
+        let diff = format!(
+            "diff --git a/a.py b/a.py\nnew file mode 100644\n--- /dev/null\n+++ b/a.py\n\
+             @@ -0,0 +1,4 @@\n{}",
+            (1..=4).map(line).collect::<String>()
+        );
+        let whole = diff::parse(&diff).unwrap();
+        let mut part = whole[0].clone();
+        part.hunks[0].lines.truncate(2);
+
+        assert_eq!(diff_item(&whole, &[&part], &part).title(), "a.py, part 1 of 1");
+        assert_eq!(diff_item(&whole, &[&whole[0]], &whole[0]).title(), "a.py");
     }
 
     #[test]

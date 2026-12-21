@@ -5,12 +5,17 @@ use std::ops::RangeInclusive;
 
 use crate::context::token_ratio::TokenRatio;
 use crate::diff::{
-    Change, FileDiff, Hunk, Line, LineKind, escape_for_prompt, render, starts_definition,
+    Change, FileDiff, Hunk, Line, LineKind, escape_for_prompt, is_outermost, render,
+    starts_definition,
 };
 use crate::truncate;
 
 /// The most bytes of a definition's line that name a piece of it, as git cuts its own names.
 const MAX_SECTION_BYTES: usize = 80;
+
+/// What starts an unindented line that is only a comment. A `#` with no space after it is a
+/// CSS id, an attribute or a directive.
+const COMMENT_STARTS: [&str; 6] = ["//", "/*", "*/", "# ", "-- ", "<!--"];
 
 /// For each path, the lines of its top-level definitions after the change, where a hunk too
 /// large for one call is best not cut.
@@ -251,14 +256,29 @@ fn sub_hunk(hunk: &Hunk, starts: &Starts, range: std::ops::Range<usize>) -> Hunk
     }
 }
 
-/// The definition the lines of `hunk` from `start` on are inside: the last top-level one the
-/// hunk shows before them, or else the one git named for the hunk.
+/// The definition the lines of `hunk` from `start` on are inside: the last unindented line
+/// before them on their side of the change, or nothing when that is no definition, such as a
+/// CSS rule. Without such a line, it is the one git named for the hunk.
 fn section_at(hunk: &Hunk, start: usize) -> &str {
-    hunk.lines[..start]
+    let other_side = match hunk.lines.get(start).map(|line| line.kind) {
+        Some(LineKind::Removed) => LineKind::Added,
+        _ => LineKind::Removed,
+    };
+    let above = hunk.lines[..start]
         .iter()
         .rev()
-        .find(|line| starts_definition(&line.text))
-        .map_or(&hunk.section, |line| truncate::to_bytes(&line.text, MAX_SECTION_BYTES))
+        .filter(|line| line.kind != other_side)
+        .map(|line| line.text.as_str())
+        .find(|text| is_outermost(text) && !is_comment(text));
+    match above {
+        Some(text) if starts_definition(text) => truncate::to_bytes(text, MAX_SECTION_BYTES),
+        Some(_) => "",
+        None => &hunk.section,
+    }
+}
+
+fn is_comment(text: &str) -> bool {
+    COMMENT_STARTS.iter().any(|start| text.starts_with(start))
 }
 
 /// The width of the number column when `hunk` is rendered alone, as [`render`] sets it.
@@ -475,6 +495,39 @@ mod tests {
         let [chunk] = plan.chunks.as_slice() else { panic!("{} chunks", plan.chunks.len()) };
         assert!(render(chunk).contains("+\t        new()"));
         assert!(plan.too_large.is_empty() && plan.crowded.is_empty());
+    }
+
+    #[test]
+    fn a_piece_is_named_by_the_top_level_line_above_it_when_that_is_a_definition() {
+        for (above, first, section) in [
+            (
+                &[" class Ledger:", " # Fees.", " "] as &[&str],
+                "     def fee(self):",
+                "class Ledger:",
+            ),
+            (
+                &[" impl<T> Store<T>", " where", "     T: Clone,", " {"],
+                "     fn a() {}",
+                "impl<T> Store<T>",
+            ),
+            (&[" def total(", "     items,", " ) -> int:"], "     return 1", "def total("),
+            (&[" body {", "   margin: 0;", " }", " .card {"], "   color: red;", ""),
+            (&[" def kept():", "     a()", "-def gone():"], "     b()", "def kept():"),
+            (&["-def old(x):", "+def new(x):"], "-    a()", "def old(x):"),
+            (&["     a()"], "     b()", "import os"),
+        ] {
+            let lines = [above, &[first]].concat();
+            let count = |other| lines.iter().filter(|line| !line.starts_with(other)).count();
+            let diff = format!(
+                "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -9,{} +9,{} @@ import os\n{}\n",
+                count('+'),
+                count('-'),
+                lines.join("\n")
+            );
+            let files = parse(&diff).unwrap();
+
+            assert_eq!(section_at(&files[0].hunks[0], above.len()), section, "{lines:?}");
+        }
     }
 
     #[test]
