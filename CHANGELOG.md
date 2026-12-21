@@ -397,6 +397,9 @@ your shell prompt, desktop notifications and git notes.
 - Commits reviewed together as one range now take the agent, session and request the agent
   reports after they were joined, so `delivery.max_rounds` counts their findings and Codex's
   `Stop` hook waits for their review.
+- The live screen of `archer` no longer says `Watching for commits.` while no review can run.
+  "Now" says why reviews are paused, how many wait, and the whole command to run, such as
+  `ollama pull qwen2.5-coder:14b`, wrapped to the terminal's width.
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.
 - Files whose names git quotes, such as `say "hi".rs`, are reviewed instead of failing the
   review.

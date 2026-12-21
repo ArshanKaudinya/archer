@@ -11,9 +11,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 
-use super::state::{EngineState, Focus, Live, ModelState, Running, ScrollLimits};
+use super::state::{EngineState, Focus, Live, ModelState, Paused, Remedy, Running, ScrollLimits};
 use crate::command::engine::clock;
 use crate::command::snippet::Snippet;
 use crate::command::ui::fit;
@@ -47,6 +47,11 @@ const OWN_HELP: &[Hint] = &[
     Hint("ctrl-c", "stop at once, even during a review"),
 ];
 
+const RUN_ELSEWHERE: &str = "Run in another terminal:";
+
+/// The rows of "Now", which only grow while reviews are paused.
+const NOW_ROWS: u16 = 2;
+
 /// What stays the same from one frame to the next.
 pub(super) struct View {
     /// The model that reviews, as the config names it, escaped.
@@ -69,10 +74,11 @@ impl View {
         snippet: Option<&Snippet>,
         now: Instant,
     ) -> ScrollLimits {
+        let (now_panel, now_rows) = now_panel(live, now, frame.area().width);
         let [header, now_title, now_body, body, status, keys_area] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(2),
+            Constraint::Length(now_rows),
             Constraint::Min(0),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -87,7 +93,7 @@ impl View {
             return ScrollLimits::default();
         }
         frame.render_widget(Line::styled("Now", bold()), now_title);
-        frame.render_widget(Paragraph::new(now_lines(live, now)), now_body);
+        frame.render_widget(now_panel, now_body);
 
         let (title_rows, activity_rows) = match screen.mode() {
             Mode::Detail { .. } => (Constraint::Length(0), Constraint::Length(0)),
@@ -138,7 +144,7 @@ impl View {
         let model = match live.model() {
             ModelState::Connecting => "connecting",
             ModelState::Ready => "ready",
-            ModelState::Unavailable => "unavailable",
+            ModelState::Unavailable(_) => "unavailable",
         };
         let engine = match live.engine_state() {
             EngineState::Watching => "Watching for commits",
@@ -163,6 +169,37 @@ fn bold() -> Style {
 /// How a section's title is drawn: in reverse video while the keys move in it.
 fn section_style(focused: bool) -> Style {
     if focused { bold().add_modifier(Modifier::REVERSED) } else { bold() }
+}
+
+/// What "Now" shows in `width` columns, and in how many rows: the review in progress, or
+/// why reviews are paused, wrapped so that none of it is cut off, or that none is running.
+fn now_panel(live: &Live, now: Instant, width: u16) -> (Paragraph<'static>, u16) {
+    match live.paused() {
+        Some(paused) if live.review().is_none() => {
+            let panel = Paragraph::new(paused_lines(paused, width)).wrap(Wrap { trim: false });
+            let rows = u16::try_from(panel.line_count(width)).unwrap_or(u16::MAX);
+            (panel, rows.max(NOW_ROWS))
+        }
+        _ => (Paragraph::new(now_lines(live, now)), NOW_ROWS),
+    }
+}
+
+/// Why reviews are paused, then what ends it. A command that does not fit in `width` columns
+/// beside its label goes on a row of its own, to be copied whole.
+fn paused_lines(paused: Paused, width: u16) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = paused.why.into_iter().map(Line::raw).collect();
+    match paused.remedy {
+        Remedy::Advice(advice) => lines.push(Line::raw(advice)),
+        Remedy::Command(command) => {
+            let beside = Line::raw(format!("{RUN_ELSEWHERE}  {command}"));
+            if beside.width() <= usize::from(width) {
+                lines.push(beside);
+            } else {
+                lines.extend([Line::raw(RUN_ELSEWHERE), Line::raw(command)]);
+            }
+        }
+    }
+    lines
 }
 
 /// What the review in progress is doing, or that none is.
@@ -257,6 +294,7 @@ fn draw_activity(frame: &mut Frame<'_>, live: &Live, area: Rect) -> usize {
 mod tests {
     use archer_core::engine::Activity;
     use archer_core::finding::{AgentAction, AgentActionKind, Severity};
+    use archer_core::model::ModelError;
     use archer_core::queue::Target;
     use archer_core::time::Timestamp;
     use ratatui::Terminal;
@@ -424,6 +462,57 @@ mod tests {
                 start
             )[2],
             "Watching for commits."
+        );
+    }
+
+    #[test]
+    fn while_the_model_is_missing_now_says_why_and_the_command_whole_at_any_width() {
+        let fixture = shop();
+        let mut live = live(&fixture);
+        let error = ModelError::ModelNotFound { model: "qwen2.5-coder:14b".to_owned() };
+        live.on_activity(&Activity::ModelUnavailable { error }, at(0), Instant::now());
+
+        assert_eq!(
+            drawn(&live, 80, 12, Instant::now())[1..5],
+            [
+                "Now",
+                "Reviews are paused: qwen2.5-coder:14b is not installed. 2 reviews wait.",
+                "Run in another terminal:  ollama pull qwen2.5-coder:14b",
+                "2 findings to act on · 1 high · 1 low                                        1/2",
+            ]
+        );
+        assert_eq!(
+            drawn(&live, 50, 20, Instant::now())[2..7],
+            [
+                "Reviews are paused: qwen2.5-coder:14b is not",
+                "installed. 2 reviews wait.",
+                "Run in another terminal:",
+                "ollama pull qwen2.5-coder:14b",
+                "2 findings to act on · 1 high · 1 low          1/2",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_invalid_config_is_explained_whole_in_now() {
+        let fixture = shop();
+        let mut live = live(&fixture);
+        let detail = "/c/archer/config.toml is not a valid Archer config file:\n1 | modle = 3\n  \
+                      | ^^^^^\nunknown field `modle`, expected one of `model`, `review`, `delivery`"
+            .to_owned();
+        live.on_activity(&Activity::ConfigInvalid { detail }, at(0), Instant::now());
+
+        assert_eq!(
+            drawn(&live, 80, 16, Instant::now())[2..9],
+            [
+                "Reviews are paused: /c/archer/config.toml is not a valid Archer config file:",
+                "1 | modle = 3",
+                "  | ^^^^^",
+                "unknown field `modle`, expected one of `model`, `review`, `delivery`. 2 reviews",
+                "wait.",
+                "Fix the file; Archer reads it again by itself, at least once a minute.",
+                "2 findings to act on · 1 high · 1 low                                        1/2",
+            ]
         );
     }
 

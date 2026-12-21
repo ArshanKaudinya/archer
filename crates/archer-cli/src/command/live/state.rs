@@ -5,12 +5,14 @@
 //! here as they do there.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use archer_core::engine::{Activity, ReviewStage};
 use archer_core::escape;
 use archer_core::finding::{AgentAction, AgentActionKind, Finding, Verdict};
+use archer_core::model::ModelError;
 use archer_core::queue::{JobId, Target};
 use archer_core::time::Timestamp;
 
@@ -21,6 +23,11 @@ pub(super) const MAX_ENGINE_LINES: usize = 500;
 
 /// A verdict's reason is shown in at most this many characters.
 const MAX_REASON_CHARS: usize = 200;
+
+/// Why reviews are paused is shown in at most this many lines, each at most so long: a TOML
+/// error points at the mistake over several.
+const MAX_CAUSE_LINES: usize = 8;
+const MAX_CAUSE_LINE_CHARS: usize = 300;
 
 /// How many characters of a session's id name it.
 const SHORT_SESSION_CHARS: usize = 8;
@@ -44,12 +51,29 @@ pub(super) enum Effect {
 }
 
 /// Whether the model server answers, as the engine last said.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum ModelState {
     /// The engine has not said yet.
     Connecting,
     Ready,
-    Unavailable,
+    Unavailable(ModelError),
+}
+
+/// Why no review runs, and what ends that, escaped.
+#[derive(Debug, PartialEq)]
+pub(super) struct Paused {
+    /// The lines of the cause, the last ending with how many reviews wait.
+    pub(super) why: Vec<String>,
+    pub(super) remedy: Remedy,
+}
+
+/// What makes reviews go on.
+#[derive(Debug, PartialEq)]
+pub(super) enum Remedy {
+    /// A shell command you run.
+    Command(String),
+    /// Anything else, in a whole sentence.
+    Advice(&'static str),
 }
 
 /// What the engine is doing, as the header says it.
@@ -121,7 +145,8 @@ pub(super) struct Live {
     asks_to_stop: bool,
     stopping: bool,
     model: ModelState,
-    config_invalid: bool,
+    /// Why the global config cannot be used, while the engine says so.
+    config_problem: Option<String>,
     queued: u32,
     review: Option<Running>,
     last_finished: Option<Timestamp>,
@@ -141,7 +166,7 @@ impl Live {
             asks_to_stop: false,
             stopping: false,
             model: ModelState::Connecting,
-            config_invalid: false,
+            config_problem: None,
             queued: 0,
             review: None,
             last_finished: None,
@@ -165,8 +190,8 @@ impl Live {
         self.asks_to_stop
     }
 
-    pub(super) fn model(&self) -> ModelState {
-        self.model
+    pub(super) fn model(&self) -> &ModelState {
+        &self.model
     }
 
     pub(super) fn queued(&self) -> u32 {
@@ -188,15 +213,49 @@ impl Live {
     pub(super) fn engine_state(&self) -> EngineState {
         if self.stopping {
             EngineState::Stopping
-        } else if self.model == ModelState::Unavailable {
+        } else if matches!(self.model, ModelState::Unavailable(_)) {
             EngineState::ModelUnavailable
-        } else if self.config_invalid {
+        } else if self.config_problem.is_some() {
             EngineState::ConfigInvalid
         } else if self.review.is_some() {
             EngineState::Reviewing
         } else {
             EngineState::Watching
         }
+    }
+
+    /// Why no review runs, while the model or the global config stops them all.
+    pub(super) fn paused(&self) -> Option<Paused> {
+        let (cause, remedy) = match (&self.model, &self.config_problem) {
+            (ModelState::Unavailable(error), _) => {
+                let remedy = match error.remedy() {
+                    Some(command) => Remedy::Command(escape::for_display(&command).into_owned()),
+                    None => Remedy::Advice("Archer tries again by itself, at least once a minute."),
+                };
+                (model_problem(error), remedy)
+            }
+            (_, Some(detail)) => (
+                detail.clone(),
+                Remedy::Advice(
+                    "Fix the file; Archer reads it again by itself, at least once a minute.",
+                ),
+            ),
+            _ => return None,
+        };
+        let waiting = match self.queued {
+            0 => "No review waits yet.".to_owned(),
+            1 => "1 review waits.".to_owned(),
+            queued => format!("{queued} reviews wait."),
+        };
+        let mut why: Vec<String> = format!("Reviews are paused: {}", cause.trim_end())
+            .lines()
+            .take(MAX_CAUSE_LINES)
+            .map(|line| escape::for_display_truncated(line, MAX_CAUSE_LINE_CHARS).into_owned())
+            .collect();
+        if let Some(last) = why.last_mut() {
+            let _ = write!(last, ". {waiting}");
+        }
+        Some(Paused { why, remedy })
     }
 
     /// The activity log, oldest first: the engine's lines and what agents did, by time, the
@@ -211,10 +270,12 @@ impl Live {
     pub(super) fn on_activity(&mut self, activity: &Activity, at: Timestamp, now: Instant) {
         match activity {
             Activity::ModelReady { .. } => self.model = ModelState::Ready,
-            Activity::ModelUnavailable { .. } => self.model = ModelState::Unavailable,
-            Activity::ConfigInvalid { .. } => self.config_invalid = true,
+            Activity::ModelUnavailable { error } => {
+                self.model = ModelState::Unavailable(error.clone());
+            }
+            Activity::ConfigInvalid { detail } => self.config_problem = Some(detail.clone()),
             Activity::JobStarted { job, target, worktree } => {
-                self.config_invalid = false;
+                self.config_problem = None;
                 self.review = Some(Running {
                     job: *job,
                     target: target.clone(),
@@ -338,6 +399,15 @@ impl Live {
         self.activity_limit = limits.activity;
         self.activity_scroll = self.activity_scroll.min(limits.activity);
         self
+    }
+}
+
+/// What is wrong with the model, without what to do about it, which [`Remedy`] says.
+fn model_problem(error: &ModelError) -> String {
+    match error {
+        ModelError::Unreachable { url } => format!("Ollama does not answer at {url}"),
+        ModelError::ModelNotFound { model } => format!("{model} is not installed"),
+        other => other.to_string(),
     }
 }
 
@@ -656,16 +726,93 @@ mod tests {
         let mut live = live(&fixture);
         assert_eq!(
             (live.model(), live.engine_state()),
-            (ModelState::Connecting, EngineState::Watching)
+            (&ModelState::Connecting, EngineState::Watching)
         );
 
         let now = Instant::now();
-        live.on_activity(&Activity::ModelUnavailable { detail: "down".to_owned() }, T0, now);
+        let down = ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() };
+        live.on_activity(&Activity::ModelUnavailable { error: down }, T0, now);
         assert_eq!(live.engine_state(), EngineState::ModelUnavailable);
         live.on_activity(&Activity::ModelReady { model: "m".to_owned() }, T0, now);
         live.on_activity(&Activity::ConfigInvalid { detail: "bad".to_owned() }, T0, now);
         assert_eq!(live.engine_state(), EngineState::ConfigInvalid);
         live.on_activity(&started(fixture.job(COMMIT)), T0, now);
         assert_eq!(live.engine_state(), EngineState::Reviewing);
+    }
+
+    #[test]
+    fn while_reviews_are_paused_it_says_why_how_many_wait_and_what_ends_it() {
+        let paused = |queued, activity: Activity| {
+            let mut live = Live::new(Read { queued, ..read(Vec::new()) }, T0);
+            live.on_activity(&activity, T0, Instant::now());
+            live.paused().unwrap()
+        };
+        let unavailable = |error| Activity::ModelUnavailable { error };
+
+        assert_eq!(
+            paused(2, unavailable(ModelError::ModelNotFound { model: "qwen2.5:14b".to_owned() })),
+            Paused {
+                why: vec![
+                    "Reviews are paused: qwen2.5:14b is not installed. 2 reviews wait.".to_owned()
+                ],
+                remedy: Remedy::Command("ollama pull qwen2.5:14b".to_owned()),
+            }
+        );
+        let url = "http://127.0.0.1:11434".to_owned();
+        assert_eq!(
+            paused(1, unavailable(ModelError::Unreachable { url })),
+            Paused {
+                why: vec![
+                    "Reviews are paused: Ollama does not answer at http://127.0.0.1:11434. \
+                     1 review waits."
+                        .to_owned()
+                ],
+                remedy: Remedy::Command("ollama serve".to_owned()),
+            }
+        );
+        assert_eq!(
+            paused(0, unavailable(ModelError::Http { status: 500, body: "\u{1b}[2J".to_owned() })),
+            Paused {
+                why: vec![
+                    "Reviews are paused: the model server answered with HTTP status 500: \
+                     \\u{001B}[2J. No review waits yet."
+                        .to_owned()
+                ],
+                remedy: Remedy::Advice("Archer tries again by itself, at least once a minute."),
+            }
+        );
+        assert_eq!(
+            paused(
+                1,
+                Activity::ConfigInvalid { detail: "/c/config.toml: bad\n  | key\n".to_owned() }
+            ),
+            Paused {
+                why: vec![
+                    "Reviews are paused: /c/config.toml: bad".to_owned(),
+                    "  | key. 1 review waits.".to_owned(),
+                ],
+                remedy: Remedy::Advice(
+                    "Fix the file; Archer reads it again by itself, at least once a minute."
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn reviews_are_no_longer_paused_once_the_model_answers_or_a_review_starts() {
+        let fixture = two();
+        let mut live = live(&fixture);
+        assert_eq!(live.paused(), None);
+
+        let now = Instant::now();
+        let missing = ModelError::ModelNotFound { model: "m".to_owned() };
+        live.on_activity(&Activity::ModelUnavailable { error: missing }, T0, now);
+        live.on_activity(&Activity::ModelReady { model: "m@sha256:1".to_owned() }, T0, now);
+        assert_eq!(live.paused(), None);
+
+        live.on_activity(&Activity::ConfigInvalid { detail: "bad".to_owned() }, T0, now);
+        assert!(live.paused().is_some());
+        live.on_activity(&started(fixture.job(COMMIT)), T0, now);
+        assert_eq!(live.paused(), None);
     }
 }

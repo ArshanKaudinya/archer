@@ -1098,11 +1098,11 @@ mod tests {
                 matches!(activity, Activity::ModelReady { .. } | Activity::ModelUnavailable { .. })
             })
             .collect();
-        let [Activity::ModelUnavailable { detail }, Activity::ModelReady { .. }] = &model_lines[..]
+        let [Activity::ModelUnavailable { error }, Activity::ModelReady { .. }] = &model_lines[..]
         else {
             panic!("{seen:?}");
         };
-        assert!(detail.contains("cannot connect to the model server"), "{detail}");
+        assert_eq!(error, &unreachable());
         assert_eq!(attempts.load(Ordering::SeqCst), 4, "two failed, then one before the job");
         let job = job_of(seen.last().unwrap());
         assert!(found_the_bug(seen.last().unwrap(), job, &commit), "{seen:?}");

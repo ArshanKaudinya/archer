@@ -4,7 +4,7 @@ use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use super::job::{OutOfTime, Outcome, ReviewSummary};
 use crate::closed_set;
@@ -13,6 +13,7 @@ use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventType;
 use crate::finding::FindingId;
 use crate::finding::Pass;
+use crate::model::ModelError;
 use crate::number::grouped;
 use crate::queue::{JobId, Target};
 use crate::review::{NothingToReview, Stage};
@@ -79,8 +80,9 @@ pub enum Activity {
     /// The model server could not be used. Jobs wait, without spending attempts, until a
     /// retry succeeds. Reported once per outage.
     ModelUnavailable {
-        /// Why, as the model backend said.
-        detail: String,
+        /// Why. The JSON form carries its message as `detail`.
+        #[serde(rename = "detail", serialize_with = "as_message")]
+        error: ModelError,
     },
     /// The config of the next job cannot be read or is invalid. Jobs wait, without
     /// spending attempts, until it is fixed. Reported once per outage.
@@ -252,6 +254,10 @@ impl Activity {
     }
 }
 
+fn as_message<S: Serializer>(error: &ModelError, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(error)
+}
+
 impl EventType {
     fn label(self) -> &'static str {
         match self {
@@ -271,11 +277,11 @@ impl fmt::Display for Activity {
                 write!(f, "listen   on {}", for_display(&socket.to_string_lossy()))
             }
             Activity::ModelReady { model } => write!(f, "model    {} is ready", for_display(model)),
-            Activity::ModelUnavailable { detail } => {
+            Activity::ModelUnavailable { error } => {
                 write!(
                     f,
                     "model    unavailable, retrying: {}",
-                    for_display_truncated(detail, MAX_DETAIL_CHARS)
+                    for_display_truncated(&error.to_string(), MAX_DETAIL_CHARS)
                 )
             }
             Activity::ConfigInvalid { detail } => write!(
@@ -1006,11 +1012,13 @@ mod tests {
 
     #[test]
     fn json_keeps_text_as_it_is() {
-        let rejected = Activity::ModelUnavailable { detail: "down\n".to_owned() };
+        let unavailable = Activity::ModelUnavailable {
+            error: ModelError::InvalidResponse { detail: "down\n".to_owned() },
+        };
 
         assert_eq!(
-            serde_json::to_string(&rejected).unwrap(),
-            r#"{"kind":"model_unavailable","detail":"down\n"}"#
+            serde_json::to_string(&unavailable).unwrap(),
+            r#"{"kind":"model_unavailable","detail":"the model server sent a response Archer cannot read: down\n"}"#
         );
     }
 }

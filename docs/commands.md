@@ -454,7 +454,16 @@ a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
   read rules out of instruction files while it gathers context are not counted), and what
   is left of its
   [time budget](review.md#time). Between reviews it says `Watching for commits.` and when
-  the last review finished.
+  the last review finished. While no review can run, because the model server does not
+  answer, the model is not installed or your global config is invalid, it says so instead,
+  with how many reviews wait and what to do, and grows to as many rows as that takes:
+
+  ```text
+  Reviews are paused: qwen2.5-coder:14b is not installed. 2 reviews wait.
+  Run in another terminal:  ollama pull qwen2.5-coder:14b
+  ```
+
+  The reviews go on by themselves once it is put right.
 - **The findings to act on** are those of every repository, listed as
   [`archer ui`](#archer-ui) lists one repository's, most severe first, naming each one's
   repository while the list holds findings of more than one. The line above them and the keys

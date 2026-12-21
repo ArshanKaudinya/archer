@@ -94,7 +94,7 @@ impl Worker {
                         outage_reported = false;
                     }
                     Err(error) => {
-                        let why = || Activity::ModelUnavailable { detail: error.to_string() };
+                        let why = || Activity::ModelUnavailable { error };
                         if !self.wait_out(why, &mut outage_reported, &mut delay) {
                             break;
                         }

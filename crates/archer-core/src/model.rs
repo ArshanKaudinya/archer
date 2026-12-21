@@ -168,7 +168,7 @@ impl Embeddings {
 }
 
 /// Why a model backend could not produce an answer.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelError {
     /// The model server URL cannot be used.
     #[error(
@@ -236,6 +236,16 @@ pub enum ModelError {
 }
 
 impl ModelError {
+    /// The shell command that makes the model usable again, when one does. It is not escaped.
+    #[must_use]
+    pub fn remedy(&self) -> Option<String> {
+        match self {
+            ModelError::Unreachable { .. } => Some("ollama serve".to_owned()),
+            ModelError::ModelNotFound { model } => Some(format!("ollama pull {model}")),
+            _ => None,
+        }
+    }
+
     /// Whether asking the same again later may succeed, rather than fail the same way.
     pub(crate) fn may_pass(&self) -> bool {
         match self {
