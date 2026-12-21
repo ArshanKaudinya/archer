@@ -306,7 +306,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Report, BlobError> {
     let from_git = admitted.iter().filter(|(analyzer, ..)| !analyzer.needs_whole_project());
     let contents = read_contents(request, from_git.flat_map(|(.., files)| files.iter().copied()))?;
     let cache = repository_cache(request.cache_dir, request.repo.common_dir());
-    let path = std::env::join_paths(&search_folders).unwrap_or_default();
+    let path = process::path_of(&search_folders);
     let environment = environment(std::env::vars_os(), path);
     for (analyzer, checker, on_path, files) in admitted {
         let targets: Vec<Target<'_>> = files

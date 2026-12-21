@@ -193,9 +193,7 @@ pub(super) fn fetch(
         .args(["issue", "view", &number.to_string(), "--json", "number,title,body,state"])
         .current_dir(repo.worktree())
         .stdin(Stdio::null())
-        // Only a folder whose name holds the separator cannot be joined, and it cannot be on
-        // a `PATH` either.
-        .env("PATH", std::env::join_paths(&folders).unwrap_or_default())
+        .env("PATH", process::path_of(&folders))
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1");
