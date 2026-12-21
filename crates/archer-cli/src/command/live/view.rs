@@ -13,35 +13,33 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
-use super::state::{EngineState, Focus, Live, ModelState, Prompt, Running, ScrollLimits};
+use super::state::{EngineState, Focus, Live, ModelState, Running, ScrollLimits};
 use crate::command::engine::clock;
+use crate::command::ui::fit;
+use crate::command::ui::keys::{self, Hint};
 use crate::command::ui::screen::Mode;
 use crate::command::ui::view::{FindingsView, Listing, draw_status, repository_name};
 
-const LIST_KEYS: &str =
-    "↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze  tab activity  ? help  q quit";
-const DETAIL_KEYS: &str =
-    "↑↓ scroll  enter back  a accept  f fixed  r reject  s/S snooze  ? help  q quit";
-const REASON_KEYS: &str = "enter reject  esc cancel";
-const ACTIVITY_KEYS: &str = "↑↓ scroll  tab findings  ? help  q quit";
-const CONFIRM_KEYS: &str = "y stop  any other key keeps Archer running";
-const HELP_KEYS: &str = "any key goes back";
+const LIST_KEYS: &[Hint] = &[
+    keys::ACCEPT,
+    keys::FIXED,
+    keys::REJECT,
+    keys::SHOW,
+    keys::SNOOZE,
+    Hint("tab", "activity"),
+    keys::MOVE,
+];
+const ACTIVITY_KEYS: &[Hint] = &[keys::SCROLL, Hint("tab", "findings")];
+const CONFIRM_KEYS: &[Hint] = &[Hint("y", "stop"), Hint("any other key", "keeps it running")];
 
-const CONFIRM_STOP: &str = "Stop Archer? It stops reviewing until you run archer again. y/N";
+const CONFIRM_STOP: &str = "Stop Archer and its reviews? y/N";
 
-const HELP: [&str; 12] = [
-    "↑↓ j k   move, or scroll a finding shown in full or the activity",
-    "enter    show the selected finding in full; enter or esc goes back",
-    "a        accept the finding",
-    "f        mark it fixed",
-    "r        reject it, with a reason you type; esc cancels",
-    "s S      snooze it for a day, or a week",
-    "tab      move between the findings and the activity",
-    "?        show these keys",
-    "q        stop Archer, once you say y",
-    "ctrl-c   stop Archer at once; a review cut off runs again next start",
-    "",
-    "Verdicts are yours, recorded as `archer resolve` and `archer snooze` record them.",
+/// What the help page says of the keys that are the live screen's own.
+const OWN_HELP: &[Hint] = &[
+    Hint("tab", "move between findings and activity"),
+    Hint("?", "show these keys"),
+    Hint("q", "stop Archer, once you say y"),
+    Hint("ctrl-c", "stop at once, even during a review"),
 ];
 
 /// What stays the same from one frame to the next.
@@ -63,7 +61,7 @@ impl View {
         live: &Live,
         now: Instant,
     ) -> ScrollLimits {
-        let [header, now_title, now_body, body, status, keys] = Layout::vertical([
+        let [header, now_title, now_body, body, status, keys_area] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(2),
@@ -72,20 +70,23 @@ impl View {
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        frame.render_widget(Line::styled(self.header(live), bold()), header);
+        let screen = live.findings();
+        frame.render_widget(Line::styled(self.header(live, header.width), bold()), header);
+        if screen.shows_help() {
+            let page = now_title.union(body);
+            keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP], page);
+            frame.render_widget(keys::of(keys::HELP), keys_area);
+            return ScrollLimits::default();
+        }
         frame.render_widget(Line::styled("Now", bold()), now_title);
         frame.render_widget(Paragraph::new(now_lines(live, now)), now_body);
 
-        let screen = live.findings();
         let mut limits = ScrollLimits::default();
-        match (live.prompt(), screen.mode()) {
-            (Some(Prompt::Help), _) => {
-                frame.render_widget(Paragraph::new(HELP.map(Line::raw).to_vec()), body);
-            }
-            (None | Some(Prompt::ConfirmStop), Mode::Detail { .. }) => {
+        match screen.mode() {
+            Mode::Detail { .. } => {
                 limits.detail = self.findings.draw(frame, screen, body);
             }
-            (None | Some(Prompt::ConfirmStop), Mode::List | Mode::Reason { .. }) => {
+            Mode::List | Mode::Reason { .. } => {
                 let [findings_title, findings, activity_title, activity] = Layout::vertical([
                     Constraint::Length(1),
                     Constraint::Fill(1),
@@ -106,47 +107,48 @@ impl View {
             }
         }
 
-        match live.prompt() {
-            Some(Prompt::ConfirmStop) => frame.render_widget(Line::raw(CONFIRM_STOP), status),
-            Some(Prompt::Help) => {}
-            None => match stopping_line(live) {
-                Some(stopping) if !matches!(screen.mode(), Mode::Reason { .. }) => {
-                    frame.render_widget(Line::raw(stopping), status);
-                }
-                _ => draw_status(frame, screen, status),
-            },
+        if live.asks_to_stop() {
+            frame.render_widget(Line::raw(CONFIRM_STOP), status);
+            frame.render_widget(keys::of(CONFIRM_KEYS), keys_area);
+            return limits;
         }
-        let help = match (live.prompt(), screen.mode(), live.focus()) {
-            (Some(Prompt::ConfirmStop), ..) => CONFIRM_KEYS,
-            (Some(Prompt::Help), ..) => HELP_KEYS,
-            (None, Mode::Reason { .. }, _) => REASON_KEYS,
-            (None, Mode::Detail { .. }, _) => DETAIL_KEYS,
-            (None, Mode::List, Focus::Findings) => LIST_KEYS,
-            (None, Mode::List, Focus::Activity) => ACTIVITY_KEYS,
+        match stopping_line(live) {
+            Some(stopping) if !matches!(screen.mode(), Mode::Reason { .. }) => {
+                frame.render_widget(Line::raw(stopping), status);
+            }
+            _ => draw_status(frame, screen, status),
+        }
+        let hints = match (screen.mode(), live.focus()) {
+            (Mode::Reason { .. }, _) => keys::of(keys::REASON),
+            (Mode::Detail { .. }, _) => keys::line(keys::DETAIL, keys_area.width),
+            (Mode::List, Focus::Findings) => keys::line(LIST_KEYS, keys_area.width),
+            (Mode::List, Focus::Activity) => keys::line(ACTIVITY_KEYS, keys_area.width),
         };
-        frame.render_widget(Line::styled(help, Style::new().add_modifier(Modifier::DIM)), keys);
+        frame.render_widget(hints, keys_area);
         limits
     }
 
-    fn header(&self, live: &Live) -> String {
+    /// What the engine does, and then as much else as fits in `width` columns.
+    fn header(&self, live: &Live, width: u16) -> String {
         let model = match live.model() {
             ModelState::Connecting => "connecting",
             ModelState::Ready => "ready",
             ModelState::Unavailable => "unavailable",
         };
         let engine = match live.engine_state() {
-            EngineState::Watching => "watching for commits",
-            EngineState::Reviewing => "reviewing",
-            EngineState::ModelUnavailable => "reviews wait for the model",
-            EngineState::ConfigInvalid => "reviews wait for config.toml to be fixed",
-            EngineState::Stopping => "stopping",
+            EngineState::Watching => "Watching for commits",
+            EngineState::Reviewing => "Reviewing",
+            EngineState::ModelUnavailable => "Reviews wait for the model",
+            EngineState::ConfigInvalid => "Reviews wait for config.toml to be fixed",
+            EngineState::Stopping => "Stopping",
         };
-        format!(
-            "archer {} · model {} {model} · {} queued · {engine}",
-            archer_core::VERSION,
-            self.model,
-            live.queued()
-        )
+        let parts = [
+            engine.to_owned(),
+            format!("{} queued", live.queued()),
+            format!("model {} {model}", self.model),
+            format!("archer {}", archer_core::VERSION),
+        ];
+        fit::joined(&parts, " · ", usize::from(width))
     }
 }
 
@@ -340,7 +342,7 @@ mod tests {
             rows,
             [
                 format!(
-                    "archer {} · model qwen2.5-coder:14b ready · 2 queued · reviewing",
+                    "Reviewing · 2 queued · model qwen2.5-coder:14b ready · archer {}",
                     archer_core::VERSION
                 ),
                 "Now".to_owned(),
@@ -357,7 +359,9 @@ mod tests {
                 "09:40:06Z review   9fceb02  shop".to_owned(),
                 String::new(),
                 String::new(),
-                LIST_KEYS.to_owned(),
+                "a accept  f fixed  r reject  enter show  s snooze  tab activity  ↑↓ move  ? help  \
+                 q quit"
+                    .to_owned(),
             ]
         );
     }
@@ -374,7 +378,7 @@ mod tests {
         assert!(reversed(&buffer, 4) && !reversed(&buffer, 7), "{:?}", text(&buffer));
         let (buffer, _) = draw(&press(live, &[Key::Tab]), 80, 12, Instant::now());
         assert!(!reversed(&buffer, 4) && reversed(&buffer, 7), "{:?}", text(&buffer));
-        assert_eq!(text(&buffer)[11], ACTIVITY_KEYS);
+        assert_eq!(text(&buffer)[11], "↑↓ scroll  tab findings  ? help  q quit");
     }
 
     #[test]
@@ -402,7 +406,7 @@ mod tests {
         assert_eq!(
             rows[0],
             format!(
-                "archer {} · model qwen2.5-coder:14b ready · 2 queued · watching for commits",
+                "Watching for commits · 2 queued · model qwen2.5-coder:14b ready · archer {}",
                 archer_core::VERSION
             )
         );
@@ -482,7 +486,10 @@ mod tests {
                 "Repository /src/shop"
             ]
         );
-        assert_eq!(rows[11], DETAIL_KEYS);
+        assert_eq!(
+            rows[11],
+            "a accept  f fixed  r reject  esc back  s snooze  ↑↓ scroll  ? help  q quit"
+        );
         assert_eq!(limits.detail, 4, "`show` prints 10 lines, and 6 rows show them");
     }
 
@@ -492,12 +499,15 @@ mod tests {
         let start = Instant::now();
         let asking = press(reviewing(&fixture, start), &[Key::Char('q')]);
 
-        let rows = drawn(&asking, 120, 12, start);
-        assert_eq!(rows[10..], [CONFIRM_STOP, CONFIRM_KEYS]);
+        let rows = drawn(&asking, 40, 12, start);
+        assert_eq!(
+            rows[10..],
+            ["Stop Archer and its reviews? y/N", "y stop  any other key keeps it running"]
+        );
 
         let stopping = press(asking, &[Key::Char('y')]);
         let rows = drawn(&stopping, 120, 12, start);
-        assert!(rows[0].ends_with("· stopping"), "{}", rows[0]);
+        assert!(rows[0].starts_with("Stopping · "), "{}", rows[0]);
         assert_eq!(
             rows[10],
             "Stopping once the review of 9fceb02 finishes. Ctrl-C stops at once; the review then runs again next start."
@@ -511,8 +521,22 @@ mod tests {
 
         let rows = drawn(&live, 80, 18, Instant::now());
 
-        assert_eq!(rows[4], HELP[0]);
-        assert_eq!(rows[17], HELP_KEYS);
+        assert_eq!(rows[1], "↑↓ j k  move, or scroll the finding shown");
+        assert_eq!(rows[10], "ctrl-c  stop at once, even during a review");
+        assert_eq!(rows[17], "any key goes back");
+    }
+
+    #[test]
+    fn a_narrow_screen_keeps_the_engine_s_state_and_the_keys_to_help_and_quit() {
+        let fixture = shop();
+
+        let rows = drawn(&live(&fixture), 50, 12, Instant::now());
+
+        assert_eq!(
+            rows[0],
+            format!("Watching for commits · 2 queued · archer {}", archer_core::VERSION)
+        );
+        assert_eq!(rows[11], "a accept  f fixed  r reject  ? help  q quit");
     }
 
     #[test]
@@ -532,12 +556,6 @@ mod tests {
             }
         }
         let rows = drawn(&screens[0], 20, 3, start);
-        assert_eq!(
-            rows[0],
-            format!("archer {} · model qwen2.5-coder:14b", archer_core::VERSION)
-                .chars()
-                .take(20)
-                .collect::<String>()
-        );
+        assert_eq!(rows[0], "Reviewing · 2 queued");
     }
 }

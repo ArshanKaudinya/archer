@@ -350,6 +350,12 @@ your shell prompt, desktop notifications and git notes.
   every other unknown value, as `` `aider` is not a valid agent; expected one of claude,
   codex, cursor, gemini ``.
 
+- The screens of `archer` and `archer ui` fit narrow terminals. The line of keys always shows
+  `? help` and `q quit`, and as many others as fit, verdicts first, where 80 columns used to
+  cut them off. The live screen's header starts with what the engine does, and its question
+  is `Stop Archer and its reviews? y/N`, short enough to be read whole at 50 columns.
+  `archer ui` has the page of keys that `?` opens too.
+
 ### Fixed
 
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.

@@ -4,6 +4,8 @@
 //! `archer show` prints, and records your verdicts and snoozes through the helpers of
 //! `archer resolve` and `archer snooze`, so every rule and refusal is theirs.
 
+pub(crate) mod fit;
+pub(crate) mod keys;
 pub(crate) mod screen;
 pub(crate) mod terminal;
 pub(crate) mod view;

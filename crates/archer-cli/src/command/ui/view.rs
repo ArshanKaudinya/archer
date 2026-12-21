@@ -14,14 +14,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{HighlightSpacing, List, ListState, Paragraph, Wrap};
 
+use super::keys::{self, Hint};
 use super::screen::{Mode, Screen};
 use crate::command::{findings, show};
 
-const LIST_KEYS: &str =
-    "↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze day/week  q quit";
-const DETAIL_KEYS: &str =
-    "↑↓ scroll  enter back  a accept  f fixed  r reject  s/S snooze day/week  q quit";
-const REASON_KEYS: &str = "enter reject  esc cancel";
+/// What the help page says of the keys that are `archer ui`'s own.
+const OWN_HELP: &[Hint] =
+    &[Hint("?", "show these keys"), Hint("q", "quit; on the list, esc does too")];
 
 /// Whose findings a list holds, which decides whether each row names its repository.
 pub(crate) enum Listing {
@@ -57,14 +56,19 @@ impl View {
             Line::styled(self.header(screen), Style::new().add_modifier(Modifier::BOLD)),
             header,
         );
+        if screen.shows_help() {
+            keys::draw_help(frame, &[keys::FINDINGS_HELP, OWN_HELP], body);
+            frame.render_widget(keys::of(keys::HELP), keys);
+            return 0;
+        }
         let scroll_limit = self.findings.draw(frame, screen, body);
         draw_status(frame, screen, status);
-        let help = match screen.mode() {
-            Mode::List => LIST_KEYS,
-            Mode::Detail { .. } => DETAIL_KEYS,
-            Mode::Reason { .. } => REASON_KEYS,
+        let hints = match screen.mode() {
+            Mode::List => keys::line(keys::LIST, keys.width),
+            Mode::Detail { .. } => keys::line(keys::DETAIL, keys.width),
+            Mode::Reason { .. } => keys::of(keys::REASON),
         };
-        frame.render_widget(Line::styled(help, Style::new().add_modifier(Modifier::DIM)), keys);
+        frame.render_widget(hints, keys);
         scroll_limit
     }
 
@@ -239,7 +243,7 @@ mod tests {
                 "> #2  low   README.md:88           Install step names the wrong binary",
                 "",
                 "",
-                "↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze day/week  q quit",
+                "a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit",
             ]
         );
         assert_eq!(limit, 0);
@@ -274,7 +278,7 @@ mod tests {
                 "Severity high, confidence 0.80, category logic, state open",
                 "Commit 9fceb02, model qwen2.5-coder:14b",
                 "",
-                "↑↓ scroll  enter back  a accept  f fixed  r reject  s/S snooze day/week  q quit",
+                "a accept  f fixed  r reject  esc back  s snooze  ↑↓ scroll  ? help  q quit",
             ]
         );
         // `show` prints 10 lines, and 5 rows show them.
@@ -313,6 +317,18 @@ mod tests {
         let rows = text(terminal.backend().buffer());
         assert_eq!(rows[3..], ["Why reject #1? no", "enter reject  esc cancel"]);
         assert_eq!(terminal.get_cursor_position().unwrap(), Position { x: 17, y: 3 });
+    }
+
+    #[test]
+    fn question_mark_shows_the_keys_in_place_of_the_findings() {
+        let fixture = shop();
+        let screen = press(Screen::new(fixture.findings(), Timestamp::now()), &[Key::Char('?')]);
+
+        let (rows, _) = drawn(&screen, 11);
+
+        assert_eq!(rows[1], "↑↓ j k  move, or scroll the finding shown");
+        assert_eq!(rows[8], "q       quit; on the list, esc does too");
+        assert_eq!(rows[10], "any key goes back");
     }
 
     #[test]

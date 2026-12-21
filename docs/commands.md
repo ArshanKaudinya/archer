@@ -424,7 +424,7 @@ In the foreground of a terminal, `archer` shows one screen that keeps itself cur
 instead of a log that scrolls away:
 
 ```text
-archer 0.0.0 · model qwen2.5-coder:14b ready · 0 queued · reviewing
+Reviewing · 0 queued · model qwen2.5-coder:14b ready · archer 0.0.0
 Now
 shop  3c697c4  Skip the header row
 correctness pass · 1m 12s · 1 model call · 2m 48s left
@@ -439,13 +439,14 @@ Activity
 10:36:02Z sent     #39 to claude, session 5f1c2b3a
 10:36:40Z verdict  claude rejected #12: intentional, the caller enforces limits
 
-↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze  tab activity  ? help  q quit
+a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
 ```
 
-- **The header** names Archer's version, the model your config names and whether its
-  server answers (`connecting`, `ready` or `unavailable`), how many jobs wait in the queue,
-  and what the engine does: `watching for commits`, `reviewing`,
-  `reviews wait for the model`, `reviews wait for config.toml to be fixed`, or `stopping`.
+- **The header** says what the engine does first, at any width: `Watching for commits`,
+  `Reviewing`, `Reviews wait for the model`, `Reviews wait for config.toml to be fixed`, or
+  `Stopping`. Then, as far as they fit, come how many jobs wait in the queue, the model your
+  config names and whether its server answers (`connecting`, `ready` or `unavailable`), and
+  Archer's version.
 - **Now** is the review in progress: its repository, the commit or range with the commit's
   subject line, the stage it is in (`triage`, `gathering context`, each pass by name, the
   whole-change pass, `refuting findings`), how long it has run, the model calls its passes,
@@ -463,10 +464,11 @@ Activity
   with findings since the screen started, read from the database: a finding sent into an
   agent's session, with the first 8 characters of the session's id, and an agent's verdict
   with its reason. It keeps the latest 500 of the engine's lines and 200 of the agents'.
-- Tab moves the keys between the findings and the activity, which ↑ ↓ then scroll. `?`
-  lists the keys.
-- `q` asks `Stop Archer? It stops reviewing until you run archer again. y/N`. `y` stops the
-  engine as soon as the review running, if any, has finished, which the screen says, and
+- Tab moves the keys between the findings and the activity, which ↑ ↓ then scroll.
+- **The last line** lists the keys that work now, as many as fit. `? help` and `q quit` are
+  there at any width, and `?` shows a page with every key.
+- `q` asks `Stop Archer and its reviews? y/N`: it reviews nothing until you run `archer`
+  again. `y` stops the engine as soon as the review running, if any, has finished, which the screen says, and
   then restores the terminal and exits 0. Ctrl-C stops at once, as it does in plain mode,
   and exits 130: a review it cuts off runs again at the next start. SIGTERM, SIGHUP and
   SIGQUIT stop it at once too, and it exits with 128 plus the signal's number, as it does
@@ -906,7 +908,7 @@ Archer: 2 findings to act on in ~/src/shop
 > #43  high  payments/refund.py:88  Refund can exceed the captured amount
   #39  med   api/routes.py:142-150  New endpoint has no rate limit (delivered)
 
-↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze day/week  q quit
+a accept  f fixed  r reject  enter show  s snooze  ↑↓ move  ? help  q quit
 ```
 
 | Key | What it does |
@@ -917,8 +919,11 @@ Archer: 2 findings to act on in ~/src/shop
 | `f` | Mark it fixed |
 | `r` | Reject it: type why on the line that asks, then Enter; Esc cancels |
 | `s`, `S` | Snooze it for a day, or a week |
+| `?` | List the keys; the next key only goes back |
 | `q`, Esc, Ctrl-C | Quit; on a finding shown in full Esc goes back, and while you type a reason only Ctrl-C quits |
 
+- The last line lists the keys that work now, as many as fit, and always `? help` and
+  `q quit`.
 - The keys that change a finding work on the selected one, or on the one shown in full.
   Each records your verdict, with actor `user`, through what
   [`archer resolve`](#archer-resolve) and [`archer snooze`](#archer-snooze) use, so the

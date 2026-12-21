@@ -63,6 +63,8 @@ pub(crate) struct Screen {
     /// to another. The next action key was meant for it, so that key acts on nothing, unless
     /// you move first.
     resolved_elsewhere: Option<FindingId>,
+    /// Whether the page that lists the keys covers the screen, until the next key.
+    help: bool,
     /// The furthest a finding shown in full can scroll at the terminal's current size.
     scroll_limit: u16,
 }
@@ -78,6 +80,7 @@ impl Screen {
             status: None,
             changing: None,
             resolved_elsewhere: None,
+            help: false,
             scroll_limit: 0,
         }
     }
@@ -111,6 +114,10 @@ impl Screen {
         })
     }
 
+    pub(crate) fn shows_help(&self) -> bool {
+        self.help
+    }
+
     fn selected_id(&self) -> Option<FindingId> {
         self.findings.get(self.selected).map(|finding| finding.id)
     }
@@ -121,14 +128,19 @@ impl Screen {
     }
 
     /// The screen after `key`, and what the caller must do for it. Any key but Tab, which
-    /// means nothing here, clears the status line, which says what the key before it did.
+    /// means nothing here, clears the status line, which says what the key before it did. The
+    /// help page takes the key that closes it.
     pub(crate) fn on_key(mut self, key: Key) -> (Screen, Option<Effect>) {
-        if key == Key::Tab {
+        if key == Key::Interrupt {
+            return (self, Some(Effect::Quit));
+        }
+        if std::mem::take(&mut self.help) || key == Key::Tab {
             return (self, None);
         }
         self.status = None;
-        if key == Key::Interrupt {
-            return (self, Some(Effect::Quit));
+        if key == Key::Char('?') && !matches!(self.mode, Mode::Reason { .. }) {
+            self.help = true;
+            return (self, None);
         }
         match std::mem::replace(&mut self.mode, Mode::List) {
             Mode::List => self.on_list_key(key),
@@ -496,6 +508,31 @@ mod tests {
         assert_eq!(effect, None);
         assert_eq!(screen.status().as_deref(), Some("#2 is fixed, which is final."));
         assert_eq!(screen.selected(), Some(0));
+    }
+
+    #[test]
+    fn question_mark_shows_the_keys_until_the_next_key_but_is_typed_into_a_reason() {
+        let fixture = three();
+        let id = id_of(&screen(&fixture), 0);
+
+        for before in [&[][..], &[Key::Enter]] {
+            let (screen, _) = press(screen(&fixture), before);
+            let (help, effect) = press(screen.clone(), &[Key::Char('?')]);
+            assert_eq!((help.shows_help(), effect), (true, None));
+            for key in [Key::Char('f'), Key::Char('q'), Key::Tab, Key::Esc] {
+                let (back, effect) = help.clone().on_key(key);
+                assert_eq!(
+                    (back.shows_help(), back.mode(), effect),
+                    (false, screen.mode(), None),
+                    "{key:?} only closes the help"
+                );
+            }
+            assert_eq!(help.on_key(Key::Interrupt).1, Some(Effect::Quit));
+        }
+
+        let (typing, _) = press(screen(&fixture), &[Key::Char('r'), Key::Char('?')]);
+        assert!(!typing.shows_help());
+        assert_eq!(typing.mode(), &Mode::Reason { id, input: "?".to_owned() });
     }
 
     #[test]

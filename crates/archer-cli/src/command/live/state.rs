@@ -32,15 +32,6 @@ pub(super) enum Focus {
     Activity,
 }
 
-/// A question or a page shown over the screen until the next key.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Prompt {
-    /// Whether to stop Archer.
-    ConfirmStop,
-    /// The keys and what they do.
-    Help,
-}
-
 /// A request a key makes of the caller.
 #[derive(Debug, PartialEq)]
 pub(super) enum Effect {
@@ -127,7 +118,8 @@ pub(super) struct ScrollLimits {
 pub(super) struct Live {
     findings: Screen,
     focus: Focus,
-    prompt: Option<Prompt>,
+    /// Whether the status line asks to stop Archer, until the next key answers.
+    asks_to_stop: bool,
     stopping: bool,
     model: ModelState,
     config_invalid: bool,
@@ -147,7 +139,7 @@ impl Live {
         Live {
             findings: Screen::new(Vec::new(), read_at),
             focus: Focus::Findings,
-            prompt: None,
+            asks_to_stop: false,
             stopping: false,
             model: ModelState::Connecting,
             config_invalid: false,
@@ -170,8 +162,8 @@ impl Live {
         self.focus
     }
 
-    pub(super) fn prompt(&self) -> Option<Prompt> {
-        self.prompt
+    pub(super) fn asks_to_stop(&self) -> bool {
+        self.asks_to_stop
     }
 
     pub(super) fn model(&self) -> ModelState {
@@ -271,31 +263,25 @@ impl Live {
         if key == Key::Interrupt {
             return (self, Some(Effect::StopNow));
         }
-        match self.prompt.take() {
-            Some(Prompt::ConfirmStop) => {
-                if matches!(key, Key::Char('y' | 'Y')) {
-                    self.stopping = true;
-                    return (self, Some(Effect::Stop));
-                }
+        if std::mem::take(&mut self.asks_to_stop) {
+            if matches!(key, Key::Char('y' | 'Y')) {
+                self.stopping = true;
+                return (self, Some(Effect::Stop));
+            }
+            return (self, None);
+        }
+        let opens_or_closes_help = self.findings.shows_help() || key == Key::Char('?');
+        if *self.findings.mode() == Mode::List && !opens_or_closes_help {
+            if key == Key::Tab {
+                self.focus = match self.focus {
+                    Focus::Findings => Focus::Activity,
+                    Focus::Activity => Focus::Findings,
+                };
                 return (self, None);
             }
-            Some(Prompt::Help) => return (self, None),
-            None => {}
-        }
-        let mode = self.findings.mode().clone();
-        if !matches!(mode, Mode::Reason { .. }) && key == Key::Char('?') {
-            self.prompt = Some(Prompt::Help);
-            return (self, None);
-        }
-        if mode == Mode::List && key == Key::Tab {
-            self.focus = match self.focus {
-                Focus::Findings => Focus::Activity,
-                Focus::Activity => Focus::Findings,
-            };
-            return (self, None);
-        }
-        if mode == Mode::List && self.focus == Focus::Activity {
-            return self.on_activity_key(key);
+            if self.focus == Focus::Activity {
+                return self.on_activity_key(key);
+            }
         }
         let (findings, effect) = self.findings.on_key(key);
         self.findings = findings;
@@ -322,9 +308,7 @@ impl Live {
     }
 
     fn ask_to_stop(mut self) -> Live {
-        if !self.stopping {
-            self.prompt = Some(Prompt::ConfirmStop);
-        }
+        self.asks_to_stop = !self.stopping;
         self
     }
 
@@ -455,19 +439,19 @@ mod tests {
         let fixture = two();
 
         let (asking, effect) = press(live(&fixture), &[Key::Char('q')]);
-        assert_eq!((asking.prompt(), effect), (Some(Prompt::ConfirmStop), None));
+        assert_eq!((asking.asks_to_stop(), effect), (true, None));
         let (kept, effect) = press(asking.clone(), &[Key::Char('n')]);
         assert_eq!(
-            (kept.prompt(), kept.engine_state(), effect),
-            (None, EngineState::Watching, None)
+            (kept.asks_to_stop(), kept.engine_state(), effect),
+            (false, EngineState::Watching, None)
         );
         let (kept, effect) = press(asking.clone(), &[Key::Enter]);
-        assert_eq!((kept.prompt(), effect), (None, None));
+        assert_eq!((kept.asks_to_stop(), effect), (false, None));
 
         let (stopping, effect) = press(asking, &[Key::Char('y')]);
         assert_eq!((stopping.engine_state(), effect), (EngineState::Stopping, Some(Effect::Stop)));
         let (stopping, effect) = press(stopping, &[Key::Char('q')]);
-        assert_eq!((stopping.prompt(), effect), (None, None), "it is stopping already");
+        assert_eq!((stopping.asks_to_stop(), effect), (false, None), "it is stopping already");
     }
 
     #[test]
@@ -490,26 +474,30 @@ mod tests {
         let fixture = two();
 
         let (list, effect) = press(live(&fixture), &[Key::Esc]);
-        assert_eq!((list.prompt(), effect), (None, None));
+        assert_eq!((list.asks_to_stop(), effect), (false, None));
         let (back, _) = press(live(&fixture), &[Key::Enter, Key::Esc]);
         assert_eq!(back.findings().mode(), &Mode::List);
         let (asking, _) = press(live(&fixture), &[Key::Enter, Key::Char('q')]);
-        assert_eq!(asking.prompt(), Some(Prompt::ConfirmStop));
+        assert!(asking.asks_to_stop());
     }
 
     #[test]
-    fn question_mark_shows_the_keys_until_the_next_key_but_is_typed_into_a_reason() {
+    fn question_mark_shows_the_keys_from_the_activity_too_and_the_next_key_only_goes_back() {
         let fixture = two();
-        let id = fixture.findings()[0].id;
 
-        let (help, _) = press(live(&fixture), &[Key::Char('?')]);
-        assert_eq!(help.prompt(), Some(Prompt::Help));
-        let (back, effect) = press(help, &[Key::Char('a')]);
-        assert_eq!((back.prompt(), effect), (None, None), "the key only closes the help");
-
-        let (typing, _) = press(live(&fixture), &[Key::Char('r'), Key::Char('?')]);
-        assert_eq!(typing.prompt(), None);
-        assert_eq!(typing.findings().mode(), &Mode::Reason { id, input: "?".to_owned() });
+        for before in [&[][..], &[Key::Tab]] {
+            let (live, _) = press(live(&fixture), before);
+            let (help, _) = press(live.clone(), &[Key::Char('?')]);
+            assert!(help.findings().shows_help());
+            for key in [Key::Char('a'), Key::Char('q'), Key::Tab] {
+                let (back, effect) = press(help.clone(), &[key]);
+                assert_eq!(
+                    (back.findings().shows_help(), back.asks_to_stop(), back.focus(), effect),
+                    (false, false, live.focus(), None),
+                    "{key:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -532,7 +520,7 @@ mod tests {
         );
 
         let (asking, _) = press(scrolled.clone(), &[Key::Char('q')]);
-        assert_eq!(asking.prompt(), Some(Prompt::ConfirmStop));
+        assert!(asking.asks_to_stop());
         let (back, _) = press(scrolled, &[Key::Tab]);
         assert_eq!(back.focus(), Focus::Findings);
     }
