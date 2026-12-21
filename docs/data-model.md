@@ -1074,30 +1074,94 @@ a finding worded by another pass than last time is still the same.
 
 ### Lifecycle
 
-Two rows are not built yet: Archer does not mark a finding `fixed` on its own when its
-`evidence` leaves the file, and nothing moves a finding to `stale` except migration 3.
-Both arrive with the learning milestone. Every other row is built.
+One rule is not built yet: nothing moves a finding to `stale` because 30 days passed with
+no action. It arrives with the learning milestone. Everything else in the table is built.
 
 | From | To | When |
 | --- | --- | --- |
 | `open` | `delivered` | Sent to an agent session |
 | `open`, `delivered`, `snoozed` | `accepted` | Marked as real |
 | `rejected` | `accepted` | **Only by you.** Overrides an agent's rejection |
+| `fixed` by Archer, `stale` | `accepted` | **Only by you.** Takes back a close, unless a live finding is about the same code |
 | `open`, `delivered`, `snoozed`, `accepted` | `rejected` | Marked as not a bug, with a reason |
-| `open`, `delivered`, `snoozed`, `accepted` | `fixed` | Someone resolves it as fixed, or a later commit removes its `evidence` from the file |
+| `open`, `delivered`, `snoozed`, `accepted` | `fixed` | Someone resolves it as fixed, or its `evidence` is gone, as below |
 | `open`, `delivered`, `snoozed` | `snoozed` | `archer snooze`; `snoozed_until` is set, or replaced on a snoozed finding |
 | `snoozed` | `open` | The engine's periodic tick finds `snoozed_until` has passed |
-| `open`, `delivered`, `snoozed`, `accepted` | `stale` | The file was deleted, or 30 days pass with no action |
+| `open`, `delivered`, `snoozed`, `accepted` | `stale` | Its file is gone, as below, or 30 days pass with no action |
 | any but `fixed` and `stale` | `stale` | Migration 3 found another live finding with its new fingerprint, and kept that one |
 
 Rules for transitions:
 
-- **Final states.** `fixed` and `stale` are final. `rejected` is final except for your
-  override.
+- **Final states.** `fixed` and `stale` are final, except that you can accept again a finding
+  that Archer closed: a `stale` one, or a `fixed` one whose last verdict is `archer`'s. It is
+  refused while a live finding holds one of its fingerprints, since only one may be live.
+  Archer never closes a finding a second time. `rejected` is final except for your override.
 - **What "fixed" means.** A finding is never marked `fixed` just because a later review
   did not repeat it: model output varies, and that review may not have looked at the
-  file. Archer marks it `fixed`, with actor `archer`, only when its `evidence` text no
-  longer exists in the file.
+  file. Archer marks it `fixed`, with actor `archer`, only when its `evidence` text is
+  gone, as the next rule says.
+- **Closing outdated findings.** A finding is closed when its code is gone everywhere you
+  are working. When a job for a commit or a range is done, one that triage skipped included,
+  Archer checks all of the repository's `open`, `delivered`, `snoozed` and `accepted`
+  findings but those the job itself reported, so it also notices a fix that arrived through
+  a merge or a pull. It looks at the commits you are working on:
+  - the job's commit, or the last one of its range;
+  - the `HEAD` of every worktree of the repository, but for one whose folder is gone and that
+    is not locked, and not the uncommitted changes there;
+  - the tips that may be the default branch's: of the branch `origin/HEAD` names, as of your
+    last fetch or push, of the local branch of the same name, and of the local `main` and
+    `master`;
+  - the tip of every local branch that has a commit the finding was reported in, merged or
+    not: its own commit, and those of the jobs in `finding_reports`, so that the branch it was
+    first found on counts after it was seen again on another. An old branch that still has the
+    code keeps the finding open until the branch is updated or deleted.
+
+  The finding becomes `fixed` when its evidence is in none of them, and `stale` when its file
+  is in none of them either. Both record a `fixed` verdict of `archer`, whose reason names the
+  job's commit, which need not be the one that made the fix:
+  `the code it quotes is gone as of 3c697c4` or `its file was deleted as of 3c697c4`. The
+  `closed` line of the engine names the finding, and you can
+  [accept it again](commands.md#archer-resolve). Evidence is compared without whitespace and
+  commas, so that reformatted code is still found. At each of those commits it is looked for:
+  - at the finding's path, and at its new path if it was renamed since the finding's commit.
+    When the evidence has several lines, one of them with 8 or more characters still there
+    keeps the finding open; when none is that long, all those with a letter or a digit must
+    still be there;
+  - in every other file that was added or changed since the finding's commit, since the code
+    may have moved. There, all of those lines must be found to keep it open.
+
+  Archer leaves alone, for you or an agent to resolve:
+  - a finding whose own commit is unknown, because only uncommitted changes have had it, or
+    is in the history of none of those commits, such as one that was amended, rebased or
+    squashed since;
+  - a finding whose evidence was not in the file at its own commit, because it quotes a line
+    that commit removed;
+  - a finding on a file that is now over 1 MiB, is no longer a regular file, is not UTF-8
+    text or holds a NUL, or cannot be read;
+  - every finding from before a submodule was added or updated, since its code may be there;
+  - a finding fixed without touching the lines it quotes, or whose lines are also in another
+    file that changed;
+  - a finding you accepted again after Archer closed it.
+
+  Some findings are closed though the defect is still there:
+  - when the quoted line changed and the defect stayed: it was reworded, a comment at its end
+    changed, or a formatter changed more than whitespace and commas, such as quotes;
+  - when the code moved into a file over 1 MiB, or was renamed among more than 400 files and
+    edited, so that git does not pair the two;
+  - when only a remote branch, or a branch without a commit the finding was reported in,
+    still has the code. A branch that was rebased no longer has that commit, and a commit
+    reviewed again without the finding no longer counts as one that reported it.
+
+  If a later review finds the defect again, it is stored as a new finding, like evidence
+  that comes back (see [Storing a finding](#storing-a-finding)). Archer looks for up to 10
+  seconds after each job, and later jobs start from another finding. Branches with the same
+  files are checked once, and each version of a file once for a finding, but nothing is kept
+  for the next job: a finding that takes more than 10 seconds on its own, as when hundreds of
+  branches have each changed hundreds of files, stays open. A failure closes nothing it could
+  not check, is logged as `findings_not_closed`, and never fails the review.
+- **A finding's commit.** `commit_sha` is the commit, or the last commit of the range, whose
+  review last reported the finding. A finding seen again in uncommitted changes keeps the
+  commit it has, and it is null while only uncommitted changes have had the finding.
 - **Verdict history.** Every move to `accepted`, `rejected` or `fixed` appends a row to
   `verdicts`. The finding's `state` is the current value, and `verdicts` is the history.
 - **Repeats are no-ops.** Resolving a finding to the state it is already in changes

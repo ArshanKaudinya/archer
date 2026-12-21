@@ -152,6 +152,9 @@ fn finding_failure(error: FindingError) -> Failure {
         FindingError::OnlyUserMayOverride { id } => {
             format!("#{id} is rejected, and only you can accept it again.")
         }
+        FindingError::ReportedAgain { id, live } => {
+            format!("#{id} cannot be accepted again, because #{live} is about the same code.")
+        }
         other => return Box::new(other),
     };
     Box::new(Message(message))

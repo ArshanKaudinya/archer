@@ -172,6 +172,24 @@ your shell prompt, desktop notifications and git notes.
   message, a linked issue or a scoped note.
 - Archer needs an Ollama that reports token probabilities (logprobs). With an older one,
   reviews fail and `archer status` says to update it.
+- Archer closes a finding once its code is gone. After each review of a commit or a range, it
+  looks for the code every earlier finding quotes at the reviewed commit, at the `HEAD` of
+  every worktree, at the tip of the default branch and at the tip of every local branch that
+  has a commit it was reported in. When it is in none of them, nor moved to another file, the
+  finding becomes `fixed`, or `stale` when its file was deleted, so it no longer waits in `archer
+  findings`, the screens, your editor or `list_findings` until someone closes it by hand. A
+  fix on a branch that is not merged closes nothing while the branch the bug is on has it, and
+  a fix that arrives with a merge is noticed at the next review. The engine names what it
+  closed, as `closed   #12, #15: the code they quote is gone`, and the `summary` of its
+  `job_finished` JSON counts it as `fixed` and `stale`. Not noticed: a fix that leaves the
+  quoted lines as they are, and the fix of a finding whose commit was amended, rebased or
+  squashed, or that only uncommitted changes have had. A quoted line that was reworded, or
+  whose comment changed, counts as fixed though the defect may still be there.
+- `archer resolve 12 accepted` takes back a finding that Archer closed, and Archer does not
+  close it again. `archer show` says who gave the last verdict on a finding and why, and its
+  JSON has it as `last_verdict`.
+- A finding seen again in uncommitted changes keeps the commit it was found in, instead of
+  reading as uncommitted.
 - For risky or cross-file changes, a whole-change pass looks up callers, files, notes and
   history to find what the change breaks elsewhere: a caller not updated, a schema change
   with no migration, a setting with no default. It asks for lookups, then for findings, the

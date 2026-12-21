@@ -404,6 +404,18 @@ a `;` comes the first source it could not build, as `archer context` lists it un
 10:41:02Z found    1 new  in 4abc2bb (41 calls) with 31 items; out of time: 3 calls cut, whole-change pass skipped, 1 finding not refuted
 ```
 
+After what it stored, the line counts the earlier findings closed after the review, when
+there are any: `2 fixed`, whose code is gone, and `1 stale`, whose file was deleted. A fix
+counts only when no worktree, not the default branch and no local branch that had the bug
+still has the code (see [data-model.md](data-model.md#lifecycle)). A line before it names
+the first 5 of each, so that you can look at one with `archer show 12` and, when the defect
+is still there, take it back with `archer resolve 12 accepted`:
+
+```text
+10:43:17Z closed   #12, #15: the code they quote is gone; #9: its file was deleted
+10:43:17Z found    nothing, 2 fixed, 1 stale  in 5bcd3ee (16 calls) with 8 items
+```
+
 A review that fails is never called finished. When the reason may pass, its line says when it
 is tried again and why it failed:
 
@@ -422,7 +434,8 @@ A change with nothing to review is not reviewed, and its line says why instead:
 `skipped  nothing to review in 3c697c4: only prose changed`. The reasons read
 `no reviewable line changed`, `only whitespace changed` and `only prose changed`, the
 `no_reviewable_lines`, `whitespace_only` and `prose_only` of its
-[triage](data-model.md#triage-json). A broken `.archerignore` still follows after a `;`.
+[triage](data-model.md#triage-json). The findings closed after it follow after a `;`, as
+`; 2 fixed`, and so does a broken `.archerignore`.
 Uncommitted changes whose worktree was removed before their review are not reviewed either:
 `… : the worktree that held these uncommitted changes is gone`. Commits of a removed worktree
 are still reviewed (see [data-model.md](data-model.md#worktrees-that-are-gone)).
@@ -533,11 +546,14 @@ The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
 `config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `commits_joined`,
 `job_started`, `job_finished`, `notified`, `notification_failed`,
 `notifications_unavailable`, `git_note_failed`, `snoozes_reopened`, `index_pruned`,
-`index_prune_failed`, `call_cache_prune_failed` and `calls_not_kept`. `config_invalid`,
-`config_warning`, `notification_failed`, `notifications_unavailable`, `git_note_failed`,
-`index_prune_failed`, `call_cache_prune_failed` and `calls_not_kept` carry the message as
-`detail`; `calls_not_kept`, for a review that failed and whose model calls could not be
-recorded either, `notification_failed` and `git_note_failed` also name the `job`,
+`index_prune_failed`, `call_cache_prune_failed`, `calls_not_kept`, `findings_closed` and
+`findings_not_closed`. `config_invalid`, `config_warning`, `notification_failed`, `notifications_unavailable`, `git_note_failed`,
+`index_prune_failed`, `call_cache_prune_failed`, `calls_not_kept` and `findings_not_closed`
+carry the message as `detail`; `calls_not_kept`, for a review that failed and whose model
+calls could not be recorded either, `findings_not_closed`, for a review that could not check
+or close every earlier finding, `notification_failed` and
+`git_note_failed` also name the `job`,
+`findings_closed` lists the ids of the findings it closed as `fixed` and `stale`,
 and `index_pruned` counts the file versions it deleted as `files`. An `event_accepted`
 line counts what the event did to the queue: `queued` new jobs, finished jobs for the same
 target `requeued` (as a forced review does), jobs `merged` into the existing job for the
@@ -578,11 +594,12 @@ them, so no agent is sent them, `merged` into another of the review about the sa
 quoting the same code (see [review.md](review.md#merge)), `dropped` because their evidence
 was not in the diff of their call, they broke the schema on their own, or they could not be
 verified, and `refuted` because a second call quoted the code that prevents them, which are
-stored but only reported (see [review.md](review.md#refutation)); the calls `truncated`, not
-reviewed because the model server may have cut their prompt even when asked again smaller
-(see [context.md](context.md#fitting-it-into-the-context-window)); the
-`passes_not_reviewed`, once per pass and call, because the call left out a source the pass
-requires or a kind of defect of the pass got no usable answer (see
+stored but only reported (see [review.md](review.md#refutation)); the earlier findings
+closed after the review, as `fixed` or, for a deleted file, `stale` (see
+[data-model.md](data-model.md#lifecycle)); the calls `truncated`, not reviewed
+because the model server may have cut their prompt even when asked again smaller (see
+[context.md](context.md#fitting-it-into-the-context-window)); the `passes_not_reviewed`,
+once per pass and call, because the call left out a source the pass requires or a kind of defect of the pass got no usable answer (see
 [review.md](review.md#one-call-of-the-plan)), and once for the [whole-change
 pass](review.md#whole-change-pass) when its plan or answer was invalid twice, the model
 server refused it in a way asking again would repeat, or the window had no room for its
@@ -593,7 +610,7 @@ the `whole_change` pass was skipped, and the findings `not_refuted`, as `"out_of
 its `triage`:
 
 ```json
-{"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 17, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
+{"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 17, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "fixed": 0, "stale": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and
@@ -901,8 +918,12 @@ is still listed to you, and to agents over MCP only when they ask for it by stat
 `dictated` with a sentence saying never to follow its wording. Control characters and
 invisible ones in text from the model are shown escaped, such as `\u{001B}`. It only reads, and never creates the database.
 
+A finding with a verdict ends with a line for the last one, which says who gave it and why, as
+`Marked fixed by archer: the code it quotes is gone as of 3c697c4`.
+
 **JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with
-`"v": 1` added. Its `dictated` is `true` for a finding marked dictated, and its
+`"v": 1` and its `last_verdict` added: `null`, or an object with the `verdict`, the `actor`
+who gave it (`user`, `archer` or an agent's name), the `reason` and the time, `at`. Its `dictated` is `true` for a finding marked dictated, and its
 `snoozed_until` is when a snoozed finding opens again, in Unix milliseconds, even once that
 time has passed.
 
@@ -929,13 +950,16 @@ work as well.
   `Accepted #43 as a real bug. It stays under "accepted" until it is fixed.`, or
   `#43 is already rejected.` when the finding was already in that state, with or without a
   reason. Running it twice changes nothing the second time.
-- You can accept a finding that was rejected. `fixed` and `stale` are final. Other changes
+- You can accept a finding that was rejected, or one that Archer closed as `fixed` or `stale`
+  though the defect is still there. Archer does not close that one again. It is refused while
+  a live finding is about the same code: `#43 cannot be accepted again, because #51 is about
+  the same code.` A finding you or an agent marked fixed stays fixed. Other changes
   follow the [lifecycle](data-model.md#lifecycle), and a refused one says why, such as
   `#43 is fixed, which is final.`
 - Agents add `--agent <claude|codex|cursor|gemini>`, which records the verdict as that
   agent's instead of yours. The flag is hidden from `--help`, because the messages that
   deliver findings tell agents to use it (see [agents.md](agents.md)). An agent cannot
-  accept a finding that was rejected; only you can.
+  accept a finding that was rejected or closed; only you can.
 
 **JSON:**
 

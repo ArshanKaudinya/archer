@@ -106,7 +106,7 @@ impl Target {
         }
     }
 
-    fn decode(kind: &str, target: &str) -> Result<Target, String> {
+    pub(crate) fn decode(kind: &str, target: &str) -> Result<Target, String> {
         let invalid = |reason: &dyn fmt::Display| format!("{kind} target `{target}`: {reason}");
         let halves = || target.split_once("..").ok_or_else(|| invalid(&"expected `base..head`"));
         match kind {

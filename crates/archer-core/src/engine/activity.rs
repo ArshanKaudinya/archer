@@ -19,6 +19,8 @@ use crate::review::{NothingToReview, Stage};
 
 /// Error details can quote a whole git or model message; a line shows this much of one.
 const MAX_DETAIL_CHARS: usize = 300;
+/// More closed findings than this are only counted.
+const MAX_LISTED_FINDINGS: usize = 5;
 
 /// A finished review names the first source it could not build, in this much of a line.
 const MAX_UNAVAILABLE_CHARS: usize = 120;
@@ -198,6 +200,24 @@ pub enum Activity {
         /// Why they could not be kept.
         detail: String,
     },
+    /// Archer closed earlier findings after a review, because their code is gone. Each names
+    /// itself, so that you can look at it and accept it again.
+    FindingsClosed {
+        /// The job.
+        job: JobId,
+        /// The findings marked `fixed`, whose code is gone.
+        fixed: Vec<FindingId>,
+        /// The findings marked `stale`, whose file was deleted.
+        stale: Vec<FindingId>,
+    },
+    /// Whether the code of some earlier findings is gone could not be told or recorded after a
+    /// finished review, and they stay as they are. The review is stored all the same.
+    FindingsNotClosed {
+        /// The job.
+        job: JobId,
+        /// Why, for the first of them.
+        detail: String,
+    },
     /// A finished review stored new critical findings, and one desktop notification showed
     /// the most confident of them.
     Notified {
@@ -352,6 +372,23 @@ impl fmt::Display for Activity {
                 "warning  could not keep the model calls of job {job}, whose review failed: {}",
                 for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
+            Activity::FindingsClosed { fixed, stale, .. } => {
+                let quote = plural(fixed.len(), "the code it quotes", "the code they quote");
+                let file = plural(stale.len(), "its file was", "their files were");
+                let parts: Vec<String> = [
+                    (!fixed.is_empty()).then(|| format!("{}: {quote} is gone", listed(fixed))),
+                    (!stale.is_empty()).then(|| format!("{}: {file} deleted", listed(stale))),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                write!(f, "closed   {}", parts.join("; "))
+            }
+            Activity::FindingsNotClosed { job, detail } => write!(
+                f,
+                "warning  could not check every earlier finding after job {job}: {}",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
             Activity::Notified { finding, more: 0, worktree, .. } => {
                 write!(f, "notify   critical finding #{finding} in {}", name(worktree))
             }
@@ -442,6 +479,7 @@ fn finished(
 }
 
 fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> fmt::Result {
+    let closed = counted([(summary.fixed, "fixed"), (summary.stale, "stale")]);
     if let Some(reason) = summary.triage.skip {
         let why = match reason {
             NothingToReview::NoReviewableLines => "no reviewable line changed",
@@ -449,20 +487,23 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
             NothingToReview::ProseOnly => "only prose changed",
         };
         write!(f, "skipped  nothing to review in {target}: {why}")?;
+        if !closed.is_empty() {
+            write!(f, "; {}", closed.join(", "))?;
+        }
         return first_unavailable(f, &summary.context.unavailable);
     }
-    let mut counts: Vec<String> = [(summary.inserted, "new"), (summary.updated, "updated")]
-        .into_iter()
-        .filter(|&(count, _)| count > 0)
-        .map(|(count, what)| format!("{count} {what}"))
-        .collect();
+    let mut counts = counted([(summary.inserted, "new"), (summary.updated, "updated")]);
     if let (Some(stored), report_only @ 1..) = (counts.last_mut(), summary.report_only) {
         let _ = write!(stored, " ({report_only} report only)");
     }
     if summary.suppressed > 0 {
         counts.push(format!("{} suppressed", summary.suppressed));
     }
-    let counts = if counts.is_empty() { "nothing".to_owned() } else { counts.join(", ") };
+    if counts.is_empty() {
+        counts.push("nothing".to_owned());
+    }
+    counts.extend(closed);
+    let counts = counts.join(", ");
     let mut calls = match summary.calls {
         0 => "no model call".to_owned(),
         1 => "1 call".to_owned(),
@@ -506,6 +547,26 @@ fn not_reviewed(f: &mut fmt::Formatter<'_>, summary: &ReviewSummary) -> fmt::Res
         return Ok(());
     }
     write!(f, "; not reviewed: {}", missed.join(", "))
+}
+
+/// The first [`MAX_LISTED_FINDINGS`] of `findings` as `#12, #15`, and how many more there are.
+fn listed(findings: &[FindingId]) -> String {
+    let named: Vec<String> =
+        findings.iter().take(MAX_LISTED_FINDINGS).map(|id| format!("#{id}")).collect();
+    let named = named.join(", ");
+    match findings.len().saturating_sub(MAX_LISTED_FINDINGS) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+/// Each count above zero with what it counts, as `2 fixed`.
+fn counted<const N: usize>(counts: [(usize, &str); N]) -> Vec<String> {
+    counts
+        .into_iter()
+        .filter(|&(count, _)| count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect()
 }
 
 /// Writes `; out of time: ` and what the time budget cut, if it cut anything.
@@ -789,6 +850,34 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_review_says_how_many_earlier_findings_it_closed_only_when_some_were() {
+        let closed = |inserted, fixed, stale| ReviewSummary {
+            calls: 2,
+            inserted,
+            fixed,
+            stale,
+            ..ReviewSummary::default()
+        };
+        let skipped = ReviewSummary {
+            fixed: 2,
+            stale: 1,
+            triage: crate::review::Triage::skipped(NothingToReview::ProseOnly),
+            ..ReviewSummary::default()
+        };
+
+        assert_eq!(finished_with(closed(1, 0, 0)), "found    1 new  in 9fceb02 (2 calls)");
+        assert_eq!(finished_with(closed(1, 2, 0)), "found    1 new, 2 fixed  in 9fceb02 (2 calls)");
+        assert_eq!(
+            finished_with(closed(0, 2, 1)),
+            "found    nothing, 2 fixed, 1 stale  in 9fceb02 (2 calls)"
+        );
+        assert_eq!(
+            finished_with(skipped),
+            "skipped  nothing to review in 9fceb02: only prose changed; 2 fixed, 1 stale"
+        );
+    }
+
+    #[test]
     fn a_failed_review_says_why_and_when_it_is_tried_again_if_it_is() {
         let retried = Activity::JobFinished {
             job: JobId(7),
@@ -920,7 +1009,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&finished).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"report_only":0,"merged":0,"dropped":0,"refuted":0,"truncated":0,"passes_not_reviewed":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}},"triage":{{"skip":null,"tags":[],"risk":0}}}}}}"#
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"report_only":0,"merged":0,"dropped":0,"refuted":0,"fixed":0,"stale":0,"truncated":0,"passes_not_reviewed":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}},"triage":{{"skip":null,"tags":[],"risk":0}}}}}}"#
             )
         );
         assert_eq!(
@@ -1026,6 +1115,45 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&unkept).unwrap(),
             r#"{"kind":"calls_not_kept","job":12,"detail":"disk full\u001b[2J"}"#
+        );
+    }
+
+    #[test]
+    fn findings_closed_names_them_and_why_up_to_a_few() {
+        let ids = |numbers: std::ops::Range<i64>| numbers.map(FindingId).collect::<Vec<_>>();
+        let closed = |fixed, stale| Activity::FindingsClosed { job: JobId(7), fixed, stale };
+
+        for (activity, line) in [
+            (closed(ids(12..13), vec![]), "closed   #12: the code it quotes is gone"),
+            (
+                closed(ids(1..9), ids(9..10)),
+                "closed   #1, #2, #3, #4, #5 and 3 more: the code they quote is gone; \
+                 #9: its file was deleted",
+            ),
+            (closed(vec![], ids(3..5)), "closed   #3, #4: their files were deleted"),
+        ] {
+            assert_eq!(activity.to_string(), line);
+        }
+        assert_eq!(
+            serde_json::to_string(&closed(ids(1..3), vec![])).unwrap(),
+            r#"{"kind":"findings_closed","job":7,"fixed":[1,2],"stale":[]}"#
+        );
+    }
+
+    #[test]
+    fn findings_not_closed_names_the_job_and_escapes_why() {
+        let unclosed = Activity::FindingsNotClosed {
+            job: JobId(12),
+            detail: "git failed\u{1b}[2J".to_owned(),
+        };
+
+        assert_eq!(
+            unclosed.to_string(),
+            "warning  could not check every earlier finding after job 12: git failed\\u{001B}[2J"
+        );
+        assert_eq!(
+            serde_json::to_string(&unclosed).unwrap(),
+            r#"{"kind":"findings_not_closed","job":12,"detail":"git failed\u001b[2J"}"#
         );
     }
 

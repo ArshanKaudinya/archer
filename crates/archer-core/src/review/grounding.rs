@@ -11,7 +11,7 @@ use crate::finding::normalize_evidence;
 const SLACK_LINES: u32 = 3;
 /// Shorter evidence matches too much code by accident to prove anything, even as a whole line,
 /// such as `return` or `else {`.
-pub(super) const MIN_EVIDENCE_CHARS: usize = 8;
+pub(crate) const MIN_EVIDENCE_CHARS: usize = 8;
 
 /// Lines of slack on each side of the claimed range for code that only resembles a quote.
 const RESEMBLING_SLACK_LINES: u32 = 6;

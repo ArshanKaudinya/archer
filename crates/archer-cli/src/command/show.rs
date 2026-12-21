@@ -4,8 +4,9 @@ use std::fmt;
 
 use archer_core::actionable::is_snooze_running;
 use archer_core::escape;
-use archer_core::finding::{self, Finding, FindingId, Gate, Severity, State};
+use archer_core::finding::{self, Finding, FindingId, Gate, Severity, State, VerdictGiven};
 use archer_core::time::Timestamp;
+use serde::Serialize;
 
 use super::snippet::{self, CodeLine, Snippet};
 use super::{display_worktree, location, no_such_finding, open_existing_store, parse_id};
@@ -29,19 +30,34 @@ pub(crate) struct Args {
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let id = args.id;
-    let found = match open_existing_store()? {
-        None => None,
-        Some(store) => finding::get(&store, id)?,
-    };
-    let finding = found.ok_or_else(|| no_such_finding(id))?;
+    let Some(store) = open_existing_store()? else { return Err(no_such_finding(id)) };
+    let finding = finding::get(&store, id)?.ok_or_else(|| no_such_finding(id))?;
+    let last_verdict = finding::last_verdict(&store, id)?;
 
     if out.is_json() {
-        return Ok(out.json(&Envelope::new(SHOWN_VERSION, &finding))?);
+        let shown = Json { finding: &finding, last_verdict };
+        return Ok(out.json(&Envelope::new(SHOWN_VERSION, &shown))?);
     }
     for line in describe(&finding, snippet::read(&finding).as_ref(), Timestamp::now()) {
         out.line(line)?;
     }
+    if let Some(VerdictGiven { verdict, actor, reason, .. }) = last_verdict {
+        let mut reason = display_lines(&reason);
+        let first = reason.next().unwrap_or_default();
+        out.line(format_args!("Marked {verdict} by {actor}: {first}"))?;
+        for line in reason {
+            out.line(line)?;
+        }
+    }
     Ok(())
+}
+
+/// What `--json` prints.
+#[derive(Serialize)]
+struct Json<'a> {
+    #[serde(flatten)]
+    finding: &'a Finding,
+    last_verdict: Option<VerdictGiven>,
 }
 
 /// One line of a finding in full, by what it says, so that a screen can draw each its way.

@@ -18,7 +18,7 @@ use crate::closed_set::UnknownValue;
 use crate::escape;
 use crate::git::CommitId;
 use crate::number;
-use crate::queue::{JobId, RepoId};
+use crate::queue::{JobId, RepoId, Target};
 use crate::review::evidence_overlaps;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -31,7 +31,7 @@ const FINDING_QUERY: &str = "
     FROM findings f JOIN jobs j ON j.id = f.job_id";
 
 /// A finding in the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct FindingId(pub(crate) i64);
 
@@ -259,8 +259,13 @@ impl fmt::Display for MinConfidence {
 pub struct InvalidMinConfidence(f64);
 
 impl State {
-    /// States a finding never leaves. A fingerprint has at most one row outside them.
+    /// States only [`reopen`] takes a finding out of. A fingerprint has at most one row
+    /// outside them.
     const FINAL: [State; 2] = [State::Fixed, State::Stale];
+
+    /// States a finding can be closed from: the live ones but [`State::Rejected`].
+    pub(crate) const CLOSABLE: [State; 4] =
+        [State::Open, State::Delivered, State::Snoozed, State::Accepted];
 }
 
 impl Verdict {
@@ -281,9 +286,7 @@ impl Verdict {
                 &[State::Open, State::Delivered, State::Snoozed, State::Rejected]
             }
             (Verdict::Accepted, _) => &[State::Open, State::Delivered, State::Snoozed],
-            (Verdict::Rejected | Verdict::Fixed, _) => {
-                &[State::Open, State::Delivered, State::Snoozed, State::Accepted]
-            }
+            (Verdict::Rejected | Verdict::Fixed, _) => &State::CLOSABLE,
         }
     }
 }
@@ -473,7 +476,7 @@ pub struct Finding {
     pub fingerprint: Fingerprint,
     /// The worktree of the job that last reported it.
     pub worktree: PathBuf,
-    /// The commit it is in, or `None` for uncommitted changes.
+    /// The commit it was last found in, or `None` while only uncommitted changes have had it.
     #[serde(serialize_with = "serialize_commit")]
     pub commit: Option<CommitId>,
     /// The file, relative to the repository root.
@@ -572,6 +575,15 @@ pub enum FindingError {
     OnlyUserMayOverride {
         /// The finding.
         id: FindingId,
+    },
+
+    /// A closed finding cannot be accepted again, because a live one is about the same code.
+    #[error("finding {id} cannot be accepted again, because finding {live} is about the same code")]
+    ReportedAgain {
+        /// The closed finding.
+        id: FindingId,
+        /// The live one.
+        live: FindingId,
     },
 
     /// The input describing a finding or a change to one is not valid.
@@ -818,7 +830,8 @@ pub(crate) fn store_in(
 /// Moves `row` to where `reported` was found, and returns the claim it keeps and whether
 /// that is `reported`'s. A dictated finding only moves it; any other gives it its severity
 /// and confidence and decides its gate again, the row's wording, and so whether it is
-/// dictated, staying as they were.
+/// dictated, staying as they were. A finding seen again in uncommitted changes keeps the
+/// commit it was found in.
 fn update(
     tx: &Connection,
     row: &LiveRow,
@@ -827,8 +840,8 @@ fn update(
     let Reported { origin, finding, threshold, refuted, dictated, now, .. } = *reported;
     tx.execute(
         "UPDATE findings
-         SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5, commit_sha = ?6,
-             updated_at = ?7
+         SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5,
+             commit_sha = coalesce(?6, commit_sha), updated_at = ?7
          WHERE id = ?1",
         params![
             row.id.0,
@@ -1100,15 +1113,16 @@ fn keep_reports(
 }
 
 /// Records `actor`'s verdict on a finding and moves it to the matching state, following
-/// the lifecycle. Only the user may accept a rejected finding.
+/// the lifecycle. Only the user may accept a rejected finding, or one that Archer closed.
 ///
 /// # Errors
 ///
 /// [`FindingError::InvalidFinding`] if `reason` is empty, longer than
 /// [`MAX_REASON_CHARS`] or holds a character [`is_allowed_in_reason`] refuses,
 /// [`FindingError::NotFound`],
-/// [`FindingError::IllegalTransition`] or [`FindingError::OnlyUserMayOverride`] if the
-/// change is not allowed, or another error if the database fails.
+/// [`FindingError::IllegalTransition`], [`FindingError::OnlyUserMayOverride`] or
+/// [`FindingError::ReportedAgain`] if the change is not allowed, or another error if the
+/// database fails.
 pub fn resolve(
     store: &mut Store,
     id: FindingId,
@@ -1137,26 +1151,96 @@ pub fn resolve(
         )));
     }
     let to = verdict.state();
+    let given = Given { verdict, reason, actor, session };
+    if verdict == Verdict::Accepted
+        && actor == Actor::User
+        && let Some(reopened) = reopen(store, id, given, now)?
+    {
+        return Ok(reopened);
+    }
     let refused = store.write(|tx| {
-        let changed = tx.execute(
-            &format!(
-                "UPDATE findings SET state = ?2, snoozed_until = NULL, updated_at = ?3
-                 WHERE id = ?1 AND state IN ({})",
-                sql_list(verdict.sources(actor))
-            ),
-            params![id.0, to.as_str(), now.as_millis()],
-        )?;
-        if changed == 0 {
-            return Ok(Some(current_state(tx, id)?));
-        }
-        tx.execute(
-            "INSERT INTO verdicts (finding_id, verdict, reason, actor, session, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id.0, verdict.as_str(), reason, actor.as_str(), session, now.as_millis()],
-        )?;
-        Ok(None)
+        let moved = move_to(tx, id, to, verdict.sources(actor), given, now)?;
+        if moved { Ok(None) } else { Ok(Some(current_state(tx, id)?)) }
     })?;
     refused.map_or(Ok(Resolution::Changed), |state| refusal(id, state.as_deref(), to))
+}
+
+/// A verdict as it is recorded.
+#[derive(Clone, Copy)]
+struct Given<'a> {
+    verdict: Verdict,
+    reason: &'a str,
+    actor: Actor,
+    session: Option<&'a str>,
+}
+
+/// Moves finding `id` to `to` and records `given`, unless its state is not one of `sources`.
+/// Returns whether it did.
+fn move_to(
+    tx: &Connection,
+    id: FindingId,
+    to: State,
+    sources: &[State],
+    given: Given<'_>,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let changed = tx.execute(
+        &format!(
+            "UPDATE findings SET state = ?2, snoozed_until = NULL, updated_at = ?3
+             WHERE id = ?1 AND state IN ({})",
+            sql_list(sources)
+        ),
+        params![id.0, to.as_str(), now.as_millis()],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let Given { verdict, reason, actor, session } = given;
+    tx.execute(
+        "INSERT INTO verdicts (finding_id, verdict, reason, actor, session, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id.0, verdict.as_str(), reason, actor.as_str(), session, now.as_millis()],
+    )?;
+    Ok(true)
+}
+
+/// Accepts a finding again that Archer closed, or returns `None` when it closed none with this
+/// id. A finding is closed by Archer when it is `stale`, or `fixed` with a last verdict of
+/// [`Actor::Archer`].
+fn reopen(
+    store: &mut Store,
+    id: FindingId,
+    given: Given<'_>,
+    now: Timestamp,
+) -> Result<Option<Resolution>, FindingError> {
+    store.write(|tx| {
+        let closed = tx
+            .query_row(
+                "SELECT repo_id, fingerprint FROM findings f
+                 WHERE id = ?1 AND (state = ?2 OR (state = ?3 AND ?4 = (
+                     SELECT actor FROM verdicts WHERE finding_id = f.id ORDER BY id DESC LIMIT 1
+                 )))",
+                params![id.0, State::Stale.as_str(), State::Fixed.as_str(), Actor::Archer.as_str()],
+                |row| Ok((RepoId(row.get(0)?), Fingerprint(row.get(1)?))),
+            )
+            .optional()?;
+        let Some((repo, own)) = closed else { return Ok(Ok(None)) };
+        let mut prints = tx
+            .prepare("SELECT fingerprint FROM finding_fingerprints WHERE finding_id = ?1")?
+            .query_map([id.0], |row| Ok(Fingerprint(row.get(0)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        prints.push(own);
+        match live_with(tx, repo, &prints)? {
+            Err(malformed) => return Ok(Err(malformed)),
+            Ok(live) => {
+                if let Some(live) = live.first() {
+                    return Ok(Err(FindingError::ReportedAgain { id, live: live.id }));
+                }
+            }
+        }
+        move_to(tx, id, given.verdict.state(), &State::FINAL, given, now)?;
+        Ok(Ok(Some(Resolution::Changed)))
+    })?
 }
 
 /// Hides an open or delivered finding until `until`, or moves the end of a snoozed
@@ -1194,6 +1278,162 @@ pub fn snooze(
         if changed == 0 { Ok(Some(current_state(tx, id)?)) } else { Ok(None) }
     })?;
     refused.map_or(Ok(Resolution::Changed), |state| refusal(id, state.as_deref(), State::Snoozed))
+}
+
+/// Why Archer closes a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closing {
+    /// The code it quotes is gone.
+    EvidenceGone,
+    /// Its file was deleted.
+    FileDeleted,
+}
+
+/// Closes a finding as [`Actor::Archer`]: `fixed`, or `stale` when its file was deleted. Both
+/// record a `fixed` verdict, the only one the `verdicts` table has for code that is gone, so
+/// that the reason is kept. Returns whether it did: a finding in no [`State::CLOSABLE`]
+/// state is left as it is.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn close(
+    store: &mut Store,
+    id: FindingId,
+    closing: Closing,
+    reason: &str,
+    now: Timestamp,
+) -> Result<bool, FindingError> {
+    let to = match closing {
+        Closing::EvidenceGone => State::Fixed,
+        Closing::FileDeleted => State::Stale,
+    };
+    let given = Given { verdict: Verdict::Fixed, reason, actor: Actor::Archer, session: None };
+    Ok(store.write(|tx| Ok(move_to(tx, id, to, &State::CLOSABLE, given, now)?))?)
+}
+
+/// A finding Archer may close.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Closable {
+    pub(crate) finding: Finding,
+    /// The commit it was last found in.
+    pub(crate) commit: CommitId,
+    /// The commits whose reviews reported it, the last of each range, as far as they are
+    /// recorded.
+    pub(crate) reported_in: Vec<CommitId>,
+}
+
+/// The findings of `repo` that Archer may close: those in a [`State::CLOSABLE`] state that were found in a commit, but none it closed before, since the
+/// user accepted that one again.
+///
+/// # Errors
+///
+/// Fails if the database fails or a matching finding's row is malformed.
+pub(crate) fn closable(store: &Store, repo: RepoId) -> Result<Vec<Closable>, FindingError> {
+    let sql = format!(
+        "{FINDING_QUERY}
+         WHERE f.repo_id = ?1 AND f.state IN ({}) AND f.commit_sha IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.finding_id = f.id AND v.actor = ?2)
+         ORDER BY f.id",
+        sql_list(&State::CLOSABLE)
+    );
+    let rows = store.read(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![repo.0, Actor::Archer.as_str()], read_finding)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut reported_in = commits_reporting(store, repo)?;
+    rows.into_iter()
+        .map(|(id, finding)| finding.map_err(|detail| FindingError::InvalidRow { id, detail }))
+        .filter_map(|finding| match finding {
+            Ok(finding) => finding.commit.clone().map(|commit| {
+                let reported_in = reported_in.remove(&finding.id).unwrap_or_default();
+                Ok(Closable { finding, commit, reported_in })
+            }),
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
+/// The commits, and the last commits of the ranges, whose reviews reported each finding of
+/// `repo` in a [`State::CLOSABLE`] state.
+fn commits_reporting(
+    store: &Store,
+    repo: RepoId,
+) -> Result<HashMap<FindingId, Vec<CommitId>>, FindingError> {
+    let sql = format!(
+        "SELECT DISTINCT r.finding_id, j.target_kind, j.target
+         FROM finding_reports r
+         JOIN findings f ON f.id = r.finding_id
+         JOIN jobs j ON j.id = r.job_id
+         WHERE f.repo_id = ?1 AND f.state IN ({})
+         ORDER BY r.finding_id, r.job_id",
+        sql_list(&State::CLOSABLE)
+    );
+    let rows = store.read(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([repo.0], |row| {
+            Ok((FindingId(row.get(0)?), row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut commits: HashMap<FindingId, Vec<CommitId>> = HashMap::new();
+    for (id, kind, target) in rows {
+        let target = Target::decode(&kind, &target).map_err(|detail| FindingError::InvalidRow {
+            id,
+            detail: escape::for_display(&detail).into_owned(),
+        })?;
+        if let Target::Commit(commit) | Target::Range { head: commit, .. } = target {
+            commits.entry(id).or_default().push(commit);
+        }
+    }
+    Ok(commits)
+}
+
+/// A verdict given on a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerdictGiven {
+    /// The verdict.
+    pub verdict: Verdict,
+    /// Who gave it.
+    pub actor: Actor,
+    /// Why.
+    pub reason: String,
+    /// When.
+    pub at: Timestamp,
+}
+
+/// The last verdict given on finding `id`, or `None` when it has none.
+///
+/// # Errors
+///
+/// Fails if the database fails or the verdict's row is malformed.
+pub fn last_verdict(store: &Store, id: FindingId) -> Result<Option<VerdictGiven>, FindingError> {
+    let found = store.read(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT verdict, actor, reason, at FROM verdicts WHERE finding_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                [id.0],
+                |row| {
+                    let (verdict, actor) = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                    let at = Timestamp::from_millis(row.get(3)?);
+                    Ok((verdict, actor, row.get(2)?, at))
+                },
+            )
+            .optional()?)
+    })?;
+    let Some((verdict, actor, reason, at)) = found else { return Ok(None) };
+    let malformed = |error: UnknownValue| FindingError::InvalidRow {
+        id,
+        detail: escape::for_display(&error.to_string()).into_owned(),
+    };
+    Ok(Some(VerdictGiven {
+        verdict: verdict.parse().map_err(malformed)?,
+        actor: actor.parse().map_err(malformed)?,
+        reason,
+        at,
+    }))
 }
 
 /// Opens every snoozed finding whose snooze has ended. Returns how many it opened.
@@ -2023,7 +2263,7 @@ mod tests {
             assert_eq!(updated.state, state);
             assert_eq!((updated.line_start, updated.line_end), (120, 122));
             assert_eq!(updated.job, job);
-            assert_eq!(updated.commit, None);
+            assert_eq!(updated.commit, origin.commit, "uncommitted changes are no commit");
             assert_eq!(updated.worktree, PathBuf::from("/home/ana/src/shop-wt"));
             assert_eq!((updated.created_at, updated.updated_at), (T0, at(5)));
             assert_eq!(updated.title, refund().title, "the wording is the first review's");
@@ -3318,9 +3558,13 @@ mod tests {
                         Verdict::Fixed => State::Fixed,
                     };
                     let legal: &[State] = match verdict {
-                        Verdict::Accepted if actor == Actor::User => {
-                            &[State::Open, State::Delivered, State::Snoozed, State::Rejected]
-                        }
+                        Verdict::Accepted if actor == Actor::User => &[
+                            State::Open,
+                            State::Delivered,
+                            State::Snoozed,
+                            State::Rejected,
+                            State::Stale,
+                        ],
                         Verdict::Accepted => &[State::Open, State::Delivered, State::Snoozed],
                         Verdict::Rejected | Verdict::Fixed => {
                             &[State::Open, State::Delivered, State::Snoozed, State::Accepted]
@@ -3355,6 +3599,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn accept(db: &mut Store, id: FindingId, actor: Actor) -> Result<Resolution, FindingError> {
+        resolve(db, id, Verdict::Accepted, "still there", actor, None, at(9))
+    }
+
+    #[test]
+    fn only_the_user_accepts_a_finding_archer_closed_and_archer_leaves_it_alone_then() {
+        for (closing, closed) in
+            [(Closing::EvidenceGone, State::Fixed), (Closing::FileDeleted, State::Stale)]
+        {
+            let (mut db, origin) = setup();
+            let id = insert(&mut db, &origin, &refund(), T0);
+            let repo = repo_of(&db, &origin);
+            assert_eq!(closable(&db, repo).unwrap().len(), 1);
+
+            assert!(close(&mut db, id, closing, "gone as of 9fceb02", at(1)).unwrap());
+
+            assert_eq!(finding(&db, id).state, closed);
+            assert_eq!(
+                last_verdict(&db, id).unwrap(),
+                Some(VerdictGiven {
+                    verdict: Verdict::Fixed,
+                    actor: Actor::Archer,
+                    reason: "gone as of 9fceb02".to_owned(),
+                    at: at(1),
+                })
+            );
+            assert!(!close(&mut db, id, closing, "again", at(2)).unwrap());
+            for actor in [Actor::Archer, Actor::Agent(Agent::Claude)] {
+                let refused = accept(&mut db, id, actor);
+                assert!(
+                    matches!(refused, Err(FindingError::IllegalTransition { .. })),
+                    "{refused:?}"
+                );
+            }
+
+            assert_eq!(accept(&mut db, id, Actor::User).unwrap(), Resolution::Changed);
+            assert_eq!(finding(&db, id).state, State::Accepted);
+            assert_eq!(last_verdict(&db, id).unwrap().unwrap().actor, Actor::User);
+            assert_eq!(closable(&db, repo).unwrap(), []);
+        }
+    }
+
+    #[test]
+    fn a_finding_someone_marked_fixed_stays_fixed() {
+        for actor in [Actor::User, Actor::Agent(Agent::Claude)] {
+            let (mut db, origin) = setup();
+            let id = insert(&mut db, &origin, &refund(), T0);
+            resolve(&mut db, id, Verdict::Fixed, "done", actor, None, at(1)).unwrap();
+
+            let refused = accept(&mut db, id, Actor::User);
+
+            assert!(matches!(refused, Err(FindingError::IllegalTransition { .. })), "{refused:?}");
+            assert_eq!(finding(&db, id).state, State::Fixed);
+        }
+    }
+
+    #[test]
+    fn a_closed_finding_is_not_accepted_again_while_a_live_one_is_about_the_same_code() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        close(&mut db, id, Closing::EvidenceGone, "gone", at(1)).unwrap();
+        let live = insert(&mut db, &origin, &refund(), at(2));
+
+        let refused = accept(&mut db, id, Actor::User);
+
+        assert!(
+            matches!(refused, Err(FindingError::ReportedAgain { id: i, live: l }) if (i, l) == (id, live)),
+            "{refused:?}"
+        );
+        assert_eq!(finding(&db, id).state, State::Fixed);
+        assert_eq!(verdicts(&db, id).len(), 1);
+
+        resolve(&mut db, live, Verdict::Fixed, "done", Actor::User, None, at(3)).unwrap();
+        assert_eq!(accept(&mut db, id, Actor::User).unwrap(), Resolution::Changed);
     }
 
     #[test]

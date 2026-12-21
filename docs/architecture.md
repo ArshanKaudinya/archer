@@ -280,8 +280,14 @@ above:
   is recorded as skipped for time and counted in the job's summary, and the job is done,
   unless the model server answered none of its calls, which is retried. A finding the budget
   leaves unrefuted keeps its gate.
-- **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle's
-  manual transitions. Archer does not yet mark findings `fixed` or `stale` on its own.
+- **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle but for
+  one rule: Archer does not yet mark a finding `stale` after 30 days with no action. Once a
+  commit or range is reviewed, or skipped by triage, the worker closes the repository's
+  earlier findings whose code is gone from the reviewed commit, the `HEAD` of every worktree,
+  the default branch and every local branch that had it: `fixed`, or `stale` when their file
+  was deleted, both with a verdict of actor `archer` that you can take back. It reads the files from git, asks no model, and takes at most about 10
+  seconds. [data-model.md](data-model.md#lifecycle) says what it notices and what it does
+  not. A failure is reported and never fails the review.
 - **Delivery:** Claude Code's and Codex's hooks, the CLI, SARIF export with `archer export`, the MCP
   server with `list_findings`, `get_finding`, `request_review`, `search_notes` and, for the
   agent named by its `--agent`, `resolve_finding` and `propose_note`. With
@@ -350,7 +356,7 @@ expose; every other module and item is private to the crate, marked (private) be
 | `context` | Gathering what the reviewer reads besides the diff, every source in [context.md](context.md), and fitting it into the model calls of a review |
 | `deliver` | Which findings an agent session sees next, how many rounds of them it may be pushed between two of your prompts, the message it reads, and recognising a shell command that commits |
 | `diff` | Parsing unified diffs, leaving out files not worth reviewing, and rendering them with line numbers (private) |
-| `engine` | Taking events, running one job at a time on a worker thread, notifying you of new critical findings, writing the git notes of reviewed commits, and reporting what it does |
+| `engine` | Taking events, running one job at a time on a worker thread, closing the earlier findings whose code is gone, notifying you of new critical findings, writing the git notes of reviewed commits, and reporting what it does |
 | `escape` | Making text from outside Archer safe to print on one line |
 | `event` | Events and their one-line JSON encoding |
 | `finding` | Fingerprints, storage, lifecycle transitions, verdicts and deliveries |

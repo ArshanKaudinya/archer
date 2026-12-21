@@ -12,6 +12,7 @@ use std::time::Instant;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use super::activity::{Activity, ReviewStage};
+use super::closing::{self, Closed};
 use super::repository::{self, OpenError};
 use crate::config::{Config, ConfigWarning};
 use crate::context::code;
@@ -146,6 +147,10 @@ pub struct ReviewSummary {
     pub(crate) dropped: usize,
     /// Findings a second call quoted the code that prevents, stored but only reported.
     pub(crate) refuted: usize,
+    /// Earlier findings marked `fixed` after the review, because the code they quote is gone.
+    pub(crate) fixed: usize,
+    /// Earlier findings marked `stale` after the review, because their file was deleted.
+    pub(crate) stale: usize,
     /// Calls, or parts of one, not reviewed because the model server may have cut their
     /// prompt even when they were asked again smaller.
     pub(crate) truncated: usize,
@@ -234,7 +239,9 @@ pub(super) enum Fault {
 /// stores the findings and records exactly one outcome for it in the queue. `clock` is read
 /// as the job starts, which bounds what its context reads, and again once the model has
 /// answered, so a long review records the time it finished. The time budget starts with the
-/// job too, on the `monotonic` clock, which is read around each model call.
+/// job too, on the `monotonic` clock, which is read around each model call. A review that
+/// completes, or that triage skipped, also closes the earlier findings its change made
+/// outdated.
 ///
 /// # Errors
 ///
@@ -252,7 +259,17 @@ pub(crate) fn run(
     let finished_at = OnceCell::new();
     let finished = || *finished_at.get_or_init(clock);
     let conclusion = match review_and_store(store, reviewer, job, started, &deadline, &finished) {
-        Ok((summary, new_critical)) => {
+        Ok((mut summary, new_critical)) => {
+            let closed = closing::close_outdated(store, job, finished(), monotonic);
+            let Closed { fixed, stale, failure } = closed;
+            (summary.fixed, summary.stale) = (fixed.len(), stale.len());
+            if !(fixed.is_empty() && stale.is_empty()) {
+                (reviewer.report)(Activity::FindingsClosed { job: job.id, fixed, stale });
+            }
+            if let Some(failure) = failure {
+                let detail = escape::error_line(&failure);
+                (reviewer.report)(Activity::FindingsNotClosed { job: job.id, detail });
+            }
             Conclusion::Reviewed { summary: Box::new(summary), new_critical }
         }
         Err(failure) => {
@@ -1501,7 +1518,8 @@ fn kind(failure: &Failure) -> Kind {
             // Storing never changes a finding's state, so these would be a bug a retry repeats.
             | FindingError::NotFound(_)
             | FindingError::IllegalTransition { .. }
-            | FindingError::OnlyUserMayOverride { .. },
+            | FindingError::OnlyUserMayOverride { .. }
+            | FindingError::ReportedAgain { .. },
         ) => Kind::Permanent,
     }
 }
@@ -2422,6 +2440,94 @@ mod tests {
         assert_eq!((summary.calls, summary.suppressed), (CALLS + 1, 1));
         let [still] = findings(&store).try_into().unwrap();
         assert_eq!(still.state, finding::State::Rejected);
+    }
+
+    #[test]
+    fn a_review_counts_the_earlier_findings_its_change_fixed() {
+        let (dir, _, second) = repo_with_bug();
+        let setting = Setting::new();
+        let (mut store, repo) = open_store(dir.path());
+        let target = Target::Commit(second);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let backend = finds_the_bug();
+        let found = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+        let fix = Target::Commit(commit_file(
+            dir.path(),
+            "calc.py",
+            "def total(items):\n    return sum(items)\n",
+            "Count the last item",
+        ));
+        let job = claim(&mut store, repo, dir.path(), fix);
+        let backend = finds_nothing();
+
+        let fixed = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(found.review.map(|summary| (summary.inserted, summary.fixed)), Some((1, 0)));
+        let summary = fixed.review.unwrap();
+        assert_eq!((summary.fixed, summary.stale), (1, 0));
+        assert_eq!(findings(&store), []);
+    }
+
+    /// A finding on `calc.py`, and the job of a commit that fixes it where `.archerignore`
+    /// leaves the file out, so that triage skips the commit.
+    fn fix_in_an_ignored_file() -> (TempDir, Store, Job) {
+        let dir = new_repo();
+        let calc = format!("def total(items):\n    {EVIDENCE}\n");
+        let bug = commit_files(dir.path(), &[("calc.py", &calc)], "Add total");
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(bug);
+        let job = claim(&mut store, repo, dir.path(), target);
+        let backend = finds_the_bug();
+        setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+        assert_eq!(findings(&store).len(), 1);
+        commit_files(dir.path(), &[(".archerignore", "calc.py\n")], "Ignore calc.py");
+        let fix = commit_files(dir.path(), &[("calc.py", "total = sum\n")], "Fix total");
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(fix));
+        (dir, store, job)
+    }
+
+    #[test]
+    fn a_change_triage_skips_still_closes_the_findings_it_fixed() {
+        let (_dir, mut store, job) = fix_in_an_ignored_file();
+
+        let ran =
+            Setting::new().run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
+
+        let summary = ran.review.unwrap();
+        assert_eq!(summary.triage, Triage::skipped(NothingToReview::NoReviewableLines));
+        assert_eq!((summary.fixed, summary.stale), (1, 0));
+        assert_eq!(findings(&store), []);
+    }
+
+    #[test]
+    fn a_finding_that_cannot_be_closed_is_reported_and_the_job_is_done() {
+        let (_dir, mut store, job) = fix_in_an_ignored_file();
+        store
+            .write(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER no_verdicts BEFORE INSERT ON verdicts
+                     BEGIN SELECT RAISE(ABORT, 'verdicts is read-only'); END",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let setting = Setting::new();
+
+        let ran = setting.run(&mut store, &Replay::new(MODEL, []), &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done);
+        assert_eq!(ran.review.unwrap().fixed, 0);
+        assert_eq!(findings(&store).len(), 1);
+        let reported = setting.reported.lock().unwrap();
+        let reported: Vec<&Activity> =
+            reported.iter().filter(|activity| !activity.is_progress()).collect();
+        let [Activity::FindingsNotClosed { job: reported_job, detail }] = reported.as_slice()
+        else {
+            panic!("{reported:?}")
+        };
+        assert_eq!(*reported_job, job.id);
+        assert!(detail.contains("verdicts is read-only"), "{detail}");
     }
 
     #[test]

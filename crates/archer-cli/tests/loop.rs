@@ -580,10 +580,16 @@ fn answer_with(stream: TcpStream, chats: &Mutex<Vec<Value>>, chat_reply: fn(&Val
 /// The start of the question about conditions, the kind of defect the stub's bug is.
 const CONDITION: &str = "Look for one kind of defect only: a condition,";
 
+/// Whether the question whose user message is `user` is about conditions in a change that
+/// does not remove the bug.
+fn asks_about_the_bug(user: &str) -> bool {
+    user.contains(CONDITION) && !user.contains(&format!("-\t    {EVIDENCE}"))
+}
+
 /// How probable the stub finds yes: sure of the bug and of its kind, and of nothing else.
 fn probability_of_yes(user: &str) -> f64 {
     let (_, task) = user.rsplit_once("\n<task pass=\"").unwrap();
-    if task.starts_with("verify") || task.contains(CONDITION) { 0.9 } else { 0.001 }
+    if task.starts_with("verify") || asks_about_the_bug(user) { 0.9 } else { 0.001 }
 }
 
 /// Ollama's answer to a yes or no question whose user message is `user`: its most probable
@@ -621,7 +627,7 @@ fn chat_reply(chat: &Value) -> Value {
             "reason": "The first price is never added.",
         })
     } else {
-        let evidence = if user.contains(CONDITION) { EVIDENCE } else { "code that is nowhere" };
+        let evidence = if asks_about_the_bug(user) { EVIDENCE } else { "code that is nowhere" };
         json!({
             "analysis": "`total([5])` skips the only price.",
             "path": FILE,
@@ -792,6 +798,81 @@ fn commits_of_one_claude_command_are_reviewed_as_one_range_against_the_request()
     });
     let reviews = model.reviews();
     assert!(reviews.iter().any(|chat| asks_with_the_request(chat, CONTRADICTION)), "{reviews:?}");
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
+fn a_commit_that_removes_the_bug_closes_its_finding_and_one_that_brings_it_back_adds_another() {
+    let model = StubModel::start();
+    let sandbox = Sandbox::new(&model.url);
+    sandbox.install();
+    let mut engine = sandbox.start_engine();
+    let bug = sandbox.commit_bug();
+    let reviewed = engine.wait_for("end of the bug's review with 1 new finding", |line| {
+        is_finished_with_one_new_finding(line, &bug)
+    });
+    assert_eq!(reviewed["summary"]["fixed"], 0);
+    let id = sandbox.findings()[0]["id"].as_i64().unwrap();
+
+    fs::write(sandbox.repo().join(FILE), CORRECT).unwrap();
+    sandbox.git(&["commit", "-q", "-a", "-m", "Count the first price"]);
+    let fix = sandbox.git(&["rev-parse", "HEAD"]);
+    let closed = engine.wait_for("the closed finding", |line| line["kind"] == "findings_closed");
+    assert_eq!((&closed["fixed"], &closed["stale"]), (&json!([id]), &json!([])));
+    let reviewed = engine.wait_for("end of the fix's review", |line| {
+        line["kind"] == "job_finished" && line["target"] == fix
+    });
+
+    assert_eq!(reviewed["outcome"]["state"], "done");
+    let summary = &reviewed["summary"];
+    assert_eq!(
+        (&summary["inserted"], &summary["fixed"], &summary["stale"]),
+        (&json!(0), &json!(1), &json!(0)),
+        "{summary}"
+    );
+    assert_eq!(sandbox.findings(), Vec::<Value>::new());
+    let shown = sandbox.archer(&["show", &id.to_string()], "");
+    assert!(stdout(&shown).contains("\nState fixed, "), "{}", stdout(&shown));
+    let again = sandbox.archer(&["resolve", &id.to_string(), "fixed"], "");
+    assert_eq!(stdout(&again), format!("#{id} is already fixed.\n"));
+    let verdict: (String, String, String) =
+        rusqlite::Connection::open(sandbox.root.join("d/archer/archer.db"))
+            .unwrap()
+            .query_row(
+                "SELECT verdict, actor, reason FROM verdicts WHERE finding_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+    let reason = format!("the code it quotes is gone as of {}", &fix[..7]);
+    assert!(
+        stdout(&shown).ends_with(&format!("\nMarked fixed by archer: {reason}\n")),
+        "{}",
+        stdout(&shown)
+    );
+    let shown = sandbox.archer(&["show", &id.to_string(), "--json"], "");
+    let shown: Value = serde_json::from_str(&stdout(&shown)).unwrap();
+    assert_eq!(shown["state"], "fixed");
+    assert_eq!(shown["last_verdict"]["actor"], "archer");
+    assert_eq!(shown["last_verdict"]["reason"], reason);
+    assert_eq!(verdict, ("fixed".to_owned(), "archer".to_owned(), reason));
+
+    let regression = sandbox.commit_bug();
+    engine.wait_for("end of the regression's review with 1 new finding", |line| {
+        is_finished_with_one_new_finding(line, &regression)
+    });
+    let findings = sandbox.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_ne!(findings[0]["id"].as_i64().unwrap(), id);
+    assert_eq!(findings[0]["commit"], regression);
+    let refused = sandbox.archer(&["resolve", &id.to_string(), "accepted"], "");
+    let live = &findings[0]["id"];
+    let why = format!("#{id} cannot be accepted again, because #{live} is about the same code.");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && stderr.contains(&why), "{stderr}");
+    sandbox.archer(&["resolve", &live.to_string(), "fixed"], "");
+    let accepted = sandbox.archer(&["resolve", &id.to_string(), "accepted"], "");
+    assert!(stdout(&accepted).starts_with(&format!("Accepted #{id} ")), "{}", stdout(&accepted));
     assert_eq!(sandbox.log(), "");
 }
 

@@ -7,6 +7,7 @@
 mod files;
 mod grep;
 mod history;
+mod tips;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -27,6 +28,7 @@ pub(crate) use files::{Blob, BlobError, BlobId, BlobReader, TreeFile, TreeFiles}
 pub(crate) use grep::TreeLine;
 pub(crate) use grep::{WordMatches, WordSearch};
 pub(crate) use history::{LineHistoryError, PastCommit};
+pub(crate) use tips::{ChangedEntry, EntryKind};
 
 use crate::process::{self, Failure, Limits, Sink};
 use crate::truncate::{self, CUT_MARK};
@@ -228,7 +230,7 @@ pub struct InvalidObjectId {
     value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ObjectId(String);
 
 impl FromStr for ObjectId {
@@ -245,7 +247,7 @@ impl FromStr for ObjectId {
 }
 
 /// The full id of a commit: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitId(ObjectId);
 
 /// How many leading characters of a commit id name it on one line, as `git log --oneline`
@@ -281,7 +283,7 @@ impl fmt::Display for CommitId {
 }
 
 /// The full id of a tree: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TreeId(ObjectId);
 
 impl TreeId {
@@ -1608,9 +1610,15 @@ fn stdout_naming(command: &mut Command, objects: &[&str]) -> Result<Vec<u8>, Git
 /// `objects` git said is missing, or [`GitError::CommandFailed`].
 fn failed_naming(command: &Command, output: &Output, objects: &[&str]) -> GitError {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let missing = ["bad object", "unknown revision", "Not a valid", "failed to unpack tree object"]
-        .iter()
-        .any(|complaint| stderr.contains(complaint));
+    let missing = [
+        "bad object",
+        "no such commit",
+        "unknown revision",
+        "Not a valid",
+        "failed to unpack tree object",
+    ]
+    .iter()
+    .any(|complaint| stderr.contains(complaint));
     match objects.iter().find(|object| stderr.contains(**object)) {
         Some(object) if missing => GitError::UnknownRevision { rev: (*object).to_owned() },
         _ => command_failed(command, output),
@@ -1626,10 +1634,30 @@ fn stdout_within(
     limit: usize,
     time_limit: Duration,
 ) -> Result<(Vec<u8>, bool), GitError> {
+    capture_within(command, None, objects, limit, time_limit)
+}
+
+/// All that git prints to stdout when fed `input`, stopping it once it has run for
+/// `time_limit`.
+fn stdout_fed_within(
+    command: &mut Command,
+    input: &[u8],
+    time_limit: Duration,
+) -> Result<Vec<u8>, GitError> {
+    capture_within(command, Some(input), &[], usize::MAX, time_limit).map(|(bytes, _)| bytes)
+}
+
+fn capture_within(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    objects: &[&str],
+    limit: usize,
+    time_limit: Duration,
+) -> Result<(Vec<u8>, bool), GitError> {
     let sink = UpTo { limit, bytes: Vec::new() };
     let timed_out =
         |command: &Command| GitError::TimedOut { command: describe(command), limit: time_limit };
-    let streamed = match process::stream(command, None, time_limit, sink, STDERR_LIMIT) {
+    let streamed = match process::stream(command, input, time_limit, sink, STDERR_LIMIT) {
         Ok(streamed) => streamed,
         Err(Failure::Spawn(source)) => return Err(spawn_failed(command, source)),
         Err(Failure::TimedOut) => return Err(timed_out(command)),

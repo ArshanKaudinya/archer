@@ -7,6 +7,7 @@
 
 mod accept;
 mod activity;
+mod closing;
 mod git_note;
 mod job;
 mod join;

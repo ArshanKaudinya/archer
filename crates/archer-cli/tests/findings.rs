@@ -431,6 +431,7 @@ fn show_json_prints_the_finding_object() {
     let mut expected =
         serde_json::to_value(finding::get(&store, ids[0]).unwrap().unwrap()).unwrap();
     expected["v"] = json!(1);
+    expected["last_verdict"] = json!(null);
     assert_eq!(json(&output), expected);
 }
 

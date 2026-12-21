@@ -445,8 +445,9 @@ The change's own findings are left out:
   different snapshot of the worktree are still shown.
 
 So a second review of an unchanged target, such as `archer review --force`, sends the same
-prompts as the first, and the [call cache](review.md#the-call-cache) answers every call
-without asking the model. A finding the model gives again is stored as the same finding,
+prompts as the first, unless a finding shown to the first has since had a verdict or been
+closed, as by that first review itself, and the
+[call cache](review.md#the-call-cache) answers every call without asking the model. A finding the model gives again is stored as the same finding,
 and a rejected one stays suppressed.
 
 ## Fitting it into the context window

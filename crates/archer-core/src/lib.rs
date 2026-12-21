@@ -8,6 +8,9 @@
 //! `docs/architecture.md` describes the design, says which parts of it are built, and lists
 //! these modules.
 
+// The test harness lists every test in one array, which passes the limit at 2048 tests.
+#![cfg_attr(test, allow(clippy::large_stack_arrays))]
+
 pub mod actionable;
 pub mod agent;
 pub mod closed_set;

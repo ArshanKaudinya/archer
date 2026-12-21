@@ -48,6 +48,7 @@ use crate::model::{
     YesNoQuestion,
 };
 use calibration::INVESTIGATED_KINDS;
+pub(crate) use grounding::MIN_EVIDENCE_CHARS;
 use investigation::investigate;
 pub(crate) use merge::evidence_overlaps;
 use passes::{Definition, PASSES};
