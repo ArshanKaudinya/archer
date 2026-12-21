@@ -351,6 +351,8 @@ your shell prompt, desktop notifications and git notes.
   codex, cursor, gemini ``.
 - `archer findings`, `archer ui` and an idle engine no longer read every finding ever
   stored, so they stay fast as findings build up.
+- `archer status --count` counts the findings without reading them, so that a shell prompt
+  stays quick however many there are.
 
 - The screens of `archer` and `archer ui` fit narrow terminals. The line of keys always shows
   `? help` and `q quit`, and as many others as fit, verdicts first, where 80 columns used to

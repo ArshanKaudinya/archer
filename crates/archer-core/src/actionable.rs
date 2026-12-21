@@ -8,9 +8,11 @@
 
 use std::path::Path;
 
+use rusqlite::params;
+
 use crate::finding::{self, Filter, Finding, FindingError, State};
 use crate::queue::RepoId;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
 /// The states a finding to act on can be in. A snoozed one counts only once its snooze has
@@ -47,6 +49,26 @@ pub fn findings(
     let mut found = in_scope(store, scope, &STATES)?;
     found.retain(|finding| !is_snooze_running(finding, now));
     Ok(found)
+}
+
+/// How many findings [`findings`] returns for the repository `repo`, counted without reading
+/// them, because a shell prompt asks before every command.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn count(store: &Store, repo: RepoId, now: Timestamp) -> Result<usize, StoreError> {
+    let sql = format!(
+        "SELECT count(*) FROM findings
+         WHERE repo_id = ?1 AND state IN ({})
+           AND (state != '{}' OR snoozed_until IS NULL OR snoozed_until <= ?2)",
+        finding::sql_list(&STATES),
+        State::Snoozed
+    );
+    let count: i64 = store.read(|conn| {
+        Ok(conn.query_row(&sql, params![repo.0, now.as_millis()], |row| row.get(0))?)
+    })?;
+    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 /// When the first snooze in `scope` that is still running at `now` ends, which is when
@@ -226,6 +248,27 @@ mod tests {
 
         assert_eq!(titles(&before), ["open", "delivered"]);
         assert_eq!(titles(&after), ["open", "delivered", "snoozed"]);
+    }
+
+    #[test]
+    fn the_count_is_of_the_findings_to_act_on_in_the_repository_at_that_time() {
+        let mut store = Store::open_in_memory().unwrap();
+        let repo = register(&mut store, SHOP);
+        let shop = job(&mut store, repo, SHOP, 'a');
+        for state in State::ALL {
+            let id = add(&mut store, &shop, state.as_str());
+            set_state(&mut store, id, state, None);
+        }
+        let running = add(&mut store, &shop, "snooze that ends");
+        set_state(&mut store, running, State::Snoozed, Some(at(60)));
+        let other_repo = register(&mut store, BLOG);
+        let blog = job(&mut store, other_repo, BLOG, 'b');
+        add(&mut store, &blog, "blog");
+
+        for (now, expected) in [(at(59), 3), (at(60), 4), (at(61), 4)] {
+            assert_eq!(count(&store, repo, now).unwrap(), expected);
+            assert_eq!(findings(&store, Scope::Repository(repo), now).unwrap().len(), expected);
+        }
     }
 
     #[test]

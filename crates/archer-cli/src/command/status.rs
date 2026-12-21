@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use archer_core::actionable::{self, Scope};
+use archer_core::actionable;
 use archer_core::config::{Config, ModelConfig};
 use archer_core::escape;
 use archer_core::git::Repo;
@@ -167,7 +167,7 @@ fn count_to_act_on(store: &Store, repo: &Repo) -> Result<usize, Failure> {
     let Some(id) = queue::find_repo(store, repo.common_dir())? else {
         return Ok(0);
     };
-    Ok(actionable::findings(store, Scope::Repository(id), Timestamp::now())?.len())
+    Ok(actionable::count(store, id, Timestamp::now())?)
 }
 
 fn to_lines(status: &Status) -> Vec<String> {

@@ -1587,7 +1587,7 @@ fn current_state(conn: &Connection, id: FindingId) -> rusqlite::Result<Option<St
 
 /// The states as a comma-separated list of SQL string literals. Safe to splice into SQL
 /// because the values come from [`State::as_str`].
-fn sql_list(states: &[State]) -> String {
+pub(crate) fn sql_list(states: &[State]) -> String {
     states.iter().map(|state| format!("'{state}'")).collect::<Vec<_>>().join(", ")
 }
 
