@@ -42,7 +42,7 @@ left out from the bottom of this order up (see
 | `past_findings` | Open and rejected findings on the changed files, with the reasons given, except the change's own | [Past findings](#past-findings) |
 | `tests` | The tests that cover the changed files, and whether this change touched them | Test file naming, imports and references in the code index |
 | `related_notes` | Notes linked from the scoped ones, and notes found by search | [Notes](#notes) |
-| `definitions` | Signatures of the functions and types the changed lines call | The code index |
+| `definitions` | The functions and types the changed lines use: whole and numbered when they are at most 12 lines and the diff does not already show them, otherwise by signature. Up to 10 per file | The code index |
 | `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range and 8 per file |
 | `lookup` | Only in the [whole-change pass](review.md#whole-change-pass)'s answer: a file, the uses of a name, notes or line history that its plan asked for | The reviewed commit, the code index, the notes and `git log -L`, as the sources above read them |
 
@@ -468,8 +468,8 @@ and `left_out` says which took how many tokens.
 When a call's context does not fit, items are left out in this order until it does:
 
 1. `line_history`
-2. `definitions`
-3. `callers` beyond the first 3 of each symbol
+2. `callers` beyond the first 3 of each symbol
+3. `definitions`
 4. `related_notes`
 5. `tests`
 6. `past_findings`

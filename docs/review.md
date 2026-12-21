@@ -533,8 +533,8 @@ reported, as the repository holds it, not as the prompt shows it, so that a titl
 found whole: the path of each file of the diff, and its old path when it was renamed, as git
 gives them; each side of each hunk of the diff, its context lines with its added lines and
 with its removed lines, without markers or line numbers; the title of each context item,
-which may name a path, such as a note's file; the callers' code without the line numbers in
-front of it; the intent with its escaped line breaks read as breaks, its requests apart from
+which may name a path, such as a note's file; the code of callers and definitions without the
+line numbers in front of it; the intent with its escaped line breaks read as breaks, its requests apart from
 the rest; and the answers to the
 whole-change pass's lookups, a file read without the line numbers in front of it. Removed
 lines count because the model reads them too, and an instruction a change deletes can still
@@ -663,7 +663,7 @@ changed file, such as a common `return None`, never counts, nor two lines from t
 put together. The sources are listed once, in `review/refute.rs`. Every other item is prose,
 such as the intent, notes, rules and past findings, so a commit message that says a guard
 exists does not count; changed symbols show signatures before the change too, and
-definitions only signatures.
+definitions are of other code, the long ones only signatures.
 
 Some lines never count wherever they are shown, so the model cannot answer with the code the
 claim accuses or with code the change took away:

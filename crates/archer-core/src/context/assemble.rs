@@ -1741,11 +1741,11 @@ impl Limit {
                 code::MAX_SYMBOLS_PER_FILE
             ),
             Limit::Names => format!(
-                "definitions of {count} names in {} past the first {} names or {} signatures \
+                "definitions of {count} names in {} past the first {} names or {} definitions \
                  per file",
                 files(),
                 code::MAX_NAMES_PER_FILE,
-                code::MAX_SIGNATURES_PER_FILE
+                code::MAX_DEFINITIONS_PER_FILE
             ),
             Limit::AmbiguousNames => format!(
                 "definitions of {count} names in {}, each defined in more than {} places",

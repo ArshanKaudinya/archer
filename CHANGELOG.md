@@ -295,6 +295,10 @@ your shell prompt, desktop notifications and git notes.
 
 ### Changed
 
+- The reviewer is shown the short functions and types that changed lines use whole, up to 12
+  lines, rather than by their signatures alone, unless the diff already shows them. When
+  context has to be left out for room, these definitions now go after the callers beyond the
+  first 3 of each symbol, not before.
 - An invalid global config holds reviews until you fix it, instead of failing them.
 - An invalid repository config is ignored with a warning, so no repository can stop Archer.
 - A repository's file with an unknown key in any table it may set, `[review]` included, is

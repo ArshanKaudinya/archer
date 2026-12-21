@@ -1,7 +1,9 @@
-//! Reading the places that may use a changed symbol out of the new tree, as excerpts.
+//! Reading code out of the new tree: the places that may use a changed symbol, as excerpts,
+//! and short definitions.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::ops::RangeInclusive;
 
 use super::LeftOut;
 use crate::diff::{escape_for_prompt, escape_path};
@@ -15,12 +17,11 @@ pub(super) const MAX_SITES: usize = 5;
 const MAX_SITES_TRIED: usize = 20;
 /// Lines shown on either side of a call site.
 const SITE_CONTEXT_LINES: u32 = 3;
-/// A line of a call site is cut to this many bytes, so one minified line cannot fill the
-/// prompt.
-const MAX_SITE_LINE_BYTES: usize = 240;
-/// A file larger than this shows no call sites; the index does not parse it either.
+/// A line of code is cut to this many bytes, so one minified line cannot fill the prompt.
+const MAX_LINE_BYTES: usize = 240;
+/// A file larger than this shows no code; the index does not parse it either.
 const MAX_BLOB_BYTES: u64 = 1 << 20;
-/// Bytes read from files for call sites in one gather. Each file is read once, so this
+/// Bytes read from files for call sites and definitions in one gather. Each file is read once, so this
 /// covers hundreds of files of typical size, and bounds the time a change touching many
 /// widely used symbols spends reading.
 pub(super) const MAX_BYTES_READ: u64 = 32 << 20;
@@ -52,7 +53,7 @@ enum Read {
     Unreadable,
 }
 
-/// Reads call sites from the new tree through one `git cat-file`, reading each file at
+/// Reads call sites and definitions from the new tree through one `git cat-file`, reading each file at
 /// most once.
 pub(super) struct SiteReader<'r> {
     repo: &'r Repo,
@@ -112,6 +113,18 @@ impl<'r> SiteReader<'r> {
                 Some(Excerpt { text: window.render(content), sites: window.sites.len() })
             })
             .collect()
+    }
+
+    /// The path and first line of `lines`, then those lines of the file at `path`, numbered
+    /// as in the diff. `None` when the file cannot be shown or ends before them.
+    pub(super) fn numbered(&mut self, path: &str, lines: &RangeInclusive<u32>) -> Option<String> {
+        let content = lines_of(self.content(path)?);
+        if usize::try_from(*lines.end()).ok()? > content.len() {
+            return None;
+        }
+        let mut text = format!("{}:{}", escape_path(path), lines.start());
+        push_numbered(&mut text, &content, lines);
+        Some(text)
     }
 
     /// The content of the file at `path` in the tree, or `None` when it cannot be shown.
@@ -192,23 +205,27 @@ struct Window<'s> {
 impl Window<'_> {
     /// The path and the sites' lines, then the lines around them, numbered as in the diff.
     fn render(&self, content: &[u8]) -> String {
-        let lines = lines_of(content);
         let mut sites = self.sites.clone();
         sites.sort_unstable();
         let sites: Vec<String> = sites.iter().map(ToString::to_string).collect();
-        let width = self.last.to_string().len();
         let mut text = format!("{}:{}", escape_path(self.path), sites.join(", "));
-        for number in self.first..=self.last {
-            let Some(raw) = usize::try_from(number - 1).ok().and_then(|at| lines.get(at)) else {
-                break;
-            };
-            let shown = truncate::to_bytes_marked(
-                &escape_for_prompt(&String::from_utf8_lossy(raw)),
-                MAX_SITE_LINE_BYTES,
-            );
-            let _ = write!(text, "\n{number:>width$}{NUMBER_SEPARATOR}{shown}");
-        }
+        push_numbered(&mut text, &lines_of(content), &(self.first..=self.last));
         text
+    }
+}
+
+/// Adds `lines` of a file whose lines are `content` to `text`, each on a line of its own
+/// after its number, escaped and cut to [`MAX_LINE_BYTES`].
+fn push_numbered(text: &mut String, content: &[&[u8]], lines: &RangeInclusive<u32>) {
+    let width = lines.end().to_string().len();
+    for number in lines.clone() {
+        let raw = number.checked_sub(1).and_then(|at| content.get(usize::try_from(at).ok()?));
+        let Some(raw) = raw else { break };
+        let shown = truncate::to_bytes_marked(
+            &escape_for_prompt(&String::from_utf8_lossy(raw)),
+            MAX_LINE_BYTES,
+        );
+        let _ = write!(text, "\n{number:>width$}{NUMBER_SEPARATOR}{shown}");
     }
 }
 
@@ -330,7 +347,7 @@ mod tests {
         assert_eq!(reader.bytes_read, 8 + 6);
         assert_eq!(
             reader.left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["call sites in files read past the first 32 MiB are not shown"]
+            ["code in files read past the first 32 MiB is not shown"]
         );
     }
 

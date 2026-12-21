@@ -1,5 +1,5 @@
 //! What the code index says about a change: the symbols it changes (`changed_symbols`), the
-//! places that use them (`callers`), and the signatures of what its new lines use
+//! places that use them (`callers`), and the definitions of what its new lines use
 //! (`definitions`). `docs/context.md` describes the three sources.
 //!
 //! Everything is read from the trees of the change, never from the worktree. Names,
@@ -42,9 +42,11 @@ pub(super) const MAX_SYMBOLS_PER_FILE: usize = 20;
 const CANDIDATE_POOL: usize = 1000;
 /// A name defined in more places than this is too ambiguous for its definitions to help.
 pub(super) const MAX_DEFINITIONS_PER_NAME: usize = 5;
-/// Signatures shown per changed file.
-pub(super) const MAX_SIGNATURES_PER_FILE: usize = 10;
-/// Names whose definitions are looked up per changed file: enough to fill the signatures
+/// Definitions shown per changed file.
+pub(super) const MAX_DEFINITIONS_PER_FILE: usize = 10;
+/// A definition of at most this many lines is shown whole, and a longer one by its signature.
+const MAX_LINES_SHOWN_WHOLE: usize = 12;
+/// Names whose definitions are looked up per changed file: enough to fill the definitions
 /// even when many names are defined outside the repository or are too ambiguous.
 pub(super) const MAX_NAMES_PER_FILE: usize = 30;
 /// How long `git grep` may search for the callers of functions in files the index does not
@@ -165,7 +167,7 @@ pub(crate) enum LeftOut {
         error: CodeError,
     },
     /// Names the new lines of one file use whose definitions are not shown, past the
-    /// names looked up or the signatures shown.
+    /// names looked up or the definitions shown.
     Names {
         /// The changed file.
         path: String,
@@ -184,17 +186,18 @@ pub(crate) enum LeftOut {
     Grep(GitError),
     /// `git grep` ran out of time, so files the code index does not read may miss callers.
     GrepStopped,
-    /// The files of the new tree could not be listed, so no call sites are shown.
+    /// The files of the new tree could not be listed, so no call sites are shown, and
+    /// definitions only by their signatures.
     Tree(GitError),
-    /// A file holding call sites could not be read, so they are not shown.
+    /// A file holding call sites or definitions could not be read, so its code is not shown.
     Unreadable {
         /// The file.
         path: String,
         /// What failed.
         error: GitError,
     },
-    /// Files past the bytes read for call sites in one review were not read, so their
-    /// call sites are not shown.
+    /// Files past the bytes read for call sites and definitions in one review were not read,
+    /// so their code is not shown.
     ReadLimit,
     /// A file of either tree whose content is not in this partial clone, so the index
     /// does not read it and no call site in it is shown.
@@ -281,7 +284,7 @@ impl fmt::Display for LeftOut {
             LeftOut::Names { path, count } => write!(
                 f,
                 "{}: names its new lines use whose definitions are not shown, past the first \
-                 {MAX_NAMES_PER_FILE} names or {MAX_SIGNATURES_PER_FILE} signatures: {count} of them",
+                 {MAX_NAMES_PER_FILE} names or {MAX_DEFINITIONS_PER_FILE} definitions: {count} of them",
                 shown(path)
             ),
             LeftOut::Ambiguous { path, count } => write!(
@@ -304,19 +307,19 @@ impl fmt::Display for LeftOut {
             ),
             LeftOut::Tree(error) => write!(
                 f,
-                "no call sites are shown, because the files of the tree after the change could \
-                 not be listed: {}",
+                "no call sites are shown, and definitions only by their signatures, because the \
+                 files of the tree after the change could not be listed: {}",
                 shown(&error.to_string())
             ),
             LeftOut::Unreadable { path, error } => write!(
                 f,
-                "{}: call sites in it are not shown, because it could not be read: {}",
+                "{}: its code is not shown, because it could not be read: {}",
                 shown(path),
                 shown(&error.to_string())
             ),
             LeftOut::ReadLimit => write!(
                 f,
-                "call sites in files read past the first {} MiB are not shown",
+                "code in files read past the first {} MiB is not shown",
                 MAX_BYTES_READ >> 20
             ),
             LeftOut::NotInClone { path } => write!(
@@ -362,9 +365,10 @@ pub(crate) enum CodeError {
 ///   next 2 in an item the budget drops earlier. In a file the index did not parse, whether
 ///   for its language or its size, the functions around the changed lines are guessed from
 ///   the hunks and found with `git grep`.
-/// - **Definitions:** one item per changed file, with the signatures of at most 10 names its
-///   added lines use, the closest definition first: in the same file, then the same folder,
-///   then anywhere. Names changed by this change, and names defined in more than 5 places,
+/// - **Definitions:** one item per changed file, with at most 10 definitions of names its
+///   added lines use, the closest first: in the same file, then the same folder, then
+///   anywhere. One of at most 12 lines that the diff does not already show is shown whole,
+///   and any other by its signature. Names changed by this change, and names defined in more than 5 places,
 ///   are left out.
 ///
 /// Failures that leave out part of the context, such as one file that cannot be read, are
@@ -459,7 +463,6 @@ pub(super) fn gather_within(
             }
         }
     }
-    left_out.append(&mut reader.left_out);
 
     let changed_names: HashSet<&str> = files
         .iter()
@@ -469,7 +472,7 @@ pub(super) fn gather_within(
         })
         .collect();
     for file in &files {
-        match definitions_item(store, head, file, &changed_names, &mut left_out) {
+        match definitions_item(store, head, file, request.files, &changed_names, &mut reader) {
             Ok(item) => items.extend(item),
             Err(error) => left_out.push(LeftOut::Failed {
                 path: file.path().to_owned(),
@@ -478,6 +481,7 @@ pub(super) fn gather_within(
             }),
         }
     }
+    left_out.append(&mut reader.left_out);
     let names_outside_tests =
         files.into_iter().map(|file| (file.path().to_owned(), file.names_outside_tests)).collect();
     CodeContext { items, left_out, names_outside_tests, touched }
@@ -934,12 +938,38 @@ impl Nearness {
     }
 }
 
+/// Whether the hunks of `files` show every one of `lines` of the file at `path` after the
+/// change.
+fn shows(files: &[FileDiff], path: &str, lines: &RangeInclusive<u32>) -> bool {
+    files.iter().filter(|file| file.new_path.as_deref() == Some(path)).any(|file| {
+        file.hunks.iter().any(|hunk| {
+            hunk.new_start <= *lines.start()
+                && *lines.end() < hunk.new_start.saturating_add(hunk.new_len)
+        })
+    })
+}
+
+/// The definition whole when it is short and `diff` does not already show it, or its
+/// signature.
+fn describe_definition(
+    found: &Located<Definition>,
+    diff: &[FileDiff],
+    reader: &mut SiteReader<'_>,
+) -> String {
+    let Located { path, item: Definition { lines, signature, .. } } = found;
+    let whole = lines.clone().count() <= MAX_LINES_SHOWN_WHOLE && !shows(diff, path, lines);
+    whole.then(|| reader.numbered(path, lines)).flatten().unwrap_or_else(|| {
+        format!("{}:{}  {}", escape_path(path), lines.start(), escape_for_prompt(signature))
+    })
+}
+
 fn definitions_item(
     store: &Store,
     head: &IndexedTree,
     file: &ChangedFile<'_>,
+    diff: &[FileDiff],
     changed_names: &HashSet<&str>,
-    left_out: &mut Vec<LeftOut>,
+    reader: &mut SiteReader<'_>,
 ) -> Result<Option<Item>, IndexError> {
     let (Some(path), Found::Symbols(_)) = (file.diff.new_path.as_deref(), &file.found) else {
         return Ok(None);
@@ -981,31 +1011,24 @@ fn definitions_item(
         );
     }
     shown.sort_by_key(|(nearness, order, _)| (*nearness, *order));
-    let names_with_signatures: HashSet<usize> = shown.iter().map(|(_, order, _)| *order).collect();
-    shown.truncate(MAX_SIGNATURES_PER_FILE);
+    let names_defined: HashSet<usize> = shown.iter().map(|(_, order, _)| *order).collect();
+    shown.truncate(MAX_DEFINITIONS_PER_FILE);
     let names_shown: HashSet<usize> = shown.iter().map(|(_, order, _)| *order).collect();
     let not_shown = names.len().saturating_sub(MAX_NAMES_PER_FILE)
-        + names_with_signatures.difference(&names_shown).count();
+        + names_defined.difference(&names_shown).count();
     if not_shown > 0 {
-        left_out.push(LeftOut::Names { path: path.to_owned(), count: not_shown });
+        reader.left_out.push(LeftOut::Names { path: path.to_owned(), count: not_shown });
     }
     if shown.is_empty() {
         if !ambiguous.is_empty() {
-            left_out.push(LeftOut::Ambiguous { path: path.to_owned(), count: ambiguous.len() });
+            reader
+                .left_out
+                .push(LeftOut::Ambiguous { path: path.to_owned(), count: ambiguous.len() });
         }
         return Ok(None);
     }
-    let mut lines: Vec<String> = shown
-        .iter()
-        .map(|(_, _, found)| {
-            format!(
-                "{}:{}  {}",
-                escape_path(&found.path),
-                found.item.lines.start(),
-                escape_for_prompt(&found.item.signature)
-            )
-        })
-        .collect();
+    let mut lines: Vec<String> =
+        shown.iter().map(|(_, _, found)| describe_definition(found, diff, reader)).collect();
     if !ambiguous.is_empty() {
         lines.push(format!(
             "Not shown, each defined in more than {MAX_DEFINITIONS_PER_NAME} places: {}",
@@ -1584,9 +1607,14 @@ pub fn checkout(total: u32) -> u32 {
             [(
                 "Definitions used in src/shop/checkout.rs",
                 "\
-src/shop/checkout.rs:1  fn helper(x: u32) -> u32
-src/shop/tax.rs:1  pub fn tax(x: u32) -> u32
-src/far/far.rs:1  pub fn far(x: u32) -> u32
+src/shop/checkout.rs:1
+1  \tfn helper(x: u32) -> u32 {
+2  \t    x
+3  \t}
+src/shop/tax.rs:1
+1  \tpub fn tax(x: u32) -> u32 { x }
+src/far/far.rs:1
+1  \tpub fn far(x: u32) -> u32 { x }
 Not shown, each defined in more than 5 places: new"
             )]
         );
@@ -1594,7 +1622,45 @@ Not shown, each defined in more than 5 places: new"
     }
 
     #[test]
-    fn signatures_past_the_first_ten_are_left_out_and_said_so() {
+    fn a_short_definition_the_diff_does_not_show_is_shown_whole_and_a_long_one_by_its_signature() {
+        let long = format!("pub fn audit() {{\n{}}}\n", "    step();\n".repeat(11));
+        let context = gathered(
+            &[
+                ("src/log.rs", "pub fn error(fields: &Fields) {\n    print(fields.all());\n}\n"),
+                ("src/fields.rs", "pub struct Fields {\n    pub card: String,\n}\n"),
+                ("src/audit.rs", long.as_str()),
+                ("src/pay.rs", "fn cap() -> u32 {\n    1\n}\npub fn pay() {}\n"),
+            ],
+            &[(
+                "src/pay.rs",
+                Some(
+                    "fn cap() -> u32 {\n    1\n}\npub fn pay(fields: Fields) {\n    \
+                     error(&fields);\n    audit();\n    cap();\n}\n",
+                ),
+            )],
+        );
+
+        assert_eq!(
+            shown(&context, Source::Definitions),
+            [(
+                "Definitions used in src/pay.rs",
+                "\
+src/pay.rs:1  fn cap() -> u32
+src/fields.rs:1
+1  \tpub struct Fields {
+2  \t    pub card: String,
+3  \t}
+src/log.rs:1
+1  \tpub fn error(fields: &Fields) {
+2  \t    print(fields.all());
+3  \t}
+src/audit.rs:1  pub fn audit()"
+            )]
+        );
+    }
+
+    #[test]
+    fn definitions_past_the_first_ten_are_left_out_and_said_so() {
         let helpers =
             (0..12).map(|n| format!("fn h{n:02}() -> u32 {{ 0 }}\n")).collect::<Vec<_>>().concat();
         let calls: String = (0..12).map(|n| format!("h{n:02}()")).collect::<Vec<_>>().join(" + ");
@@ -1606,13 +1672,13 @@ Not shown, each defined in more than 5 places: new"
 
         let definitions = shown(&context, Source::Definitions);
         let lines: Vec<&str> = definitions[0].1.lines().collect();
-        assert_eq!(lines.len(), 10);
-        assert_eq!(lines[0], "src/sum.rs:1  fn h00() -> u32");
-        assert_eq!(lines[9], "src/sum.rs:10  fn h09() -> u32");
+        assert_eq!(lines.len(), 20);
+        assert_eq!(lines[..2], ["src/sum.rs:1", "1  \tfn h00() -> u32 { 0 }"]);
+        assert_eq!(lines[18..], ["src/sum.rs:10", "10  \tfn h09() -> u32 { 0 }"]);
         assert_eq!(
             left_out(&context),
             ["src/sum.rs: names its new lines use whose definitions are not shown, past the \
-                 first 30 names or 10 signatures: 2 of them"]
+                 first 30 names or 10 definitions: 2 of them"]
         );
     }
 
@@ -1991,7 +2057,10 @@ end
 
         assert_eq!(
             shown(&context, Source::Definitions),
-            [("Definitions used in src/pay/till.rs", "src/pay/till.rs:1  fn fee() -> u32")]
+            [(
+                "Definitions used in src/pay/till.rs",
+                "src/pay/till.rs:1\n1  \tfn fee() -> u32 {\n2  \t    1\n3  \t}"
+            )]
         );
     }
 

@@ -33,7 +33,7 @@ pub enum Source {
     Tests,
     /// Notes linked from the scoped ones, or found by search.
     RelatedNotes,
-    /// Signatures of what the changed lines call.
+    /// Definitions of what the changed lines call: short ones whole, others by signature.
     Definitions,
     /// Earlier commits on the changed lines.
     LineHistory,
@@ -240,8 +240,8 @@ impl Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Tier {
     LineHistory,
-    Definitions,
     CallersBeyondFirst,
+    Definitions,
     RelatedNotes,
     Tests,
     PastFindings,

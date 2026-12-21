@@ -91,7 +91,7 @@ impl RefutationVerdict {
 /// use a changed symbol, read from the reviewed commit, each window of lines under its path
 /// and numbered. Every other source is prose, such as the intent, notes, rules and past
 /// findings, or shows code before the change, as the changed symbols' old and removed
-/// signatures do, or only signatures, as definitions do.
+/// signatures do, or only signatures, as long definitions do.
 const PREVENTING_SOURCES: [Source; 1] = [Source::Callers];
 
 /// The starts of a line that is only a comment, which never prevents anything. Best effort:
