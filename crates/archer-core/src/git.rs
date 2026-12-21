@@ -12,7 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
@@ -27,7 +28,7 @@ pub(crate) use grep::TreeLine;
 pub(crate) use grep::{WordMatches, WordSearch};
 pub(crate) use history::{LineHistoryError, PastCommit};
 
-use crate::process::{self, Failure, Limits};
+use crate::process::{self, Failure, Limits, Sink};
 use crate::truncate::{self, CUT_MARK};
 
 const STDERR_LIMIT: usize = 2048;
@@ -77,6 +78,15 @@ const DIFF_FLAGS: &[&str] = &[
     "--inter-hunk-context=10",
 ];
 
+/// How many files, added and deleted, git compares the contents of to pair them as renames,
+/// whatever `diff.renameLimit` says: the time that takes grows with the square of the files.
+/// Files moved unchanged, or under a name of their own, are paired however many there are.
+const RENAME_LIMIT: &str = "-l400";
+
+/// How long git may take to list or print a change. Comparing [`RENAME_LIMIT`] files of 14 KB
+/// takes it 1 s, and of 100 KB 6 s.
+const DIFF_TIME_LIMIT: Duration = Duration::from_secs(30);
+
 /// Why a git operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -106,7 +116,7 @@ pub enum GitError {
         stderr: String,
     },
     /// Git ran past its time limit and was stopped.
-    #[error("`{command}` did not finish within {limit:?} and was stopped")]
+    #[error("git did not finish within {limit:?} and was stopped: `{command}`")]
     TimedOut {
         /// The command line that was run.
         command: String,
@@ -550,6 +560,8 @@ impl Repo {
             "--no-notes",
             "--no-mailmap",
             "--encoding=UTF-8",
+            // Even with `-s`, git would compare the contents of moved files.
+            "--no-renames",
             "--format=%P%x00%an%x00%at%x00%ct%x00%s%x00%b",
             id.as_str(),
         ])?;
@@ -776,12 +788,21 @@ impl Repo {
     ///
     /// # Errors
     ///
-    /// [`GitError::UnknownRevision`] when an object does not exist, or another [`GitError`].
+    /// [`GitError::UnknownRevision`] when an object does not exist, [`GitError::TimedOut`]
+    /// when git runs past [`DIFF_TIME_LIMIT`], or another [`GitError`].
     pub(crate) fn diff_paths(&self, spec: &DiffSpec) -> Result<Vec<DiffPath>, GitError> {
+        self.diff_paths_within(spec, DIFF_TIME_LIMIT)
+    }
+
+    fn diff_paths_within(
+        &self,
+        spec: &DiffSpec,
+        time_limit: Duration,
+    ) -> Result<Vec<DiffPath>, GitError> {
         let (args, objects) = self.diff_args(spec, &["--name-status", "-z", "-M"])?;
         let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
         let mut command = self.git(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-        let stdout = stdout_naming(&mut command, &objects)?;
+        let (stdout, _) = stdout_within(&mut command, &objects, usize::MAX, time_limit)?;
         let text = String::from_utf8_lossy(&stdout);
         let mut fields = text.split('\0').filter(|field| !field.is_empty());
         let mut listed = Vec::new();
@@ -827,7 +848,8 @@ impl Repo {
     ///
     /// # Errors
     ///
-    /// [`GitError::UnknownRevision`] when an object does not exist, or another [`GitError`].
+    /// [`GitError::UnknownRevision`] when an object does not exist, [`GitError::TimedOut`]
+    /// when git runs past [`DIFF_TIME_LIMIT`], or another [`GitError`].
     pub(crate) fn diff(
         &self,
         spec: &DiffSpec,
@@ -835,6 +857,18 @@ impl Repo {
         pathspecs: &[String],
         content: Content,
         limit: usize,
+    ) -> Result<DiffText, GitError> {
+        self.diff_within(spec, attributes, pathspecs, content, limit, DIFF_TIME_LIMIT)
+    }
+
+    fn diff_within(
+        &self,
+        spec: &DiffSpec,
+        attributes: &Attributes,
+        pathspecs: &[String],
+        content: Content,
+        limit: usize,
+        time_limit: Duration,
     ) -> Result<DiffText, GitError> {
         let mut flags = vec!["-p"];
         flags.extend(DIFF_FLAGS);
@@ -872,7 +906,7 @@ impl Repo {
             command.env_remove(variable);
         }
         let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
-        let (stdout, cut) = stdout_within(&mut command, &objects, limit)?;
+        let (stdout, cut) = stdout_within(&mut command, &objects, limit, time_limit)?;
         let whole = if cut { whole_files(&stdout) } else { &stdout[..] };
         let rest = &stdout[whole.len()..];
         let unfinished =
@@ -909,7 +943,7 @@ impl Repo {
             }
         };
         let mut args: Vec<String> =
-            command.iter().chain(flags).map(|&arg| arg.to_owned()).collect();
+            command.iter().chain(flags).chain(&[RENAME_LIMIT]).map(|&arg| arg.to_owned()).collect();
         args.extend(objects.iter().cloned());
         Ok((args, objects))
     }
@@ -1499,55 +1533,58 @@ fn failed_naming(command: &Command, output: &Output, objects: &[&str]) -> GitErr
     }
 }
 
-/// Like [`stdout_naming`], but keeps at most `limit` bytes of stdout, and kills git once it
-/// prints more. Returns what was kept and whether git was killed, its status then unread.
+/// Like [`stdout_naming`], but keeps at most `limit` bytes of stdout, and stops git once it
+/// prints more or has run for `time_limit`. Returns what was kept and whether git printed
+/// more, how it ended then being of no interest.
 fn stdout_within(
     command: &mut Command,
     objects: &[&str],
     limit: usize,
+    time_limit: Duration,
 ) -> Result<(Vec<u8>, bool), GitError> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = process::spawn(command).map_err(|source| spawn_failed(command, source))?;
-    let cwd = command.get_current_dir().unwrap_or(Path::new(".")).to_owned();
-    let read_failed =
-        |source| GitError::Io { action: "read the output of git in", path: cwd.clone(), source };
-    let stderr = child.stderr.take();
-    let stdout = child.stdout.take();
-    let (stdout, stderr) = thread::scope(|scope| {
-        let errors = scope.spawn(move || {
-            let mut kept = Vec::new();
-            if let Some(mut pipe) = stderr {
-                let _ = (&mut pipe).take(STDERR_LIMIT as u64).read_to_end(&mut kept);
-                let _ = io::copy(&mut pipe, &mut io::sink());
-            }
-            kept
-        });
-        let mut bytes = Vec::new();
-        let read = stdout.map_or(Ok(0), |pipe| {
-            pipe.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
-                .read_to_end(&mut bytes)
-        });
-        if read.is_err() || bytes.len() > limit {
-            // Killing fails only when git has just exited.
-            let _ = child.kill();
+    let sink = UpTo { limit, bytes: Vec::new() };
+    let timed_out =
+        |command: &Command| GitError::TimedOut { command: describe(command), limit: time_limit };
+    let streamed = match process::stream(command, None, time_limit, sink, STDERR_LIMIT) {
+        Ok(streamed) => streamed,
+        Err(Failure::Spawn(source)) => return Err(spawn_failed(command, source)),
+        Err(Failure::TimedOut) => return Err(timed_out(command)),
+        Err(Failure::Io(source)) => {
+            return Err(GitError::Io {
+                action: "read the output of git in",
+                path: command.get_current_dir().unwrap_or(Path::new(".")).to_owned(),
+                source,
+            });
         }
-        let stderr = errors.join().unwrap_or_default();
-        (read.map(|_| bytes), stderr)
-    });
-    let status = child.wait().map_err(&read_failed)?;
-    let mut stdout = stdout.map_err(read_failed)?;
-    if stdout.len() > limit {
-        stdout.truncate(limit);
-        return Ok((stdout, true));
+    };
+    let mut bytes = streamed.stdout.bytes;
+    if bytes.len() > limit {
+        bytes.truncate(limit);
+        return Ok((bytes, true));
     }
+    let Some(status) = streamed.status else { return Err(timed_out(command)) };
     if !status.success() {
-        return Err(failed_naming(
-            command,
-            &Output { status, stdout: Vec::new(), stderr },
-            objects,
-        ));
+        let output = Output { status, stdout: Vec::new(), stderr: streamed.stderr.bytes };
+        return Err(failed_naming(command, &output, objects));
     }
-    Ok((stdout, false))
+    Ok((bytes, false))
+}
+
+/// Takes output until it holds more than `limit` bytes.
+struct UpTo {
+    limit: usize,
+    bytes: Vec<u8>,
+}
+
+impl Sink for UpTo {
+    fn take(&mut self, bytes: &[u8]) -> ControlFlow<()> {
+        self.bytes.extend_from_slice(bytes);
+        if self.bytes.len() > self.limit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
 }
 
 /// The start of the diff `printed` that holds only whole files: up to the last file header.
@@ -2681,6 +2718,88 @@ mod tests {
                 DiffPath { old_path: None, new_path: path("new.rs") },
             ]
         );
+    }
+
+    /// A commit that moves `files` files, each changed a little on the way.
+    fn commit_moving_files(dir: &Path, files: usize) -> CommitId {
+        let body = |file: usize| {
+            (0..20).fold(String::new(), |text, line| text + &format!("file {file} line {line}\n"))
+        };
+        for folder in ["old", "new"] {
+            fs::create_dir(dir.join(folder)).expect("mkdir");
+        }
+        for file in 0..files {
+            write(dir, &format!("old/{file}.txt"), &body(file));
+        }
+        commit_all(dir, "Add files");
+        for file in 0..files {
+            fs::remove_file(dir.join(format!("old/{file}.txt"))).expect("remove");
+            write(dir, &format!("new/moved-{file}.txt"), &(body(file) + "one more\n"));
+        }
+        commit_all(dir, "Move files")
+    }
+
+    #[test]
+    fn renames_are_paired_up_to_a_fixed_number_of_files_whatever_the_settings_say() {
+        for (files, paired) in [(400, true), (401, false)] {
+            let dir = new_repo();
+            run_git(dir.path(), &["config", "diff.renameLimit", if paired { "1" } else { "0" }]);
+            let spec = DiffSpec::Commit(commit_moving_files(dir.path(), files));
+            let repo = Repo::discover(dir.path()).expect("discover");
+
+            let listed = repo.diff_paths(&spec).expect("paths");
+            let text = diff_of(&repo, &spec, "HEAD").expect("diff");
+
+            let renamed =
+                listed.iter().filter(|file| file.old_path.is_some() && file.new_path.is_some());
+            assert_eq!(renamed.count(), if paired { files } else { 0 });
+            assert_eq!(listed.len(), if paired { files } else { 2 * files });
+            assert_eq!(text.contains("\nrename from "), paired);
+        }
+    }
+
+    #[test]
+    fn a_change_git_cannot_diff_in_time_is_given_up() {
+        let (_dir, repo, _, second) = repo_with_function_change();
+        let attributes = repo.attributes_of(second.as_str()).expect("attributes");
+        let spec = DiffSpec::Commit(second);
+
+        let listed = repo.diff_paths_within(&spec, Duration::ZERO).map(drop);
+        let diffed = repo
+            .diff_within(&spec, &attributes, &[], Content::AsGitSays, 1 << 20, Duration::ZERO)
+            .map(drop);
+
+        for read in [listed, diffed] {
+            assert!(
+                matches!(read, Err(GitError::TimedOut { limit: Duration::ZERO, .. })),
+                "{read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_that_never_stops_printing_is_stopped_past_the_limit() {
+        let mut command = Command::new("yes");
+
+        let read = stdout_within(&mut command, &[], 3, Duration::from_secs(60)).expect("cut");
+
+        assert_eq!(read, (b"y\ny".to_vec(), true));
+    }
+
+    #[test]
+    fn commit_info_never_compares_the_contents_of_moved_files() {
+        let dir = new_repo();
+        let commit = commit_moving_files(dir.path(), 2);
+        let listing = run_git(dir.path(), &["ls-tree", "-r", "HEAD"]);
+        for blob in listing.lines().filter_map(|line| line.split_whitespace().nth(2)) {
+            let (folder, name) = blob.split_at(2);
+            fs::remove_file(dir.path().join(".git/objects").join(folder).join(name))
+                .expect("remove the blob");
+        }
+
+        let info = Repo::discover(dir.path()).unwrap().commit_info(&commit).expect("info");
+
+        assert_eq!(info.subject, "Move files");
     }
 
     #[test]

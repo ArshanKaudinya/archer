@@ -428,6 +428,12 @@ your shell prompt, desktop notifications and git notes.
   per review and 8 million in all, parses for at most 30 seconds per review, both trees of
   the change together, and stops retrying a file that runs out of time twice. `archer
   context` says what each limit left out, once per review, and how to free a full index.
+- A commit that moves hundreds of files no longer holds up every review for minutes. Git
+  compared the contents of every moved file with every other, several times per review.
+  Archer now lets it do so for at most 400 files, whatever `diff.renameLimit` says, showing
+  the renamed and changed files past that as deleted and added, never does so to read a
+  commit's message, and stops git after 30 seconds, failing that review alone, without a
+  retry.
 - In a partial clone, `archer context` counts the files whose code the index could not read
   because the clone lacks them, instead of leaving them out silently.
 - A model call whose prompt Ollama may have cut, losing the instructions, no longer gives

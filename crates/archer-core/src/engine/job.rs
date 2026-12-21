@@ -1336,9 +1336,7 @@ fn kind(failure: &Failure) -> Kind {
         Failure::Git(
             GitError::Io { .. }
             // Installing git fixes it, without any change to the repository.
-            | GitError::GitNotFound
-            // Git stopped at its time limit may finish another time.
-            | GitError::TimedOut { .. },
+            | GitError::GitNotFound,
         )
         // Rules or notes would be missing from a review now, and never added after.
         | Failure::ModelOutage(_)
@@ -1350,6 +1348,8 @@ fn kind(failure: &Failure) -> Kind {
         Failure::Git(
             // Git ran and refused; it answers the same way until the user acts.
             GitError::CommandFailed { .. }
+            // The same change takes git as long again, and holds up every other job meanwhile.
+            | GitError::TimedOut { .. }
             // The commit or the worktree is gone.
             | GitError::UnknownRevision { .. }
             | GitError::NotARepository { .. }
@@ -2526,6 +2526,16 @@ mod tests {
             command: "git diff-tree".to_owned(),
             status: std::process::ExitStatus::from_raw(128 << 8),
             stderr: "fatal: this operation must be run in a work tree".to_owned(),
+        });
+
+        assert_eq!(kind(&failed), Kind::Permanent);
+    }
+
+    #[test]
+    fn a_change_git_could_not_read_in_time_is_not_retried() {
+        let failed = Failure::Git(GitError::TimedOut {
+            command: "git diff-tree".to_owned(),
+            limit: Duration::from_secs(30),
         });
 
         assert_eq!(kind(&failed), Kind::Permanent);

@@ -56,6 +56,14 @@ lockfile or of vendored code, so they cost a review nothing. A review reads at m
 of diff, file by file, besides the changes to `.archerignore` and `.gitattributes` below:
 the files past it are left out as `over_diff_limit`. A review counts them all as skipped.
 
+Git pairs a file that was renamed and changed with its old path only in a change of at most
+about 400 such files, whatever your `diff.renameLimit` says, because the time that takes
+grows with their number squared. In a larger one, each shows as a file deleted and a file
+added. Files renamed without a change, or moved to another folder under a name no other
+file has, are paired however many there are. Git gets 30 seconds each time it lists or
+prints the change; a change it cannot get through in that time is not reviewed, and its job
+fails saying so.
+
 To leave out more, commit a `.archerignore` file at the root of your repository. It uses
 `.gitignore` syntax:
 

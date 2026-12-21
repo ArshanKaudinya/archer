@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -52,7 +53,9 @@ pub(crate) enum Failure {
 
 /// Takes a program's output as it arrives.
 pub(crate) trait Sink: Send + 'static {
-    fn take(&mut self, bytes: &[u8]);
+    /// Takes `bytes`, or breaks to read no more: the pipe is then closed, which ends a
+    /// program that goes on printing.
+    fn take(&mut self, bytes: &[u8]) -> ControlFlow<()>;
 }
 
 /// What [`stream`] got from a program.
@@ -241,11 +244,12 @@ struct Capped {
 }
 
 impl Sink for Capped {
-    fn take(&mut self, bytes: &[u8]) {
+    fn take(&mut self, bytes: &[u8]) -> ControlFlow<()> {
         let room = self.limit.saturating_sub(self.captured.bytes.len());
         let kept = bytes.len().min(room);
         self.captured.bytes.extend_from_slice(&bytes[..kept]);
         self.captured.cut |= kept < bytes.len();
+        ControlFlow::Continue(())
     }
 }
 
@@ -336,7 +340,11 @@ fn drain<S: Sink>(pipe: Option<impl Read>, mut sink: S) -> io::Result<S> {
     loop {
         match pipe.read(&mut buffer) {
             Ok(0) => return Ok(sink),
-            Ok(read) => sink.take(&buffer[..read]),
+            Ok(read) => {
+                if sink.take(&buffer[..read]).is_break() {
+                    return Ok(sink);
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
@@ -519,8 +527,9 @@ mod tests {
     struct Collected(Vec<u8>);
 
     impl Sink for Collected {
-        fn take(&mut self, bytes: &[u8]) {
+        fn take(&mut self, bytes: &[u8]) -> ControlFlow<()> {
             self.0.extend_from_slice(bytes);
+            ControlFlow::Continue(())
         }
     }
 
