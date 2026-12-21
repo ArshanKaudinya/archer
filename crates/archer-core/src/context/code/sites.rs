@@ -14,7 +14,7 @@ use crate::truncate;
 pub(super) const MAX_SITES: usize = 5;
 /// Call sites read per symbol before giving up on filling [`MAX_SITES`], so that sites in
 /// files too large or gone cannot make one symbol read many files.
-const MAX_SITES_TRIED: usize = 20;
+pub(super) const MAX_SITES_TRIED: usize = 20;
 /// Lines shown on either side of a call site.
 const SITE_CONTEXT_LINES: u32 = 3;
 /// A line of code is cut to this many bytes, so one minified line cannot fill the prompt.
@@ -29,6 +29,7 @@ pub(super) const MAX_BYTES_READ: u64 = 32 << 20;
 const NUMBER_SEPARATOR: &str = "  \t";
 
 /// A place that may use a changed symbol.
+#[derive(Clone)]
 pub(super) struct Site {
     /// In the new tree.
     pub(super) path: String,
@@ -125,6 +126,19 @@ impl<'r> SiteReader<'r> {
         let mut text = format!("{}:{}", escape_path(path), lines.start());
         push_numbered(&mut text, &content, lines);
         Some(text)
+    }
+
+    /// Whether `line` of the file at `path` is inside braces that start before it and end on
+    /// the line `end`, which starts with the closing one.
+    pub(super) fn is_in_braces_closed_on(&mut self, path: &str, line: u32, end: u32) -> bool {
+        let Some(content) = self.content(path).map(lines_of) else { return false };
+        let line_at = |number: u32| {
+            let raw = content.get(usize::try_from(number.checked_sub(1)?).ok()?)?;
+            Some(raw.trim_ascii())
+        };
+        let between = (line..end).filter_map(line_at);
+        line_at(end).is_some_and(|raw| raw.starts_with(b"}"))
+            && between.into_iter().all(|raw| !raw.contains(&b'{') && !raw.contains(&b'}'))
     }
 
     /// The content of the file at `path` in the tree, or `None` when it cannot be shown.

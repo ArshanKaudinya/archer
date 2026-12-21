@@ -295,6 +295,9 @@ your shell prompt, desktop notifications and git notes.
 
 ### Changed
 
+- The reviewer is shown where a changed constant is used, and where a changed function is
+  passed as a value, as in `pool.submit(handler)`. The code index knows only calls and
+  types, so these are found with `git grep`.
 - The reviewer is shown the short functions and types that changed lines use whole, up to 12
   lines, rather than by their signatures alone, unless the diff already shows them. When
   context has to be left out for room, these definitions now go after the callers beyond the

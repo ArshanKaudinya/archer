@@ -21,13 +21,15 @@ use super::test_paths::is_test_path;
 use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
 use crate::escape;
 use crate::git::{GitError, Repo, WordMatches};
-use crate::index::{self, Definition, IndexError, IndexedTree, Located, ReferenceKind};
+use crate::index::{
+    self, Definition, DefinitionKind, IndexError, IndexedTree, Located, ReferenceKind,
+};
 use crate::store::Store;
 use crate::time::Timestamp;
 
 use enclosing::GuessedFunction;
 pub(crate) use sites::unnumbered;
-use sites::{Excerpt, MAX_BYTES_READ, Site, SiteReader};
+use sites::{Excerpt, MAX_BYTES_READ, MAX_SITES, MAX_SITES_TRIED, Site, SiteReader};
 pub(crate) use symbols::{ChangedSymbol, SymbolChange};
 
 /// Changed files looked at; the rest are reported as left out.
@@ -49,8 +51,8 @@ const MAX_LINES_SHOWN_WHOLE: usize = 12;
 /// Names whose definitions are looked up per changed file: enough to fill the definitions
 /// even when many names are defined outside the repository or are too ambiguous.
 pub(super) const MAX_NAMES_PER_FILE: usize = 30;
-/// How long `git grep` may search for the callers of functions in files the index does not
-/// read, all of them at once.
+/// How long `git grep` may search for the callers the index does not know, those of every
+/// name at once.
 const GREP_TIME_LIMIT: Duration = Duration::from_secs(5);
 const EVERY_LINE: std::ops::RangeInclusive<u32> = 1..=u32::MAX;
 
@@ -182,9 +184,10 @@ pub(crate) enum LeftOut {
         /// How many names.
         count: usize,
     },
-    /// `git grep` failed, so files the code index does not read have no callers.
+    /// `git grep` failed, so the callers only it finds are missing: those of functions in
+    /// files the code index does not read, and uses of a name as a value.
     Grep(GitError),
-    /// `git grep` ran out of time, so files the code index does not read may miss callers.
+    /// `git grep` ran out of time, so callers only it finds may be missing.
     GrepStopped,
     /// The files of the new tree could not be listed, so no call sites are shown, and
     /// definitions only by their signatures.
@@ -296,13 +299,13 @@ impl fmt::Display for LeftOut {
             ),
             LeftOut::Grep(error) => write!(
                 f,
-                "files the code index does not read have no callers, because {}",
+                "callers the code index does not know are missing, because {}",
                 shown(&error.to_string())
             ),
             LeftOut::GrepStopped => write!(
                 f,
-                "git grep was stopped after {} s, so callers in files the code index does not \
-                 read may be missing",
+                "git grep was stopped after {} s, so callers the code index does not know may be \
+                 missing",
                 GREP_TIME_LIMIT.as_secs()
             ),
             LeftOut::Tree(error) => write!(
@@ -362,9 +365,10 @@ pub(crate) enum CodeError {
 /// - **Callers:** for each changed symbol not added, its uses in the new tree outside its
 ///   own definition, matched by name: non-test files first, then those in the definition's
 ///   folder, then calls, then by path and line. The first 3 sites go in one item and the
-///   next 2 in an item the budget drops earlier. In a file the index did not parse, whether
-///   for its language or its size, the functions around the changed lines are guessed from
-///   the hunks and found with `git grep`.
+///   next 2 in an item the budget drops earlier. A constant or function the index finds no
+///   use of is searched for with `git grep`, since the index knows only calls and types. In
+///   a file the index did not parse, whether for its language or its size, the functions
+///   around the changed lines are guessed from the hunks and found with `git grep` too.
 /// - **Definitions:** one item per changed file, with at most 10 definitions of names its
 ///   added lines use, the closest first: in the same file, then the same folder, then
 ///   anywhere. One of at most 12 lines that the diff does not already show is shown whole,
@@ -408,59 +412,44 @@ pub(super) fn gather_within(
 
     let mut items: Vec<Item> = files.iter().filter_map(ChangedFile::symbols_item).collect();
 
-    let mut reader = SiteReader::new(request.repo, request.head);
-    let grepped = grep_guessed_functions(request, &files, limits.grep, &mut left_out);
     let mut touched = Vec::new();
-    for file in &files {
-        match &file.found {
+    let mut subjects: Vec<Subject<'_>> = Vec::new();
+    for file in files.iter().filter(|file| !file.in_test_file) {
+        let found = match &file.found {
             Found::Symbols(symbols) => {
-                for symbol in symbols.iter().filter(|symbol| !file.is_test_code(symbol)) {
-                    match indexed_candidates(store, head, file, symbol) {
-                        Ok(candidates) => {
-                            touched.push(TouchedSymbol {
-                                path: file.path().to_owned(),
-                                symbol: symbol.clone(),
-                                used_in: candidates
-                                    .sites
-                                    .iter()
-                                    .map(|site| site.path.as_str())
-                                    .filter(|path| {
-                                        *path != file.path() && changed_paths.contains(path)
-                                    })
-                                    .map(str::to_owned)
-                                    .collect(),
-                            });
-                            let Some(subject) = Subject::of_symbol(file.path(), symbol) else {
-                                continue;
-                            };
-                            push_caller_items(&mut items, &mut reader, &subject, candidates);
-                        }
-                        Err(error) => {
-                            left_out.push(LeftOut::Failed {
-                                path: file.path().to_owned(),
-                                source: Source::Callers,
-                                error: error.into(),
-                            });
-                            break;
-                        }
-                    }
-                }
+                let outside_tests = symbols.iter().filter(|symbol| !file.is_test_code(symbol));
+                outside_tests.into_iter().try_for_each(|symbol| {
+                    let candidates = indexed_candidates(store, head, file, symbol)?;
+                    touched.push(TouchedSymbol {
+                        path: file.path().to_owned(),
+                        symbol: symbol.clone(),
+                        used_in: candidates
+                            .sites
+                            .iter()
+                            .map(|site| site.path.as_str())
+                            .filter(|path| *path != file.path() && changed_paths.contains(path))
+                            .map(str::to_owned)
+                            .collect(),
+                    });
+                    subjects.extend(Subject::of_symbol(store, head, file, symbol, candidates)?);
+                    Ok(())
+                })
             }
             Found::Functions(functions) => {
-                let Some(grepped) = &grepped else { continue };
-                if file.in_test_file {
-                    continue;
-                }
-                for function in functions {
-                    let subject = Subject {
-                        name: function.name,
-                        home: file.path(),
-                        search: CallerSearch::Grep,
-                    };
-                    let candidates = grepped_candidates(grepped, file, function);
-                    push_caller_items(&mut items, &mut reader, &subject, candidates);
-                }
+                subjects.extend(functions.iter().map(|function| Subject::guessed(file, function)));
+                Ok(())
             }
+        };
+        if let Err(error) = found {
+            left_out.push(callers_failed(file.path(), error));
+        }
+    }
+    let grepped = grep_names(request, &subjects, limits.grep, &mut left_out);
+    let mut reader = SiteReader::new(request.repo, request.head);
+    for subject in &subjects {
+        match subject.candidates(store, head, &mut reader, &grepped) {
+            Ok(candidates) => push_caller_items(&mut items, &mut reader, subject, candidates),
+            Err(error) => left_out.push(callers_failed(subject.home, error)),
         }
     }
 
@@ -712,6 +701,11 @@ fn describe_symbol(symbol: &ChangedSymbol) -> Vec<String> {
     vec![format!("{kind} {name}, {lines}: {what}"), format!("  {}", escape_for_prompt(signature))]
 }
 
+/// That the callers of what the changed file at `path` defines could not be found.
+fn callers_failed(path: &str, error: IndexError) -> LeftOut {
+    LeftOut::Failed { path: path.to_owned(), source: Source::Callers, error: error.into() }
+}
+
 /// A symbol whose callers are wanted.
 struct Subject<'a> {
     name: &'a str,
@@ -720,40 +714,98 @@ struct Subject<'a> {
     search: CallerSearch,
 }
 
-/// How a symbol's callers were searched for.
-#[derive(Clone, Copy)]
+/// How a symbol's callers are searched for.
 enum CallerSearch {
-    Index,
+    /// In the index, which found these.
+    Index(Candidates),
     /// In the index, for a symbol the change removed, so the uses found are broken.
-    IndexAfterRemoval,
-    Grep,
+    IndexAfterRemoval(Candidates),
+    /// With `git grep`. Lines within `definitions`, those of the name in the new tree as
+    /// far as they are known, are no uses of it.
+    Grep { definitions: Vec<Located<RangeInclusive<u32>>> },
 }
 
 impl<'a> Subject<'a> {
-    /// `None` for an added symbol, which has no callers yet.
-    fn of_symbol(home: &'a str, symbol: &'a ChangedSymbol) -> Option<Self> {
-        let search = match symbol.change {
-            SymbolChange::Added { .. } => return None,
-            SymbolChange::Modified { .. }
-            | SymbolChange::SignatureChanged { .. }
-            | SymbolChange::Changed { .. } => CallerSearch::Index,
-            SymbolChange::Removed { .. } => CallerSearch::IndexAfterRemoval,
+    /// `symbol` of `file`, for which the index found `candidates`. `git grep` searches for a
+    /// constant or function the index found no use of, since the index knows only calls and
+    /// types, unless its name is defined in too many places for a word to tell. `None` for an
+    /// added symbol, which has no callers yet.
+    fn of_symbol(
+        store: &Store,
+        head: &IndexedTree,
+        file: &ChangedFile<'a>,
+        symbol: &'a ChangedSymbol,
+        candidates: Candidates,
+    ) -> Result<Option<Self>, IndexError> {
+        let subject = |search| Ok(Some(Subject { name: &symbol.name, home: file.path(), search }));
+        if matches!(symbol.change, SymbolChange::Added { .. }) {
+            return Ok(None);
+        }
+        let used_as_a_value = matches!(
+            symbol.kind,
+            DefinitionKind::Constant | DefinitionKind::Function | DefinitionKind::Method
+        );
+        if candidates.sites.is_empty() && used_as_a_value {
+            let found =
+                head.definitions_named(store, &symbol.name, MAX_DEFINITIONS_PER_NAME + 1)?;
+            if found.len() <= MAX_DEFINITIONS_PER_NAME {
+                let definitions = found
+                    .into_iter()
+                    .map(|Located { path, item }| Located { path, item: item.lines })
+                    .collect();
+                return subject(CallerSearch::Grep { definitions });
+            }
+        }
+        subject(match symbol.change {
+            SymbolChange::Removed { .. } => CallerSearch::IndexAfterRemoval(candidates),
+            _ => CallerSearch::Index(candidates),
+        })
+    }
+
+    /// `function`, guessed in `file`.
+    fn guessed(file: &ChangedFile<'a>, function: &GuessedFunction<'a>) -> Self {
+        let own = file.diff.new_path.as_ref().zip(function.own_lines.as_ref());
+        let definitions =
+            own.map(|(path, lines)| Located { path: path.clone(), item: lines.clone() });
+        Subject {
+            name: function.name,
+            home: file.path(),
+            search: CallerSearch::Grep { definitions: definitions.into_iter().collect() },
+        }
+    }
+
+    /// The sites that may use it, best first.
+    fn candidates(
+        &self,
+        store: &Store,
+        head: &IndexedTree,
+        reader: &mut SiteReader<'_>,
+        grepped: &HashMap<&str, WordMatches<'_>>,
+    ) -> Result<Candidates, IndexError> {
+        let mut candidates = match &self.search {
+            CallerSearch::Index(found) | CallerSearch::IndexAfterRemoval(found) => found.clone(),
+            CallerSearch::Grep { definitions } => grepped_candidates(grepped, self, definitions),
         };
-        Some(Subject { name: &symbol.name, home, search })
+        let folder = folder_of(self.home);
+        candidates.sites.sort_by(|a, b| site_rank(a, folder).cmp(&site_rank(b, folder)));
+        if let CallerSearch::Grep { .. } = self.search {
+            candidates.sites = without_imports(store, head, reader, candidates.sites)?;
+        }
+        Ok(candidates)
     }
 
     fn first_line(&self, more: &str) -> String {
         let name = escape_for_prompt(self.name);
         match self.search {
-            CallerSearch::Index => format!(
+            CallerSearch::Index(_) => format!(
                 "Places that use the name {name}, matched by name only, so some may mean another \
                  {name}{more}:"
             ),
-            CallerSearch::IndexAfterRemoval => format!(
+            CallerSearch::IndexAfterRemoval(_) => format!(
                 "Places that still use the name {name}, which this change removes, matched by \
                  name only{more}:"
             ),
-            CallerSearch::Grep => format!(
+            CallerSearch::Grep { .. } => format!(
                 "Lines that hold the word {name}, found with git grep, so some may mean another \
                  {name}{more}:"
             ),
@@ -763,6 +815,7 @@ impl<'a> Subject<'a> {
 
 /// The sites that may use a symbol, each once, and whether the search stopped short of
 /// all of them.
+#[derive(Clone)]
 struct Candidates {
     sites: Vec<Site>,
     cut: bool,
@@ -794,72 +847,104 @@ fn indexed_candidates(
     Ok(Candidates { sites, cut })
 }
 
-/// Searches the new tree once for every function guessed in files the index does not
-/// read. `None` when there are none, or when git failed, which is added to `left_out`.
-fn grep_guessed_functions<'f>(
+/// Searches the new tree once for the name of every one of `subjects` that `git grep` is to
+/// find. Empty when there are none, or when git failed, which is added to `left_out`.
+fn grep_names<'s>(
     request: &Request<'_>,
-    files: &[ChangedFile<'f>],
+    subjects: &[Subject<'s>],
     time_limit: Duration,
     left_out: &mut Vec<LeftOut>,
-) -> Option<HashMap<&'f str, WordMatches<'f>>> {
-    let mut names: Vec<&'f str> = Vec::new();
-    for file in files.iter().filter(|file| !file.in_test_file) {
-        if let Found::Functions(functions) = &file.found {
-            names.extend(functions.iter().map(|function| function.name));
-        }
-    }
+) -> HashMap<&'s str, WordMatches<'s>> {
+    let mut names: Vec<&'s str> = subjects
+        .iter()
+        .filter(|subject| matches!(subject.search, CallerSearch::Grep { .. }))
+        .map(|subject| subject.name)
+        .collect();
     names.sort_unstable();
     names.dedup();
     if names.is_empty() {
-        return None;
+        return HashMap::new();
     }
     match request.repo.grep_words(request.head, &names, CANDIDATE_POOL, time_limit) {
         Ok(search) => {
             if search.stopped {
                 left_out.push(LeftOut::GrepStopped);
             }
-            Some(search.words.into_iter().map(|found| (found.word, found)).collect())
+            search.words.into_iter().map(|found| (found.word, found)).collect()
         }
         Err(error) => {
             left_out.push(LeftOut::Grep(error));
-            None
+            HashMap::new()
         }
     }
 }
 
-/// The lines holding the function's name, outside the function's own lines.
+/// The lines that hold the name of `subject`, outside `definitions`.
 fn grepped_candidates(
     grepped: &HashMap<&str, WordMatches<'_>>,
-    file: &ChangedFile<'_>,
-    function: &GuessedFunction<'_>,
+    subject: &Subject<'_>,
+    definitions: &[Located<RangeInclusive<u32>>],
 ) -> Candidates {
-    let Some(found) = grepped.get(function.name) else {
+    let Some(found) = grepped.get(subject.name) else {
         return Candidates { sites: Vec::new(), cut: false };
     };
-    let own_path = file.diff.new_path.as_deref();
+    let defines = |path: &str, line: u32| {
+        definitions.iter().any(|found| found.path == path && found.item.contains(&line))
+    };
     let sites = found
         .lines
         .iter()
-        .filter(|found| {
-            own_path != Some(found.path.as_str())
-                || !function.own_lines.as_ref().is_some_and(|own| own.contains(&found.line))
-        })
+        .filter(|found| !defines(&found.path, found.line))
         .map(|found| Site { path: found.path.clone(), line: found.line, call: false })
         .collect();
     Candidates { sites, cut: found.cut }
 }
 
-/// Ranks `candidates`, and adds an item with the excerpts of the first 3 sites that can be
-/// read and, when there are more, one with those of the next 2.
+/// `sites`, best first, without those on a line that only imports the name, looked for until
+/// enough others are found to show.
+fn without_imports(
+    store: &Store,
+    head: &IndexedTree,
+    reader: &mut SiteReader<'_>,
+    sites: Vec<Site>,
+) -> Result<Vec<Site>, IndexError> {
+    let mut uses = Vec::with_capacity(sites.len());
+    for (at, site) in sites.into_iter().enumerate() {
+        let wanted = uses.len() < MAX_SITES && at < MAX_SITES_TRIED;
+        if !wanted || !is_import(store, head, reader, &site)? {
+            uses.push(site);
+        }
+    }
+    Ok(uses)
+}
+
+/// Whether `site` is on a line of an import, as the index knows them.
+fn is_import(
+    store: &Store,
+    head: &IndexedTree,
+    reader: &mut SiteReader<'_>,
+    site: &Site,
+) -> Result<bool, IndexError> {
+    let imports = head.imports_of(store, &site.path)?;
+    if imports.iter().any(|import| import.line == site.line) {
+        return Ok(true);
+    }
+    // JavaScript's `import {`, its names on lines of their own, and `} from "module"`, which
+    // is the line the index records.
+    let Some(end) = imports.iter().map(|import| import.line).find(|line| *line > site.line) else {
+        return Ok(false);
+    };
+    Ok(reader.is_in_braces_closed_on(&site.path, site.line, end))
+}
+
+/// Adds an item with the excerpts of the first 3 sites of `candidates` that can be read and, when there are more, one with those of the next 2.
 fn push_caller_items(
     items: &mut Vec<Item>,
     reader: &mut SiteReader<'_>,
     subject: &Subject<'_>,
     candidates: Candidates,
 ) {
-    let Candidates { mut sites, cut } = candidates;
-    let folder = folder_of(subject.home);
-    sites.sort_by(|a, b| site_rank(a, folder).cmp(&site_rank(b, folder)));
+    let Candidates { sites, cut } = candidates;
     let excerpts = reader.excerpts(&sites);
     if excerpts.is_empty() {
         return;
@@ -1504,6 +1589,91 @@ src/uses.rs:12
 12  \tfn b() { refund(3); }"
             )]
         );
+    }
+
+    #[test]
+    fn a_changed_constant_and_a_function_passed_as_a_value_are_found_with_git_grep() {
+        let context = gathered(
+            &[
+                ("limits.py", "PAGE_SIZE = 50\n"),
+                (
+                    "worker.py",
+                    "from limits import (\n    PAGE_SIZE,\n)\n\n\n\n\ndef pages(rows):\n    return rows / PAGE_SIZE\n",
+                ),
+                ("handlers.py", "def handler(job):\n    return job.run()\n"),
+                ("pool.py", "from handlers import handler\n\n\n\n\nPOOL.submit(handler, job)\n"),
+            ],
+            &[
+                ("limits.py", Some("PAGE_SIZE = 500\n")),
+                ("handlers.py", Some("def handler(job):\n    return job.start()\n")),
+            ],
+        );
+
+        assert_eq!(
+            shown(&context, Source::Callers),
+            [
+                (
+                    "Callers of handler (handlers.py)",
+                    "\
+Lines that hold the word handler, found with git grep, so some may mean another handler:
+pool.py:6
+3  \t
+4  \t
+5  \t
+6  \tPOOL.submit(handler, job)"
+                ),
+                (
+                    "Callers of PAGE_SIZE (limits.py)",
+                    "\
+Lines that hold the word PAGE_SIZE, found with git grep, so some may mean another PAGE_SIZE:
+worker.py:9
+6  \t
+7  \t
+8  \tdef pages(rows):
+9  \t    return rows / PAGE_SIZE"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_a_javascript_import_lists_on_its_own_line_is_no_use_of_it() {
+        let context = gathered(
+            &[
+                ("src/invoice.js", "export function getInvoice(req) {\n  return 1;\n}\n"),
+                (
+                    "src/routes.js",
+                    "import {\n  getInvoice,\n} from './invoice';\n\n\n\n\nrouter.get('/', getInvoice);\n",
+                ),
+            ],
+            &[("src/invoice.js", Some("export function getInvoice(req) {\n  return 2;\n}\n"))],
+        );
+
+        assert_eq!(
+            shown(&context, Source::Callers),
+            [(
+                "Callers of getInvoice (src/invoice.js)",
+                "\
+Lines that hold the word getInvoice, found with git grep, so some may mean another getInvoice:
+src/routes.js:8
+5  \t
+6  \t
+7  \t
+8  \trouter.get('/', getInvoice);"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_function_without_calls_whose_name_is_defined_in_many_places_is_not_searched_for() {
+        let paths: Vec<String> = (0..6).map(|n| format!("src/part{n}.rs")).collect();
+        let mut before: Vec<(&str, &str)> =
+            paths.iter().map(|path| (path.as_str(), "fn setup() -> u32 { 1 }\n")).collect();
+        before.push(("src/words.rs", "const HELP: &str = \"setup\";\n"));
+
+        let context = gathered(&before, &[("src/part0.rs", Some("fn setup() -> u32 { 2 }\n"))]);
+
+        assert_eq!(shown(&context, Source::Callers), []);
     }
 
     const SHOP_BEFORE: &str = "\
