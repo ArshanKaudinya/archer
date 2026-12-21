@@ -499,6 +499,9 @@ your shell prompt, desktop notifications and git notes.
   the renamed and changed files past that as deleted and added, never does so to read a
   commit's message, and stops git after 30 seconds, failing that review alone, without a
   retry.
+- Archer finds what a change touches, its tags, in one pass over the changed lines. On a
+  commit moving 990 files of 14 KB, looking for every pattern in every line took about 30
+  seconds, during which no other review ran. The tags are the same.
 - In a partial clone, `archer context` counts the files whose code the index could not read
   because the clone lacks them, instead of leaving them out silently.
 - A model call whose prompt Ollama may have cut, losing the instructions, no longer gives
