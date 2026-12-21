@@ -850,8 +850,8 @@ pub(crate) struct Call {
 pub(crate) struct CallPlan {
     /// In diff order.
     pub(crate) calls: Vec<Call>,
-    /// The path of every hunk with a line that fits no call, once per hunk. The line is not
-    /// reviewed.
+    /// The path of every hunk with a changed line that fits no call, once per hunk. The line
+    /// is not reviewed.
     pub(crate) too_large: Vec<String>,
     /// The files left no room for any of their diff by the parts of a prompt that are never
     /// dropped. They are not reviewed.

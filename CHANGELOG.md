@@ -423,3 +423,6 @@ your shell prompt, desktop notifications and git notes.
   found when lines of the other side of the change stand between them, with line numbers and
   markers copied along, and at the wrong line numbers when its code is at only one place in
   the file's diff.
+- A small change in a class, `impl` or function too large for one call takes only the calls
+  that show a changed line. Archer used to review every part of the definition, so a one-line
+  edit in a 400-method class took 4 calls instead of 1.

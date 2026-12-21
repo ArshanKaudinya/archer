@@ -439,8 +439,9 @@ is cut into runs of consecutive lines, each in a call of its own with its real l
 numbers and titled `part 2 of 5`, naming after `@@` the top-level definition it starts inside.
 Cuts fall between top-level definitions, after a blank
 line where one is near, as the code index finds them; in a file the index does not read,
-at blank lines; and only failing those, at any line. Only a single line too long for a
-whole call is not reviewed, and `left_out` says so.
+at blank lines; and only failing those, at any line. A part without a changed line gets no
+call, since it holds nothing to review. Only a single changed line too long for a whole call
+is not reviewed, and `left_out` says so.
 
 The diff, the intent and the scoped notes are never left out, within limits: the intent
 takes at most a quarter of the window, as well as at most 12 KiB, and the scoped notes

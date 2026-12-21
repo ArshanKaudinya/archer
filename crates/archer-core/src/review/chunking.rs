@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use crate::context::token_ratio::TokenRatio;
-use crate::diff::{Change, FileDiff, Hunk, Line, escape_for_prompt, render, starts_definition};
+use crate::diff::{
+    Change, FileDiff, Hunk, Line, LineKind, escape_for_prompt, render, starts_definition,
+};
 use crate::truncate;
 
 /// The most bytes of a definition's line that name a piece of it, as git cuts its own names.
@@ -18,7 +20,8 @@ pub(crate) type TopLevel = HashMap<String, Vec<RangeInclusive<u32>>>;
 pub(super) struct Plan {
     /// Files and pieces of files, in diff order.
     pub(super) chunks: Vec<Vec<FileDiff>>,
-    /// The path of every hunk with a line that does not fit even on its own, once per hunk.
+    /// The path of every hunk with a changed line that does not fit even on its own, once per
+    /// hunk.
     pub(super) too_large: Vec<String>,
     /// The path of every file whose room is too small for any of it.
     pub(super) crowded: Vec<String>,
@@ -134,7 +137,8 @@ fn split(
 /// Cuts `hunk` into runs of consecutive lines that each fit the room on their own, keeping their real
 /// line numbers. Each cut is made, within the last half of the lines that fit, outside the
 /// top-level definitions and after a blank line where it can be, then outside them, then
-/// after a blank line, then anywhere. A line that does not fit on its own is left out.
+/// after a blank line, then anywhere. A line that does not fit on its own is left out. A run
+/// without a changed line has nothing to review, so it is no piece.
 fn split_hunk(
     file: &FileDiff,
     hunk: &Hunk,
@@ -163,7 +167,7 @@ fn split_hunk(
             end += 1;
         }
         if end == start {
-            any_too_long = true;
+            any_too_long |= is_changed(&hunk.lines[start]);
             start += 1;
             continue;
         }
@@ -176,14 +180,20 @@ fn split_hunk(
                 .min_by_key(|&cut| cut_rank(hunk, &starts, limits.definitions, cut))
                 .unwrap_or(end)
         };
-        let piece = with_hunks(file, vec![sub_hunk(hunk, &starts, start..cut)]);
-        let tokens = rendered_tokens(&piece, limits.ratio);
-        pieces.push(Piece { file: piece, tokens, alone: true });
+        if hunk.lines[start..cut].iter().any(is_changed) {
+            let piece = with_hunks(file, vec![sub_hunk(hunk, &starts, start..cut)]);
+            let tokens = rendered_tokens(&piece, limits.ratio);
+            pieces.push(Piece { file: piece, tokens, alone: true });
+        }
         start = cut;
     }
     if any_too_long {
         too_large.push(file.path().to_owned());
     }
+}
+
+fn is_changed(line: &Line) -> bool {
+    line.kind != LineKind::Context
 }
 
 /// How bad a cut before `hunk.lines[cut]` is, from 0, the best: outside every top-level
@@ -445,6 +455,26 @@ mod tests {
              @@ -9,{lines} +9,{lines} @@ import os\n class Ledger:\n{body}"
         );
         parse(&diff).unwrap()
+    }
+
+    #[test]
+    fn pieces_without_a_changed_line_are_not_reviewed_nor_reported() {
+        let unchanged = |n: u32| format!(" \n     def m{n}(self):\n         {}\n", "x".repeat(20));
+        let before: String = (1..=30).map(unchanged).collect();
+        let after: String = (32..=60).map(unchanged).collect();
+        let too_long = "x".repeat(2000);
+        let diff = format!(
+            "diff --git a/l.py b/l.py\n--- a/l.py\n+++ b/l.py\n@@ -1,182 +1,182 @@\n\
+             \x20class Ledger:\n     {too_long}\n{before} \n     def m31(self):\n\
+             -        old()\n+        new()\n{after}"
+        );
+        let files = parse(&diff).unwrap();
+
+        let plan = plan_in(&files, 120);
+
+        let [chunk] = plan.chunks.as_slice() else { panic!("{} chunks", plan.chunks.len()) };
+        assert!(render(chunk).contains("+\t        new()"));
+        assert!(plan.too_large.is_empty() && plan.crowded.is_empty());
     }
 
     #[test]
