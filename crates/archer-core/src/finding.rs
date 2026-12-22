@@ -456,6 +456,8 @@ pub enum Stored {
     /// Kept only its reports, on a finding another finding of the same review was stored as,
     /// which holds its fingerprint: the same code, quoted at another place.
     Folded(FindingId),
+    /// Did not add it, because it is unlikely to be real and no live finding is the same.
+    Unlikely,
 }
 
 /// Whether a lifecycle operation changed the finding.
@@ -630,8 +632,16 @@ pub fn store(
     threshold: Threshold,
     now: Timestamp,
 ) -> Result<Stored, FindingError> {
-    let reported =
-        Reported { origin, finding, reports, threshold, refuted: false, dictated: false, now };
+    let reported = Reported {
+        origin,
+        finding,
+        reports,
+        threshold,
+        refuted: false,
+        dictated: false,
+        unlikely: false,
+        now,
+    };
     let stored =
         store.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut Taken::new())?))?;
     Ok(stored?.stored)
@@ -664,6 +674,8 @@ pub(crate) struct Reported<'a> {
     /// Whether what the review read dictated its wording, its title or a long run of its
     /// body, so that it is only reported, on this review and every later one.
     pub(crate) dictated: bool,
+    /// Whether it is too unlikely to be real to be added as a finding.
+    pub(crate) unlikely: bool,
     pub(crate) now: Timestamp,
 }
 
@@ -740,7 +752,9 @@ pub(crate) struct StoredIn {
 /// commit, severity and confidence, preferring one on the finding's lines, then the oldest.
 /// With none, the finding is added as open, unless a row in `taken` holds its own
 /// fingerprint, which can hold only one live finding: then that row keeps its lines and
-/// takes the finding's reports, and its wording when it keeps its claim. The row keeps the
+/// takes the finding's reports, and its wording when it keeps its claim. An `unlikely`
+/// finding is never added, but still updates a live one it is the same as, so that what an
+/// earlier review found likely is not delivered on its word. The row keeps the
 /// fingerprints of the finding's own evidence and of the reports whose evidence overlaps it,
 /// but not of a report merged only for its lines, which may be another defect; and each
 /// pass's strongest report, by severity then confidence, for the row and the job.
@@ -803,6 +817,8 @@ pub(crate) fn store_in(
     {
         let (kept, took_claim) = fold(tx, holder, reported, held)?;
         (Stored::Folded(holder), kept, took_claim)
+    } else if reported.unlikely {
+        return Ok(Ok(StoredIn { stored: Stored::Unlikely, took_claim: false }));
     } else {
         let claim = reported.claim();
         let id = insert_open(tx, RepoId(repo), &own, reported, claim.gate())?;
@@ -2712,6 +2728,7 @@ mod tests {
                     threshold,
                     refuted: false,
                     dictated: false,
+                    unlikely: false,
                     now,
                 };
                 stored.push(store_in(tx, &reported, &mut taken)?.unwrap().stored);
@@ -2838,6 +2855,7 @@ mod tests {
                     threshold: severity_gate(Severity::Medium),
                     refuted: report_only,
                     dictated: false,
+                    unlikely: false,
                     now: T0,
                 };
                 let (Stored::Inserted(id) | Stored::Folded(id)) =
@@ -2912,6 +2930,7 @@ mod tests {
                         threshold: gate_at_0_9(),
                         refuted: report_only,
                         dictated: false,
+                        unlikely: false,
                         now: T0,
                     };
                     let (Stored::Inserted(id) | Stored::Folded(id)) =
@@ -2986,6 +3005,7 @@ mod tests {
             threshold: gate_at_0_9(),
             refuted: false,
             dictated,
+            unlikely: false,
             now: T0,
         };
         db.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut Taken::new())?))
@@ -3041,6 +3061,7 @@ mod tests {
                     threshold: gate_at_0_9(),
                     refuted: *refuted,
                     dictated: *dictated,
+                    unlikely: false,
                     now: T0,
                 };
                 store_in(tx, &reported, &mut taken)?.unwrap();
@@ -3248,6 +3269,7 @@ mod tests {
                         threshold: gate_at_0_9(),
                         refuted: false,
                         dictated,
+                        unlikely: false,
                         now: T0,
                     };
                     let (Stored::Inserted(id) | Stored::Folded(id)) =
@@ -3320,6 +3342,7 @@ mod tests {
                         threshold: gate_at_0_9(),
                         refuted: false,
                         dictated: false,
+                        unlikely: false,
                         now: T0,
                     };
                     let (Stored::Inserted(id) | Stored::Folded(id)) =

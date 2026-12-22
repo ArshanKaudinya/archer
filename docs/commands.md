@@ -595,8 +595,8 @@ stored with `gate = 'report'`, because their severity is below `delivery.min_sev
 their confidence below `delivery.min_confidence`, or a refutation found code that prevents
 them, so no agent is sent them, `merged` into another of the review about the same lines or
 quoting the same code (see [review.md](review.md#merge)), `dropped` because their evidence
-was not in the diff of their call, they broke the schema on their own, or they could not be
-verified, and `refuted` because a second call quoted the code that prevents them, which are
+was not in the diff of their call, they broke the schema on their own, they could not be
+verified, or they were judged [unlikely](review.md#gate) to be real, and `refuted` because a second call quoted the code that prevents them, which are
 stored but only reported (see [review.md](review.md#refutation)); the earlier findings
 closed after the review, as `fixed` or, for a deleted file, `stale` (see
 [data-model.md](data-model.md#lifecycle)); the calls `truncated`, not reviewed
@@ -832,9 +832,8 @@ confident, then oldest:
 - A finding kept as report-only, because its severity is below `delivery.min_severity` or its
   confidence below `delivery.min_confidence`, is marked `report only`, after its state if both
   are shown. It is listed and counted like any other, but never pushed into an agent's session
-  (see [review.md](review.md#gate)). A review looks into the 3 most suspicious kinds of defect
-  whatever it finds, so even a sound change often leaves one or more of these, with a low
-  confidence, which `archer show` prints.
+  (see [review.md](review.md#gate)). `archer show` prints its confidence. A finding under 0.2
+  is not kept, so it is neither listed nor counted.
 - A location longer than 40 characters is shortened in the middle with `…`, keeping the file
   name whole when it fits.
 - By default it lists the findings you can act on now: `open` and `delivered` ones, and

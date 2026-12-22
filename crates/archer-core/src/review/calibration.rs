@@ -5,6 +5,7 @@
 //! measured with needs.
 
 use super::kinds::Kind;
+use crate::finding::MinConfidence;
 use crate::model::Probability;
 
 /// How many kinds of a call are investigated, the most suspicious first.
@@ -49,6 +50,10 @@ const SUSPICION_LIMIT: f64 = 3.0;
 /// The suspicion of a finding whose kind was never screened: the average of those that were.
 pub(super) const UNSCREENED: f64 = 0.0;
 
+/// The least confidence worth keeping. Of the findings under it, 11 of 95 were real on the
+/// development and validation sets.
+const LEAST_KEPT: f64 = 0.2;
+
 /// Keeps the log odds of a probability of 0 or 1 finite. The numbers above were measured
 /// with it.
 const SMOOTHING: f64 = 1e-4;
@@ -80,6 +85,12 @@ pub(super) fn confidence(verified: Probability, suspicion: f64) -> f64 {
     (share * 1000.0).round() / 1000.0
 }
 
+/// Whether a finding of `confidence` is too unlikely to be real to be kept as one. What
+/// `min_confidence` lets through never is.
+pub(crate) fn is_unlikely(confidence: f64, min_confidence: MinConfidence) -> bool {
+    confidence < LEAST_KEPT.min(min_confidence.get())
+}
+
 /// The probability whose [`log_odds`] are `log_odds`.
 #[cfg(test)]
 fn probability_of(log_odds: f64) -> Probability {
@@ -107,7 +118,6 @@ pub(super) fn probability_for(confidence: f64, suspicion: f64) -> Probability {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::finding::MinConfidence;
     use crate::review::pins;
 
     /// The hash of the prompts the numbers of this module were measured with.

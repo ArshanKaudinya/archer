@@ -32,7 +32,7 @@ fix the real ones. Your code never leaves your computer.
 - Each finding must quote the code it is about, and is dropped when its quote is not in the
   diff. A second question, whether it is real, gives its confidence: how likely it is to be
   a real defect. Only severe and confident findings are pushed to an agent; the rest are
-  listed for you as report-only.
+  listed for you as report-only, but for those unlikely to be real, which are discarded.
 - A rejected finding is never raised again: its fingerprint survives line changes.
 - Hooks save events to a spool, so commits made while Archer is stopped are reviewed when
   it next starts.

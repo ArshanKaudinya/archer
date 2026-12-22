@@ -32,7 +32,7 @@ use crate::model::{AnsweredBy, Backend, Cached, ModelError, Probability, Timings
 use crate::queue::{self, Job, JobId, QueueError, RepoId, Target};
 use crate::review::lookup::{self, Lookup};
 use crate::review::{
-    self, CallOutcome, ContextSummary, Deadline, Dropped, Found, Model, ModelCall, NoReply,
+    self, CallOutcome, Claim, ContextSummary, Deadline, Dropped, Found, Model, ModelCall, NoReply,
     NothingToReview, Recovery, Refutation, RefutationVerdict, Review, ReviewError, SkipCause,
     Stage, Triage, Unfinished, refute, triage,
 };
@@ -142,8 +142,8 @@ pub struct ReviewSummary {
     /// Findings merged into another one of the review about the same lines, from another pass
     /// or another call, or stored on the finding of another that quotes the same code.
     pub(crate) merged: usize,
-    /// Findings left out because they were invalid, their evidence was not in the diff of their
-    /// call, or nothing could verify them.
+    /// Claims left out because they were invalid, their evidence was not in the diff of their
+    /// call, nothing could verify them, or they were judged unlikely to be real.
     pub(crate) dropped: usize,
     /// Findings a second call quoted the code that prevents, stored but only reported.
     pub(crate) refuted: usize,
@@ -546,6 +546,7 @@ fn store_run(
             Ok(parts) => parts,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        keep_unlikely(tx, job.id, &parts, now)?;
         keep_refutations(tx, job.id, &parts)?;
         let report_only = count_report_only(tx, &parts)?;
         let new_critical = newly_critical(tx, &parts, &critical_before)?;
@@ -575,7 +576,7 @@ fn newly_critical(
         .flatten()
         .filter_map(|(outcome, ..)| match *outcome {
             Stored::Inserted(id) | Stored::Updated(id) | Stored::Folded(id) => Some(id.0),
-            Stored::Suppressed(_) => None,
+            Stored::Suppressed(_) | Stored::Unlikely => None,
         })
         .filter(|row| !before.contains(row))
         .collect();
@@ -604,7 +605,7 @@ fn count_report_only(tx: &Connection, stored: &[StoredParts]) -> rusqlite::Resul
         .flatten()
         .filter_map(|(outcome, ..)| match *outcome {
             Stored::Inserted(id) | Stored::Updated(id) | Stored::Folded(id) => Some(id.0),
-            Stored::Suppressed(_) => None,
+            Stored::Suppressed(_) | Stored::Unlikely => None,
         })
         .collect();
     let mut gate_of = tx.prepare_cached("SELECT gate FROM findings WHERE id = ?1")?;
@@ -946,12 +947,16 @@ fn tally(summary: &mut ReviewSummary, stored: &[StoredParts]) {
             summary.suppressed += 1;
         }
         for (outcome, found, _) in parts {
+            if *outcome == Stored::Unlikely {
+                summary.dropped += found.reports.len();
+                continue;
+            }
             summary.merged += found.reports.len().saturating_sub(1);
             match outcome {
                 Stored::Inserted(_) => summary.inserted += 1,
                 Stored::Updated(_) => summary.updated += 1,
                 Stored::Folded(_) => summary.merged += 1,
-                Stored::Suppressed(_) => {}
+                Stored::Suppressed(_) | Stored::Unlikely => {}
             }
         }
     }
@@ -1020,6 +1025,7 @@ fn keep_findings(
                 threshold,
                 refuted: is_refuted(&part),
                 dictated: dictated.contains(&wording(part.worded())),
+                unlikely: review::is_unlikely(part.finding.confidence, threshold.min_confidence),
                 now,
             };
             match finding::store_in(tx, &reported, &mut taken)? {
@@ -1164,24 +1170,13 @@ fn keep_calls(
 }
 
 /// Keeps the claims a run of job `id` dropped as ungrounded, about a file their call did not
-/// show, or not verified, each distinct one once: two kinds or two overlapping calls may drop
-/// the same.
+/// show, or not verified.
 fn keep_discarded(
     tx: &Connection,
     id: JobId,
     dropped: &[Dropped],
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let mut keep = tx.prepare_cached(
-        "INSERT INTO discarded (job_id, pass, path, line_start, line_end, category, severity,
-                                kind, title, body, evidence, reason, created_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
-         WHERE NOT EXISTS (
-             SELECT 1 FROM discarded
-             WHERE job_id = ?1 AND pass = ?2 AND path = ?3 AND line_start = ?4
-               AND line_end = ?5 AND category = ?6 AND severity = ?7 AND kind IS ?8
-               AND title = ?9 AND body = ?10 AND evidence = ?11 AND reason = ?12)",
-    )?;
     for dropped in dropped {
         let (claim, reason) = match dropped {
             Dropped::Ungrounded(claim) => (claim, "ungrounded"),
@@ -1193,22 +1188,62 @@ fn keep_discarded(
             | Dropped::InvalidAnswer { .. }
             | Dropped::Refused { .. } => continue,
         };
-        keep.execute(params![
-            id.0,
-            claim.pass.as_str(),
-            claim.path,
-            claim.line_start,
-            claim.line_end,
-            claim.category.as_str(),
-            claim.severity.as_str(),
-            claim.kind.map(review::Kind::as_str),
-            claim.title,
-            claim.body,
-            claim.evidence,
-            reason,
-            now.as_millis(),
-        ])?;
+        keep_claim(tx, id, claim, None, reason, now)?;
     }
+    Ok(())
+}
+
+/// Keeps the claims of a run of job `id` that were judged too unlikely to be real, each with
+/// the confidence it was given: every report of a finding the store refused as such.
+fn keep_unlikely(
+    tx: &Connection,
+    id: JobId,
+    stored: &[StoredParts],
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let unlikely = stored.iter().flatten().filter(|(outcome, ..)| *outcome == Stored::Unlikely);
+    for Report { finding, .. } in unlikely.flat_map(|(_, found, _)| &found.reports) {
+        keep_claim(tx, id, &Claim::of(finding), Some(finding.confidence), "unlikely", now)?;
+    }
+    Ok(())
+}
+
+/// Keeps `claim`, discarded by a run of job `id` for `reason`, unless the run discarded the
+/// same one before: two kinds or two overlapping calls may make the same claim.
+fn keep_claim(
+    tx: &Connection,
+    id: JobId,
+    claim: &Claim,
+    confidence: Option<f64>,
+    reason: &str,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let mut keep = tx.prepare_cached(
+        "INSERT INTO discarded (job_id, pass, path, line_start, line_end, category, severity,
+                                kind, title, body, evidence, reason, created_at, confidence)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+         WHERE NOT EXISTS (
+             SELECT 1 FROM discarded
+             WHERE job_id = ?1 AND pass = ?2 AND path = ?3 AND line_start = ?4
+               AND line_end = ?5 AND category = ?6 AND severity = ?7 AND kind IS ?8
+               AND title = ?9 AND body = ?10 AND evidence = ?11 AND reason = ?12)",
+    )?;
+    keep.execute(params![
+        id.0,
+        claim.pass.as_str(),
+        claim.path,
+        claim.line_start,
+        claim.line_end,
+        claim.category.as_str(),
+        claim.severity.as_str(),
+        claim.kind.map(review::Kind::as_str),
+        claim.title,
+        claim.body,
+        claim.evidence,
+        reason,
+        now.as_millis(),
+        confidence,
+    ])?;
     Ok(())
 }
 
@@ -2330,7 +2365,7 @@ mod tests {
         let setting = refuting();
         let target = Target::Commit(second);
         let job = claim(&mut store, repo, dir.path(), target);
-        let unsure = Defect { severity: Severity::Critical, confidence: 0.1, ..the_bug() };
+        let unsure = Defect { severity: Severity::Critical, confidence: 0.3, ..the_bug() };
         let backend = finds(vec![unsure]);
 
         let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
@@ -2341,6 +2376,104 @@ mod tests {
         let [stored] = findings(&store).try_into().unwrap();
         assert_eq!((stored.severity, stored.gate), (finding::Severity::Critical, Gate::Report));
         assert!(refutation_rows(&store, job.id).is_empty());
+    }
+
+    #[test]
+    fn a_finding_judged_unlikely_is_discarded_with_its_confidence_and_never_listed() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        let backend = finds(vec![Defect { confidence: 0.199, ..the_bug() }]);
+
+        let ran = Setting::new().run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.report_only), (0, 0));
+        assert_eq!(summary.dropped, 3, "with the two made up of kinds without a defect");
+        assert!(findings(&store).is_empty());
+        let [discarded] = discarded_rows(&store).try_into().unwrap();
+        assert_eq!(
+            discarded,
+            DiscardedRow {
+                pass: "correctness".to_owned(),
+                kind: None,
+                path: "calc.py".to_owned(),
+                lines: (2, 2),
+                category: "logic".to_owned(),
+                severity: "high".to_owned(),
+                confidence: Some(0.199),
+                title: the_bug().title,
+                evidence: EVIDENCE.to_owned(),
+                reason: "unlikely".to_owned(),
+                at: FINISHED.as_millis(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_finding_at_the_least_confidence_kept_is_stored_report_only() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        let backend = finds(vec![Defect { confidence: 0.2, ..the_bug() }]);
+
+        let ran = Setting::new().run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.report_only), (1, 1));
+        assert!(discarded_rows(&store).is_empty());
+    }
+
+    #[test]
+    fn a_minimum_confidence_under_the_floor_keeps_what_it_delivers() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.delivery.threshold.min_confidence = MinConfidence::try_from(0.1).unwrap();
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        let backend = finds(vec![Defect { confidence: 0.1, ..the_bug() }]);
+
+        setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.confidence, stored.gate), (0.1, Gate::Deliver));
+    }
+
+    #[test]
+    fn an_unlikely_claim_merged_into_a_likely_one_is_not_discarded() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+        let unlikely = Defect { confidence: 0.05, ..forged_total() };
+        let backend = finds(vec![the_bug(), Defect { evidence: EVIDENCE.to_owned(), ..unlikely }]);
+
+        let ran = Setting::new().run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        let summary = ran.review.unwrap();
+        assert_eq!((summary.inserted, summary.merged), (1, 1));
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.confidence, stored.gate), (0.9, Gate::Deliver));
+        assert!(discarded_rows(&store).is_empty());
+    }
+
+    #[test]
+    fn a_stored_finding_a_later_review_judges_unlikely_is_no_longer_delivered() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        setting.config.review.cache = false;
+        let target = Target::Commit(second);
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        setting.run(&mut store, &finds_the_bug(), &first, &|| FINISHED).unwrap();
+        let doubting = finds(vec![Defect { confidence: 0.05, ..the_bug() }]);
+
+        let again = claim(&mut store, repo, dir.path(), target);
+        let ran = setting.run(&mut store, &doubting, &again, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.review.unwrap().updated, 1);
+        let [stored] = findings(&store).try_into().unwrap();
+        assert_eq!((stored.confidence, stored.gate), (0.05, Gate::Report));
+        assert!(discarded_rows(&store).is_empty());
     }
 
     #[test]

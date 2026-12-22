@@ -27,6 +27,23 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
+    /// The claim that `finding` was before it had a confidence. The kind it was asked for is
+    /// not known any more.
+    pub(crate) fn of(finding: &NewFinding) -> Claim {
+        Claim {
+            pass: finding.pass,
+            kind: None,
+            category: finding.category,
+            severity: finding.severity,
+            path: finding.path.clone(),
+            line_start: finding.line_start,
+            line_end: finding.line_end,
+            title: finding.title.clone(),
+            body: finding.body.clone(),
+            evidence: finding.evidence.clone(),
+        }
+    }
+
     /// Checks what the schema constrains but serde cannot, plus the non-blank text that
     /// storing a finding requires. `properties` are those the schema gives a claim.
     pub(super) fn check(&self, properties: &Value) -> Result<(), String> {

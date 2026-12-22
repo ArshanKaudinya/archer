@@ -114,7 +114,7 @@ embedding search is used only for prose.
 7. **Whole-change pass.** For risky or cross-file changes: the model plans up to 4 lookups,
    then answers, unless it planned none and one call already read the whole diff.
 8. **Gate.** Per-repository minimums of severity and confidence decide what is delivered
-   and what only goes in the report.
+   and what only goes in the report. What is unlikely to be real, under 0.2, is discarded.
 9. **Refutation**, off by default. A second call must show a failing input, or quote the
    code that prevents the defect, before a deliverable finding is kept or dropped.
 
@@ -259,7 +259,7 @@ above:
   answered, each pass's own report of each finding it stored, and the claims it discarded,
   and plans a run of it again with the bytes per token it planned with first. The gate
   stores each finding as `deliver` or `report` by `delivery.min_severity` and
-  `delivery.min_confidence` (0.5), after merging, and a merged finding holds the severity
+  `delivery.min_confidence` (0.5), after merging, and discards one under 0.2; a merged finding holds the severity
   and confidence of one claim, so it is delivered only when one claim passes alone; only
   `deliver` findings reach an agent; a finding whose title, or a run of 40 characters of
   whose body outside its quotes of the change's code and of changed paths, or of 60 for the

@@ -227,6 +227,10 @@ your shell prompt, desktop notifications and git notes.
   lower it, and a lower value is ignored with a warning. The confidence used to be the
   model's own number, and the default 0.9: a `min_confidence` set for it means something else
   now, so remove it or choose it again.
+- A finding judged less than 0.2 likely to be real is not kept: no list, count or agent sees
+  it, and the `job_finished` JSON counts it in `dropped`. Every review looks into 3 suspicions,
+  so a sound commit left up to 3 of these to act on. A `min_confidence` under 0.2 keeps, and
+  delivers, what reaches it.
 - The engine's line for a review says what the model could not review, as `not reviewed: 2
   passes`, and a review whose model answers none of its questions with yes or no fails and
   names the model, instead of finding nothing.

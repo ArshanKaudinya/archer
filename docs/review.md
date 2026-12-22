@@ -477,6 +477,22 @@ A finding that does not pass is stored as `open` with `gate = 'report'`. It show
 `archer findings`, but is never pushed into an agent's session. `deliver` only sends
 findings with `gate = 'deliver'`.
 
+**An unlikely finding is not kept.** One whose confidence, as merged, is under 0.2 is
+discarded: each claim in it goes to `discarded` with its confidence and the reason `unlikely`,
+and counts as `dropped`. Every review investigates 3 kinds and the model may not answer that
+there is no defect, so a sound change leaves up to 3 such claims, which would sit in every
+list and count of findings to act on. Of the findings under 0.2, 6 of 58 were real on the
+development set and 5 of 37 on the validation set; from 0.2 up to 0.5, 8 of 28 and 3 of 17,
+often enough to list. The number is in `review/calibration.rs`.
+
+- The floor applies after merging, so an unlikely claim still joins a likely one about the same
+  defect, and no finding that would be delivered is lost.
+- **A `delivery.min_confidence` under 0.2 lowers the floor to it.** What you ask to be
+  delivered is never discarded, and nothing under your own minimum is kept either.
+- Only new findings are held to it. When a later review finds a stored finding again and
+  judges it unlikely, the row takes the new confidence and is no longer to be delivered, as
+  below. Discarding the claim instead would leave the earlier, higher confidence in force.
+
 A later review that reports the same finding again stores its new severity and confidence
 and decides its gate again from them, so a finding raised to `medium`, or to 0.5, becomes
 deliverable, unless it is marked dictated (see below). Two findings of one review stored in
@@ -492,8 +508,8 @@ either minimum but not lower it; a lower one is ignored with a warning (see
 
 **Decision: confidence is gated at 0.5.** The confidence says how likely a finding is to be
 real, so the default delivers what is more likely real than not. It is one constant,
-`MinConfidence::DEFAULT`. A finding under it is stored as report-only: you see it, and no
-agent is interrupted by it. Findings stored before pipeline version 10 keep the number the
+`MinConfidence::DEFAULT`. A finding under it, down to 0.2, is stored as report-only: you see
+it, and no agent is interrupted by it. Findings stored before pipeline version 10 keep the number the
 model gave itself, which was nearly always 0.9 or more and is not comparable.
 
 **A finding the input dictates is only reported.** A finding whose title, in lower case and
@@ -906,8 +922,9 @@ Schema version 3:
   the model wrote them. A row two findings of a job were stored as keeps the refutation of
   the one whose severity it took, so the refutation always explains its severity.
 - `discarded`: each claim that did not become a finding: ungrounded, about a file not in the
-  diff, or not verified. Each row keeps the whole claim as the model stated it, its pass,
-  kind, location, category, severity, title, body and evidence, and the reason. A run
+  diff, not verified, or judged [unlikely](#gate). Each row keeps the whole claim as the model
+  stated it, its pass, kind, location, category, severity, title, body and evidence, and the
+  reason; an unlikely one also its confidence, but not its kind. A run
   keeps each distinct candidate once, so the job's `dropped` count
   may exceed its rows. Phase 5's miss diagnosis needs these. An invalid answer has no candidates;
   its `model_calls` row and cached raw text record it.
@@ -1054,7 +1071,7 @@ model server.
 
 `review/calibration.rs` holds every measured number: for each kind, the mean and the standard
 deviation of the log odds of yes to its screening question, how many kinds are investigated,
-and the three numbers of the confidence. They belong to one model and one wording of the
+the three numbers of the confidence, and the least confidence a finding is kept at. They belong to one model and one wording of the
 prompts, so measure them again after any change to `reviewer.md`, a kind's description, or
 the prompt or schema of screening, investigation or verification. A test fails until you do.
 
@@ -1084,7 +1101,14 @@ the prompt or schema of screening, investigation or verification. A test fails u
    ```
 
    A row with no `kind` verified a finding of the whole-change pass, whose suspicion is 0.
-4. Put the numbers in `review/calibration.rs`, and the hash the failing test prints in
+4. Look at how many of the least confident findings were real, in the findings of the run and
+   among the claims it judged unlikely, to choose the least confidence kept:
+
+   ```sql
+   SELECT confidence, path, line_start, title FROM discarded WHERE reason = 'unlikely';
+   ```
+
+5. Put the numbers in `review/calibration.rs`, and the hash the failing test prints in
    `MEASURED_WITH`.
 
 A change to these numbers changes what the same commit finds, so raise the pipeline version.

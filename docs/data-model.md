@@ -540,10 +540,10 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   by severity then confidence: a later report replaces it only when it ranks higher.
 - `discarded` keeps a candidate as the model stated it: an ungrounded one with the lines it
   claimed, one about a file its call did not show with the path it gave, and since
-  [schema version 8](#schema-version-8) one that could not be verified, with the lines
-  grounding gave it. A run keeps each
-  distinct candidate once, since two seeds or two overlapping calls may drop the same one;
-  the `dropped` count of the job's summary counts every one, so it may exceed the rows.
+  [schema version 8](#schema-version-8) one that could not be verified or was judged unlikely
+  to be real, with the lines grounding gave it. An `unlikely` one has its confidence, and no
+  `kind`, which a finding does not keep. A run keeps each distinct candidate once, since two
+  seeds or two overlapping calls may drop the same one; the `dropped` count of the job's summary counts every one, so it may exceed the rows.
 - `refutations` holds, for each finding a job stored, the refutation of the finding of its
   review whose severity the row took: the one it was stored as, or one folded
   into it that the row kept instead. Its text is as the model wrote it; `preventing_code` is
@@ -660,23 +660,24 @@ ALTER TABLE model_calls ADD COLUMN kind TEXT;         -- the kind of defect; nul
 ALTER TABLE model_calls ADD COLUMN probability REAL   -- of yes, for an answered screening or verification
     CHECK (probability BETWEEN 0 AND 1);
 
--- A claim is discarded before anything judged it, or because nothing could, so it has no
--- confidence of its own any more, and `unverified` is a new reason.
+-- A claim is discarded before anything judged it, because nothing could, or because it was
+-- judged unlikely to be real, so only an `unlikely` one has a confidence. `unverified` and
+-- `unlikely` are new reasons.
 CREATE TABLE discarded_claims (
     id         INTEGER PRIMARY KEY,
     job_id     INTEGER NOT NULL REFERENCES jobs (id),
     pass       TEXT    NOT NULL,
-    kind       TEXT,                                          -- null for the whole-change pass, and before this version
+    kind       TEXT,                                          -- null for the whole-change pass, an `unlikely` claim, and before this version
     path       TEXT    NOT NULL,
     line_start INTEGER NOT NULL CHECK (line_start >= 1),
     line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
     category   TEXT    NOT NULL,
     severity   TEXT    NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
-    confidence REAL    CHECK (confidence BETWEEN 0 AND 1),    -- only on rows from before this version
+    confidence REAL    CHECK (confidence BETWEEN 0 AND 1),    -- only of an `unlikely` claim, and before this version
     title      TEXT    NOT NULL,
     body       TEXT    NOT NULL,
     evidence   TEXT    NOT NULL,
-    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path', 'unverified')),
+    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path', 'unverified', 'unlikely')),
     created_at INTEGER NOT NULL
 );
 INSERT INTO discarded_claims (id, job_id, pass, path, line_start, line_end, category, severity,
@@ -1029,7 +1030,8 @@ normalize(s) = s with every run of whitespace replaced by one space, then trimme
 A fingerprint has at most one *live* row: one whose state is anything but `fixed` or
 `stale`. The partial unique index enforces this.
 
-- **No live row:** insert a new row as `open`, marked `dictated` when it is dictated: its
+- **No live row:** discard a finding too [unlikely](review.md#gate) to be real. Insert a new
+  row for any other as `open`, marked `dictated` when it is dictated: its
   title, or a run of 40 characters of its body (60 for the commit message, branch and linked
   issue) outside its quotes of code the review read and of changed paths, found word for
   word in what the review read (see [review.md](review.md#gate)).
@@ -1064,8 +1066,9 @@ a finding worded by another pass than last time is still the same.
   reports, and keeps one of the two claims, so that it reads as that one claim: its
   severity, confidence, pass, category, title, body and prompt version. It keeps one the
   [gate](review.md#gate) delivers on its own before one it does not, then one that is not
-  report-only, such as one refuted `not_real` or one dictated, then the more
-  severe, then the more confident. The row is delivered only when the claim it keeps is, and
+  report-only, such as one refuted `not_real` or one dictated. Of two the gate delivers, it
+  keeps the more severe, then the more confident; of two it does not, the more confident, then
+  the more severe. The row is delivered only when the claim it keeps is, and
   never goes from `deliver` to `report`, so a report-only finding never hides one the
   review delivers, nor lends it its severity or confidence. It is `dictated` when the claim
   it keeps is, whatever it was before, and a row sent to a session never keeps a dictated

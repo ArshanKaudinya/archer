@@ -19,6 +19,7 @@ pub(crate) mod triage;
 mod verification;
 mod whole_change;
 
+pub(crate) use calibration::is_unlikely;
 pub(crate) use chunking::TopLevel;
 pub(crate) use claim::Claim;
 pub(crate) use kinds::{Kind, PROMPT_VERSION};

@@ -1232,16 +1232,18 @@ mod tests {
                 Value::Integer(200)
             ]
         );
-        let unverified = store.write(|tx| {
-            Ok(tx.execute(
-                "INSERT INTO discarded (job_id, pass, kind, path, line_start, line_end, category,
-                     severity, title, body, evidence, reason, created_at)
-                 VALUES (?1, 'correctness', 'units', 'a.py', 2, 2, 'logic', 'low', 't', 'b', 'e',
-                     'unverified', 300)",
-                [job],
-            )?)
-        });
-        assert_eq!(unverified.unwrap(), 1);
+        for (reason, confidence) in [("unverified", None), ("unlikely", Some(0.02))] {
+            let kept = store.write(|tx| {
+                Ok(tx.execute(
+                    "INSERT INTO discarded (job_id, pass, kind, path, line_start, line_end,
+                         category, severity, confidence, title, body, evidence, reason, created_at)
+                     VALUES (?1, 'correctness', 'units', 'a.py', 2, 2, 'logic', 'low', ?2, 't',
+                         'b', 'e', ?3, 300)",
+                    rusqlite::params![job, confidence, reason],
+                )?)
+            });
+            assert_eq!(kept.unwrap(), 1, "{reason}");
+        }
     }
 
     #[test]

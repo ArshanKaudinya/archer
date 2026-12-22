@@ -229,6 +229,9 @@ delivered whatever their confidence, so these count at no minimum, and are liste
 
 **It is a replay, not a run.** What it cannot know:
 
+- What a minimum under 0.2 would deliver. Archer [discards](../docs/review.md#gate) a finding
+  less likely than that, so no report holds one. They are only in the `discarded` table of
+  the database in the run's work folder.
 - With `--with refutation`, findings under the run's own minimum were never refuted, so the
   rows below it show what delivering them unrefuted gives. The output says so.
 - Where Archer kept one of several claims in one finding, the minimum decided which, and
