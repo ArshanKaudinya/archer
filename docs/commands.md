@@ -438,6 +438,15 @@ Ctrl-C stops it, and that is safe at any moment: the operating system releases t
 lock, the next start replaces the socket, and a review that was cut off runs again.
 `--plain` belongs to `archer` alone: given with a command, it is a usage error.
 
+If its state folder, `~/.local/state/archer` unless `XDG_STATE_HOME` says otherwise, is
+deleted or replaced while it runs, no commit can reach it any more. It notices within
+5 seconds, finishes the review it is in, if any, says why and exits 1. It neither makes the
+folder again nor touches a new one:
+
+```text
+archer: the folder /Users/ana/.local/state/archer was deleted or replaced while the engine ran, so commits no longer reach this engine; run `archer` again
+```
+
 ### The live screen
 
 In the foreground of a terminal, `archer` shows one screen that keeps itself current,
@@ -502,8 +511,9 @@ a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
   then restores the terminal and exits 0. Ctrl-C stops at once, as it does in plain mode,
   and exits 130: a review it cuts off runs again at the next start. SIGTERM, SIGHUP and
   SIGQUIT stop it at once too, and it exits with 128 plus the signal's number, as it does
-  when you close its terminal (129, for SIGHUP). If the engine itself crashes, the screen
-  restores the terminal, says why, and exits 1.
+  when you close its terminal (129, for SIGHUP). If the engine itself crashes, or stops
+  because its [state folder was deleted](#archer), the screen restores the terminal, says why,
+  and exits 1.
 - Like `archer ui`, it reads the database again whenever it changed or a snooze ended,
   checked every 2 seconds and after each line the engine reports, shows text from outside
   Archer escaped, colors only the severity of a finding, redraws when the

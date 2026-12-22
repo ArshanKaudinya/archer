@@ -150,6 +150,10 @@ An engine first takes an exclusive, non-blocking lock on `engine.lock`, and hold
 its whole life. Only the holder may remove a stale socket file and bind a new one.
 A second `archer` that cannot take the lock attaches to the running engine instead.
 
+Before each drain the engine checks that `engine.lock` is still the file it locked, by device
+and inode. When the state folder was deleted or replaced, it stops with an error instead of
+draining, because another engine may hold a new lock there.
+
 ## Database
 
 SQLite, one file per user. Each connection sets `journal_mode=WAL`, `synchronous=NORMAL`,

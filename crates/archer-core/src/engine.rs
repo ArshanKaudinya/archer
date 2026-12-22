@@ -203,8 +203,9 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`EngineError`] when the database fails in a way that waiting does not fix, the spool
-    /// cannot be read, or the worker thread or the socket's thread ends.
+    /// [`EngineError`] when the database fails in a way that waiting does not fix, the state
+    /// directory was deleted, the spool cannot be read, or the worker thread or the socket's
+    /// thread ends.
     pub fn run(self, mut report: impl FnMut(&Activity)) -> Result<(), EngineError> {
         let Engine { mut lock, paths, mut store, worker_store, wakeups, setup, reconnect, stop } =
             self;
@@ -304,9 +305,11 @@ enum NextDrain {
 }
 
 impl Ingest<'_> {
-    /// Accepts every spooled event and reports what became of each.
+    /// Accepts every spooled event and reports what became of each. Fails once the state
+    /// directory is no longer the one this engine locked, leaving a new one to the next engine.
     fn drain(&mut self, report: &mut impl FnMut(&Activity)) -> Result<NextDrain, EngineError> {
         let Ingest { lock, paths, store, wake, waiting } = self;
+        lock.check_in_place(paths)?;
         let drained = spool_drain(lock, paths, |line| {
             let event = match line {
                 Ok(event) => event,
@@ -949,6 +952,52 @@ mod tests {
         assert_eq!(seen.last(), Some(&accepted_commit(dir.path(), 0, 1, 0)));
         assert!(took < TICK / 2, "accepted {took:?} after the writer let go");
         engine.stop();
+    }
+
+    /// Why `engine` ended by itself.
+    fn ended_by_itself(engine: Running) -> EngineError {
+        let deadline = Instant::now() + PATIENCE;
+        while !engine.handle.is_finished() {
+            if Instant::now() > deadline {
+                engine.stop.stop();
+                panic!("the engine still runs");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        engine.handle.join().unwrap().unwrap_err()
+    }
+
+    #[test]
+    fn an_engine_whose_state_folder_was_deleted_ends_saying_so_and_does_not_recreate_it() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+        engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+        let folder = paths.engine_lock().parent().unwrap().to_owned();
+
+        fs::remove_dir_all(&folder).unwrap();
+
+        let error = ended_by_itself(engine).to_string();
+        assert!(error.contains(folder.to_str().unwrap()), "{error}");
+        assert!(error.contains("was deleted or replaced"), "{error}");
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn an_engine_whose_state_folder_was_replaced_leaves_the_new_one_to_the_next_engine() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+        engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+
+        fs::remove_dir_all(paths.engine_lock().parent().unwrap()).unwrap();
+        send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap();
+        let _next = EngineLock::try_acquire(&paths).unwrap().unwrap();
+
+        ended_by_itself(engine);
+        assert_eq!(ipc::events_waiting(&paths).unwrap(), 1);
+        assert!(paths.engine_lock().exists());
     }
 
     #[test]

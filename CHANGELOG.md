@@ -420,6 +420,9 @@ your shell prompt, desktop notifications and git notes.
 
 ### Fixed
 
+- An engine whose state folder is deleted while it runs now stops within seconds, once the
+  review it is in has finished, says why and exits 1. Before, it ran for ever without any
+  commit reaching it.
 - Commits made in a linked worktree that is removed before Archer reviews them, as agents do
   with the worktrees they work in, are now reviewed from another worktree of the same
   repository. Before, their queued reviews failed, and events the engine had not yet taken

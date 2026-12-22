@@ -3,9 +3,9 @@
 mod socket;
 mod spool;
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use crate::paths::{Paths, PathsError};
@@ -36,6 +36,17 @@ pub enum IpcError {
         /// The underlying I/O error.
         #[source]
         source: io::Error,
+    },
+    /// The state directory was deleted or replaced while the engine ran, and with it the
+    /// socket and the spool that events reach the engine through.
+    #[error(
+        "the folder {} was deleted or replaced while the engine ran, so commits no longer \
+         reach this engine; run `archer` again",
+        path.display()
+    )]
+    StateDirGone {
+        /// The state directory.
+        path: PathBuf,
     },
     /// The socket path does not fit in a Unix socket address.
     #[error(
@@ -182,6 +193,24 @@ impl EngineLock {
             Ok(()) => Ok(Some(Self { file })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(source)) => Err(IpcError::EngineLock { path, source }),
+        }
+    }
+
+    /// Checks that the lock file is still the one locked. Once the state directory is deleted,
+    /// another engine can lock a new file there, and this one is no longer the running engine.
+    ///
+    /// # Errors
+    ///
+    /// [`IpcError::StateDirGone`] when the lock file is gone or is another file, and
+    /// [`IpcError::EngineLock`] when it cannot be looked at.
+    pub(crate) fn check_in_place(&self, paths: &Paths) -> Result<(), IpcError> {
+        let path = paths.engine_lock();
+        let failed = |source| IpcError::EngineLock { path: path.clone(), source };
+        let held = self.file.metadata().map_err(failed)?;
+        match fs::symlink_metadata(&path) {
+            Ok(found) if (found.dev(), found.ino()) == (held.dev(), held.ino()) => Ok(()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(error)),
+            _ => Err(IpcError::StateDirGone { path: path.parent().unwrap_or(&path).to_owned() }),
         }
     }
 }
