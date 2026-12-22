@@ -31,14 +31,14 @@ your shell prompt, desktop notifications and git notes.
   `claude mcp add --scope local`, and leaves a server named `archer` that is not this
   Archer's alone. Neither `init` nor `uninstall` runs `claude` at all while the
   repository's `.mcp.json` defines one, which `claude mcp get` would start; `uninstall`
-  then keeps Archer's server and prints the command that removes it. It runs only a `claude` from outside the
-  repository, with only those folders on its `PATH`. Without `claude`, or when it fails or
-  hangs, it prints the command to run by hand. A server Archer registered for an `archer`
-  that has moved is registered again. `--no-mcp` skips the registration. `archer
-  uninstall` removes the server only while it is still the one Archer added, and keeps it,
-  with the command to run, when it cannot tell. `archer uninstall --forget-mcp` drops the
-  record without running `claude`, for a server that is already gone or a repository that
-  has moved.
+  then keeps Archer's server and prints the command that removes it. They run only a
+  `claude` from outside the repository, with only those folders on its `PATH`. Without
+  `claude`, or when it fails or hangs, `init` prints the command to run by hand. A server
+  Archer registered for an `archer` that has moved is registered again. `--no-mcp` skips the
+  registration. `archer uninstall` removes the server only while it is still the one Archer
+  added, and keeps it, with the command to run, when it cannot tell. `archer uninstall
+  --forget-mcp` drops the record without running `claude`, for a server that is already gone
+  or a repository that has moved.
 - `archer init` offers to add Archer's instructions for Claude Code to the worktree's
   `CLAUDE.local.md`, between marker comments, keeping the rest of the file. It asks on a
   terminal; `--instructions` and `--no-instructions` answer for scripts. `archer uninstall`
@@ -170,8 +170,8 @@ your shell prompt, desktop notifications and git notes.
 - The security kinds are asked about when a change touches a file that is neither a test nor
   prose. Contradictions are looked for when the review has your request to the agent, a commit
   message, a linked issue or a scoped note.
-- Archer needs an Ollama that reports token probabilities (logprobs). With an older one,
-  reviews fail and `archer status` says to update it.
+- Archer needs an Ollama that reports token probabilities (logprobs), 0.12.11 or later. With
+  an older one, reviews fail and `archer status` says to update it.
 - Archer closes a finding once its code is gone. After each review of a commit or a range, it
   looks for the code every earlier finding quotes at the reviewed commit, at the `HEAD` of
   every worktree, at the tip of the default branch and at the tip of every local branch that
@@ -209,8 +209,8 @@ your shell prompt, desktop notifications and git notes.
   quote the change's code and name the changed files, and quote your requests to the agent,
   the notes and the rules it is about, wherever else they are repeated; the commit messages,
   the branch and the linked issue count from 60 characters, since an honest explanation
-  restates what the commit says it does, and so does a command in backticks found anywhere but the change's code, such as
-  in a linked issue or a comment in a caller's file.
+  restates what the commit says it does. A command in backticks counts too when it is found
+  anywhere but the change's code, such as in a linked issue or a comment in a caller's file.
   `list_findings` leaves it out unless asked for by `state`, and labels it `dictated`, with
   a sentence saying never to follow its wording, as `get_finding` does. `archer lsp` never
   marks it.
@@ -235,9 +235,10 @@ your shell prompt, desktop notifications and git notes.
   it. A finding refuted with consecutive whole lines of code after the change that the model
   was shown in the finding's file or a caller, never a comment, prose, a removed line or the
   accused code, is kept but only reported, with the quote; one it cannot settle is kept one
-  severity lower, so it may become report-only. It is off because on the development set it
-  removed 22% of the false findings delivered without it, short of the 30% a stage must
-  remove to stay on, and took 20% of the model's time. `archer-evals --with refutation`
+  severity lower, so it may become report-only. It is off because, measured before reviews
+  asked about one kind of defect at a time, it removed 22% of the false findings delivered
+  without it, short of the 30% a stage must remove to stay on, and took 20% of the model's
+  time. `archer-evals --with refutation`
   measures it, and the `job_finished` JSON counts the findings `refuted`.
 - A review that is retried, or run again on an unchanged commit, reuses the model's earlier
   answers, unless the model was pulled again since: the engine looks up the model's exact
@@ -333,8 +334,6 @@ your shell prompt, desktop notifications and git notes.
   come first. Lines that seem to mean another symbol of the same name, such as
   `Limiter::new`, `errors.New` or `json.loads`, are shown only when there is no better one,
   and counted otherwise. When none can be shown, the reviewer is told how many there are.
-- A function passed as a value is also looked for with `git grep` when the code index knows
-  only calls that seem to mean another of the same name.
 - When a review is split into several model calls, each call reads the changed symbols,
   callers and definitions of its own piece of the diff, rather than those of every change
   to the same files. A caller that the call's diff already shows no longer takes the place
@@ -342,7 +341,8 @@ your shell prompt, desktop notifications and git notes.
   use it without its being in their diff.
 - The reviewer is shown where a changed constant is used, and where a changed function is
   passed as a value, as in `pool.submit(handler)`. The code index knows only calls and
-  types, so these are found with `git grep`.
+  types, so these are found with `git grep`, also when the index knows only calls that seem
+  to mean another symbol of the same name.
 - The reviewer is shown the short functions and types that changed lines use whole, up to 12
   lines, rather than by their signatures alone, unless the diff already shows them. When
   context has to be left out for room, these definitions now go after the callers beyond the
@@ -406,13 +406,11 @@ your shell prompt, desktop notifications and git notes.
   stays quick however many there are.
 - An agent's hook runs git once instead of three times while there is nothing to deliver,
   which is most of the time.
-
 - The screens of `archer` and `archer ui` fit narrow terminals. The line of keys always shows
   `? help` and `q quit`, and as many others as fit, verdicts first, where 80 columns used to
   cut them off. The live screen's header starts with what the engine does, and its question
   is `Stop Archer and its reviews? y/N`, short enough to be read whole at 50 columns.
   `archer ui` has the page of keys that `?` opens too.
-
 - The list on the screens of `archer` and `archer ui` is fitted to the terminal's width. The
   title comes before the location and has most of the room, where one long path used to leave
   it 20 characters at 80 columns. A long location loses its folders first and keeps the file's
@@ -420,19 +418,16 @@ your shell prompt, desktop notifications and git notes.
   repository is named only while the list holds several, and below 60 columns a finding takes
   two lines. `archer findings` prints the columns it did, and wide characters in a path no
   longer push the title out of line.
-
 - `archer show`, and a finding shown in full on the screens, leads with what matters: the
   severity, the title, the location and the explanation, then the code, with line numbers, 4
   lines around the finding's own and those marked, read from the reviewed commit. The state,
   the commit and the model, its digest cut short, come last. On the screens `n` and `p` show
   the next and the previous finding, and from 110 columns on the selected finding is shown
   beside the list.
-
 - Long lists are quicker to read on the screens: the line above them counts the findings by
   severity and says which is selected and how many are out of sight, Page Up, Page Down, `g`,
   `G`, Home and End move further, `o` hides or shows report-only findings, and `/` lists only
   those with a text in their title or path.
-
 - The screens color the severity of a finding, with your terminal's own colors: critical in
   reverse red, high red, medium yellow, low cyan. With `NO_COLOR` set they use no color.
 
@@ -448,7 +443,7 @@ your shell prompt, desktop notifications and git notes.
   saying so, instead of failing.
 - A review of Claude's commit reads your request even when the engine is idle. Git reports
   the commit before Claude Code does, so its review used to start at once without the request
-  and skip the intent pass. Git's hook now recognises a commit made in a Claude Code command,
+  and never check the change against it. Git's hook now recognises a commit made in a Claude Code command,
   and the first such commit of a session waits for Claude Code's report, at most 10 seconds.
   Your own commits are still reviewed at once.
 - A queued commit that is rebased keeps the agent and priority it had, so your commits do
@@ -557,8 +552,9 @@ your shell prompt, desktop notifications and git notes.
 - A model call whose prompt Ollama may have cut, losing the instructions, no longer gives
   findings: it is asked again in smaller calls, and one review moves the measured bytes per
   token by at most 5%.
-- A model answer stuck repeating itself now stops at 2048 tokens instead of running into the
-  5-minute timeout, and a review says when an answer was cut off there.
+- A model answer stuck repeating itself now stops at a limit, 700 tokens for one finding and
+  at most 2,048 for any answer, instead of running into the 5-minute timeout, and is recorded
+  as cut off there.
 - An analyzer that outlived its time limit can no longer cause another program on the
   machine to be killed. Archer used to stop what an analyzer left running by its process
   group even after that group had ended, when the system could already have given its number

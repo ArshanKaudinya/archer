@@ -10,7 +10,7 @@ machine reviews every commit, and the findings go back to the agent so it can ch
 fix the real ones. Your code never leaves your computer.
 
 > **Status: the first four milestones work from source.** Archer reviews each commit with
-> the code, rules and notes around it, through several narrow review passes, and delivers
+> the code, rules and notes around it, one kind of defect at a time, and delivers
 > what it finds to Claude Code, Codex, any MCP client, your editor and your terminal. There
 > are no releases or packages yet. Coming next: learning from your verdicts, then
 > `archer doctor` and packaging. See the [roadmap](#roadmap).
@@ -109,8 +109,8 @@ built delivery: the MCP server, the Claude Code and Codex adapters, the language
 
 ## Quickstart
 
-These steps take you from nothing to a finding in Claude Code. The output shown is from a
-real run; your times, commit ids and paths will differ.
+These steps take you from nothing to a finding in Claude Code. The output shown is an
+example; your times, commit ids, paths and findings will differ.
 
 **1. Install Ollama and pull the model.** Install Ollama from
 [ollama.com/download](https://ollama.com/download), or with `brew install ollama`. Start it
@@ -235,14 +235,14 @@ with `archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to
 
 **5. Work with your agent as usual.** Start a new Claude Code session in the repository,
 because Claude Code reads its hooks when a session starts. When Claude commits, Archer
-reviews the commit: "Now" shows the commit, the pass it is in and the time it has left, and
+reviews the commit: "Now" shows the commit, the stage it is in and the time it has left, and
 the activity says what it found, as `archer --plain` prints it:
 
 ```text
 10:35:04Z commit   shop: 1 queued
 10:35:04Z commit   shop: joined the existing review
 10:35:04Z review   3c697c4  shop
-10:35:04Z found    1 new  in 3c697c4 (1 call) with 7 items; static_analysis: ruff was left out, because it is not installed, or not on PATH
+10:35:48Z found    1 new  in 3c697c4 (19 calls) with 7 items; static_analysis: ruff was left out, because it is not installed, or not on PATH
 ```
 
 The commit is reported twice, by git and by Claude Code, and the second report joins the
@@ -293,10 +293,11 @@ archer findings
 #1  high  payments/refund.py:4  Refund can exceed the captured amount (delivered)
 ```
 
-Archer marks a finding fixed by itself, after the next review, once the code it quotes is gone
-from every worktree, the default branch and every local branch that had it, and names it, so
-that you can take that back with `archer resolve 1 accepted`. `archer show 1` prints a finding in full. `archer resolve 1 fixed` records your own
-verdict, and `archer snooze 1 7d` hides a finding for a week. The keys of Archer's own
+`archer show 1` prints a finding in full, `archer resolve 1 fixed` records your own verdict,
+and `archer snooze 1 7d` hides a finding for a week. Archer marks a finding fixed by itself,
+after the next review, once the code it quotes is gone from every worktree, the default branch
+and every local branch that had it. It names the ones it closed, and `archer resolve 1
+accepted` takes one back. The keys of Archer's own
 screen do all of this, a key per action, for every repository, and `archer ui` does it for
 the repository you are in.
 `archer status --count` prints just the number to act on, for your
@@ -480,7 +481,7 @@ like anyone's.
 | --- | --- |
 | [docs/commands.md](docs/commands.md) | Every command: what it does, what it prints, its JSON and exit status |
 | [docs/context.md](docs/context.md) | What the reviewer reads, notes, `archer trust`, what it costs, and troubleshooting |
-| [docs/review.md](docs/review.md) | How a review turns a change into findings: triage, passes, merging, the gate, refutation and the time budget |
+| [docs/review.md](docs/review.md) | How a review turns a change into findings: triage, a question for each kind of defect, merging, the gate, refutation and the time budget |
 | [docs/agents.md](docs/agents.md) | How findings reach Claude Code, Codex and any MCP client: the hooks, the MCP server and its registration, and how an agent answers |
 | [docs/configuration.md](docs/configuration.md) | Every setting, its default, and how the global and repository files layer |
 | [docs/data-model.md](docs/data-model.md) | Where Archer keeps its files, and the events, database, findings and install manifest |

@@ -219,7 +219,6 @@ A refund never exceeds the captured amount, even for a partial capture.
   server cannot be reached, does not answer in time or breaks the connection,
   `archer context` says so too, but a review waits and runs again later rather than review
   without the search.
-
 - Notes are read from the commit before the change under review, as
   [`.archerignore`](#leaving-files-out) is, never from your worktree or from the change
   itself. A note applies to the changes made after you commit it, and a note that a change
@@ -265,11 +264,11 @@ changes, so the first review in a repository takes one extra model call per file
 rules that a diff can show being broken are used. A finding about a broken rule quotes it
 and names its file and line.
 
-A list of a file's rules that breaks its schema is asked for once more, above temperature
-0 as a review pass's retry is, so that it is not the same answer again. If the second
-breaks it too, that file's rules are left out and the review goes on. If the model server
-cannot be reached, does not answer in time or breaks the connection, the remaining files
-are not tried, and the review waits and runs again later.
+A list of a file's rules that breaks its schema is asked for once more, above temperature 0
+as an [investigation's](review.md#one-prompt-prefix) retry is, so that it is not the same
+answer again. If the second breaks it too, that file's rules are left out and the review
+goes on. If the model server cannot be reached, does not answer in time or breaks the
+connection, the remaining files are not tried, and the review waits and runs again later.
 
 A review reads rules only within its [time budget](review.md#time): no extraction starts
 with under 10 seconds of it left or outlives it. A file whose rules were not read in time

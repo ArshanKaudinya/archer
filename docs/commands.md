@@ -27,10 +27,10 @@ Every command:
   it but before its usage, such as the name of a missing argument, as a cause, and still
   exits with status 2. `--help` and `--version` print text whatever is given.
   Every JSON document carries its version `v` first, and the version changes only when the
-  document's shape does. All are at version 1 except these, at version 2: the
-  [Context JSON](#archer-context) of `archer context --json`, the messages that
-  [`archer context --prompt`](#archer-context) prints, `archer status --json`, and the
-  engine's [`event_accepted` and `job_finished`](#archer) lines. The exceptions are
+  document's shape does. All are at version 1 except the messages that
+  [`archer context --prompt`](#archer-context) prints, at version 3, and these, at version 2:
+  the [Context JSON](#archer-context) of `archer context --json`, `archer status --json`, and
+  the engine's [`event_accepted` and `job_finished`](#archer) lines. The exceptions are
   [`archer mcp`](#archer-mcp) and [`archer lsp`](#archer-lsp), whose stdout already carries
   nothing but JSON-RPC messages, so `--json` is a usage error there. `archer ui --json`
   prints the document of `archer findings --json`, since a program cannot use a screen.
@@ -379,14 +379,14 @@ archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 10:35:02Z model    qwen2.5-coder:14b@sha256:0a8c2669… is ready
 10:35:04Z commit   shop: 1 queued
 10:35:04Z review   3c697c4  shop
-10:35:09Z found    1 new  in 3c697c4 (17 calls) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
+10:35:48Z found    1 new  in 3c697c4 (19 calls) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
 ```
 
 A finished review says what it stored, how many of the findings it stored are only listed
 because they are below `delivery.min_severity` or `delivery.min_confidence`
 (`2 new (1 report only)`; see
 [review.md](review.md#gate)), how many model calls it made, how many of them the
-call cache answered (`17 calls, 17 cached`) and how many reads or writes of that cache failed
+call cache answered (`19 calls, 19 cached`) and how many reads or writes of that cache failed
 (`1 cache error`), how many context items it read, the diff included, and how many it left
 out of every call for lack of room. `; not reviewed:` follows with what the model could not
 review: `1 call too long for the model`, counting each piece of a call that was still too long
@@ -444,8 +444,8 @@ Each line starts with the time in UTC, marked `Z`, because the standard library 
 read the local time zone. The warnings of the config read at start are printed first, on
 stderr, as every command prints them.
 
-If the engine is already running, it prints `` Archer is already running. See `archer status`. ``
-and exits 0.
+If the engine is already running, it prints `` Archer is already running. See `archer status`. ``,
+or with `--json` `{"v": 1, "kind": "already_running"}`, and exits 0.
 
 Ctrl-C stops it, and that is safe at any moment: the operating system releases the engine
 lock, the next start replaces the socket, and a review that was cut off runs again.
@@ -459,6 +459,9 @@ folder again nor touches a new one:
 ```text
 archer: the folder /Users/ana/.local/state/archer was deleted or replaced while the engine ran, so commits no longer reach this engine; run `archer` again
 ```
+
+**Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
+error it cannot wait out, such as an unusable database.
 
 ### The live screen
 
@@ -610,7 +613,7 @@ the `whole_change` pass was skipped, and the findings `not_refuted`, as `"out_of
 its `triage`:
 
 ```json
-{"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 17, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "fixed": 0, "stale": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
+{"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 19, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 2, "dropped": 0, "refuted": 0, "fixed": 0, "stale": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and
@@ -715,11 +718,6 @@ Notes stay on your machine: Archer never pushes them. To share them, push the re
 yourself, as `git push origin refs/notes/archer`, and fetch it with
 `git fetch origin refs/notes/archer:refs/notes/archer`. `archer uninstall` leaves them, and
 `git update-ref -d refs/notes/archer` deletes them all.
-
-A running engine is `{"v": 1, "kind": "already_running"}`.
-
-**Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
-error it cannot wait out, such as an unusable database.
 
 ## `archer status`
 
@@ -832,8 +830,11 @@ confident, then oldest:
 - A finding's state is added at the end unless it is `open`. A snoozed finding whose snooze
   has ended is marked `(snooze ended)`: the engine has not reopened it yet.
 - A finding kept as report-only, because its severity is below `delivery.min_severity` or its
-  confidence below `delivery.min_confidence`, is marked `report only`, after its state if both are shown. It is listed like any other, but
-  never pushed into an agent's session (see [review.md](review.md#gate)).
+  confidence below `delivery.min_confidence`, is marked `report only`, after its state if both
+  are shown. It is listed and counted like any other, but never pushed into an agent's session
+  (see [review.md](review.md#gate)). A review looks into the 3 most suspicious kinds of defect
+  whatever it finds, so even a sound change often leaves one or more of these, with a low
+  confidence, which `archer show` prints.
 - A location longer than 40 characters is shortened in the middle with `…`, keeping the file
   name whole when it fits.
 - By default it lists the findings you can act on now: `open` and `delivered` ones, and
@@ -1034,8 +1035,9 @@ a accept  f fixed  r reject  enter show  s snooze  / filter  ? help  q quit
   says `12 of 41 findings` and why. What does not fit is left out, the repository first.
 - Each row is fitted to the screen's width. The title has most of the room, and `…` ends one
   that is cut. A location that is too long loses its folders first, starting with the
-  outermost, and keeps the file's name and lines. Below 60 columns each finding takes two
-  lines: its severity and title, then its number and location.
+  outermost, and keeps the file's name and lines. In a list narrower than 60 columns, as one
+  beside a finding is, each finding takes two lines: its severity and title, then its number
+  and location.
 - `→` marks a finding that was sent to an agent, `○` one that is
   [report-only](review.md#gate), so it is listed here and never sent, and `z` one whose
   snooze has ended.

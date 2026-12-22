@@ -388,7 +388,7 @@ and `Content-Length` headers for LSP.
 | --- | --- | --- |
 | M1 · Core loop (done) | Engine, queue, git hooks, findings store, Claude Code adapter, `archer init` | A commit is reviewed end to end and no commit is ever blocked |
 | M2 · Context engine (done) | Symbols, callers, tests, analyzers, notes, budgeter | The assembled context for a review can be inspected |
-| M3 · Review engine (built, being measured) | Triage, specialist passes, refutation, caching | Agents accept at least 40% of delivered findings |
+| M3 · Review engine (built, being measured) | Triage, questions by kind of defect, verification, refutation, caching | Agents accept at least 40% of delivered findings |
 | M4 · Delivery (built) | MCP server, Claude Code and Codex adapters, LSP, live terminal, SARIF, notes | The loop works in Claude Code and Codex, and any MCP client pulls findings |
 | M5 · Learning | Lifecycle, suppressions, stats, self-tuning, bug memory | Rejected findings never return |
 | M6 · v0.1 | `archer doctor`, packaging, docs | First review within five minutes of install |

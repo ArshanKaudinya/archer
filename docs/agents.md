@@ -46,7 +46,8 @@ What a session is sent:
   least as confident as `delivery.min_confidence`, 0.5 by default. Others are kept as
   report-only: `archer findings` lists them, marked
   `report only`, but no session is sent them, so the agent may hear of no finding where
-  `archer findings` shows some. A commit's findings and a range's are filtered alike.
+  `archer findings` shows some. An agent that calls the MCP server's `list_findings` does get
+  them, labelled `report only`. A commit's findings and a range's are filtered alike.
 - At most `delivery.max_rounds` rounds of findings, 2 by default, between two of your
   prompts (see [Rounds](#rounds)).
 - A repository's `.archer/config.toml` can lower these limits, but the hooks read it from
@@ -600,9 +601,9 @@ state directory before it is renamed into place.
 ## MCP server
 
 `archer mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so any
-agent that speaks MCP can pull findings and answer them, ask for a review, and read and add
-the repository's [notes](context.md#notes) and propose new ones: one without hooks, or Claude Code between its
-hooks' deliveries. The agent client starts it with the command line
+agent that speaks MCP can pull findings and answer them, ask for a review, and search the
+repository's [notes](context.md#notes) and propose new ones: one without hooks, or Claude
+Code between its hooks' deliveries. The agent client starts it with the command line
 `archer mcp --agent <claude|codex|cursor|gemini>`, naming itself, with the repository as
 its working directory, and talks to it on stdin and stdout.
 [commands.md](commands.md#archer-mcp) has the protocol details.

@@ -579,14 +579,14 @@ pub(crate) enum ReviewError {
     /// verification need.
     #[error(
         "the model server does not report the probabilities (logprobs) Archer reviews with: \
-         update Ollama to 0.12.11 or later, then run `archer review` again"
+         update Ollama to 0.12.11 or later, then run `archer review` on it again"
     )]
     NoLogprobs,
     /// The model answered every screening with neither yes nor no, so no kind of defect was
     /// looked for.
     #[error(
         "the model {model} answered none of {questions} questions about this change with yes or \
-         no, so nothing was reviewed: set another `model.name`, then run `archer review` again"
+         no, so nothing was reviewed: set another `model.name`, then run `archer review` on it again"
     )]
     NoScreening { model: String, questions: usize },
 }
