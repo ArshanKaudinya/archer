@@ -1163,8 +1163,8 @@ Rules for transitions:
   - a finding on a file that is now over 1 MiB, is no longer a regular file, is not UTF-8
     text or holds a NUL, or cannot be read;
   - every finding from before a submodule was added or updated, since its code may be there;
-  - a finding fixed without touching the lines it quotes, or whose lines are also in another
-    file that changed;
+  - a finding whose fix leaves any of the lines it quotes in its file, such as one that only
+    removes the `try` around a call, or whose lines are all in another file that changed;
   - a finding you accepted again after Archer closed it.
 
   Some findings are closed though the defect is still there:

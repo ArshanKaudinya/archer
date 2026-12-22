@@ -295,11 +295,10 @@ archer findings
 
 `archer show 1` prints a finding in full, `archer resolve 1 fixed` records your own verdict,
 and `archer snooze 1 7d` hides a finding for a week. Archer marks a finding fixed by itself,
-after the next review, once the code it quotes is gone from every worktree, the default branch
-and every local branch that had it. It names the ones it closed, and `archer resolve 1
-accepted` takes one back. The keys of Archer's own
-screen do all of this, a key per action, for every repository, and `archer ui` does it for
-the repository you are in.
+after the next review, once every line it quotes is gone from every worktree, the default
+branch and every local branch that had it. It names the ones it closed, and `archer resolve 1
+accepted` takes one back. The keys of Archer's own screen do all of this, a key per action,
+for every repository, and `archer ui` does it for the repository you are in.
 `archer status --count` prints just the number to act on, for your
 [shell prompt](docs/commands.md#in-your-shell-prompt).
 

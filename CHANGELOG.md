@@ -183,10 +183,11 @@ your shell prompt, desktop notifications and git notes.
   fix on a branch that is not merged closes nothing while the branch the bug is on has it, and
   a fix that arrives with a merge is noticed at the next review. The engine names what it
   closed, as `closed   #12, #15: the code they quote is gone`, and the `summary` of its
-  `job_finished` JSON counts it as `fixed` and `stale`. Not noticed: a fix that leaves the
-  quoted lines as they are, and the fix of a finding whose commit was amended, rebased or
-  squashed, or that only uncommitted changes have had. A quoted line that was reworded, or
-  whose comment changed, counts as fixed though the defect may still be there.
+  `job_finished` JSON counts it as `fixed` and `stale`. Not noticed: a fix that leaves any
+  of the quoted lines in the file, such as one that only removes the `try` around a call, and
+  the fix of a finding whose commit was amended, rebased or squashed, or that only
+  uncommitted changes have had. A quoted line that was reworded, or whose comment changed,
+  counts as fixed though the defect may still be there.
 - `archer resolve 12 accepted` takes back a finding that Archer closed, and Archer does not
   close it again. `archer show` says who gave the last verdict on a finding and why, and its
   JSON has it as `last_verdict`.
