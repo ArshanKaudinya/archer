@@ -228,6 +228,28 @@ the kinds uses the suspicion as it is.
 answers neither yes nor no, its prompt may have been cut, or the time runs out first, the claim goes to `discarded` with
 the reason `unverified`.
 
+**Decision: one plain question.** Seven other ways to check a finding were tried on 133
+findings of the development set, 41 of them real. The score is how often a real finding ranks
+above a false one, where 0.5 is chance. Each was weighed together with the suspicion, on cases
+its weights were not fitted to:
+
+| Check | Score |
+| --- | --- |
+| the question above | 0.915 |
+| after the model wrote what goes wrong at those lines without seeing the claim | 0.911 |
+| whether that blind opinion and the claim describe the same defect | 0.897 |
+| a choice between "right" and "false alarm", in both orders | 0.887 |
+| after the model argued both sides | 0.882 |
+| after the model traced an input through the code | 0.880 |
+| with the code around the lines repeated beside the claim | 0.876 |
+| with the title of the claim but not its body | 0.869 |
+
+Adding any of them to the question scored no higher than the question alone, and those that
+write something first take seconds more per finding. A lower minimum is no way out either: at
+0.25 instead of 0.5, 34 real findings and 16 false ones are delivered instead of 27 and 2.
+So a subtle defect that gets 0.2 to 0.3 is more likely a limit of the default model than of
+the question. These checks were not tried on another model.
+
 ### One prompt prefix
 
 Ollama reuses the longest token prefix a prompt shares with the one before it. Every question
