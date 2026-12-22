@@ -11,6 +11,7 @@ mod git_note;
 mod job;
 mod join;
 mod notification;
+mod repository;
 mod worker;
 
 use std::collections::HashSet;
@@ -1198,6 +1199,91 @@ mod tests {
         assert!(detail.contains("not a directory inside a git worktree"), "{detail}");
         assert_eq!(send_patiently(&paths, commit_event(dir.path(), &commit)), ipc::Wake::Woken);
         engine.until(|activity| matches!(activity, Activity::EventAccepted { .. }));
+        engine.stop();
+    }
+
+    /// A linked worktree of the repository in `dir`, as an agent makes for its own work, with
+    /// a commit there that makes `calc.py` off by one again.
+    fn linked_worktree_with_bug(dir: &Path) -> (TempDir, PathBuf, CommitId) {
+        let parent = TempDir::new().unwrap();
+        let linked = parent.path().join("linked");
+        run_git(dir, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        fs::write(linked.join("calc.py"), format!("def total(all):\n    {EVIDENCE}\n")).unwrap();
+        run_git(&linked, &["commit", "-q", "-am", MESSAGE]);
+        let commit = run_git(&linked, &["rev-parse", "HEAD"]).parse().unwrap();
+        (parent, linked, commit)
+    }
+
+    fn remove_worktree(dir: &Path, linked: &Path) {
+        run_git(dir, &["worktree", "remove", "--force", linked.to_str().unwrap()]);
+        assert!(!linked.exists());
+    }
+
+    /// Queues what `event` calls for with an engine that has no model, and stops that engine.
+    fn queue_unreviewed(paths: &Paths, event: &Event) {
+        let mut engine = Running::new(started(paths, Box::new(|| Err(unreachable()))));
+        send(paths, event, PATIENCE).unwrap();
+        engine.until(is_event_accepted);
+        engine.stop();
+    }
+
+    #[test]
+    fn a_queued_commit_is_reviewed_after_its_linked_worktree_was_removed() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, _) = repo_with_bug();
+        let (_parent, linked, commit) = linked_worktree_with_bug(dir.path());
+        queue_unreviewed(&paths, &commit_event(&linked, &commit));
+        remove_worktree(dir.path(), &linked);
+
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
+
+        let seen = engine.until(is_job_finished);
+        let last = seen.last().unwrap();
+        assert!(found_the_bug(last, job_of(last), &commit), "{seen:?}");
+        engine.stop();
+    }
+
+    #[test]
+    fn a_queued_review_of_uncommitted_changes_is_cancelled_once_their_worktree_was_removed() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, _) = repo_with_bug();
+        let (_parent, linked, _) = linked_worktree_with_bug(dir.path());
+        fs::write(linked.join("calc.py"), "def total(items):\n    return 0\n").unwrap();
+        let turn_end = Event::new(linked.clone(), EventKind::TurnEnd, Timestamp::now()).unwrap();
+        queue_unreviewed(&paths, &turn_end);
+        remove_worktree(dir.path(), &linked);
+
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+
+        let seen = engine.until(is_job_finished);
+        let Some(Activity::JobFinished { job, outcome, .. }) = seen.last() else {
+            panic!("{seen:?}")
+        };
+        let reason = "the worktree that held these uncommitted changes is gone".to_owned();
+        assert_eq!(*outcome, Outcome::Cancelled { error: reason.clone() });
+        engine.stop();
+        let row = queue::get(&Store::open(&paths.database()).unwrap(), *job).unwrap().unwrap();
+        assert_eq!((row.state, row.error), (queue::JobState::Cancelled, Some(reason)));
+    }
+
+    #[test]
+    fn a_commit_reported_from_a_worktree_removed_since_is_reviewed_in_its_repository() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, first) = repo_with_bug();
+        queue_unreviewed(&paths, &commit_event(dir.path(), &first));
+        let (_parent, linked, commit) = linked_worktree_with_bug(dir.path());
+        remove_worktree(dir.path(), &linked);
+        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+
+        send(&paths, &commit_event(&linked, &commit), PATIENCE).unwrap();
+
+        let seen = engine.until(|activity| {
+            matches!(activity, Activity::EventAccepted { .. } | Activity::EventRejected { .. })
+        });
+        assert_eq!(seen.last(), Some(&accepted_commit(&linked, 1, 0, 0)));
         engine.stop();
     }
 

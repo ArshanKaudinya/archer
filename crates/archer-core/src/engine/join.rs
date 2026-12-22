@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 
-use crate::git::{CommitId, Repo};
+use super::repository;
+use crate::git::CommitId;
 use crate::queue::{self, Job, JobId, QueueError, Target};
 use crate::store::Store;
 use crate::time::Timestamp;
@@ -43,8 +44,10 @@ pub(super) fn join_queued_commits(
     }
     let mut commits: Vec<CommitId> = waiting.iter().map(|(_, commit)| commit.clone()).collect();
     commits.push(commit.clone());
-    let Ok(parents) = Repo::discover(&claimed.worktree).and_then(|repo| repo.parents(&commits))
-    else {
+    let Ok(repo) = repository::open(store, claimed) else {
+        return Ok(None);
+    };
+    let Ok(parents) = repo.parents(&commits) else {
         return Ok(None);
     };
     let Some(chain) = single_parent_chain(commit, &parents, MAX_COMMITS_PER_RANGE) else {

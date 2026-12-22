@@ -420,6 +420,11 @@ your shell prompt, desktop notifications and git notes.
 
 ### Fixed
 
+- Commits made in a linked worktree that is removed before Archer reviews them, as agents do
+  with the worktrees they work in, are now reviewed from another worktree of the same
+  repository. Before, their queued reviews failed, and events the engine had not yet taken
+  were rejected. A queued review of uncommitted changes whose worktree is gone is cancelled,
+  saying so, instead of failing.
 - A review of Claude's commit reads your request even when the engine is idle. Git reports
   the commit before Claude Code does, so its review used to start at once without the request
   and skip the intent pass. Git's hook now recognises a commit made in a Claude Code command,

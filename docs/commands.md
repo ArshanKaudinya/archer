@@ -423,6 +423,9 @@ A change with nothing to review is not reviewed, and its line says why instead:
 `no reviewable line changed`, `only whitespace changed` and `only prose changed`, the
 `no_reviewable_lines`, `whitespace_only` and `prose_only` of its
 [triage](data-model.md#triage-json). A broken `.archerignore` still follows after a `;`.
+Uncommitted changes whose worktree was removed before their review are not reviewed either:
+`… : the worktree that held these uncommitted changes is gone`. Commits of a removed worktree
+are still reviewed (see [data-model.md](data-model.md#worktrees-that-are-gone)).
 
 Each line starts with the time in UTC, marked `Z`, because the standard library cannot
 read the local time zone. The warnings of the config read at start are printed first, on
@@ -593,7 +596,9 @@ its `triage`:
   broken `.archerignore` ignores nothing.
 - A failed or retried job has `"summary": null`, and its outcome says why, as `error`, and
   when it is due again: `"outcome": {"state": "retry", "retry_at": 1765532114000, "error":
-  "…"}` or `"outcome": {"state": "failed", "error": "…"}`.
+  "…"}` or `"outcome": {"state": "failed", "error": "…"}`. So has a job cancelled because its
+  uncommitted changes are gone with their worktree: `"outcome": {"state": "cancelled",
+  "error": "…"}`.
 
 A review that stored a new critical finding that is delivered, one it did not already have
 at critical, shows one desktop notification once its findings are stored, when

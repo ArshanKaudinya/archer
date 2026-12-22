@@ -53,6 +53,10 @@ git hooks / agent hooks / CLI
 - Commits that queue up while a review runs are joined into one range when the worker
   takes the first of them, so reviews keep up with an agent that commits faster than they
   finish. A job for a commit that was amended or rebased away is cancelled.
+- An agent's linked worktree is often removed before its commits are reviewed. They stay in
+  the repository it shared, so they are reviewed from another worktree of it, the main one if
+  there is one. Uncommitted changes are gone with their worktree, so their review is
+  cancelled. See [data-model.md](data-model.md#worktrees-that-are-gone).
 - One worker thread runs one job at a time, so one model call runs at a time. It looks up
   the model's exact digest before each job, so a model pulled again under its tag while
   Archer runs reviews, and is cached and recorded, as the new one. While the

@@ -1,12 +1,13 @@
 //! Turning one event into changes to the job queue.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::ErrorCode;
 
+use super::repository;
 use crate::escape;
 use crate::event::{Event, EventKind, ReviewTarget};
-use crate::git::{GitError, Repo};
+use crate::git::{CommitId, GitError, Repo};
 use crate::queue::{self, Enqueued, JobId, NewJob, Priority, QueueError, RepoId, Request, Target};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -53,7 +54,8 @@ pub(crate) enum AcceptError {
 /// Makes exactly the queue changes `event` calls for. A transcript it reports first goes to
 /// the session's other jobs, because the agent's hook reports only the last commit of a
 /// command. The jobs record the canonical top level of the event's worktree, and commits are
-/// checked to exist before they are queued.
+/// checked to exist before they are queued. Commits of a worktree that is gone are queued for
+/// the one known repository that has them.
 ///
 /// # Errors
 ///
@@ -77,7 +79,7 @@ pub(crate) fn accept(
 }
 
 fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, Failure> {
-    let repo = Repo::discover(event.worktree())?;
+    let (repo, worktree) = repository_of(store, event)?;
     let repo_id = queue::register_repo(store, repo.common_dir(), now)?;
     if let (Some(agent), Some(session), Some(transcript)) =
         (event.agent(), event.session(), event.transcript())
@@ -86,7 +88,7 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
     }
     let job = |target, priority, requested| NewJob {
         repo: repo_id,
-        worktree: repo.worktree().to_owned(),
+        worktree: worktree.clone(),
         target,
         priority,
         agent: event.agent(),
@@ -118,17 +120,14 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
         }
         EventKind::TurnEnd => {
             let Some(snapshot) = repo.uncommitted_changes()? else {
-                let cancelled =
-                    queue::cancel_queued_snapshots(store, repo_id, repo.worktree(), now)?;
+                let cancelled = queue::cancel_queued_snapshots(store, repo_id, &worktree, now)?;
                 return Ok(Accepted { cancelled, ..nothing });
             };
             job(Target::Snapshot(snapshot), Priority::Uncommitted, Request::Event)
         }
         EventKind::Rewrite(rewrites) => {
-            let news: Vec<_> = rewrites.iter().map(|(_, new)| new.clone()).collect();
-            repo.check_commits_exist(&news)?;
-            let replaced =
-                queue::replace_queued_commits(store, repo_id, repo.worktree(), rewrites, now)?;
+            repo.check_commits_exist(&commits_named_by(event))?;
+            let replaced = queue::replace_queued_commits(store, repo_id, &worktree, rewrites, now)?;
             return Ok(Accepted {
                 queued: replaced.queued,
                 cancelled: replaced.cancelled,
@@ -144,6 +143,39 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
     | Enqueued::Unchanged(id)
     | Enqueued::AlreadyDone(id)) = enqueued;
     Ok(Accepted { queued: vec![(id, enqueued)], ..nothing })
+}
+
+/// The repository `event` came from, and the worktree its jobs record: the one the event
+/// names, even when it is gone, so that they still say where the work was done.
+fn repository_of(store: &Store, event: &Event) -> Result<(Repo, PathBuf), Failure> {
+    let gone = match Repo::discover(event.worktree()) {
+        Err(error) if repository::is_gone(&error) => error,
+        found => {
+            let repo = found?;
+            let worktree = repo.worktree().to_owned();
+            return Ok((repo, worktree));
+        }
+    };
+    let commits = commits_named_by(event);
+    if commits.is_empty() {
+        return Err(gone.into());
+    }
+    let repo = repository::holding(store, &commits).map_err(QueueError::Store)?.ok_or(gone)?;
+    Ok((repo, event.worktree().to_owned()))
+}
+
+/// The commits `event` asks to review, which its repository must have.
+fn commits_named_by(event: &Event) -> Vec<CommitId> {
+    match event.kind() {
+        EventKind::Commit(id) | EventKind::Review { target: ReviewTarget::Commit(id), .. } => {
+            vec![id.clone()]
+        }
+        EventKind::Review { target: ReviewTarget::Range { base, head }, .. } => {
+            vec![base.clone(), head.clone()]
+        }
+        EventKind::Rewrite(rewrites) => rewrites.iter().map(|(_, new)| new.clone()).collect(),
+        EventKind::TurnEnd | EventKind::Review { target: ReviewTarget::Worktree, .. } => Vec::new(),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

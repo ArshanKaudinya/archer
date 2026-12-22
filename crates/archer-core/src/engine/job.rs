@@ -12,6 +12,7 @@ use std::time::Instant;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use super::activity::{Activity, ReviewStage};
+use super::repository::{self, OpenError};
 use crate::config::{Config, ConfigWarning};
 use crate::context::code;
 use crate::context::item::{Item, Source};
@@ -101,6 +102,11 @@ pub enum Outcome {
     /// may fail it.
     Failed {
         /// Why it failed, the last time.
+        error: String,
+    },
+    /// Not reviewed, because its uncommitted changes are gone with their worktree.
+    Cancelled {
+        /// Why it was cancelled.
         error: String,
     },
 }
@@ -209,6 +215,7 @@ pub(super) enum Conclusion {
     Reviewed { summary: Box<ReviewSummary>, new_critical: Vec<NewCritical> },
     MayPass { error: String, fault: Fault },
     WillRepeat { error: String },
+    Pointless { error: String },
 }
 
 /// Whose fault a failure that may pass is, which decides how often the job is tried again.
@@ -253,6 +260,7 @@ pub(crate) fn run(
             match kind(&failure) {
                 Kind::Transient => Conclusion::MayPass { error, fault: fault(&failure) },
                 Kind::Permanent => Conclusion::WillRepeat { error },
+                Kind::Pointless => Conclusion::Pointless { error },
             }
         }
     };
@@ -285,6 +293,8 @@ pub(super) fn record(
         Conclusion::WillRepeat { error } => {
             queue::fail(store, job, error, now).map(|()| Outcome::Failed { error: error.clone() })
         }
+        Conclusion::Pointless { error } => queue::cancel(store, job, error, now)
+            .map(|()| Outcome::Cancelled { error: error.clone() }),
     };
     match recorded {
         Ok(outcome) => {
@@ -292,7 +302,9 @@ pub(super) fn record(
                 matches!(conclusion, Conclusion::MayPass { fault: Fault::ServerUnreachable, .. });
             let (review, new_critical) = match conclusion {
                 Conclusion::Reviewed { summary, new_critical } => (Some(*summary), new_critical),
-                Conclusion::MayPass { .. } | Conclusion::WillRepeat { .. } => (None, Vec::new()),
+                Conclusion::MayPass { .. }
+                | Conclusion::WillRepeat { .. }
+                | Conclusion::Pointless { .. } => (None, Vec::new()),
             };
             Ok(Ran { job, outcome, review, model_unreachable, new_critical })
         }
@@ -395,7 +407,7 @@ fn review_and_store(
     let progress = Progress { reviewer, job: job.id, deadline, model_calls: Cell::new(0) };
     let on_ask = |stage| progress.asking(stage);
     progress.began(ReviewStage::Triage);
-    let repo = Repo::discover(&job.worktree)?;
+    let repo = repository::open(store, job)?;
     let changed = context::changed_files(&repo, &job.target)?;
     let nothing_to_review = triage::skip(&changed.reviewed, |names| {
         repo.grep_words(
@@ -1391,6 +1403,8 @@ pub(crate) const DECIDING_WHAT_IS_LEFT_OUT: [&str; 2] = [".archerignore", "**/.g
 /// Why a job did not complete. Each failure is recorded in the queue as its outcome.
 #[derive(Debug, thiserror::Error)]
 enum Failure {
+    #[error("{}", OpenError::ChangesGone)]
+    ChangesGone,
     #[error(transparent)]
     Git(#[from] GitError),
     #[error(transparent)]
@@ -1417,11 +1431,23 @@ impl From<ContextError> for Failure {
     }
 }
 
+impl From<OpenError> for Failure {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::Git(error) => Failure::Git(error),
+            OpenError::Store(error) => Failure::Store(error),
+            OpenError::ChangesGone => Failure::ChangesGone,
+        }
+    }
+}
+
 /// Whether a retry of the job may succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Transient,
     Permanent,
+    /// There is nothing left to review.
+    Pointless,
 }
 
 /// A review's findings are stored all or nothing, so a failure leaves none of them half
@@ -1430,6 +1456,7 @@ enum Kind {
 /// No arm is a catch-all, so a new error variant does not compile until it is classified.
 fn kind(failure: &Failure) -> Kind {
     match failure {
+        Failure::ChangesGone => Kind::Pointless,
         Failure::Store(error) | Failure::Finding(FindingError::Store(error)) => store_kind(error),
         Failure::Git(
             GitError::Io { .. }
@@ -1449,7 +1476,7 @@ fn kind(failure: &Failure) -> Kind {
             // Git has also tried without comparing the files the change moves. It would take as
             // long again, and hold up every other job meanwhile.
             | GitError::TimedOut { .. }
-            // The commit or the worktree is gone.
+            // The commit, or every worktree of the repository, is gone.
             | GitError::UnknownRevision { .. }
             | GitError::NotARepository { .. }
             // A range between unrelated histories stays unrelated.
@@ -3129,7 +3156,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_that_no_longer_exists_fails() {
+    fn a_repository_that_no_longer_exists_fails() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
@@ -5707,7 +5734,7 @@ mod tests {
             match setting.run(&mut store, &backend, &job, &|| now).unwrap().outcome {
                 Outcome::Retry { retry_at, .. } => now = retry_at,
                 Outcome::Failed { error } => break error,
-                Outcome::Done => panic!("nothing answered"),
+                other => panic!("nothing answered: {other:?}"),
             }
             job = queue::claim_next(&mut store, now).unwrap().unwrap();
             runs += 1;

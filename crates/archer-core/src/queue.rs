@@ -449,6 +449,33 @@ pub fn find_repo(store: &Store, git_dir: &Path) -> Result<Option<RepoId>, QueueE
     Ok(id.map(RepoId))
 }
 
+/// The git common directory of `repo`.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn git_dir(store: &Store, repo: RepoId) -> Result<PathBuf, StoreError> {
+    store.read(|conn| {
+        Ok(conn.query_row("SELECT git_dir FROM repos WHERE id = ?1", [repo.0], |row| {
+            row.get::<_, String>(0).map(PathBuf::from)
+        })?)
+    })
+}
+
+/// The git common directory of every registered repository.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn git_dirs(store: &Store) -> Result<Vec<PathBuf>, StoreError> {
+    store.read(|conn| {
+        Ok(conn
+            .prepare("SELECT git_dir FROM repos ORDER BY id")?
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<rusqlite::Result<_>>()?)
+    })
+}
+
 /// Whether any review of `repo` has finished.
 ///
 /// # Errors
@@ -1223,6 +1250,28 @@ pub(crate) fn release(store: &mut Store, id: JobId, now: Timestamp) -> Result<()
         "UPDATE jobs SET state = 'queued', attempts = max(attempts - 1, 0), updated_at = ?2
          WHERE id = ?1 AND state = 'running'",
         None,
+        now,
+    )
+}
+
+/// Cancels a running job, recording why.
+///
+/// # Errors
+///
+/// [`QueueError::NotRunning`] if the job is not running, [`QueueError::UnknownJob`] if it
+/// does not exist, or another error if the database fails.
+pub(crate) fn cancel(
+    store: &mut Store,
+    id: JobId,
+    reason: &str,
+    now: Timestamp,
+) -> Result<(), QueueError> {
+    finish_running(
+        store,
+        id,
+        "UPDATE jobs SET state = 'cancelled', error = ?3, updated_at = ?2
+         WHERE id = ?1 AND state = 'running'",
+        Some(reason),
         now,
     )
 }

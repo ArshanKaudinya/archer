@@ -433,6 +433,11 @@ fn finished(
             "failed   {target}  the review failed and will not be retried: {}",
             for_display_truncated(error, MAX_DETAIL_CHARS)
         ),
+        Outcome::Cancelled { error } => write!(
+            f,
+            "skipped  nothing to review in {target}: {}",
+            for_display_truncated(error, MAX_DETAIL_CHARS)
+        ),
     }
 }
 
@@ -809,6 +814,26 @@ mod tests {
         assert_eq!(
             failed.to_string(),
             "failed   9fceb02  the review failed and will not be retried: the commit is gone"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_review_says_why_there_is_nothing_to_review() {
+        let cancelled = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Cancelled { error: "the worktree is gone".to_owned() },
+            summary: None,
+        };
+
+        assert_eq!(
+            cancelled.to_string(),
+            "skipped  nothing to review in 9fceb02: the worktree is gone"
+        );
+        assert!(
+            serde_json::to_string(&cancelled)
+                .unwrap()
+                .contains(r#""outcome":{"state":"cancelled","error":"the worktree is gone"}"#)
         );
     }
 

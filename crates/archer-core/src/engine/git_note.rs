@@ -6,10 +6,11 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::repository::{self, OpenError};
 use crate::VERSION;
 use crate::escape::for_display_truncated;
 use crate::finding::{self, Finding, FindingError, Gate, State};
-use crate::git::{CommitId, GitError, Repo};
+use crate::git::{CommitId, GitError};
 use crate::queue::{self, Job, QueueError, Target};
 use crate::store::Store;
 
@@ -31,6 +32,9 @@ pub(super) enum NoteError {
     /// Git failed, ran too long, or could not be found.
     #[error(transparent)]
     Git(#[from] GitError),
+    /// The job's repository could not be opened.
+    #[error(transparent)]
+    Open(#[from] OpenError),
     /// The review's findings could not be read.
     #[error(transparent)]
     Finding(#[from] FindingError),
@@ -65,7 +69,7 @@ fn write_within(
     if matches!(job.target, Target::Snapshot(_)) {
         return Ok(());
     }
-    let repo = Repo::discover(&job.worktree)?;
+    let repo = repository::open(store, job)?;
     if queue::find_repo(store, repo.common_dir())? != Some(job.repo) {
         return Err(NoteError::NotTheReviewedRepository { worktree: job.worktree.clone() });
     }
@@ -164,6 +168,7 @@ mod tests {
 
     use super::*;
     use crate::finding::{Category, FindingId, Pass, Severity, fingerprint};
+    use crate::git::Repo;
     use crate::queue::{Enqueued, JobId, NewJob, Priority, RepoId, Request};
     use crate::time::Timestamp;
 

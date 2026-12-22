@@ -453,6 +453,31 @@ impl Repo {
         Self::found(path, worktree, common_dir)
     }
 
+    /// A worktree of the repository whose common git directory is `common_dir`: the main one,
+    /// or else the first linked one that is still there. `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be run or fails in the repository.
+    pub(crate) fn any_worktree_of(common_dir: &Path) -> Result<Option<Self>, GitError> {
+        if !common_dir.is_dir() {
+            return Ok(None);
+        }
+        let main = common_dir.parent().filter(|_| common_dir.ends_with(".git"));
+        let installed = InstalledGit::outside(&[main.unwrap_or(common_dir)])?;
+        let mut command = git(&installed, common_dir, &["worktree", "list", "--porcelain"]);
+        let mut worktrees = worktrees_in(&stdout(&mut command)?);
+        worktrees.extend(configured_worktree(&installed, common_dir)?);
+        for worktree in worktrees {
+            match Self::discover(&worktree) {
+                Ok(repo) if repo.common_dir == common_dir => return Ok(Some(repo)),
+                Ok(_) | Err(GitError::NotARepository { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
     /// Like [`Repo::discover`], and also resolves `HEAD`, all with one git process: what a
     /// git hook can afford.
     ///
@@ -1154,21 +1179,12 @@ impl Repo {
     /// A [`GitError`] when git cannot be run.
     pub(crate) fn is_own_worktree(&self) -> Result<bool, GitError> {
         let mut command = self.git(&["worktree", "list", "--porcelain"])?;
-        let listing = stdout(&mut command)?;
-        let listed = String::from_utf8_lossy(&listing);
-        let mut worktrees = listed.lines().filter_map(|line| line.strip_prefix("worktree "));
-        if worktrees.any(|worktree| self.is_at(Path::new(worktree))) {
+        if worktrees_in(&stdout(&mut command)?).iter().any(|worktree| self.is_at(worktree)) {
             return Ok(true);
         }
-        // `worktree list` takes the main worktree to be the folder holding the git directory,
-        // so one that `core.worktree` puts elsewhere, as for a submodule, only git run in the
-        // git directory itself can name.
         let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
-        let mut command = git(&installed, &self.common_dir, &["rev-parse", "--show-toplevel"]);
-        let configured = output(&mut command)?;
-        Ok(configured.status.success()
-            && utf8_path(configured.stdout)
-                .is_ok_and(|toplevel| self.is_at(Path::new(toplevel.trim_end_matches('\n')))))
+        Ok(configured_worktree(&installed, &self.common_dir)?
+            .is_some_and(|worktree| self.is_at(&worktree)))
     }
 
     /// Whether the repository has a main worktree: it is not bare.
@@ -1397,6 +1413,30 @@ impl Drop for EmptyFolder {
         // Nothing useful can be done if removal fails; an empty folder is inert.
         let _ = fs::remove_dir(&self.path);
     }
+}
+
+/// The worktrees that `listing`, printed by `git worktree list --porcelain`, names, the main
+/// one first. They may be gone.
+fn worktrees_in(listing: &[u8]) -> Vec<PathBuf> {
+    String::from_utf8_lossy(listing)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The main worktree that the `core.worktree` of the repository at `common_dir` puts
+/// elsewhere, as for a submodule. `git worktree list` takes the main worktree to be the folder
+/// holding the git directory, so only git run in the git directory itself can name this one.
+fn configured_worktree(
+    installed: &InstalledGit,
+    common_dir: &Path,
+) -> Result<Option<PathBuf>, GitError> {
+    let configured = output(&mut git(installed, common_dir, &["rev-parse", "--show-toplevel"]))?;
+    if !configured.status.success() {
+        return Ok(None);
+    }
+    Ok(utf8_path(configured.stdout).ok().map(|path| PathBuf::from(path.trim_end_matches('\n'))))
 }
 
 /// Runs `command`, a `rev-parse` that finds the repository around `path`, and reports git

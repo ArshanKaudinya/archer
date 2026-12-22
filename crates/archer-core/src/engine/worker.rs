@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 use super::activity::Activity;
 use super::job::{self, JobError, Outcome, Ran, Reviewer};
 use super::notification;
-use super::{EngineError, Setup, Stop, git_note, is_busy, join};
+use super::{EngineError, Setup, Stop, git_note, is_busy, join, repository};
 use crate::config::{Config, ConfigError, Loaded};
-use crate::git::Repo;
 use crate::index;
 use crate::model::{Backend, Cached};
 use crate::paths::Paths;
@@ -167,7 +166,7 @@ impl Worker {
             Err(QueueError::Store(error)) if is_busy(&error) => job,
             Err(error) => return Err(error.into()),
         };
-        let loaded = match review_config(&self.paths, &job) {
+        let loaded = match review_config(&self.store, &self.paths, &job) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.release(job.id)?;
@@ -320,8 +319,8 @@ impl Worker {
 /// The configuration `job` is reviewed with: the repository's file as the commit before the
 /// change records it, as its `.archerignore` is read, so that neither the change nor an
 /// uncommitted edit can set how it is reviewed.
-fn review_config(paths: &Paths, job: &Job) -> Result<Loaded, ConfigError> {
-    match Repo::discover(&job.worktree) {
+fn review_config(store: &Store, paths: &Paths, job: &Job) -> Result<Loaded, ConfigError> {
+    match repository::open(store, job) {
         Ok(repo) => Config::load_for_change(paths, &repo, &job.target),
         // The job reads its change with the same git calls, and fails saying why.
         Err(_) => Config::load(paths, None),
