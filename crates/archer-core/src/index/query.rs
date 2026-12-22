@@ -4,6 +4,7 @@
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
+use rusqlite::types::Value;
 use rusqlite::vtab::array::Array;
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -74,6 +75,16 @@ impl IndexedTree {
     /// are among them.
     pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
         self.blob_of_path.keys().map(String::as_str)
+    }
+
+    /// Forgets every file at a path `keep` refuses, so that no answer holds it.
+    pub(crate) fn retain_paths(&mut self, keep: impl Fn(&str) -> bool) {
+        self.blob_of_path.retain(|path, _| keep(path));
+        self.paths_of_blob.retain(|_, paths| {
+            paths.retain(|path| keep(path));
+            !paths.is_empty()
+        });
+        self.blob_ids = Rc::new(self.paths_of_blob.keys().copied().map(Value::from).collect());
     }
 
     /// Whether the tree's file at `path` was parsed: it is in a language the index reads,

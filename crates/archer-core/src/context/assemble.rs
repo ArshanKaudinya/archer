@@ -35,14 +35,14 @@ use crate::diff::{
     self, DiffError, FileDiff, LineKind, SkipReason, escape_for_prompt, escape_path,
 };
 use crate::engine::{
-    DECIDING_WHAT_IS_LEFT_OUT, decides_what_is_left_out, read_archerignore, skip_reason,
+    DECIDING_WHAT_IS_LEFT_OUT, ExclusionRules, decides_what_is_left_out, skip_reason,
 };
 use crate::escape;
 use crate::event::ReviewTarget;
 use crate::git::{
     BlobId, CommitId, Content, DiffPath, DiffSpec, GitError, Repo, TreeFiles, TreeId,
 };
-use crate::glob::{Glob, GlobList};
+use crate::glob::Glob;
 use crate::index;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Target};
@@ -485,14 +485,10 @@ fn assemble_within(
     progress(Step::Diff);
     let repo = request.repo;
     let change = Change::read(repo, request.target)?;
-    let mut missing = Missing::default();
-    for warning in request.config_warnings {
-        if let ConfigWarning::RepoFileIgnored { .. } = warning {
-            missing.unavailable(Source::Rules, warning);
-        }
-    }
+    let mut missing = Missing::of_config(request.config_warnings);
     let changed = changed.map_or_else(|| change.files(repo), Ok)?;
-    let ChangedFiles { reviewed: files, skipped: skipped_files, unavailable, .. } = changed;
+    let ChangedFiles { reviewed: files, skipped: skipped_files, unavailable, exclusions, .. } =
+        changed;
     missing.unavailable.extend(unavailable);
     let context_tokens = request.config.model.context_tokens;
     let (ratio, source) = ratio_to_plan_with(store, request)?;
@@ -532,6 +528,7 @@ fn assemble_within(
         request,
         head_files: head_files.as_ref(),
         change: &change,
+        exclusions: &exclusions,
         files: &files,
         changed: &changed,
         limits,
@@ -695,13 +692,20 @@ pub(crate) struct ChangedFiles {
     pub(crate) skipped: Vec<SkippedFile>,
     /// Why `.archerignore` ignores nothing, or why a merge was not reviewed, if either is so.
     pub(crate) unavailable: Option<Unavailable>,
+    /// What left them out.
+    pub(crate) exclusions: ExclusionRules,
 }
 
 impl ChangedFiles {
     /// No files, of the change that leaves the tree `head`.
-    fn none(head: &str, unavailable: Option<Unavailable>) -> ChangedFiles {
+    fn none(
+        head: &str,
+        unavailable: Option<Unavailable>,
+        exclusions: ExclusionRules,
+    ) -> ChangedFiles {
         ChangedFiles {
             head: head.to_owned(),
+            exclusions,
             reviewed: Vec::new(),
             skipped: Vec::new(),
             unavailable,
@@ -765,6 +769,7 @@ fn reviewed_files(
     governing: &str,
     limits: DiffLimits,
 ) -> Result<ChangedFiles, ContextError> {
+    let (exclusions, ignores_nothing) = ExclusionRules::read(repo, governing)?;
     let later_parents = merge_commit::later_parents(repo, spec)?;
     let parents = later_parents.len() + 1;
     if parents > merge_commit::MAX_PARENTS {
@@ -773,7 +778,7 @@ fn reviewed_files(
             merge_commit::MAX_PARENTS
         );
         let unavailable = Unavailable { source: Source::Diff, detail };
-        return Ok(ChangedFiles::none(head, Some(unavailable)));
+        return Ok(ChangedFiles::none(head, Some(unavailable), exclusions));
     }
     let listed = repo.diff_paths(spec)?;
     let (listed, of_merge, merge) = if later_parents.is_empty() {
@@ -781,11 +786,11 @@ fn reviewed_files(
     } else {
         let merge = Merge::read(repo, spec, later_parents, listed)?;
         if merge.own_files.is_empty() {
-            return Ok(ChangedFiles::none(head, None));
+            return Ok(ChangedFiles::none(head, None, exclusions));
         }
         (merge.own_files.clone(), merge_commit::pathspecs(&merge.own_files), Some(merge))
     };
-    let attributes = repo.attributes_of(governing)?;
+    let attributes = &exclusions.attributes;
     let mut skipped: Vec<SkippedFile> = listed
         .iter()
         .filter_map(|file| {
@@ -793,13 +798,13 @@ fn reviewed_files(
             Some(SkippedFile { path: file.path().to_owned(), reason })
         })
         .collect();
-    let exclusions = diff::path_skip_exclusions();
+    let never_printed = diff::path_skip_exclusions();
     let mut files = Vec::new();
     let mut cut = false;
     if listed.iter().any(|file| paths_of(file).any(decides_what_is_left_out)) {
         let deciding = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(top,glob){glob}"));
-        let pathspecs = [&deciding[..], &exclusions].concat();
-        let read = repo.diff(spec, &attributes, &pathspecs, Content::Text, limits.deciding)?;
+        let pathspecs = [&deciding[..], &never_printed].concat();
+        let read = repo.diff(spec, attributes, &pathspecs, Content::Text, limits.deciding)?;
         cut = read.cut;
         files = diff::parse(&read.text)?;
         files.extend(diff::parse_unfinished(&read.unfinished));
@@ -807,8 +812,8 @@ fn reviewed_files(
     let others = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(exclude,top,glob){glob}"));
     let read = repo.diff(
         spec,
-        &attributes,
-        &[&of_merge[..], &others, &exclusions].concat(),
+        attributes,
+        &[&of_merge[..], &others, &never_printed].concat(),
         Content::AsGitSays,
         limits.rest,
     )?;
@@ -835,25 +840,25 @@ fn reviewed_files(
         }));
     }
     if let Some(merge) = &merge {
-        merge.keep_own_hunks(&mut files, &attributes, limits.rest)?;
+        merge.keep_own_hunks(&mut files, attributes, limits.rest)?;
     }
     let paths: Vec<&str> = files.iter().map(FileDiff::path).collect();
-    let generated = repo.generated_paths(&attributes, &paths)?;
-    let mut unavailable = None;
-    let ignored = read_archerignore(repo, governing)?.unwrap_or_else(|problem| {
-        let detail = escape::for_display(&problem).into_owned();
-        unavailable = Some(Unavailable { source: Source::Diff, detail });
-        GlobList::default()
+    let generated = repo.generated_paths(attributes, &paths)?;
+    let unavailable = ignores_nothing.map(|problem| Unavailable {
+        source: Source::Diff,
+        detail: escape::for_display(&problem).into_owned(),
     });
-    files.retain(|file| match skip_reason(file, |path| generated.contains(path), &ignored) {
-        Some(reason) => {
-            skipped.push(SkippedFile { path: file.path().to_owned(), reason });
-            false
+    files.retain(|file| {
+        match skip_reason(file, |path| generated.contains(path), &exclusions.ignored) {
+            Some(reason) => {
+                skipped.push(SkippedFile { path: file.path().to_owned(), reason });
+                false
+            }
+            None => true,
         }
-        None => true,
     });
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(ChangedFiles { head: head.to_owned(), reviewed: files, skipped, unavailable })
+    Ok(ChangedFiles { head: head.to_owned(), reviewed: files, skipped, unavailable, exclusions })
 }
 
 /// The paths `file` has before and after the change.
@@ -867,6 +872,7 @@ struct Sources<'a> {
     /// The files of the tree after the change, listed once for every source that reads it.
     head_files: Result<&'a HeadFiles, &'a GitError>,
     change: &'a Change,
+    exclusions: &'a ExclusionRules,
     files: &'a [FileDiff],
     /// The paths of the files with hunks.
     changed: &'a [&'a str],
@@ -997,6 +1003,31 @@ impl Sources<'_> {
         }
     }
 
+    /// The code after the change, indexed without the files the review leaves out, and those
+    /// files, or why there is no index.
+    fn head_index(
+        &self,
+        store: &mut Store,
+        budget: &mut index::Budget,
+    ) -> Result<(index::IndexedTree, HashMap<&str, SkipReason>), String> {
+        let Request { repo, now, .. } = *self.request;
+        let listing = match self.head_files {
+            Ok(head) => &head.listing,
+            Err(error) => {
+                return Err(format!("the files after the change could not be listed: {error}"));
+            }
+        };
+        let paths = listing.files.iter().map(|file| file.path.as_str());
+        let excluded = self.exclusions.excluded(repo, paths).map_err(|error| {
+            format!("the files the review leaves out could not be found: {error}")
+        })?;
+        let limit = self.limits.index_file;
+        let mut head = index::update_listed(store, repo, listing, now, limit, budget)
+            .map_err(|error| format!("the code could not be indexed: {error}"))?;
+        head.retain_paths(|path| !excluded.contains_key(path));
+        Ok((head, excluded))
+    }
+
     /// Indexes the code after the change and adds the sources that read the index, then
     /// returns the top-level definitions of the changed files and the symbols the change
     /// touches. Indexing the trees after and before the change spends one budget.
@@ -1008,45 +1039,22 @@ impl Sources<'_> {
         missing: &mut Missing,
     ) -> CodeSources {
         progress(Step::Index);
-        let request = self.request;
         let mut budget = index::Budget::lasting(self.limits.index);
-        let indexed = self.head_files.map(|head| {
-            index::update_listed(
-                store,
-                request.repo,
-                &head.listing,
-                request.now,
-                self.limits.index_file,
-                &mut budget,
-            )
-        });
-        let from_index =
-            [Source::ChangedSymbols, Source::Callers, Source::Definitions, Source::Tests];
-        match indexed {
-            Err(error) => {
-                for source in from_index {
-                    missing.unavailable(
-                        source,
-                        format_args!("the files after the change could not be listed: {error}"),
-                    );
+        match self.head_index(store, &mut budget) {
+            Err(reason) => {
+                for source in
+                    [Source::ChangedSymbols, Source::Callers, Source::Definitions, Source::Tests]
+                {
+                    missing.unavailable(source, &reason);
                 }
                 CodeSources::default()
             }
-            Ok(Err(error)) => {
-                for source in from_index {
-                    missing.unavailable(
-                        source,
-                        format_args!("the code could not be indexed: {error}"),
-                    );
-                }
-                CodeSources::default()
-            }
-            Ok(Ok(head)) => {
+            Ok((head, excluded)) => {
                 for path in &head.summary().missing {
                     missing.limit(Limit::NotInClone, 1, Some(path));
                 }
                 progress(Step::Code);
-                let code = self.code(store, &head, &mut budget, missing);
+                let code = self.code(store, &head, &excluded, &mut budget, missing);
                 if let Some(unfinished) = budget.unfinished() {
                     missing.stated(
                         Source::ChangedSymbols,
@@ -1114,6 +1122,7 @@ impl Sources<'_> {
         &self,
         store: &mut Store,
         head: &index::IndexedTree,
+        excluded: &HashMap<&str, SkipReason>,
         budget: &mut index::Budget,
         missing: &mut Missing,
     ) -> code::CodeContext {
@@ -1122,6 +1131,7 @@ impl Sources<'_> {
             base: self.change.base.as_ref().map(CommitId::as_str),
             head: &self.change.head,
             head_index: head,
+            excluded,
             files: self.files,
             now: self.request.now,
         };
@@ -1817,6 +1827,17 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 }
 
 impl Missing {
+    /// A repository config ignored as invalid, and nothing else yet.
+    fn of_config(warnings: &[ConfigWarning]) -> Missing {
+        let mut missing = Missing::default();
+        for warning in warnings {
+            if let ConfigWarning::RepoFileIgnored { .. } = warning {
+                missing.unavailable(Source::Rules, warning);
+            }
+        }
+        missing
+    }
+
     /// Records that `source` could not build `detail`, escaped.
     fn unavailable(&mut self, source: Source, detail: impl fmt::Display) {
         let detail = escape::for_display(&detail.to_string()).into_owned();
@@ -2879,6 +2900,55 @@ mod tests {
         );
         assert!(context.left_out.iter().all(|left| left.source != Source::Diff));
         assert!(!context.calls[0].dropped.is_empty());
+    }
+
+    #[test]
+    fn a_file_the_review_leaves_out_is_quoted_and_counted_nowhere() {
+        let mut fixture = Fixture::new();
+        let calls = "pub fn hidden_caller() -> u32 {\n    hidden_rate(refund(CAP))\n}\n";
+        let defines = "pub fn hidden_rate(amount: u32) -> u32 {\n    amount\n}\n";
+        let tests = "#[test]\nfn hidden_test() {\n    refund(1);\n}\n";
+        for (path, content) in [
+            (".archerignore", "secret/\n".to_owned()),
+            (".gitattributes", "src/generated.rs linguist-generated\n".to_owned()),
+            ("secret/prod.env", "CAP=1 hidden_password\nRATE=refund\n".to_owned()),
+            ("secret/tests/pay.rs", tests.to_owned()),
+            ("secret/pay.rs", format!("{calls}{defines}")),
+            ("src/generated.rs", format!("{calls}{defines}")),
+            ("vendor/pay/lib.rs", format!("{calls}{defines}")),
+        ] {
+            write(fixture.dir.path(), path, &content);
+        }
+        commit(fixture.dir.path(), "Add files to leave out");
+        write(
+            fixture.dir.path(),
+            "src/pay.rs",
+            "pub fn refund(amount: u32) -> u32 {\n    hidden_rate(amount)\n}\n\
+             \npub const CAP: u32 = 200;\n",
+        );
+        fixture.head = commit(fixture.dir.path(), "Raise the cap");
+
+        let context = fixture.assemble(Ok(&rule_extractor()));
+
+        let quoted: Vec<&str> = context
+            .items
+            .iter()
+            .flat_map(|item| [item.item.title(), item.item.text()])
+            .filter(|text| {
+                ["secret/", "generated.rs", "vendor/", "hidden_password", "hidden_caller"]
+                    .iter()
+                    .any(|hidden| text.contains(hidden))
+            })
+            .collect();
+        assert_eq!(quoted, Vec::<&str>::new());
+        let callers: Vec<&str> = context
+            .items
+            .iter()
+            .filter(|item| item.item.source() == Source::Callers)
+            .map(|item| item.item.text())
+            .collect();
+        assert!(callers.iter().any(|text| text.contains("src/orders.rs")), "{callers:?}");
+        assert!(callers.iter().all(|text| !text.contains("not shown")), "{callers:?}");
     }
 
     #[test]

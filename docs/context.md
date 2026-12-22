@@ -71,6 +71,11 @@ file has, are paired however many there are. Git gets 30 seconds each time it li
 prints the change; a change it cannot get through in that time is not reviewed, and its job
 fails saying so.
 
+What a review leaves out it does not quote either: the reviewer sees no call site,
+definition or test from a lockfile, a vendored or generated file, or one `.archerignore`
+matches, and none is counted among those not shown. So a file of secrets matched there never
+reaches a prompt because it happens to hold the name of a changed constant.
+
 To leave out more, commit a `.archerignore` file at the root of your repository. It uses
 `.gitignore` syntax:
 
@@ -172,7 +177,9 @@ the names it uses and what it imports.
   first. Those that seem to mean another symbol, such as `Limiter::new` when `Server::new`
   changed, `errors.New`, `json.loads` or `JSON.parse`, are shown only when there is no
   better one, and are counted among those not shown otherwise, since an alias or a re-export
-  can make that guess wrong. Vendored files and lockfiles are left out.
+  can make that guess wrong.
+- Files the review [leaves out](#leaving-files-out) are never searched for uses,
+  definitions or tests to show, whichever way they are found.
 
 ## Notes
 

@@ -6,6 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
@@ -17,13 +18,13 @@ use crate::context::item::{Item, Source};
 use crate::context::notes::NoteEmbedder;
 use crate::context::token_ratio::{self, Measurement};
 use crate::context::{self, Call, ChangedFiles, Context, ContextError, Request};
-use crate::diff::{self, DiffError, FileDiff, LineKind, SkipReason};
+use crate::diff::{self, Change, DiffError, FileDiff, LineKind, SkipReason};
 use crate::escape;
 use crate::finding::{
     self, FindingError, FindingId, Fingerprint, Gate, NewFinding, Origin, Pass, Report, Reported,
     Severity, Stored, StoredIn, Taken, Threshold,
 };
-use crate::git::{Blob, BlobError, GitError, Repo};
+use crate::git::{Attributes, Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
 use crate::model::{AnsweredBy, Backend, Cached, ModelError, Timings};
 use crate::queue::{self, Job, JobId, QueueError, RepoId, Target};
@@ -1284,13 +1285,53 @@ fn run_refutation(
     Ok(refuted.map(|()| cached.errors()))
 }
 
+/// The `.archerignore` and `.gitattributes` a review follows, read once from the commit
+/// before the change, which say what it leaves out besides lockfiles and vendored code.
+#[derive(Debug, Clone)]
+pub(crate) struct ExclusionRules {
+    pub(crate) ignored: GlobList,
+    pub(crate) attributes: Rc<Attributes>,
+}
+
+impl ExclusionRules {
+    /// The rules in the tree `governing`, and why its `.archerignore` ignores nothing, if it
+    /// cannot be used.
+    pub(crate) fn read(repo: &Repo, governing: &str) -> Result<(Self, Option<String>), GitError> {
+        let attributes = Rc::new(repo.attributes_of(governing)?);
+        let (ignored, problem) = match read_archerignore(repo, governing)? {
+            Ok(ignored) => (ignored, None),
+            Err(problem) => (GlobList::default(), Some(problem)),
+        };
+        Ok((ExclusionRules { ignored, attributes }, problem))
+    }
+
+    /// Of `paths`, changed or not, those a review leaves out, and why.
+    pub(crate) fn excluded<'p>(
+        &self,
+        repo: &Repo,
+        paths: impl IntoIterator<Item = &'p str>,
+    ) -> Result<HashMap<&'p str, SkipReason>, GitError> {
+        let paths: Vec<&str> = paths.into_iter().collect::<HashSet<_>>().into_iter().collect();
+        let generated = repo.generated_paths(&self.attributes, &paths)?;
+        let reason_for = |path: &str| {
+            let file = FileDiff {
+                old_path: Some(path.to_owned()),
+                new_path: Some(path.to_owned()),
+                change: Change::Modified,
+                binary: false,
+                cut: false,
+                hunks: Vec::new(),
+            };
+            skip_reason(&file, |path| generated.contains(path), &self.ignored)
+        };
+        Ok(paths.into_iter().filter_map(|path| Some((path, reason_for(path)?))).collect())
+    }
+}
+
 /// The patterns in the `.archerignore` at the root of `tree`, none when there is no such
 /// file, or why it cannot be used. It is read from `tree`, the base of the change, rather
 /// than the worktree or the change, so a change cannot leave itself out of review.
-pub(crate) fn read_archerignore(
-    repo: &Repo,
-    tree: &str,
-) -> Result<Result<GlobList, String>, GitError> {
+fn read_archerignore(repo: &Repo, tree: &str) -> Result<Result<GlobList, String>, GitError> {
     let Some(oid) = repo.blob_at(tree, ARCHERIGNORE)? else {
         return Ok(Ok(GlobList::default()));
     };

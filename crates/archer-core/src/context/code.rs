@@ -20,7 +20,7 @@ use std::time::Duration;
 use super::covering_tests;
 use super::item::Source;
 use super::test_paths::is_test_path;
-use crate::diff::{FileDiff, LineKind, escape_for_prompt, path_skip_reason};
+use crate::diff::{FileDiff, LineKind, SkipReason, escape_for_prompt};
 use crate::escape;
 use crate::git::{GitError, Repo, WordMatches};
 use crate::index::{
@@ -86,8 +86,10 @@ pub(crate) struct Request<'a> {
     pub(crate) base: Option<&'a str>,
     /// A revision naming the tree after the change.
     pub(crate) head: &'a str,
-    /// The tree after the change, indexed.
+    /// The tree after the change, indexed, without the files in `excluded`.
     pub(crate) head_index: &'a IndexedTree,
+    /// The files of the tree after the change that the review leaves out, and why.
+    pub(crate) excluded: &'a HashMap<&'a str, SkipReason>,
     /// The change, as `Repo::diff` makes it: hunks that show whole functions.
     pub(crate) files: &'a [FileDiff],
     /// When the index is used, to record its use.
@@ -371,9 +373,9 @@ pub(crate) enum CodeError {
 ///   just above a definition, such as its doc comment, belong to it; any other line belongs
 ///   to the innermost definition around it.
 /// - **Callers:** for each changed symbol not added, its uses in the new tree outside its
-///   own definition and vendored files, matched by name: those that name its own type or
-///   module first, then code, non-test files, the definition's folder and calls, then by
-///   path and line. Those that seem to mean another symbol, as `Limiter::new` does when
+///   own definition and files the review leaves out, matched by name: those that name its
+///   own type or module first, then code, non-test files, the definition's folder and calls,
+///   then by path and line. Those that seem to mean another symbol, as `Limiter::new` does when
 ///   `Server::new` changed, are shown only when there is no better one. The first 3 sites go
 ///   in one item and the next 2 in an item the budget drops earlier. A site the call's diff
 ///   shows is left out, and the next one takes its place. A constant or function for which
@@ -939,7 +941,6 @@ fn indexed_candidates(
         .filter(|found| {
             own_path != Some(found.path.as_str()) || !symbol.lines.contains(&found.item.line)
         })
-        .filter(|found| path_skip_reason(&found.path).is_none())
         .map(|Located { path, item }| Site {
             path,
             line: item.line,
@@ -969,9 +970,12 @@ fn grep_names<'s>(
         return HashMap::new();
     }
     match request.repo.grep_words(request.head, &names, CANDIDATE_POOL, time_limit) {
-        Ok(search) => {
+        Ok(mut search) => {
             if search.stopped {
                 left_out.push(LeftOut::GrepStopped);
+            }
+            for found in &mut search.words {
+                found.lines.retain(|line| !request.excluded.contains_key(line.path.as_str()));
             }
             search.words.into_iter().map(|found| (found.word, found)).collect()
         }
@@ -998,7 +1002,6 @@ fn grepped_candidates(
         .lines
         .iter()
         .filter(|found| !defines(&found.path, found.line))
-        .filter(|found| path_skip_reason(&found.path).is_none())
         .map(|found| Site {
             path: found.path.clone(),
             line: found.line,
@@ -1181,11 +1184,14 @@ mod tests {
         let head = commit(dir.path(), after);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let files = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
-            .expect("changed files")
-            .reviewed;
+        let changed = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
+            .expect("changed files");
+        let files = changed.reviewed;
+        let tree = repo.files(&head).expect("files");
+        let paths = tree.files.iter().map(|file| file.path.as_str());
+        let excluded = changed.exclusions.excluded(&repo, paths).expect("excluded files");
         let mut store = Store::open_in_memory().expect("store");
-        let head_index = index::update_within(
+        let mut head_index = index::update_within(
             &mut store,
             &repo,
             &head,
@@ -1194,11 +1200,13 @@ mod tests {
             &mut index::Budget::for_review(),
         )
         .expect("index");
+        head_index.retain_paths(|path| !excluded.contains_key(path));
         let request = Request {
             repo: &repo,
             base: Some(&base),
             head: &head,
             head_index: &head_index,
+            excluded: &excluded,
             files: &files,
             now: T0,
         };
@@ -2598,11 +2606,14 @@ end
         let head = commit(dir.path(), &[("src/pay.rs", Some(LONE_REFUND_AFTER))]);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let files = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
-            .expect("changed files")
-            .reviewed;
+        let changed = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
+            .expect("changed files");
+        let files = changed.reviewed;
+        let tree = repo.files(&head).expect("files");
+        let paths = tree.files.iter().map(|file| file.path.as_str());
+        let excluded = changed.exclusions.excluded(&repo, paths).expect("excluded files");
         let mut store = Store::open_in_memory().expect("store");
-        let head_index = index::update_within(
+        let mut head_index = index::update_within(
             &mut store,
             &repo,
             &head,
@@ -2611,12 +2622,14 @@ end
             &mut index::Budget::for_review(),
         )
         .expect("index");
+        head_index.retain_paths(|path| !excluded.contains_key(path));
         let missing = "0123456789012345678901234567890123456789";
         let request = Request {
             repo: &repo,
             base: Some(missing),
             head: &head,
             head_index: &head_index,
+            excluded: &excluded,
             files: &files,
             now: T0,
         };

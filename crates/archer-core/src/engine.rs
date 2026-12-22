@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use self::accept::{AcceptError, Accepted, accept};
 pub use self::activity::{Activity, ReviewStage};
 pub(crate) use self::job::{
-    DECIDING_WHAT_IS_LEFT_OUT, decides_what_is_left_out, read_archerignore, skip_reason,
+    DECIDING_WHAT_IS_LEFT_OUT, ExclusionRules, decides_what_is_left_out, skip_reason,
 };
 pub use self::job::{JobError, Outcome, ReviewSummary};
 pub(crate) use self::notification::Notifier;

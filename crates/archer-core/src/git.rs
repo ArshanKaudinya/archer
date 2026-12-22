@@ -388,6 +388,7 @@ pub(crate) struct DiffText {
 
 /// A tree loaded into a temporary index, so that git reads the `.gitattributes` of that
 /// tree rather than the worktree's. The index is removed when this is dropped.
+#[derive(Debug)]
 pub(crate) struct Attributes {
     index: TemporaryIndex,
 }
@@ -1249,6 +1250,7 @@ enum StatData {
 }
 
 /// A private copy of an index, deleted when dropped so that no exit path leaves it behind.
+#[derive(Debug)]
 struct TemporaryIndex {
     path: PathBuf,
 }
@@ -2947,7 +2949,7 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let missing = "0123456789abcdef0123456789abcdef01234567";
 
-        let error = repo.attributes_of(missing).err().expect("missing tree");
+        let error = repo.attributes_of(missing).expect_err("missing tree");
 
         assert!(matches!(&error, GitError::UnknownRevision { rev } if rev == missing), "{error:?}");
         assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());
