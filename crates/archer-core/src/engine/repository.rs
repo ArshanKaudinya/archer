@@ -1,6 +1,8 @@
 //! Finding the repository of a worktree that may be gone: an agent's linked worktree is often
 //! removed before its commits are reviewed, and they stay in the repository it shared.
 
+use std::path::Path;
+
 use crate::git::{CommitId, GitError, NotARepositoryReason, Repo};
 use crate::queue::{self, Job, Target};
 use crate::store::{Store, StoreError};
@@ -25,15 +27,28 @@ pub(super) enum OpenError {
 /// [`OpenError::ChangesGone`] for uncommitted changes whose worktree is gone, and another
 /// [`OpenError`] when the repository has no worktree left, or git or the database fails.
 pub(super) fn open(store: &Store, job: &Job) -> Result<Repo, OpenError> {
-    let gone = match Repo::discover(&job.worktree) {
-        Err(error) if is_gone(&error) => error,
-        opened => return Ok(opened?),
-    };
+    let git_dir = queue::git_dir(store, job.repo)?;
+    if let Some(repo) = worktree_of(&git_dir, &job.worktree)? {
+        return Ok(repo);
+    }
     if matches!(job.target, Target::Snapshot(_)) {
         return Err(OpenError::ChangesGone);
     }
-    let git_dir = queue::git_dir(store, job.repo)?;
-    Ok(Repo::any_worktree_of(&git_dir)?.ok_or(gone)?)
+    let no_worktree_left = GitError::NotARepository {
+        path: job.worktree.clone(),
+        reason: NotARepositoryReason::Outside,
+    };
+    Ok(Repo::any_worktree_of(&git_dir)?.ok_or(no_worktree_left)?)
+}
+
+/// The worktree at `path` of the repository at `git_dir`. `None` when it is gone, also when
+/// what is there now belongs to another repository, as a folder left behind inside one does.
+fn worktree_of(git_dir: &Path, path: &Path) -> Result<Option<Repo>, GitError> {
+    match Repo::discover(path) {
+        Ok(repo) => Ok((repo.common_dir() == git_dir).then_some(repo)),
+        Err(error) if is_gone(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The one repository in the database that has all of `commits`. `None` when none has, or
@@ -177,6 +192,32 @@ mod tests {
         remove_worktree(&main, &linked);
 
         assert!(matches!(open(&store, &job), Err(OpenError::ChangesGone)));
+    }
+
+    #[test]
+    fn a_leftover_folder_inside_another_repository_is_not_the_removed_worktree() {
+        let dir = TempDir::new().unwrap();
+        let (main, other) = (dir.path().join("shop"), dir.path().join("work"));
+        new_repo(&main);
+        new_repo(&other);
+        let [committed, edited] =
+            ["committed", "edited"].map(|name| add_worktree(&main, &other.join(name)));
+        fs::write(edited.join("calc.py"), "total = 1\n").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let target = Target::Commit(commit(&committed, "Work"));
+        let commit_job = claimed(&mut store, &committed, target);
+        let snapshot = Repo::discover(&edited).unwrap().snapshot_worktree().unwrap();
+        let snapshot_job = claimed(&mut store, &edited, Target::Snapshot(snapshot));
+        for worktree in [&committed, &edited] {
+            remove_worktree(&main, worktree);
+            fs::create_dir(worktree).unwrap();
+        }
+
+        let opened = open(&store, &commit_job).unwrap();
+
+        assert_eq!(opened.worktree(), fs::canonicalize(&main).unwrap());
+        let gone = open(&store, &snapshot_job);
+        assert!(matches!(gone, Err(OpenError::ChangesGone)), "{gone:?}");
     }
 
     #[test]

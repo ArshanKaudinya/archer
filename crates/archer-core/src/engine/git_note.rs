@@ -3,7 +3,6 @@
 //! piece of text from the model or the repository is escaped before it is written.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use super::repository::{self, OpenError};
@@ -11,7 +10,7 @@ use crate::VERSION;
 use crate::escape::for_display_truncated;
 use crate::finding::{self, Finding, FindingError, Gate, State};
 use crate::git::{CommitId, GitError};
-use crate::queue::{self, Job, QueueError, Target};
+use crate::queue::{Job, Target};
 use crate::store::Store;
 
 /// How long one `git notes` may take before it is stopped and the engine goes on.
@@ -38,19 +37,6 @@ pub(super) enum NoteError {
     /// The review's findings could not be read.
     #[error(transparent)]
     Finding(#[from] FindingError),
-    /// The repository could not be looked up in the database.
-    #[error(transparent)]
-    Queue(#[from] QueueError),
-    /// The job's worktree now belongs to another repository than the one reviewed.
-    #[error(
-        "{} is no longer a worktree of the repository Archer reviewed, so Archer wrote no note \
-         there",
-        worktree.display()
-    )]
-    NotTheReviewedRepository {
-        /// The job's worktree.
-        worktree: PathBuf,
-    },
 }
 
 /// Writes the note of each commit `job` reviewed, `job` being done and its findings stored,
@@ -70,9 +56,6 @@ fn write_within(
         return Ok(());
     }
     let repo = repository::open(store, job)?;
-    if queue::find_repo(store, repo.common_dir())? != Some(job.repo) {
-        return Err(NoteError::NotTheReviewedRepository { worktree: job.worktree.clone() });
-    }
     let findings = finding::of_job(store, job.id)?;
     let notes: Vec<(CommitId, String)> = match &job.target {
         Target::Snapshot(_) => Vec::new(),
@@ -169,7 +152,7 @@ mod tests {
     use super::*;
     use crate::finding::{Category, FindingId, Pass, Severity, fingerprint};
     use crate::git::Repo;
-    use crate::queue::{Enqueued, JobId, NewJob, Priority, RepoId, Request};
+    use crate::queue::{self, Enqueued, JobId, NewJob, Priority, RepoId, Request};
     use crate::time::Timestamp;
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -200,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_made_into_another_repository_since_its_review_gets_no_note() {
+    fn a_note_goes_to_the_reviewed_repository_after_its_worktree_became_another() {
         let dir = TempDir::new().unwrap();
         let main = dir.path().join("shop");
         fs::create_dir(&main).unwrap();
@@ -216,7 +199,7 @@ mod tests {
         let new_job = NewJob {
             repo,
             worktree: fs::canonicalize(&linked).unwrap(),
-            target: Target::Commit(reviewed),
+            target: Target::Commit(reviewed.clone()),
             priority: Priority::UserCommit,
             agent: None,
             session: None,
@@ -235,15 +218,14 @@ mod tests {
         run_git(&linked, &["init", "-q", "-b", "main"]);
         commit_file(&linked, "unrelated = 1\n");
 
-        let written = write_within(&store, &job, "m", Duration::from_secs(60));
+        run_git(&main, &["config", "user.name", "Ada Author"]);
+        run_git(&main, &["config", "user.email", "ada@example.com"]);
 
-        let Err(NoteError::NotTheReviewedRepository { worktree }) = written else {
-            panic!("expected NotTheReviewedRepository, got {written:?}");
-        };
-        assert_eq!(worktree, job.worktree);
-        for repository in [&linked, &main] {
-            assert_eq!(run_git(repository, &["for-each-ref", "refs/notes/"]), "");
-        }
+        write_within(&store, &job, "m", Duration::from_secs(60)).unwrap();
+
+        let noted = run_git(&main, &["notes", "--ref=archer", "list"]);
+        assert!(noted.ends_with(reviewed.as_str()), "{noted}");
+        assert_eq!(run_git(&linked, &["for-each-ref", "refs/notes/"]), "");
     }
 
     fn finding(id: i64, title: &str, body: &str) -> Finding {

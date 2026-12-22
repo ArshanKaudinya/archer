@@ -899,18 +899,21 @@ A commit's review is its own job, or the range job its `joined_into` names:
 
 ### Worktrees that are gone
 
-A worktree may be removed, as with `git worktree remove`, while its reviews still wait:
+A worktree may be removed, as with `git worktree remove`, while its reviews still wait. It is
+gone, too, when a folder is left at its path that belongs to another repository, not to the
+one `repos.git_dir` names, as an empty folder inside another repository does:
 
-- A queued commit or range is reviewed from another worktree of the same repository, which
-  `repos.git_dir` names: the main one, or else the first linked one that is still there. The
-  job keeps its `worktree`, which says where the work was done. When the repository has no
-  worktree left, as when it was deleted or is bare without linked ones, the job fails.
+- A queued commit or range is reviewed from another worktree of the same repository: the main
+  one, or else the first linked one that is still there. The job keeps its `worktree`, which
+  says where the work was done. When the repository has no worktree left, as when it was
+  deleted or is bare without linked ones, the job fails.
 - A queued `tree` job is `cancelled`, and says so in `error`, because the uncommitted changes
   are gone with their worktree.
 - An event names only its worktree, so the repository of one that names commits is the only
   one in `repos` that has them all. The event is rejected when none has them, as in a
   repository the engine has never taken an event from, or when several do, as clones that
-  fetched the commit do. An event about uncommitted changes is rejected too.
+  fetched the commit do. An event about uncommitted changes is rejected too, and so is one
+  whose folder belongs to another repository by the time the engine takes it.
 
 ### States
 
