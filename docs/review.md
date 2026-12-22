@@ -998,6 +998,21 @@ The development set, 66 cases with 44 expected defects, one run of each at the d
 they fit, not how well the engine does on code it has not seen. Two more true findings were
 withheld as [dictated](#gate), by a guard that has been narrowed since.
 
+The two sets nothing was tuned on say that. Each was run once with this engine at the defaults,
+and nothing was changed afterwards because of them:
+
+| | recall | false per clean | precision | p50 | calls per job |
+|---|---|---|---|---|---|
+| validation, 36 cases, previous engine | 6/24 (25%) | 3/12 (0.25) | 6/13 (46%) | 39.7 s | 3.2 |
+| **validation, this engine** | **5/24 (21%)** | **0/12 (0.00)** | **5/7 (71%)** | **45.7 s** | **19.7** |
+| held out, 30 cases, previous engine | 8/23 (35%) | 2/7 (0.29) | 8/15 (53%) | 44.8 s | 2.6 |
+| **held out, this engine** | **8/23 (35%)** | **0/7 (0.00)** | **8/9 (89%)** | **40.7 s** | **19.2** |
+
+On unseen code the engine finds about as many defects as the previous one, 13 of 47 against 14,
+and is wrong far less often: 13 of the 16 findings it delivered were real, against 14 of 28, and
+it raised none on the 19 changes without a defect, against 5. The sets are small, so on the
+validation set alone `archer-evals compare` calls the difference noise.
+
 The confidence can be read as a share. In groups of rising confidence, on the same run:
 
 | confidence stated | share that were real |
