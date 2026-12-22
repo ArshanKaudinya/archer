@@ -453,7 +453,8 @@ your shell prompt, desktop notifications and git notes.
   repository. Before, their queued reviews failed, and events the engine had not yet taken
   were rejected. A queued review of uncommitted changes whose worktree is gone is cancelled,
   saying so, instead of failing. The same goes for a removed worktree whose folder was left
-  behind inside another repository.
+  behind inside another repository. `archer show`, `archer ui` and the live screen still show
+  the code and the subject of commits reviewed so.
 - A review of Claude's commit reads your request even when the engine is idle. Git reports
   the commit before Claude Code does, so its review used to start at once without the request
   and never check the change against it. Git's hook now recognises a commit made in a Claude Code command,

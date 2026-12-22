@@ -32,6 +32,7 @@ pub(crate) use self::job::{
 pub use self::job::{JobError, Outcome, ReviewSummary};
 pub(crate) use self::notification::Notifier;
 pub use self::notification::{DesktopNotification, NotifyError, desktop_notifier};
+pub use self::repository::repository_of_job;
 use self::worker::{Backoff, RECONNECT, Worker};
 use crate::event::{Event, EventType};
 use crate::finding::{self, FindingError};

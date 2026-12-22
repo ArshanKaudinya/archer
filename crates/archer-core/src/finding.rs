@@ -519,7 +519,7 @@ pub struct Finding {
     pub repo: RepoId,
     /// The job that last reported it.
     #[serde(skip)]
-    pub(crate) job: JobId,
+    pub job: JobId,
     /// The version of the prompt that produced it.
     #[serde(skip)]
     pub(crate) prompt_version: u32,

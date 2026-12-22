@@ -38,7 +38,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         let shown = Json { finding: &finding, last_verdict };
         return Ok(out.json(&Envelope::new(SHOWN_VERSION, &shown))?);
     }
-    for line in describe(&finding, snippet::read(&finding).as_ref(), Timestamp::now()) {
+    for line in describe(&finding, snippet::read(&store, &finding).as_ref(), Timestamp::now()) {
         out.line(line)?;
     }
     if let Some(VerdictGiven { verdict, actor, reason, .. }) = last_verdict {

@@ -15,6 +15,7 @@ use archer_core::finding::{
     self, Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State,
     Stored, Threshold, Verdict,
 };
+use archer_core::git::Repo;
 use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -109,7 +110,7 @@ fn seed_at(
     findings: &[NewFinding],
 ) -> Vec<FindingId> {
     let now = Timestamp::now();
-    let git_dir = fs::canonicalize(worktree.join(".git")).unwrap();
+    let git_dir = Repo::discover(worktree).unwrap().common_dir().to_owned();
     let repo = queue::register_repo(store, &git_dir, now).unwrap();
     let job = NewJob {
         repo,
@@ -394,6 +395,33 @@ fn show_prints_the_code_of_the_reviewed_commit_and_not_of_the_worktree() {
         "{shown}"
     );
     assert!(!shown.contains("Evidence:"), "{shown}");
+}
+
+#[test]
+fn show_prints_the_code_of_a_commit_whose_worktree_was_removed() {
+    let sandbox = Sandbox::new("show-removed");
+    let main = sandbox.git_repo("shop");
+    let linked = sandbox.root.join("linked");
+    let git = |dir: &Path, args: &[&str]| {
+        let identity = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+        let output = sandbox.command("git", dir).args(identity).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output).trim().to_owned()
+    };
+    git(&main, &["commit", "--quiet", "--allow-empty", "--message", "First"]);
+    git(&main, &["worktree", "add", "--quiet", linked.to_str().unwrap()]);
+    let code = "def pay(order, amount):\n    if amount <= order.total:\n        refund(amount)\n";
+    fs::write(linked.join("refund.py"), code).unwrap();
+    git(&linked, &["add", "refund.py"]);
+    git(&linked, &["commit", "--quiet", "--message", "Refund"]);
+    let commit = git(&linked, &["rev-parse", "HEAD"]);
+    let found = NewFinding { path: "refund.py".to_owned(), line_start: 2, line_end: 3, ..refund() };
+    seed_at(&mut sandbox.store(), &linked, &commit, &[found]);
+    git(&main, &["worktree", "remove", linked.to_str().unwrap()]);
+
+    let shown = stdout(&sandbox.archer(&main, &["show", "1"]));
+
+    assert!(shown.contains("\n> 2 │     if amount <= order.total:\n"), "{shown}");
 }
 
 #[test]

@@ -6,9 +6,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use archer_core::engine;
 use archer_core::escape;
 use archer_core::finding::Finding;
-use archer_core::git::Repo;
+use archer_core::store::Store;
 
 /// How many lines are shown before the finding's own, and after them.
 const CONTEXT_LINES: usize = 4;
@@ -40,9 +41,9 @@ pub(crate) struct CodeLine {
 /// The code around `finding`, or `None` when it is about uncommitted changes, its commit or
 /// file cannot be read, or its lines there do not hold its evidence, as when it is about a
 /// line the commit removed.
-pub(crate) fn read(finding: &Finding) -> Option<Snippet> {
+pub(crate) fn read(store: &Store, finding: &Finding) -> Option<Snippet> {
     let commit = finding.commit.as_ref()?;
-    let repo = Repo::discover(&finding.worktree).ok()?;
+    let repo = engine::repository_of_job(store, finding.job)?;
     let bytes = repo.file_at(commit, &finding.path, MAX_FILE_BYTES).ok()??;
     around(&String::from_utf8_lossy(&bytes), finding)
 }
@@ -57,8 +58,9 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn start() -> io::Result<Reader> {
-        Reader::start_with(read)
+    /// A reader with `store`, a connection of its own.
+    pub(crate) fn start(store: Store) -> io::Result<Reader> {
+        Reader::start_with(move |finding| read(&store, finding))
     }
 
     fn start_with(

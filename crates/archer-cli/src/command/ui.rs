@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use archer_core::actionable::{self, Scope};
 use archer_core::escape;
 use archer_core::finding::{Actor, Finding};
+use archer_core::paths::Paths;
 use archer_core::queue;
 use archer_core::store::{DataVersion, Store};
 use archer_core::time::Timestamp;
@@ -73,10 +74,11 @@ pub(crate) fn run(out: &mut Output) -> Result<ExitCode, Failure> {
     let now = Timestamp::now();
     let screen = Screen::new(database.read(now)?, now);
     let view = View::new(display_worktree(repo.worktree()), Palette::from_env());
+    let snippets = snippet::Reader::start(Store::open(&Paths::from_env()?.database())?)?;
 
     let signals = terminal::StopSignals::register()?;
     let guard = terminal::Guard::enter()?;
-    let ending = interact(screen, view, &mut database, &signals)
+    let ending = interact(screen, view, &mut database, snippets, &signals)
         .or_else(|failure| signals.received_soon().map(Ending::Stopped).ok_or(failure));
     drop(guard);
     Ok(match ending? {
@@ -103,13 +105,13 @@ fn interact(
     mut screen: Screen,
     mut view: View,
     database: &mut Database,
+    mut snippets: snippet::Reader,
     signals: &terminal::StopSignals,
 ) -> Result<Ending, Failure> {
     let mut terminal = terminal::never_dropped(Terminal::new(CrosstermBackend::new(io::stdout()))?);
     let (sender, inputs) = mpsc::channel();
     terminal::read_on_a_thread(sender, |read| read)?;
     let mut next_reread = Instant::now() + REREAD_EVERY;
-    let mut snippets = snippet::Reader::start()?;
     loop {
         let (code, code_due) = snippets.of(screen.in_full(true), Instant::now());
         let mut fitted = Fitted::default();

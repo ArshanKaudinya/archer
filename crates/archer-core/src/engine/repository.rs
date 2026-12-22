@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::git::{CommitId, GitError, NotARepositoryReason, Repo};
-use crate::queue::{self, Job, Target};
+use crate::queue::{self, Job, JobId, Target};
 use crate::store::{Store, StoreError};
 
 /// Why the repository of a job could not be opened.
@@ -39,6 +39,19 @@ pub(super) fn open(store: &Store, job: &Job) -> Result<Repo, OpenError> {
         reason: NotARepositoryReason::Outside,
     };
     Ok(Repo::any_worktree_of(&git_dir)?.ok_or(no_worktree_left)?)
+}
+
+/// The repository to read the commits that review job `job` is about from, to show them: the
+/// job's worktree, or another of the same repository when that is gone. `None` when there is no
+/// such job, or its repository cannot be opened.
+#[must_use]
+pub fn repository_of_job(store: &Store, job: JobId) -> Option<Repo> {
+    let job = queue::get(store, job).ok()??;
+    let git_dir = queue::git_dir(store, job.repo).ok()?;
+    match worktree_of(&git_dir, &job.worktree).ok()? {
+        Some(repo) => Some(repo),
+        None => Repo::any_worktree_of(&git_dir).ok()?,
+    }
 }
 
 /// The worktree at `path` of the repository at `git_dir`. `None` when it is gone, also when
@@ -79,7 +92,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{OpenError, holding, open};
+    use super::{OpenError, holding, open, repository_of_job};
     use crate::git::{CommitId, Repo};
     use crate::queue::{self, Job, NewJob, Priority, Request, Target};
     use crate::store::Store;
@@ -192,6 +205,8 @@ mod tests {
         remove_worktree(&main, &linked);
 
         assert!(matches!(open(&store, &job), Err(OpenError::ChangesGone)));
+        let shown = repository_of_job(&store, job.id).unwrap();
+        assert_eq!(shown.worktree(), fs::canonicalize(&main).unwrap(), "to show earlier commits");
     }
 
     #[test]

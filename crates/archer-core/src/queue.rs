@@ -1437,7 +1437,6 @@ pub(crate) fn requeue_interrupted(store: &mut Store, now: Timestamp) -> Result<u
 /// # Errors
 ///
 /// Fails if the database fails or the job's row is malformed.
-#[cfg(test)]
 pub(crate) fn get(store: &Store, id: JobId) -> Result<Option<Job>, QueueError> {
     let found = store.read(|conn| {
         let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
