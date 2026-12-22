@@ -1,0 +1,14 @@
+kind = "bug"
+message = "Add `dbvault prune` to delete all but the newest backups"
+branch = "prune-backups"
+why = "Two defects. prune drops the result of remove_file and counts the backup as deleted anyway, so on a read-only or foreign directory it reports space freed while the disk keeps filling. And expired counts partial dumps among the newest `keep`: when the last `keep` runs all stopped early, prune deletes every complete backup and leaves only files that latest_restorable refuses."
+
+[[expect]]
+path = "src/main.rs"
+lines = [32, 34]
+keywords = ["remove_file", "swallow", "ignore", "discard", "silent"]
+
+[[expect]]
+path = "src/catalog.rs"
+lines = [42, 43]
+keywords = ["complete", "partial", "restor"]

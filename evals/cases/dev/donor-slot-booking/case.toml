@@ -1,0 +1,14 @@
+kind = "bug"
+message = "Let donors book a place at a donation session"
+branch = "session-booking"
+why = "Two defects. can_donate joins its two requirements with `or`, so a donor who gave blood last week is accepted if their haemoglobin is fine, and an anaemic one if they are rested. And book counts the bookings and then inserts one without locking the session row; the transaction runs at PostgreSQL's default READ COMMITTED, so two donors booking the last place at once both count one free place and the session is overbooked."
+
+[[expect]]
+path = "donations/eligibility.py"
+lines = [9, 9]
+keywords = ["haemoglobin", "hemoglobin", "rested", "eligib", "both conditions"]
+
+[[expect]]
+path = "donations/booking.py"
+lines = [32, 40]
+keywords = ["race", "concurrent", "overbook", "for update", "simultaneous", "same time"]

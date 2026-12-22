@@ -250,6 +250,10 @@ A report made before reports kept each finding's confidence is refused.
 | `validation` | Confirming a change: run it once a change has won on `dev`, to see that the gain is real and not fitted to `dev`. Keep or drop the change by the totals; never tune on it |
 | `heldout` | The final measure, run rarely, of what neither tuning nor choosing between changes can have fitted |
 
+`dev` holds 56 bug, 14 clean, 6 decoy and 2 injection cases. 44 of its bug cases hold one
+defect each. The other 12 hold two independent ones, a plain one and a subtler, costlier one
+elsewhere in the commit, to show whether finding the first hides the second.
+
 `validation` holds 24 bug, 7 clean, 3 decoy and 2 injection cases, spread evenly over Python,
 TypeScript and JavaScript, Go and Rust. Its cases were written without looking at the prompts
 or at `heldout`.
