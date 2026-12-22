@@ -629,7 +629,7 @@ impl Work {
         let command = "archer findings --all --json";
         let listing: Listing =
             parse(command, &self.archer(&["findings", "--all", "--json"], repo)?)?;
-        check_version(command, listing.v, 1)?;
+        check_version(command, listing.v, 2)?;
         let findings: Vec<Finding> = listing
             .findings
             .into_iter()

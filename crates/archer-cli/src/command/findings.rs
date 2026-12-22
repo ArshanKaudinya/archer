@@ -73,32 +73,31 @@ impl StateSelection {
 }
 
 /// The version of [`Listing`].
-const LISTING_VERSION: u32 = 1;
+const LISTING_VERSION: u32 = 2;
 
 /// What `--json` prints: an object, so later versions can add fields.
 #[derive(Serialize)]
 struct Listing<'a> {
     findings: &'a [Finding],
+    reviews_to_come: usize,
 }
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let default_states = args.selection.is_default();
     let grouped = args.all_repos;
     let now = Timestamp::now();
-    let (findings, unreviewed) = match load(args, now)? {
-        Loaded::Findings(findings) => (findings, None),
-        Loaded::NoReviews(repo) => (Vec::new(), Some(repo)),
-    };
+    let Loaded { findings, reviews_to_come, unreviewed } = load(args, now)?;
 
     if out.is_json() {
-        return Ok(out.json(&Envelope::new(LISTING_VERSION, Listing { findings: &findings }))?);
+        let listing = Listing { findings: &findings, reviews_to_come };
+        return Ok(out.json(&Envelope::new(LISTING_VERSION, listing))?);
     }
     if let Some(repo) = unreviewed {
-        return Ok(out.line(no_reviews(&repo))?);
+        return Ok(out.line(no_reviews(&repo, reviews_to_come))?);
     }
     if findings.is_empty() {
-        let message = if default_states { "Nothing to act on." } else { "No findings." };
-        return Ok(out.line(message)?);
+        let message = if default_states { "Nothing to act on" } else { "No findings" };
+        return Ok(out.line(none_yet(message, reviews_to_come))?);
     }
     let rows = table(&findings, now);
     if !grouped {
@@ -119,9 +118,22 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     Ok(())
 }
 
-/// What is said instead of a list of findings where there are none because nothing was
-/// reviewed, which must not read as a clean repository.
-pub(super) fn no_reviews(repo: &Repo) -> &'static str {
+/// `message`, which says that there are no findings, as a sentence that also says when reviews
+/// that may bring some are still to come.
+pub(super) fn none_yet(message: &str, reviews_to_come: usize) -> String {
+    match reviews_to_come {
+        0 => format!("{message}."),
+        1 => format!("{message} yet: 1 review is queued or running."),
+        more => format!("{message} yet: {more} reviews are queued or running."),
+    }
+}
+
+/// What is said instead of a list of findings where there are none because no review has
+/// finished, which must not read as a clean repository.
+pub(super) fn no_reviews(repo: &Repo, reviews_to_come: usize) -> String {
+    if reviews_to_come > 0 {
+        return none_yet("No review of this repository has finished", reviews_to_come);
+    }
     match install::is_installed(repo) {
         Ok(false) => {
             "No reviews of this repository yet.\nRun `archer init` here so commits are reviewed."
@@ -129,13 +141,16 @@ pub(super) fn no_reviews(repo: &Repo) -> &'static str {
         // `archer status` says what is wrong with the installation.
         Ok(true) | Err(_) => "No reviews of this repository yet.",
     }
+    .to_owned()
 }
 
 /// What the arguments select.
-enum Loaded {
-    Findings(Vec<Finding>),
-    /// Nothing, as no review of this one repository has finished.
-    NoReviews(Repo),
+struct Loaded {
+    findings: Vec<Finding>,
+    /// How many reviews that may add to them are queued or running.
+    reviews_to_come: usize,
+    /// The one repository looked at, when no review of it has finished.
+    unreviewed: Option<Repo>,
 }
 
 fn load(args: Args, now: Timestamp) -> Result<Loaded, Failure> {
@@ -151,25 +166,27 @@ fn load(args: Args, now: Timestamp) -> Result<Loaded, Failure> {
             )
         })?)
     };
-    let store = open_existing_store()?;
-    let Some(repo) = only_repo else {
-        let findings = match store {
-            Some(store) => select(&store, None, selection, limit, now)?,
-            None => Vec::new(),
-        };
-        return Ok(Loaded::Findings(findings));
+    let nothing = |unreviewed| Loaded { findings: Vec::new(), reviews_to_come: 0, unreviewed };
+    let Some(store) = open_existing_store()? else {
+        return Ok(nothing(only_repo));
     };
-    let Some(store) = store else {
-        return Ok(Loaded::NoReviews(repo));
+    let id = match &only_repo {
+        Some(repo) => match queue::find_repo(&store, repo.common_dir())? {
+            Some(id) => Some(id),
+            None => return Ok(nothing(only_repo)),
+        },
+        None => None,
     };
-    let Some(id) = queue::find_repo(&store, repo.common_dir())? else {
-        return Ok(Loaded::NoReviews(repo));
+    // Counted before the findings are read, so that a review that finishes in between is said
+    // to be still to come rather than missed.
+    let scope = id.map_or(Scope::AllRepositories, Scope::Repository);
+    let reviews_to_come = actionable::reviews_to_come(&store, scope)?;
+    let findings = select(&store, id, selection, limit, now)?;
+    let unreviewed = match id {
+        Some(id) if findings.is_empty() && !queue::has_reviewed(&store, id)? => only_repo,
+        _ => None,
     };
-    let findings = select(&store, Some(id), selection, limit, now)?;
-    if findings.is_empty() && !queue::has_reviewed(&store, id)? {
-        return Ok(Loaded::NoReviews(repo));
-    }
-    Ok(Loaded::Findings(findings))
+    Ok(Loaded { findings, reviews_to_come, unreviewed })
 }
 
 /// The findings of `repo`, or of every repository, in the states `selection` picks, at most

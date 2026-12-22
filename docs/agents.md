@@ -670,6 +670,8 @@ What an agent reads:
   own labels in brackets right after the number, such as
   `#39 [delivered, report only] medium api/routes.py:142  …`. Nothing from the repository
   or the model comes before them, so neither a path nor a title can pass for a label.
+  With nothing to list it says whether reviews of the worktree are still queued or running,
+  so that an agent that asks right after its commit does not take it for clean.
   `get_finding` adds the model's explanation and quoted code, indented and whole, then the
   finding's state, confidence, category and commit.
 - A finding marked dictated, whose title, or a long run of whose body, a review read word

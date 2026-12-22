@@ -325,7 +325,7 @@ fn json_listing_round_trips_through_serde_json() {
         .iter()
         .map(|&id| serde_json::to_value(finding::get(&store, id).unwrap().unwrap()).unwrap())
         .collect();
-    assert_eq!(json(&output), json!({ "v": 1, "findings": expected }));
+    assert_eq!(json(&output), json!({ "v": 2, "findings": expected, "reviews_to_come": 0 }));
 }
 
 #[test]
@@ -757,7 +757,7 @@ fn a_missing_database_reads_as_not_reviewed_and_is_not_created() {
     );
     assert_eq!(
         json(&sandbox.archer(&repo, &["findings", "--json"])),
-        json!({ "v": 1, "findings": [] })
+        json!({ "v": 2, "findings": [], "reviews_to_come": 0 })
     );
     for args in [&["show", "12"][..], &["resolve", "12", "fixed"], &["snooze", "12", "1d"]] {
         let output = sandbox.archer(&repo, args);
@@ -766,6 +766,53 @@ fn a_missing_database_reads_as_not_reviewed_and_is_not_created() {
         assert_eq!(stderr(&output), "archer: there is no finding #12\n", "{args:?}");
     }
     assert!(!sandbox.data_dir().exists());
+}
+
+#[test]
+fn an_empty_list_says_that_a_review_is_still_to_come() {
+    let sandbox = Sandbox::new("to-come");
+    let repo = sandbox.git_repo("shop");
+    let elsewhere = sandbox.git_repo("blog");
+    let mut store = sandbox.store();
+    let git_dir = Repo::discover(&repo).unwrap().common_dir().to_owned();
+    let now = Timestamp::now();
+    let id = queue::register_repo(&mut store, &git_dir, now).unwrap();
+    let review = |store: &mut Store, commit: &str| {
+        let job = NewJob {
+            repo: id,
+            worktree: repo.clone(),
+            target: Target::Commit(commit.parse().unwrap()),
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            transcript: None,
+            requested: Request::Event,
+        };
+        queue::enqueue(store, &job, now).unwrap();
+    };
+    let says = |args: &[&str]| stdout(&sandbox.archer(&repo, args));
+
+    review(&mut store, COMMIT);
+    assert_eq!(
+        says(&["findings"]),
+        "No review of this repository has finished yet: 1 review is queued or running.\n"
+    );
+    let first = queue::claim_next(&mut store, now).unwrap().unwrap();
+    queue::complete(&mut store, first.id, now).unwrap();
+    assert_eq!(says(&["findings"]), "Nothing to act on.\n");
+
+    review(&mut store, &"a".repeat(40));
+    review(&mut store, &"b".repeat(40));
+    let nothing = "Nothing to act on yet: 2 reviews are queued or running.\n";
+    assert_eq!(says(&["findings"]), nothing);
+    assert_eq!(says(&["findings", "--all-repos"]), nothing);
+    assert_eq!(says(&["findings", "--all"]), "No findings yet: 2 reviews are queued or running.\n");
+    assert_eq!(
+        json(&sandbox.archer(&repo, &["findings", "--json"])),
+        json!({ "v": 2, "findings": [], "reviews_to_come": 2 })
+    );
+    let blog = stdout(&sandbox.archer(&elsewhere, &["findings"]));
+    assert_eq!(blog, NO_REVIEWS, "another repository's reviews say nothing about this one");
 }
 
 #[test]

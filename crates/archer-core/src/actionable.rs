@@ -88,6 +88,29 @@ pub fn count_accepted(store: &Store, repo: RepoId) -> Result<usize, StoreError> 
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
+/// How many reviews in `scope` are queued or running, and so may still add to [`findings`].
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn reviews_to_come(store: &Store, scope: Scope<'_>) -> Result<usize, StoreError> {
+    let (repo, worktree) = match scope {
+        Scope::AllRepositories => (None, None),
+        Scope::Repository(repo) => (Some(repo.0), None),
+        Scope::Worktree { repo, root } => (Some(repo.0), Some(root.to_string_lossy())),
+    };
+    let count: i64 = store.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT count(*) FROM jobs
+             WHERE state IN ('queued', 'running') AND (?1 IS NULL OR repo_id = ?1)
+               AND (?2 IS NULL OR worktree = ?2)",
+            params![repo, worktree],
+            |row| row.get(0),
+        )?)
+    })?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
 /// When the first snooze in `scope` that is still running at `now` ends, which is when
 /// [`findings`] next changes without a write to the database.
 ///
@@ -230,6 +253,28 @@ mod tests {
         // A snooze with no end is not running, so it counts as ended.
         assert_eq!(titles(&found), ["open", "delivered", "snoozed"]);
         assert_eq!(count_accepted(&store, repo).unwrap(), 1);
+    }
+
+    #[test]
+    fn reviews_to_come_are_those_queued_or_running_in_the_scope() {
+        let mut store = Store::open_in_memory().unwrap();
+        let shop = register(&mut store, SHOP);
+        let blog = register(&mut store, BLOG);
+        let first = job(&mut store, shop, SHOP, 'a');
+        job(&mut store, shop, SHOP_FEATURE, 'b');
+        job(&mut store, blog, BLOG, 'c');
+        let to_come = |store: &Store, scope| reviews_to_come(store, scope).unwrap();
+        let here = Scope::Worktree { repo: shop, root: Path::new(SHOP) };
+        assert_eq!(to_come(&store, Scope::AllRepositories), 3);
+        assert_eq!(to_come(&store, Scope::Repository(shop)), 2);
+        assert_eq!(to_come(&store, here), 1);
+
+        let running = queue::claim_next(&mut store, T0).unwrap().unwrap();
+        assert_eq!(running.id, first.id);
+        assert_eq!(to_come(&store, here), 1, "while it runs");
+
+        queue::complete(&mut store, first.id, T0).unwrap();
+        assert_eq!(to_come(&store, here), 0);
     }
 
     #[test]

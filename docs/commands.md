@@ -29,8 +29,8 @@ Every command:
   Every JSON document carries its version `v` first, and the version changes only when the
   document's shape does. All are at version 1 except the messages that
   [`archer context --prompt`](#archer-context) prints, at version 3, and these, at version 2:
-  the [Context JSON](#archer-context) of `archer context --json`, `archer status --json`, and
-  the engine's [`event_accepted` and `job_finished`](#archer) lines. The exceptions are
+  the [Context JSON](#archer-context) of `archer context --json`, `archer status --json`,
+  `archer findings --json`, and the engine's [`event_accepted` and `job_finished`](#archer) lines. The exceptions are
   [`archer mcp`](#archer-mcp) and [`archer lsp`](#archer-lsp), whose stdout already carries
   nothing but JSON-RPC messages, so `--json` is a usage error there. `archer ui --json`
   prints the document of `archer findings --json`, since a program cannot use a screen.
@@ -857,19 +857,22 @@ confident, then oldest:
 
 - `--limit <n>` lists at most `n` findings.
 - With nothing to list it prints `Nothing to act on.`, or `No findings.` when `--state` or
-  `--all` is given. Before the first review of the repository has finished it says so
-  instead, as nothing found there does not mean the code is clean:
-  `No reviews of this repository yet.`, and, where Archer is not installed, on a second line,
-  `` Run `archer init` here so commits are reviewed. ``
+  `--all` is given. While reviews of the repository are queued or running it says that more
+  may come: `Nothing to act on yet: 1 review is queued or running.` Before the first review of
+  the repository has finished it says so instead, as nothing found there does not mean the
+  code is clean: `No review of this repository has finished yet: 1 review is queued or
+  running.`, or `No reviews of this repository yet.` with, where Archer is not installed, on a
+  second line, `` Run `archer init` here so commits are reviewed. ``
 - It only reads, and never creates the database.
 
 **JSON:** one object whose `findings` hold each finding as described in
 [Finding JSON for other programs](data-model.md#finding-json-for-other-programs), in the
-same order and with the same filters as the text. Its `gate` is `report` for a
+same order and with the same filters as the text, and `reviews_to_come`, how many reviews
+that may add to them are queued or running. A finding's `gate` is `report` for a
 report-only finding and `deliver` for any other:
 
 ```json
-{"v": 1, "findings": [{"id": 43, "fingerprint": "62f34de6…", "worktree": "/Users/ana/src/shop", …, "gate": "deliver", …}]}
+{"v": 2, "findings": [{"id": 43, "fingerprint": "62f34de6…", "worktree": "/Users/ana/src/shop", …, "gate": "deliver", …}], "reviews_to_come": 0}
 ```
 
 **Exit status:** 1 when the current directory is not in a git worktree and `--all-repos`

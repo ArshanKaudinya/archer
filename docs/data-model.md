@@ -1249,7 +1249,8 @@ below `delivery.min_confidence`, or its wording was dictated (see
 from a claim whose title, or a long run of whose body, its review read word for word, as a
 planted instruction would dictate it; such a finding is always `report`.
 
-A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
+A command that lists findings prints
+`{"v": 2, "findings": [ … ], "reviews_to_come": 0}`. Wrapping the list in an
 object lets later versions add fields without breaking readers. `archer show --json` prints
 one finding's object with `"v": 1` added.
 

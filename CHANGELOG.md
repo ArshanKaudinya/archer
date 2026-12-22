@@ -440,6 +440,9 @@ your shell prompt, desktop notifications and git notes.
 
 ### Fixed
 
+- `archer findings`, and an agent's `list_findings`, no longer say `Nothing to act on.` while a
+  commit is still being reviewed. They say `Nothing to act on yet: 1 review is queued or
+  running.` In JSON, `archer findings` has `reviews_to_come`; it is version 2.
 - A failed review no longer counts as failed, nor as the last problem of `archer status`, once
   its commit was reviewed after all: by a newer version of Archer, as part of a range, or, for
   a range, commit by commit.
