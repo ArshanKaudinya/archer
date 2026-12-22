@@ -192,7 +192,12 @@ longest answer the schema allows takes about 400, so a model stuck repeating its
 quickly.
 
 **Decision: 3 kinds.** Each kind investigated costs one long answer. Three is what the
-development set was measured with.
+development set was measured with. One glaring defect can look suspicious in several ways and
+take all three, so looking further was tried and dropped. Going on to a fifth kind while every
+finding was about the same lines took 32 more investigations on 16 development cases and found
+nothing new, and it never applied to the 12 cases with two defects each. Investigating the
+fourth and fifth kinds of those 12 anyway found nothing that would be delivered. What loses
+their second defect is the verification: see [Results](#results).
 
 ### Verification
 
@@ -1027,6 +1032,12 @@ The confidence can be read as a share. In groups of rising confidence, on the sa
 
 The two groups above 0.5 are nearly all real and those under it mostly not, which is why the
 default minimum is 0.5.
+
+**A commit with two defects** is much harder. Twelve cases that hold a plain defect and a
+subtler, costlier one were added to the development set later, so they are in no table here.
+In one run this engine delivered 3 of their 24 defects, with 1 false finding. It wrote up 9
+with a confidence of at least 0.2, but gave most of the subtle ones 0.2 to 0.3, which leaves
+them report-only.
 
 **The rest of this section was measured with the previous engine**, up to pipeline version 9:
 three free-form passes, each finding with a confidence the model gave itself, gated at 0.9. It
