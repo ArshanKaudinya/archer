@@ -1720,6 +1720,7 @@ struct Missing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Limit {
     OldSides,
+    NotParsed,
     Symbols,
     GuessedFunctions,
     Names,
@@ -1736,7 +1737,9 @@ enum Limit {
 impl Limit {
     fn source(self) -> Source {
         match self {
-            Limit::OldSides | Limit::Symbols | Limit::NotInClone => Source::ChangedSymbols,
+            Limit::OldSides | Limit::NotParsed | Limit::Symbols | Limit::NotInClone => {
+                Source::ChangedSymbols
+            }
             Limit::GuessedFunctions => Source::Callers,
             Limit::Names | Limit::AmbiguousNames => Source::Definitions,
             Limit::TestedNames | Limit::References => Source::Tests,
@@ -1755,6 +1758,12 @@ impl Limit {
                 "{} whose version before the change was not indexed, so their removed symbols \
                  are missing",
                 files()
+            ),
+            Limit::NotParsed => format!(
+                "changed symbols of {} too large or too slow to parse, with the definitions they \
+                 use and the tests that reference them: {}",
+                files(),
+                owners.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
             ),
             Limit::Symbols => format!(
                 "{count} symbols in {} past the first {} per file, with their callers",
@@ -1871,6 +1880,7 @@ impl Missing {
         use code::LeftOut as Code;
         match left_out {
             Code::OldSide { path } => self.limit(Limit::OldSides, 1, Some(&path)),
+            Code::NotParsed { path } => self.limit(Limit::NotParsed, 1, Some(&path)),
             Code::Symbols { path, count } => self.limit(Limit::Symbols, count, Some(&path)),
             Code::Functions { path, count } => {
                 self.limit(Limit::GuessedFunctions, count, Some(&path));
@@ -3015,6 +3025,30 @@ mod tests {
         let left_out = code_left_out(&context);
         assert_eq!(left_out.matches(INCOMPLETE).count(), 1, "{left_out}");
         assert!(left_out.contains("1 file was not parsed"), "{left_out}");
+    }
+
+    #[test]
+    fn a_changed_file_that_ran_out_of_parse_time_is_left_out_by_name() {
+        let mut fixture = Fixture::new();
+        let no_time = TimeLimits { index_file: Duration::ZERO, ..LONG_ENOUGH };
+
+        for review in ["first", "second", "third"] {
+            let context = fixture.assemble_within(
+                Err(&unreachable()),
+                &|| Ok(NoteEmbedder::Off),
+                no_time,
+                None,
+            );
+
+            let left_out = code_left_out(&context);
+            assert!(
+                left_out.contains(
+                    "changed symbols of 1 file too large or too slow to parse, with the \
+                     definitions they use and the tests that reference them: src/pay.rs"
+                ),
+                "{review} review: {left_out}"
+            );
+        }
     }
 
     #[test]

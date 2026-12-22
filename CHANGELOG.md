@@ -296,6 +296,9 @@ your shell prompt, desktop notifications and git notes.
 
 ### Changed
 
+- `archer context` and the review's `left_out` name a changed file that was too large or
+  took too long to parse. Its changed symbols, the definitions it uses and its tests by
+  reference were missing without a word.
 - A file the review leaves out is no longer quoted beside the change: call sites,
   definitions and tests from files `.archerignore` matches, generated files, vendored code
   and lockfiles are neither shown to the reviewer nor counted. Before, a file such as

@@ -1232,8 +1232,9 @@ and validated like a review pass's output:
 - `left_out` says what the sources built but capped to stay within their limits, one entry
   per source, summed over the change. A line too long for any call is here, under `diff`,
   and so are scoped notes past their quarter of the window, under `notes`. Under
-  `changed_symbols` are an incomplete code index, said once per review, and the files a
-  partial clone lacks, counted once whichever tree or source met them.
+  `changed_symbols` are an incomplete code index, said once per review, the changed
+  files too large or too slow to parse, by name, and the files a partial clone lacks,
+  counted once whichever tree or source met them.
 
 ## Install manifest
 

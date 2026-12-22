@@ -345,6 +345,8 @@ pub(crate) struct IndexedTree {
     paths_of_blob: HashMap<i64, Vec<String>>,
     /// The keys of `paths_of_blob`, as one query parameter.
     blob_ids: Array,
+    /// The files that ran out of time for the first time, which `blob_of_path` lacks.
+    out_of_time: HashSet<String>,
 }
 
 /// Why the code index could not be updated or queried.
@@ -543,7 +545,7 @@ fn update_limited(
         reused,
         too_large: recorded(Outcome::TooLarge),
         too_slow: recorded(Outcome::TooSlow),
-        timed_out: parsed.timed_out,
+        timed_out: parsed.timed_out.len(),
         missing: files
             .iter()
             .filter(|(_, key)| parsed.missing.contains(key))
@@ -554,14 +556,17 @@ fn update_limited(
     };
     let mut blob_of_path = HashMap::new();
     let mut paths_of_blob: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut out_of_time = HashSet::new();
     for (path, key) in files {
         if let Some(row) = stored.get(&key) {
             blob_of_path.insert(path.clone(), row.id);
             paths_of_blob.entry(row.id).or_default().push(path);
+        } else if parsed.timed_out.contains(&key) {
+            out_of_time.insert(path);
         }
     }
     let blob_ids = Rc::new(paths_of_blob.keys().copied().map(Value::from).collect());
-    Ok(IndexedTree { summary, blob_of_path, paths_of_blob, blob_ids })
+    Ok(IndexedTree { summary, blob_of_path, paths_of_blob, blob_ids, out_of_time })
 }
 
 /// Deletes the index of every blob no tree has used for 30 days, and returns how many
@@ -665,7 +670,7 @@ struct Progress {
     /// Every blob recorded, except those that ran out of time for the first time.
     stored: HashMap<BlobKey, Stored>,
     parsed: usize,
-    timed_out: usize,
+    timed_out: HashSet<BlobKey>,
     /// Read and found missing from the repository.
     missing: HashSet<BlobKey>,
     unfinished: Option<Unfinished>,
@@ -729,7 +734,8 @@ fn parse_and_store(
         parsed?;
         Ok::<_, IndexError>((written, missing?))
     })?;
-    let left = needed.len().saturating_sub(missing.len() + written.parsed + written.timed_out);
+    let left =
+        needed.len().saturating_sub(missing.len() + written.parsed + written.timed_out.len());
     let limit = if written.out_of_rows { out_of_rows } else { UpdateLimit::Time };
     let unfinished = (left > 0).then_some(Unfinished { limit, left });
     budget.spend(started.elapsed(), written.symbol_rows, unfinished);
@@ -825,7 +831,7 @@ struct Written {
     /// Results recorded that did not run out of time.
     parsed: usize,
     /// Results recorded that ran out of time.
-    timed_out: usize,
+    timed_out: HashSet<BlobKey>,
     /// Definitions, references and imports of the blobs recorded.
     symbol_rows: usize,
     /// Whether it stopped before storing a blob whose rows would pass the most it may store.
@@ -865,7 +871,7 @@ fn store_results(
                 }
                 Extraction::TimedOut => {
                     batch_rows += 1;
-                    written.timed_out += 1;
+                    written.timed_out.insert(key.clone());
                 }
             }
             batch.push((key, extraction));

@@ -153,11 +153,13 @@ the names it uses and what it imports.
   seen. The first build takes about 0.4 to 2 seconds per thousand files, depending on the
   language; every later commit only parses the files that changed. A file over 1 MiB, or
   with more than 25,000 definitions, uses and imports, is not parsed, and neither is one
-  that runs out of time, about a second, in two reviews. A review indexes for at most 30
-  seconds and stores at most 2 million rows, over the code after and before the change
-  together; `archer context` says when the index is incomplete, and the next review goes
-  on from there. Once the whole index holds 8 million rows, reviews add nothing to it
-  until old rows are pruned; see [What it costs](#what-it-costs).
+  that runs out of time, about a second, in two reviews. When it is a changed file,
+  `left_out` names it, since its changed symbols, the definitions it uses and the tests
+  that reference them are missing; its callers are still found with `git grep`. A review
+  indexes for at most 30 seconds and stores at most 2 million rows, over the code after
+  and before the change together; `archer context` says when the index is incomplete, and
+  the next review goes on from there. Once the whole index holds 8 million rows, reviews
+  add nothing to it until old rows are pruned; see [What it costs](#what-it-costs).
 - Python is read from `.py` and `.pyi` files, Go from `.go`, Rust from `.rs`, JavaScript
   from `.js`, `.mjs`, `.cjs` and `.jsx`, TypeScript from `.ts`, `.mts` and `.cts`,
   declaration files included, and TSX from `.tsx`.

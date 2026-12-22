@@ -144,6 +144,12 @@ pub(crate) enum LeftOut {
         /// The changed file.
         path: String,
     },
+    /// A changed file the index could not parse, too large or out of time, so its changed
+    /// symbols, the definitions it uses and the tests that reference it are missing.
+    NotParsed {
+        /// The changed file.
+        path: String,
+    },
     /// Changed symbols of one file past its first 20; they and their callers are missing.
     Symbols {
         /// The changed file.
@@ -226,6 +232,7 @@ impl LeftOut {
             LeftOut::Files { .. }
             | LeftOut::Base(_)
             | LeftOut::OldSide { .. }
+            | LeftOut::NotParsed { .. }
             | LeftOut::Symbols { .. }
             | LeftOut::NotInClone { .. } => Source::ChangedSymbols,
             LeftOut::Failed { source, .. } => *source,
@@ -264,6 +271,12 @@ impl fmt::Display for LeftOut {
                 f,
                 "{}: its version before the change was not indexed, so its changed symbols \
                  are not told added from modified, and removed ones are missing",
+                shown(path)
+            ),
+            LeftOut::NotParsed { path } => write!(
+                f,
+                "{}: it was too large or too slow to parse, so its changed symbols, the \
+                 definitions it uses and the tests that reference them are not shown",
                 shown(path)
             ),
             LeftOut::Symbols { path, count } => write!(
@@ -565,12 +578,21 @@ impl<'a> ChangedFile<'a> {
         left_out: &mut Vec<LeftOut>,
     ) -> Result<Self, IndexError> {
         let path = diff.path().to_owned();
-        let indexed = match (&diff.new_path, base, &diff.old_path) {
-            (Some(path), ..) => head.indexes(store, path)?,
-            (None, Base::Indexed(base), Some(path)) => base.indexes(store, path)?,
-            (None, ..) => false,
+        let read_from = match (&diff.new_path, base, &diff.old_path) {
+            (Some(path), ..) => Some((head, path)),
+            (None, Base::Indexed(base), Some(path)) => Some((base.as_ref(), path)),
+            (None, ..) => None,
+        };
+        let indexed = match read_from {
+            Some((tree, path)) => tree.indexes(store, path)?,
+            None => false,
         };
         if !indexed {
+            if let Some((tree, read)) = read_from
+                && tree.gave_up_on(store, read)?
+            {
+                left_out.push(LeftOut::NotParsed { path: path.clone() });
+            }
             let guessed = guessed_functions(diff);
             if guessed.hunks_not_read > 0 {
                 let hunks = guessed.hunks_not_read;
@@ -2228,6 +2250,11 @@ Lines that hold the word refund, found with git grep, so some may mean another r
 src/use.rs:1
 1  \tfn run() { refund(1); }"
             )]
+        );
+        assert_eq!(
+            left_out(&context),
+            ["src/huge.rs: it was too large or too slow to parse, so its changed symbols, the \
+              definitions it uses and the tests that reference them are not shown"]
         );
     }
 
