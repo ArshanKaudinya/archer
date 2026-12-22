@@ -437,6 +437,9 @@ your shell prompt, desktop notifications and git notes.
 
 ### Fixed
 
+- A failed review no longer counts as failed, nor as the last problem of `archer status`, once
+  its commit was reviewed after all: by a newer version of Archer, as part of a range, or, for
+  a range, commit by commit.
 - Commits given back by a range whose review failed for good are now each reviewed on their
   own, as documented, instead of being joined into new ranges that each failed 8 times again.
 - A review whose context took all of its time, and whose essential questions the call cache

@@ -330,7 +330,7 @@ pub struct JobCounts {
     pub retrying: u32,
     /// Being reviewed now.
     pub running: u32,
-    /// Ended with an error.
+    /// Ended with an error, and what they review was not reviewed since.
     pub failed: u32,
 }
 
@@ -1511,29 +1511,56 @@ pub fn cost(store: &Store, id: JobId) -> Result<Option<JobCost>, QueueError> {
     })?)
 }
 
-/// How many jobs are queued, running and failed, across all repositories.
+/// SQL for whether what job `job` reviews was reviewed since job `failed` failed: by a job for
+/// the same target, of any pipeline version, or by the range that job was joined into.
+fn reviewed_since(job: &str, failed: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM jobs AS own LEFT JOIN jobs AS joined ON joined.id = own.joined_into
+                 WHERE own.repo_id = {job}.repo_id AND own.target_kind = {job}.target_kind
+                   AND own.target = {job}.target
+                   AND ((own.state = 'done' AND own.updated_at >= {failed}.updated_at)
+                        OR (joined.state = 'done' AND joined.updated_at >= {failed}.updated_at)))"
+    )
+}
+
+/// SQL for whether job `jobs` failed for good and was not made up for since: neither its own
+/// target was reviewed, nor every commit it gave back when it failed, if it is a range that
+/// joined some.
+fn failed_and_not_reviewed_since() -> String {
+    let itself = reviewed_since("jobs", "jobs");
+    let commit = reviewed_since("given_back", "jobs");
+    format!(
+        "(jobs.state = 'failed' AND NOT {itself}
+          AND (NOT EXISTS (SELECT 1 FROM jobs AS given_back WHERE given_back.failed_range = jobs.id)
+               OR EXISTS (SELECT 1 FROM jobs AS given_back
+                          WHERE given_back.failed_range = jobs.id AND NOT {commit})))"
+    )
+}
+
+/// How many jobs are queued, running, and failed and not reviewed since, across all
+/// repositories.
 ///
 /// # Errors
 ///
 /// Fails if the database fails.
 pub fn counts(store: &Store) -> Result<JobCounts, QueueError> {
     Ok(store.read(|conn| {
-        Ok(conn.query_row(
+        let sql = format!(
             "SELECT count(*) FILTER (WHERE state = 'queued'),
                     count(*) FILTER (WHERE state = 'queued' AND error IS NOT NULL),
                     count(*) FILTER (WHERE state = 'running'),
-                    count(*) FILTER (WHERE state = 'failed')
+                    count(*) FILTER (WHERE {})
              FROM jobs",
-            [],
-            |row| {
-                Ok(JobCounts {
-                    queued: row.get(0)?,
-                    retrying: row.get(1)?,
-                    running: row.get(2)?,
-                    failed: row.get(3)?,
-                })
-            },
-        )?)
+            failed_and_not_reviewed_since()
+        );
+        Ok(conn.query_row(&sql, [], |row| {
+            Ok(JobCounts {
+                queued: row.get(0)?,
+                retrying: row.get(1)?,
+                running: row.get(2)?,
+                failed: row.get(3)?,
+            })
+        })?)
     })?)
 }
 
@@ -1547,8 +1574,9 @@ pub fn last_problem(store: &Store) -> Result<Option<Problem>, QueueError> {
     let found = store.read(|conn| {
         let sql = format!(
             "SELECT {JOB_COLUMNS}, next_attempt_at, updated_at FROM jobs
-             WHERE state = 'failed' OR (state IN ('queued', 'running') AND error IS NOT NULL)
-             ORDER BY updated_at DESC, id DESC LIMIT 1"
+             WHERE {} OR (state IN ('queued', 'running') AND error IS NOT NULL)
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+            failed_and_not_reviewed_since()
         );
         let read = |row: &Row<'_>| {
             Ok((read_job(row)?, row.get("next_attempt_at")?, row.get("updated_at")?))
@@ -2648,6 +2676,85 @@ mod tests {
 
         let counted = JobCounts { queued: 2, retrying: 0, running: 1, failed: 1 };
         assert_eq!(counts(&store).unwrap(), counted);
+    }
+
+    /// How many jobs [`counts`] says failed, and the target [`last_problem`] names.
+    fn failures(store: &Store) -> (u32, Option<Target>) {
+        (counts(store).unwrap().failed, last_problem(store).unwrap().map(|last| last.target))
+    }
+
+    fn review_next(store: &mut Store, now: Timestamp) -> Target {
+        let claimed = claim_next(store, now).unwrap().unwrap();
+        complete(store, claimed.id, now).unwrap();
+        claimed.target
+    }
+
+    #[test]
+    fn a_failed_range_is_a_problem_until_every_one_of_its_commits_is_reviewed() {
+        let (mut store, repo) = setup();
+        let range = joined_abc(&mut store, repo);
+        fail(&mut store, range.id, "HTTP status 500", at(1)).unwrap();
+        let problem = (1, Some(range.target));
+
+        assert_eq!(failures(&store), problem);
+        for c in ['a', 'b'] {
+            assert_eq!(review_next(&mut store, at(2)), Target::Commit(commit(c)));
+            assert_eq!(failures(&store), problem, "not all of its commits are reviewed");
+        }
+        review_next(&mut store, at(2));
+        assert_eq!(failures(&store), (0, None));
+    }
+
+    #[test]
+    fn a_failed_range_you_asked_for_is_a_problem_until_it_is_reviewed() {
+        let (mut store, repo) = setup();
+        let range = Target::Range { base: commit('0'), head: commit('b') };
+        let asked =
+            NewJob { requested: Request::Review { force: false }, ..new_job(repo, range.clone()) };
+        run_to_failure(&mut store, &asked);
+        run_to_done(&mut store, &new_job(repo, Target::Commit(commit('b'))));
+
+        assert_eq!(failures(&store), (1, Some(range)), "its other commits may not be reviewed");
+        run_to_done(&mut store, &asked);
+        assert_eq!(failures(&store), (0, None));
+    }
+
+    #[test]
+    fn a_failure_of_an_older_pipeline_is_a_problem_until_its_commit_is_reviewed_since() {
+        let (mut store, repo) = setup();
+        let other = register_repo(&mut store, Path::new("/src/blog/.git"), T0).unwrap();
+        let [a, b, c] = ['a', 'b', 'c'].map(|c| Target::Commit(commit(c)));
+        for target in [&a, &b, &c] {
+            insert_old_job(&mut store, repo, target, "failed");
+        }
+        run_to_done(&mut store, &new_job(other, a.clone()));
+        assert_eq!(failures(&store).0, 3, "a review in another repository changes nothing");
+
+        run_to_done(&mut store, &new_job(repo, a));
+        assert_eq!(failures(&store).0, 2);
+
+        for joins in ['b', 'c'] {
+            enqueue(&mut store, &agent_commit(repo, joins), T0).unwrap();
+        }
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        let waiting = joinable_commits(&store, &claimed, T0).unwrap()[0].0;
+        let range = join_into_range(&mut store, &claimed, &[waiting], commit('a'), commit('c'), T0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(failures(&store).0, 2, "the range is not reviewed yet");
+        complete(&mut store, range.id, T0).unwrap();
+        assert_eq!(failures(&store), (0, None));
+    }
+
+    #[test]
+    fn a_review_before_a_failure_does_not_make_up_for_it() {
+        let (mut store, repo) = setup();
+        let a = Target::Commit(commit('a'));
+        insert_old_job(&mut store, repo, &a, "done");
+
+        run_to_failure(&mut store, &new_job(repo, a.clone()));
+
+        assert_eq!(failures(&store), (1, Some(a)));
     }
 
     #[test]
