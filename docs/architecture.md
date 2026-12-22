@@ -278,7 +278,7 @@ above:
   the time left, and none starts with under 10 seconds left unless the call cache answers
   it. A timeout is a cut only when the clock shows the deadline came. What the budget cuts
   is recorded as skipped for time and counted in the job's summary, and the job is done,
-  unless the model server answered none of its calls, which is retried. A finding the budget
+  unless the model server was asked and answered nothing, which is retried. A finding the budget
   leaves unrefuted keeps its gate.
 - **Findings store:** built, with fingerprints, verdicts, snoozes and the lifecycle but for
   one rule: Archer does not yet mark a finding `stale` after 30 days with no action. Once a

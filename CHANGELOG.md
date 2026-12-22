@@ -433,6 +433,9 @@ your shell prompt, desktop notifications and git notes.
 
 ### Fixed
 
+- A review whose context took all of its time, and whose essential questions the call cache
+  answered, is done with its findings. Before, it failed as if the model server had not
+  answered, though it was never asked.
 - An engine whose state folder is deleted while it runs now stops within seconds, once the
   review it is in has finished, says why and exits 1. Before, it ran for ever without any
   commit reaching it.

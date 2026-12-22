@@ -466,7 +466,7 @@ fn review_and_store(
             }
         }
     }
-    if !OutOfTime::of(&review).is_nothing() && !review.calls.iter().any(is_answered_by_model) {
+    if review.calls.iter().any(is_cut_by_time) && !review.calls.iter().any(is_answered_by_model) {
         keep_failed_calls(store, reviewer, job.id, &review.calls, finished());
         return Err(Failure::NoAnswerInTime);
     }
@@ -1041,6 +1041,11 @@ fn is_answered_by_model(call: &ModelCall) -> bool {
     call.reply.as_ref().is_ok_and(|reply| matches!(reply.answered_by, AnsweredBy::Model(_)))
 }
 
+/// Whether the model was asked and the time budget ran out before it answered.
+fn is_cut_by_time(call: &ModelCall) -> bool {
+    matches!(call.reply, Err(NoReply::OutOfTime { .. }))
+}
+
 fn is_cached(call: &ModelCall) -> bool {
     call.reply.as_ref().is_ok_and(|reply| reply.answered_by == AnsweredBy::Cache)
 }
@@ -1430,6 +1435,7 @@ enum Failure {
     Store(#[from] StoreError),
     #[error("the model server stopped answering while the context was read: {0}")]
     ModelOutage(ModelError),
+    /// It was asked, and every call it was asked was cut.
     #[error("the model server answered no call before the job's time budget ran out")]
     NoAnswerInTime,
     #[error(transparent)]
@@ -5737,6 +5743,32 @@ mod tests {
         assert_eq!(count(&backend, NEXT), 2);
         let first_screening = Wants::Screening(DefectKind::Condition);
         assert_eq!(count(&backend, first_screening), 1, "the second from the cache");
+    }
+
+    #[test]
+    fn a_job_that_had_no_time_to_ask_the_model_is_done_with_its_cached_findings() {
+        let (dir, commit) = repo_with_a_big_file_and_a_login();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = Setting::new();
+        let target = Target::Commit(commit);
+        let backend = finds_the_login_bug();
+        let budget = setting.config.review.time_budget;
+        let run = |store: &mut Store| {
+            let job = claim(store, repo, dir.path(), target.clone());
+            let clock = started_then_left(budget, Duration::ZERO);
+            setting.run_timed(store, &backend, &job, &clock).unwrap()
+        };
+        let first = run(&mut store);
+        let asked = backend.asked().len();
+
+        let again = run(&mut store);
+
+        assert_eq!((first.outcome, again.outcome), (Outcome::Done, Outcome::Done));
+        assert_eq!(backend.asked().len(), asked, "the model was not asked again");
+        let summary = again.review.unwrap();
+        assert_eq!((summary.cached, summary.updated), (summary.calls, 1));
+        assert!(summary.out_of_time.calls > 0, "{summary:?}");
+        assert_eq!(findings(&store).len(), 1);
     }
 
     #[test]

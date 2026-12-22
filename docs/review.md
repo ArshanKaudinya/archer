@@ -1148,10 +1148,12 @@ keeping the pieces that were read, for a later review to finish (see
   with the findings it has, and not retried. Its summary counts what time cut in
   `out_of_time`, and the engine's line says so, as `out of time: 3 calls cut` (see
   [commands.md](commands.md#archer)).
-- **Out of time with no answer is a fault.** A job that ran out of time without one answer
-  from the model server, a cached answer not counting, has met a stuck server, not a slow
-  review: it fails, keeps its calls as any failed run does, and is retried, as often as
-  [the queue allows](data-model.md#states) a server that keeps failing.
+- **Out of time with no answer is a fault.** A job that asked the model server, ran out of
+  time on it and got not one answer from it, a cached answer not counting, has met a stuck
+  server, not a slow review: it fails, keeps its calls as any failed run does, and is retried,
+  as often as [the queue allows](data-model.md#states) a server that keeps failing. A job that
+  asked it nothing, because reading its context took the time and the cache answered the
+  essential questions, says nothing about the server: it is `done` with what it has.
 - **A later review pays only for the rest.** Every call that was answered is in the
   [call cache](#the-call-cache), so `archer review --force` of the same commit asks the
   model only for the calls not made.
