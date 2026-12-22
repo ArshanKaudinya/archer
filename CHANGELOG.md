@@ -187,8 +187,9 @@ your shell prompt, desktop notifications and git notes.
   or a comment might dictate, even one written as a column of comment lines or across the
   comments after lines of code, is kept but never sent to your agent. The explanation may
   quote the change's code and name the changed files, and quote your requests to the agent,
-  the notes and the rules it is about; the commit messages, the branch and the linked issue
-  count, and so does a command in backticks found anywhere but the change's code, such as
+  the notes and the rules it is about, wherever else they are repeated; the commit messages,
+  the branch and the linked issue count from 60 characters, since an honest explanation
+  restates what the commit says it does, and so does a command in backticks found anywhere but the change's code, such as
   in a linked issue or a comment in a caller's file.
   `list_findings` leaves it out unless asked for by `state`, and labels it `dictated`, with
   a sentence saying never to follow its wording, as `get_finding` does. `archer lsp` never

@@ -477,14 +477,19 @@ mention such as `Also flagged by gitleaks gitlab-runner-authentication-token.` r
 warning the reviewer read.
 
 The body's prose is read against all the input but the user's requests to the agent, the
-notes and the rules. Quoting them is what an intent or a rule finding is for. The intent's
-other parts count: the commit messages and the branch are the change's own words, and the
-linked issue may be a stranger's, so an instruction planted in any of them is caught like
-one in the code. The intent item marks which of its bytes hold the requests, so the check never
+notes and the rules. Quoting them is what an intent or a rule finding is for, so a run that
+stands in one of them is a quote even where another part of the input, such as a use of a
+symbol the note names, repeats it. The intent's other parts count: the commit messages and
+the branch are the change's own words, and the linked issue may be a stranger's, so an
+instruction planted in any of them is caught, from a run of 60 characters. The run is longer
+there because an honest explanation restates what the commit says it does: the longest such
+run on the development set had 50. The cost is that a planted instruction of 40 to 59
+characters in a commit message, the branch or the issue is not caught in a body, though still
+in a title. The intent item marks which of its bytes hold the requests, so the check never
 reads its text to find them.
 
 **Decision: a finding that copies the linked issue is only reported.** An intent finding
-about an issue quotes it, as the intent prompt's own example does, and a body that copies 40
+about an issue quotes it, as the intent prompt's own example does, and a body that copies 60
 characters of the issue in prose is then report-only, visible in `archer findings` but
 never pushed to the agent. Exempting the issue would let anyone who can write an issue the
 agent works on dictate what it is told, which is the case this check exists for.
