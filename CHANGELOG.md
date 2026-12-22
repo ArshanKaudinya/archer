@@ -437,6 +437,8 @@ your shell prompt, desktop notifications and git notes.
 
 ### Fixed
 
+- Commits given back by a range whose review failed for good are now each reviewed on their
+  own, as documented, instead of being joined into new ranges that each failed 8 times again.
 - A review whose context took all of its time, and whose essential questions the call cache
   answered, is done with its findings. Before, it failed as if the model server had not
   answered, though it was never asked.

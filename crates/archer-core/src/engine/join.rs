@@ -131,6 +131,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::Duration;
 
     use tempfile::TempDir;
 
@@ -357,6 +358,34 @@ mod tests {
         for job in [other_session, other_worktree, retrying] {
             assert_eq!(setting.state(job), JobState::Queued);
         }
+    }
+
+    #[test]
+    fn the_commits_of_a_range_the_model_server_keeps_failing_are_each_reviewed_alone() {
+        let mut setting = Setting::new();
+        for message in ["One", "Two", "Three", "Four"] {
+            let commit = setting.commit(message);
+            setting.enqueue(&setting.job(&commit));
+        }
+        let mut now = T0;
+        let mut runs = 0;
+        let mut failed = Vec::new();
+
+        while let Some(claimed) = queue::claim_next(&mut setting.store, now).unwrap() {
+            let joined = join_queued_commits(&mut setting.store, &claimed, now).unwrap();
+            let job = joined.map_or(claimed, |joined| joined.range);
+            runs += 1;
+            if queue::retry_model_failure(&mut setting.store, job.id, "HTTP status 500", now)
+                .unwrap()
+                .is_none()
+            {
+                failed.push(job.target);
+            }
+            now = now.saturating_add(Duration::from_secs(3600));
+        }
+
+        let ranges = failed.iter().filter(|target| matches!(target, Target::Range { .. })).count();
+        assert_eq!((ranges, failed.len(), runs), (1, 5, 40), "{failed:?}");
     }
 
     #[test]

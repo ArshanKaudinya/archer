@@ -698,6 +698,21 @@ CREATE INDEX discarded_by_job ON discarded (job_id);
   it, so the suspicion and the confidence can be computed again with other numbers.
   [review.md](review.md#tuning) has the queries.
 
+### Schema version 9
+
+Remembers which range failed to review a commit.
+
+```sql
+-- The range job that joined this commit and failed for good, so that the commit is reviewed on
+-- its own and the range's failure is known to be made up for once all its commits are reviewed.
+ALTER TABLE jobs ADD COLUMN failed_range INTEGER REFERENCES jobs (id);
+CREATE INDEX jobs_by_failed_range ON jobs (failed_range) WHERE failed_range IS NOT NULL;
+```
+
+`failed_range` is set when a range job ends as `failed`, on each commit job it had joined, and
+stays set; see [Joining queued commits](#joining-queued-commits). The commits of a range that
+failed before this version are not known.
+
 ## Repositories
 
 A repository is identified by its git common directory, so every worktree of one clone
@@ -843,6 +858,8 @@ the same range:
   sessions, so they are never joined;
 - queued by a hook: a job you asked for with `archer review` (`requested` is `review`) is
   never joined, nor joins others, because you asked for that commit;
+- not given back by a range that failed for good (`failed_range` is null), which is never
+  joined again, nor joins others;
 - on the claimed commit's chain, found with one `git rev-list --no-walk --parents` call:
   each commit is the only parent of the next, and the next is its only child among the
   queued commits. A merge commit, a root commit and a commit whose parent has no queued
@@ -873,11 +890,12 @@ A commit's review is its own job, or the range job its `joined_into` names:
   commit's own job back in the queue and clears `joined_into`, so the commit is reviewed
   on its own.
 - A range that fails for good puts its commits back in the queue, due at once, with
-  `joined_into` and `error` cleared. Each is then reviewed on its own, because the same
-  range already has a job.
+  `joined_into` and `error` cleared and the range in `failed_range`. Each is then reviewed on
+  its own, and never joined into another range, so four commits whose range the model server
+  keeps failing end after 5 jobs of 8 runs.
 - A `rewrite` event naming a commit of a range that is still queued, such as one waiting
-  to retry, cancels the range and puts its commits back in the queue, before it cancels
-  the rewritten ones and queues their new commits. A running range is left to finish.
+  to retry, cancels the range and puts its commits back in the queue, where they can be
+  joined again, before it cancels the rewritten ones and queues their new commits. A running range is left to finish.
 
 ### Worktrees that are gone
 

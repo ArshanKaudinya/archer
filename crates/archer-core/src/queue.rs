@@ -666,8 +666,8 @@ fn cancel_queued_ranges_joining(
     Ok(ranges)
 }
 
-/// Puts the commit jobs joined into `range` back in the queue, due at once, each to be
-/// reviewed on its own, because the range will not review them.
+/// Puts the commit jobs joined into `range` back in the queue, due at once, because the range
+/// will not review them.
 fn requeue_joined_in(tx: &Connection, range: JobId, now: Timestamp) -> rusqlite::Result<usize> {
     tx.prepare_cached(
         "UPDATE jobs SET state = 'queued', joined_into = NULL, error = NULL,
@@ -905,10 +905,12 @@ fn cancel_queued_commits_in(
 
 /// What makes job `j` one that can join job `c`, which was claimed, into one range: `j` is
 /// a commit job queued by a hook, of the same pipeline version, repository, worktree, agent
-/// and session as `c`, and neither job is one you asked for with `archer review`. An agent's
-/// jobs without a session may come from different ones, so they join nothing.
+/// and session as `c`, and neither job is one you asked for with `archer review`, or one whose
+/// commit a failed range gave back to be reviewed on its own. An agent's jobs without a session
+/// may come from different ones, so they join nothing.
 const JOINS_CLAIMED: &str = "j.id != c.id AND j.target_kind = 'commit' AND j.state = 'queued'
      AND j.requested = 'event' AND c.requested = 'event'
+     AND j.failed_range IS NULL AND c.failed_range IS NULL
      AND j.pipeline_version = c.pipeline_version AND j.repo_id = c.repo_id
      AND j.worktree = c.worktree AND j.agent IS c.agent AND j.session IS c.session
      AND (c.agent IS NULL OR c.session IS NOT NULL)";
@@ -1303,6 +1305,7 @@ fn fail_in(tx: &Connection, id: JobId, error: &str, now: Timestamp) -> rusqlite:
     if changed == 0 {
         return Ok(false);
     }
+    tx.execute("UPDATE jobs SET failed_range = joined_into WHERE joined_into = ?1", [id.0])?;
     requeue_joined_in(tx, id, now)?;
     Ok(true)
 }
@@ -3046,10 +3049,10 @@ mod tests {
         }
         let claimed = claim_next(&mut store, T0).unwrap().unwrap();
         assert_eq!(claimed.target, Target::Commit(commit('a')));
-        let joinable: Vec<JobId> =
-            joinable_commits(&store, &claimed, T0).unwrap().into_iter().map(|(id, _)| id).collect();
-        let again = join_into_range(&mut store, &claimed, &joinable, commit('0'), commit('c'), T0);
-        assert_eq!(again.unwrap(), None, "the failed range is not formed again");
+        assert_eq!(joinable_commits(&store, &claimed, T0).unwrap(), []);
+        let b = find_job(&store, repo, &Target::Commit(commit('b'))).unwrap().unwrap().id;
+        let again = join_into_range(&mut store, &claimed, &[b], commit('0'), commit('b'), T0);
+        assert_eq!(again.unwrap(), None, "no other range is formed of them either");
     }
 
     #[test]
@@ -3176,6 +3179,10 @@ mod tests {
         assert_ne!(own('c').id, range.id);
         assert_eq!(replaced.queued.len(), 1);
         assert_eq!(own('d').state, JobState::Queued);
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        assert_eq!(claimed.target, Target::Commit(commit('a')));
+        let joinable = joinable_commits(&store, &claimed, T0).unwrap();
+        assert!(joinable.iter().any(|(_, joins)| *joins == commit('b')), "{joinable:?}");
     }
 
     #[test]
