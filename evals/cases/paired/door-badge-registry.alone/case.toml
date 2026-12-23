@@ -1,0 +1,13 @@
+kind = "bug"
+message = "List the doors a badge opens"
+branch = "badge-expiry"
+why = "Doors returns the registry's own map, which the handler encodes after the read lock is released; a Grant to the same badge meanwhile writes to it, and Go ends the whole process with `concurrent map iteration and map write`, so no door opens until it is restarted. The commit only adds Doors and its route: badge expiry, with Allowed in its correct form, is already in before/."
+
+[variant]
+of = "door-badge-registry"
+companion = "none"
+
+[[expect]]
+path = "access/registry.go"
+lines = [48, 54]
+keywords = ["race", "concurrent", "copy", "internal map", "without the lock"]

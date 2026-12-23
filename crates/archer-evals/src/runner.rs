@@ -369,7 +369,12 @@ impl Work {
     /// What `case` is in a report: its name, its kind and a hash of all of it.
     fn case_ref(&self, case: &Case) -> Result<CaseRef, RunError> {
         let id = self.git_hash(json!(case).to_string().as_bytes())?;
-        Ok(CaseRef { name: case.name.clone(), kind: case.kind, id: Some(id) })
+        Ok(CaseRef {
+            name: case.name.clone(),
+            kind: case.kind,
+            id: Some(id),
+            variant: case.variant.clone(),
+        })
     }
 
     /// Git's hash of `bytes`.

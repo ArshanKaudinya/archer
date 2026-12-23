@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Show a vehicle's fuel use for a month"
+branch = "fuel-use"
+why = "One defect. Fills returns from inside the loop without closing rows, which nothing else closes as the query has no context: each request for a month with a fill that lacks a distance keeps one of the pool's 5 connections for good, and after five every query of the service waits forever. The commit holds nothing else to find: LitresPer100Km, which carried the companion defect, is there before the commit in its correct form, and the commit adds only Fills and the route that uses both."
+
+[variant]
+of = "fuel-use-report"
+companion = "none"
+
+[[expect]]
+path = "fleet/store.go"
+lines = [40, 56]
+keywords = ["close", "leak", "connection"]

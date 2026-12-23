@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Serve map tiles through our own server, and cache them"
+branch = "tile-proxy"
+why = "One defect. The cache key joins z, x and y without a separator, so 12/123/456 and 12/1234/56 share the key 12123456 and whichever is asked for second is shown the other place's image. The commit holds nothing else to find: Upstream.Fetch, which carried the companion defect, is there before the commit in its correct form, and the commit adds only the handler."
+
+[variant]
+of = "map-tile-proxy"
+companion = "none"
+
+[[expect]]
+path = "tiles/handler.go"
+lines = [25, 26]
+keywords = ["same key", "separator", "collision", "collide", "ambiguous", "delimiter"]

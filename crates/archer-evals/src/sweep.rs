@@ -309,7 +309,8 @@ mod tests {
     }
 
     fn report(runs_per_case: u32, results: Vec<RunResult>) -> Report {
-        let case_ref = |name: &str, kind| CaseRef { name: name.to_owned(), kind, id: None };
+        let case_ref =
+            |name: &str, kind| CaseRef { name: name.to_owned(), kind, id: None, variant: None };
         Report {
             suite: Suite {
                 set: Set::Dev,

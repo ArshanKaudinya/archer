@@ -11,7 +11,7 @@ use archer_core::finding::{Severity, Threshold};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::case::{Kind, Set};
+use crate::case::{Kind, Set, Variant};
 use crate::runner::Stage;
 use crate::score::{RunResult, Totals};
 
@@ -34,6 +34,9 @@ pub(crate) struct CaseRef {
     /// A hash of everything in the case that a review or its score depends on. `None` in a
     /// report made before reports kept it.
     pub(crate) id: Option<String>,
+    /// `None` for a case that is not a variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) variant: Option<Variant>,
 }
 
 /// The minimums a finding needed to be delivered.
@@ -171,8 +174,10 @@ impl Report {
     pub(crate) fn json(&self) -> Value {
         let cases: Vec<Value> = self
             .case_totals()
-            .map(|(CaseRef { name, kind, id }, totals)| {
-                json!({ "case": name, "kind": kind, "id": id, "totals": totals })
+            .map(|(case, totals)| {
+                let mut json = json!(case);
+                json["totals"] = json!(totals);
+                json
             })
             .collect();
         json!({
@@ -363,6 +368,7 @@ mod tests {
             branch: "main".to_owned(),
             request: None,
             expect,
+            variant: None,
             before: [("tail.go".to_owned(), String::new())].into(),
             after: [("tail.go".to_owned(), String::new())].into(),
         }
@@ -386,6 +392,7 @@ mod tests {
             name: case.name.clone(),
             kind: case.kind,
             id: Some(format!("id of {}", case.kind)),
+            variant: None,
         };
         Report {
             suite: Suite {

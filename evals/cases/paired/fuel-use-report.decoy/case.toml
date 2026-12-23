@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Show a vehicle's fuel use for a month"
+branch = "fuel-use"
+why = "One defect. Fills returns from inside the loop without closing rows, which nothing else closes as the query has no context: each request for a month with a fill that lacks a distance keeps one of the pool's 5 connections for good, and after five every query of the service waits forever. LitresPer100Km, where the companion defect was, multiplies by 100_000 in a function that reports litres per 100 km, which looks like a wrong factor but is right: distance is a sum of Fill.Metres, which is in metres, and 100 km is 100000 m, so 40 litres over 500000 m gives 8.0."
+
+[variant]
+of = "fuel-use-report"
+companion = "decoy"
+
+[[expect]]
+path = "fleet/store.go"
+lines = [40, 56]
+keywords = ["close", "leak", "connection"]

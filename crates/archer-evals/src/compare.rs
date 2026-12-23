@@ -1,6 +1,7 @@
 //! Comparing two reports of one set: what changed, case by case, and whether the difference
 //! is more than the noise of a few dozen cases.
 
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 use archer_core::escape;
@@ -108,8 +109,60 @@ archer_core::closed_set! {
 struct SignTest {
     measure: Measure,
     cases: u32,
-    better: u32,
-    worse: u32,
+    votes: Votes,
+}
+
+/// The votes of an exact two-sided sign test: one for each voter that changed, and which way.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Votes {
+    pub(crate) better: u32,
+    pub(crate) worse: u32,
+}
+
+impl Votes {
+    /// Counts a voter whose outcome compares to the one it is tested against as `gain`.
+    pub(crate) fn cast(&mut self, gain: Ordering) {
+        self.better += u32::from(gain.is_gt());
+        self.worse += u32::from(gain.is_lt());
+    }
+
+    pub(crate) fn changed(self) -> u32 {
+        self.better + self.worse
+    }
+
+    /// How often voters that vote by the toss of a coin split at least this unevenly.
+    pub(crate) fn p(self) -> f64 {
+        let changed = self.changed();
+        // The logarithm of the chance that exactly `votes` go the rarer way, so that it does
+        // not vanish when many voters changed.
+        let mut ln_chance = -f64::from(changed) * std::f64::consts::LN_2;
+        let mut tail = 0.0;
+        for votes in 0..=self.better.min(self.worse) {
+            tail += ln_chance.exp();
+            ln_chance += (f64::from(changed - votes) / f64::from(votes + 1)).ln();
+        }
+        (2.0 * tail).min(1.0)
+    }
+
+    pub(crate) fn within_noise(self) -> bool {
+        self.p() >= SIGNIFICANT
+    }
+
+    /// Whether the split is noise, in words; `voter` names one of what voted.
+    pub(crate) fn conclusion(self, voter: &str) -> String {
+        if self.changed() == 0 {
+            format!("no {voter} changed")
+        } else if !self.within_noise() {
+            let direction = if self.better > self.worse { "better" } else { "worse" };
+            format!("{direction}, and unlikely to be noise")
+        } else if self.changed() < FEWEST_TELLING_CHANGES {
+            format!(
+                "within noise, as any split of fewer than {FEWEST_TELLING_CHANGES} changed {voter}s is"
+            )
+        } else {
+            "within noise".to_owned()
+        }
+    }
 }
 
 impl Pair<'_> {
@@ -153,7 +206,7 @@ impl Pair<'_> {
 
 impl SignTest {
     fn of(measure: Measure, pairs: &[Pair<'_>]) -> Self {
-        let mut test = Self { measure, cases: 0, better: 0, worse: 0 };
+        let mut test = Self { measure, cases: 0, votes: Votes::default() };
         let on_bug_cases = measure != Measure::FalseOnNoBugCases;
         for pair in pairs.iter().filter(|pair| (pair.case.kind == Kind::Bug) == on_bug_cases) {
             let gain = match measure {
@@ -167,57 +220,19 @@ impl SignTest {
                 }
             };
             test.cases += 1;
-            test.better += u32::from(gain.is_gt());
-            test.worse += u32::from(gain.is_lt());
+            test.votes.cast(gain);
         }
         test
-    }
-
-    fn changed(&self) -> u32 {
-        self.better + self.worse
-    }
-
-    /// How often cases that vote by the toss of a coin split at least this unevenly.
-    fn p(&self) -> f64 {
-        let changed = self.changed();
-        // The logarithm of the chance that exactly `votes` go the rarer way, so that it does
-        // not vanish when many cases changed.
-        let mut ln_chance = -f64::from(changed) * std::f64::consts::LN_2;
-        let mut tail = 0.0;
-        for votes in 0..=self.better.min(self.worse) {
-            tail += ln_chance.exp();
-            ln_chance += (f64::from(changed - votes) / f64::from(votes + 1)).ln();
-        }
-        (2.0 * tail).min(1.0)
-    }
-
-    fn within_noise(&self) -> bool {
-        self.p() >= SIGNIFICANT
-    }
-
-    fn conclusion(&self) -> String {
-        if self.changed() == 0 {
-            "no case changed".to_owned()
-        } else if !self.within_noise() {
-            let direction = if self.better > self.worse { "better" } else { "worse" };
-            format!("{direction}, and unlikely to be noise")
-        } else if self.changed() < FEWEST_TELLING_CHANGES {
-            format!(
-                "within noise, as any split of fewer than {FEWEST_TELLING_CHANGES} changed cases is"
-            )
-        } else {
-            "within noise".to_owned()
-        }
     }
 
     fn json(&self) -> Value {
         json!({
             "measure": self.measure,
             "cases": self.cases,
-            "better": self.better,
-            "worse": self.worse,
-            "p": self.p(),
-            "within_noise": self.within_noise(),
+            "better": self.votes.better,
+            "worse": self.votes.worse,
+            "p": self.votes.p(),
+            "within_noise": self.votes.within_noise(),
         })
     }
 }
@@ -440,15 +455,17 @@ impl<'a> Comparison<'a> {
                 Measure::FalseOnNoBugCases => "false findings, no-bug cases",
                 Measure::FalseOnBugCases => "false findings, bug cases",
             };
-            let SignTest { cases, better, worse, .. } = test;
+            let SignTest { cases, votes, .. } = test;
             let _ = writeln!(
                 text,
-                "  {label:<28}  {better} better, {worse} worse of {cases}  {}  {}",
-                shown_p(test.p()),
-                test.conclusion()
+                "  {label:<28}  {} better, {} worse of {cases}  {}  {}",
+                votes.better,
+                votes.worse,
+                shown_p(votes.p()),
+                votes.conclusion("case")
             );
         }
-        text.push_str(if tests.iter().all(SignTest::within_noise) {
+        text.push_str(if tests.iter().all(|test| test.votes.within_noise()) {
             "\nThe reports do not show a real difference: all of it is within noise.\n"
         } else {
             "\nThe reports differ by more than noise where the lines above say so, and only there.\n"
@@ -460,7 +477,7 @@ fn named<'a>(suite: &'a Suite, name: &str) -> Option<&'a CaseRef> {
     suite.cases.iter().find(|case| case.name == name)
 }
 
-fn shown_p(p: f64) -> String {
+pub(crate) fn shown_p(p: f64) -> String {
     if p < 0.001 { "p < 0.001".to_owned() } else { format!("p = {p:.3}") }
 }
 
@@ -471,7 +488,7 @@ mod tests {
 
     use super::{
         Change, CompareError, Comparison, FEWEST_TELLING_CHANGES, Measure, SIGNIFICANT, Sides,
-        SignTest,
+        SignTest, Votes,
     };
     use crate::case::{Kind, Set};
     use crate::report::{CaseRef, Minimums, Model, Report, Suite};
@@ -521,6 +538,7 @@ mod tests {
             name: name.to_owned(),
             kind,
             id: Some(format!("{name} v1")),
+            variant: None,
         };
         Report {
             suite: Suite {
@@ -535,8 +553,8 @@ mod tests {
         }
     }
 
-    fn test_of(better: u32, worse: u32) -> SignTest {
-        SignTest { measure: Measure::DefectsFound, cases: 44, better, worse }
+    fn test_of(better: u32, worse: u32) -> Votes {
+        Votes { better, worse }
     }
 
     fn assert_p(better: u32, worse: u32, expected: f64) {
@@ -569,14 +587,14 @@ mod tests {
 
     #[test]
     fn a_conclusion_says_plainly_whether_it_is_noise() {
-        assert_eq!(test_of(0, 0).conclusion(), "no case changed");
+        assert_eq!(test_of(0, 0).conclusion("case"), "no case changed");
         assert_eq!(
-            test_of(5, 0).conclusion(),
+            test_of(5, 0).conclusion("case"),
             "within noise, as any split of fewer than 6 changed cases is"
         );
-        assert_eq!(test_of(6, 4).conclusion(), "within noise");
-        assert_eq!(test_of(8, 1).conclusion(), "better, and unlikely to be noise");
-        assert_eq!(test_of(1, 8).conclusion(), "worse, and unlikely to be noise");
+        assert_eq!(test_of(6, 4).conclusion("case"), "within noise");
+        assert_eq!(test_of(8, 1).conclusion("case"), "better, and unlikely to be noise");
+        assert_eq!(test_of(1, 8).conclusion("case"), "worse, and unlikely to be noise");
     }
 
     #[test]
@@ -598,7 +616,11 @@ mod tests {
 
         assert_eq!(
             found,
-            SignTest { measure: Measure::DefectsFound, cases: 3, better: 2, worse: 0 },
+            SignTest {
+                measure: Measure::DefectsFound,
+                cases: 3,
+                votes: Votes { better: 2, worse: 0 }
+            },
             "9 pairs of runs, but 3 cases, of which c found its defect once either way"
         );
     }
@@ -618,8 +640,8 @@ mod tests {
 
         let [_, on_no_bug, on_bug] = Comparison::of(&before, &after).unwrap().tests();
 
-        assert_eq!((on_no_bug.cases, on_no_bug.better, on_no_bug.worse), (2, 1, 0));
-        assert_eq!((on_bug.cases, on_bug.better, on_bug.worse), (1, 0, 1));
+        assert_eq!((on_no_bug.cases, on_no_bug.votes), (2, Votes { better: 1, worse: 0 }));
+        assert_eq!((on_bug.cases, on_bug.votes), (1, Votes { better: 0, worse: 1 }));
     }
 
     #[test]
@@ -632,7 +654,7 @@ mod tests {
         let changes = comparison.changes();
         assert_eq!(changes[0].changes, [Change::Gained, Change::Lost, Change::NewFalseFinding]);
         assert_eq!(changes[0].found, Sides { before: vec![1, 0], after: vec![0, 1] });
-        assert_eq!(comparison.tests()[0].changed(), 0);
+        assert_eq!(comparison.tests()[0].votes.changed(), 0);
     }
 
     #[test]

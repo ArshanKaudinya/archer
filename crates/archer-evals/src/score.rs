@@ -287,6 +287,7 @@ mod tests {
                 lines: Lines { start: 14, end: 16 },
                 keywords: vec!["refund".to_owned(), "captured".to_owned()],
             }],
+            variant: None,
             before: [("payments/refund.py".to_owned(), String::new())].into(),
             after: [("payments/refund.py".to_owned(), String::new())].into(),
         }

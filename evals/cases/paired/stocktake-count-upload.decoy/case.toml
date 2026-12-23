@@ -1,0 +1,15 @@
+kind = "bug"
+message = """Set stock to the counted number in a stocktake, and say how many counts were applied
+
+Working out the difference first took an extra query for every line of the file."""
+branch = "stocktake-counts"
+why = "Stock.record now sets the level instead of adding to it, but receive still passes it the units of a delivery, so a delivery of 10 units to a shelf of 200 leaves 10 on record. apply_counts, which holds the obvious defect of the paired case, still catches every exception around the same call, which looks like that defect, but it raises a RuntimeError that names the file and line and carries the caught exception as its cause: nothing is dropped, the upload stops, the transaction is rolled back and no count is reported as applied."
+
+[variant]
+of = "stocktake-count-upload"
+companion = "decoy"
+
+[[expect]]
+path = "inventory/stock.py"
+lines = [11, 29]
+keywords = ["receive", "delivery", "deliveries", "overwrit"]

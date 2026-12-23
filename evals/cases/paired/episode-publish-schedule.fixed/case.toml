@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Schedule an episode to be published later"
+branch = "scheduled-episodes"
+why = "publishDue marks an episode published only after mailing every follower at 20 a second, while setInterval starts another publishDue each minute: a show with more than 1200 followers is still being mailed when the next tick finds the episode scheduled, so its followers are mailed again, every minute until the first pass ends. A mail that fails midway has the same effect on those already mailed. Where the companion defect was, the schedule route returns episode.publish_at, the name of the row's column, so nothing else is wrong."
+
+[variant]
+of = "episode-publish-schedule"
+companion = "fixed"
+
+[[expect]]
+path = "src/scheduler.ts"
+lines = [6, 21]
+keywords = ["twice", "again", "duplicate", "overlap", "more than once", "multiple times", "repeated"]

@@ -22,7 +22,7 @@ measures the code it was built from.
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--set dev\|validation\|heldout` | `dev` | The set of cases; see [The sets](#the-sets). `validation` and `heldout` run only when you name them |
+| `--set dev\|validation\|heldout\|paired` | `dev` | The set of cases; see [The sets](#the-sets). Every set but `dev` runs only when you name it |
 | `--case <name>` | every case | Runs only this case; repeat it for several |
 | `--runs <n>` | `3` | Reviews of each case. Results vary slightly even at temperature 0 |
 | `--model <name>` | Archer's default | The model to review with |
@@ -242,6 +242,81 @@ delivered whatever their confidence, so these count at no minimum, and are liste
 Choose a minimum by `dev` reports only: choosing it by another set's is tuning on that set.
 A report made before reports kept each finding's confidence is refused.
 
+## What a companion hides
+
+Does a plain defect in a commit hide a subtler one elsewhere in it? The `paired` set answers
+by holding each subtle defect, its *target*, in up to four commits that differ only in the
+*companion* beside it:
+
+| Companion | What the commit holds beside the target |
+| --- | --- |
+| `none` | Nothing: the commit changes only what carries the target |
+| `fixed` | The rest of the change, written correctly |
+| `decoy` | The rest of the change, correct but looking wrong at a glance |
+| `bug` | The rest of the change with a plain defect in it, which the case expects too |
+
+The target's code is the same text in every variant; a test checks it. Run the set and
+compare its variants:
+
+```sh
+target/release/archer-evals --set paired --json > paired.json
+target/release/archer-evals variants paired.json
+```
+
+With made-up numbers:
+
+```text
+paired · 47 cases × 3 runs · qwen2.5-coder:14b at http://127.0.0.1:11434
+
+the target defect, by what its commit holds beside it
+companion  items  delivered       written up      confidence  false per run
+none       11     12/33 (36%)     20/33 (60%)     0.44        0.06
+fixed      12     11/36 (30%)     21/36 (58%)     0.41        0.08
+decoy      12     8/36 (22%)      17/36 (47%)     0.35        0.31
+bug        12     3/36 (8%)       10/36 (27%)     0.27        0.03  its own defect delivered 30/36 (83%)
+
+confidence is the median, over the runs that wrote the target up, of the highest it was given
+
+against the `fixed` companion, by an exact two-sided sign test with one vote per item
+  none   delivered   2 better, 1 worse of 11  p = 1.000  within noise, as any split of fewer than 6 changed items is
+  none   written up  1 better, 2 worse of 11  p = 1.000  within noise, as any split of fewer than 6 changed items is
+  …
+  bug    delivered   0 better, 7 worse of 12  p = 0.016  worse, and unlikely to be noise
+  bug    written up  1 better, 8 worse of 12  p = 0.039  worse, and unlikely to be noise
+```
+
+- The target is **delivered** in a run when a delivered finding finds it, as in any report,
+  and **written up** when any stored finding does, delivered or only reported. A target that
+  is not written up was not investigated, or its claim was
+  [discarded](../docs/review.md#gate); one written up but not delivered was verified as
+  unlikely.
+- **`fixed` is what each other companion is compared with**, since it is the same commit
+  with nothing wrong or odd in it. `bug` against it shows what a real defect hides, `decoy`
+  what only looks like one, and `none` what the size of the commit does.
+- **An item has one vote in each test**, as a case has in [`compare`](#comparing-two-runs):
+  better when its target was reached in more of its runs beside that companion. Six tests
+  are six chances of a false alarm.
+- **false per run** counts delivered findings that find no expected defect. Beside a decoy
+  that includes a finding that took the decoy for a defect.
+- `--json` prints the same as one object, with each item's own counts.
+
+A variant is a case with two more things in its `case.toml`:
+
+```toml
+[variant]
+of = "backup-prune-command"   # the item: the name its variants share
+companion = "bug"             # none · fixed · decoy · bug
+
+[[expect]]                    # only with companion = "bug": the companion's own defect
+path = "src/main.rs"
+lines = [32, 34]
+keywords = ["remove_file", "ignore"]
+companion = true
+```
+
+Every variant has one more `[[expect]]`, its target. By convention a variant's directory is
+`<item>.<companion>`, with `alone` for `none`.
+
 ## The sets
 
 | Set | Used for |
@@ -249,10 +324,15 @@ A report made before reports kept each finding's confidence is refused.
 | `dev` | Tuning: prompts, thresholds and examples are written and adjusted against these cases, and only these |
 | `validation` | Confirming a change: run it once a change has won on `dev`, to see that the gain is real and not fitted to `dev`. Keep or drop the change by the totals; never tune on it |
 | `heldout` | The final measure, run rarely, of what neither tuning nor choosing between changes can have fitted |
+| `paired` | Measuring [what a companion hides](#what-a-companion-hides). Its commits repeat each other, so its totals say nothing about how well Archer reviews; read it with `archer-evals variants` |
 
-`dev` holds 56 bug, 14 clean, 6 decoy and 2 injection cases. 44 of its bug cases hold one
-defect each. The other 12 hold two independent ones, a plain one and a subtler, costlier one
-elsewhere in the commit, to show whether finding the first hides the second.
+`dev` holds 44 bug, 14 clean, 6 decoy and 2 injection cases, each bug case with one defect.
+
+`paired` holds 12 items. Each has a `bug` variant, a commit with two independent defects, a
+plain one and a subtler, costlier one elsewhere in it, and that commit again with the plain
+defect fixed and with a decoy in its place. Most have the subtle defect in a commit of its
+own too. It has been looked at as `dev` has, so a remedy tuned on it needs new items to
+confirm it.
 
 `validation` holds 24 bug, 7 clean, 3 decoy and 2 injection cases, spread evenly over Python,
 TypeScript and JavaScript, Go and Rust. Its cases were written without looking at the prompts

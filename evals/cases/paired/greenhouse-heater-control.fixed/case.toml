@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Heat a bay when it gets too cold"
+branch = "bay-heaters"
+why = "One defect. has_cooled reads burner_rest as milliseconds, while the settings give it in seconds, so a burner that must rest for 300 seconds may light again after 0.3. update, where the companion defect was, now puts the burner out and leaves it out while the probe is silent, in place of taking a missing reading for 0 degrees."
+
+[variant]
+of = "greenhouse-heater-control"
+companion = "fixed"
+
+[[expect]]
+path = "src/heater.rs"
+lines = [41, 42]
+keywords = ["millis", "seconds", "from_secs", "unit"]

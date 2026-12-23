@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Let support staff open and delete ticket attachments in the browser"
+branch = "attachment-viewer"
+why = "The view route sends a customer's file inline with the content type the customer chose, from the help desk's own origin: a customer can upload an HTML page whose script then runs with the session of the agent who opens it, and does whatever that agent can. The delete route, which holds the obvious defect of the paired case, still has no requireAgent, which looks like that defect, but its DELETE only matches when the desk_session cookie names an agent session that has not expired, the same test requireAgent makes: anyone else, or nobody's cookie at all, deletes no row and gets a 404."
+
+[variant]
+of = "ticket-attachment-view"
+companion = "decoy"
+
+[[expect]]
+path = "src/attachments.ts"
+lines = [37, 40]
+keywords = ["xss", "script", "html", "inline", "content type", "content-type", "content_type"]

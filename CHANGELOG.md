@@ -277,6 +277,11 @@ your shell prompt, desktop notifications and git notes.
 - `archer-evals sweep <report.json>` shows the recall, false findings and precision a report
   would have had at other minimums of confidence, without asking the model. Reports now keep
   each finding's `severity`, `confidence` and `dictated`, and the minimums the run used.
+- `archer-evals --set paired` runs a new set that holds each of 12 subtle defects in up to
+  four commits: alone, beside correct code, beside a decoy and beside a plain defect.
+  `archer-evals variants <report.json>` says how often the subtle defect was delivered and
+  written up beside each, and whether the difference is more than noise, by an exact sign
+  test in which each defect has one vote.
 - `archer-evals --resume <work>` finishes an interrupted eval suite. Each result is kept in
   the work folder's `results.jsonl` as its review ends, and only the reviews without one are
   done. It refuses a different set, model, stage, case or `archer` binary.

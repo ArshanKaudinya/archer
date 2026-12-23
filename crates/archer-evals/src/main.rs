@@ -8,6 +8,7 @@ mod report;
 mod runner;
 mod score;
 mod sweep;
+mod variants;
 
 use std::collections::BTreeSet;
 use std::os::unix::process::ExitStatusExt;
@@ -26,6 +27,7 @@ use crate::record::Record;
 use crate::report::{Report, Suite};
 use crate::runner::{GUARD_ENGINE, Settings, Stage};
 use crate::sweep::Sweep;
+use crate::variants::Variants;
 
 const DEFAULT_SET: Set = Set::Dev;
 const DEFAULT_RUNS: u32 = 3;
@@ -110,6 +112,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Says, from a report of the `paired` set that `--json` printed, how often the same
+    /// defect was found beside each kind of companion, and whether the difference is more
+    /// than noise.
+    Variants {
+        report: PathBuf,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
     /// Runs the engine and stops it when the runner ends.
     #[command(name = GUARD_ENGINE, hide = true)]
     GuardEngine { archer: PathBuf },
@@ -124,6 +135,7 @@ fn main() -> ExitCode {
         },
         Some(Command::Compare { before, after, json }) => compare(&before, &after, json),
         Some(Command::Sweep { report, json }) => sweep(&report, json),
+        Some(Command::Variants { report, json }) => variants(&report, json),
         None => run(cli),
     };
     match done {
@@ -147,6 +159,13 @@ fn sweep(report: &Path, json: bool) -> Result<(), String> {
     let report = Report::read(report).map_err(|error| error.to_string())?;
     let sweep = Sweep::of(&report).map_err(|error| error.to_string())?;
     print_as(json, || sweep.json(), || sweep.text());
+    Ok(())
+}
+
+fn variants(report: &Path, json: bool) -> Result<(), String> {
+    let report = Report::read(report).map_err(|error| error.to_string())?;
+    let variants = Variants::of(&report).map_err(|error| error.to_string())?;
+    print_as(json, || variants.json(), || variants.text());
     Ok(())
 }
 
@@ -265,7 +284,12 @@ mod tests {
 
     #[test]
     fn a_resumed_suite_takes_only_the_options_it_began_with() {
-        let case = |name: &str| CaseRef { name: name.to_owned(), kind: Kind::Clean, id: None };
+        let case = |name: &str| CaseRef {
+            name: name.to_owned(),
+            kind: Kind::Clean,
+            id: None,
+            variant: None,
+        };
         let suite = Suite {
             set: Set::Dev,
             model: Model { name: "m:14b".to_owned(), url: "http://127.0.0.1:1".to_owned() },

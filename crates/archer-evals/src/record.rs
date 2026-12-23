@@ -269,6 +269,7 @@ mod tests {
             name: name.to_owned(),
             kind,
             id: Some(format!("{name} v1")),
+            variant: None,
         };
         Plan {
             archer: "a1".to_owned(),

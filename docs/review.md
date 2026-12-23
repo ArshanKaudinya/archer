@@ -195,7 +195,7 @@ quickly.
 development set was measured with. One glaring defect can look suspicious in several ways and
 take all three, so looking further was tried and dropped. Going on to a fifth kind while every
 finding was about the same lines took 32 more investigations on 16 development cases and found
-nothing new, and it never applied to the 12 cases with two defects each. Investigating the
+nothing new, and it never applied to the 12 commits with two defects each of the `paired` set. Investigating the
 fourth and fifth kinds of those 12 anyway found nothing that would be delivered. What loses
 their second defect is the verification: see [Results](#results).
 
@@ -1056,7 +1056,7 @@ The two groups above 0.5 are nearly all real and those under it mostly not, whic
 default minimum is 0.5.
 
 **A commit with two defects** is much harder. Twelve cases that hold a plain defect and a
-subtler, costlier one were added to the development set later, so they are in no table here.
+subtler, costlier one are the `bug` variants of the `paired` set, so they are in no table here.
 In one run this engine delivered 3 of their 24 defects, with 1 false finding. It wrote up 9
 with a confidence of at least 0.2, but gave most of the subtle ones 0.2 to 0.3, which leaves
 them report-only.
