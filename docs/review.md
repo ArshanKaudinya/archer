@@ -992,6 +992,7 @@ the last two. The cases include:
 - recall;
 - false delivered findings per clean commit;
 - precision;
+- a 95% interval for each of those shares, as wide as one run of the cases allows;
 - p50 and p90 time per job, context assembly included, since Archer does not record it
   separately;
 - calls per job.

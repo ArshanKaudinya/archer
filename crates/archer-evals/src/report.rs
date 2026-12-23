@@ -171,6 +171,27 @@ impl Report {
         self.suite.cases.iter().map(|case| (case, Totals::of(self.runs_of(&case.name))))
     }
 
+    /// How far the suite's shares could be from what more cases would show.
+    fn intervals(&self) -> Intervals {
+        let totals = Totals::of(&self.results);
+        let runs = f64::from(self.suite.runs_per_case);
+        let no_bug = || self.case_totals().filter(|(case, _)| case.kind != Kind::Bug);
+        let no_bug_cases = no_bug().count();
+        let with_false = no_bug().filter(|(_, totals)| totals.no_bug_false > 0).count();
+        #[expect(clippy::cast_precision_loss, reason = "counts of cases and findings")]
+        Intervals {
+            recall: wilson(totals.found, totals.expected, totals.expected as f64 / runs),
+            precision: wilson(
+                totals.true_delivered,
+                totals.delivered,
+                totals.delivered as f64 / runs,
+            ),
+            no_bug_cases,
+            no_bug_cases_with_false: with_false,
+            no_bug_cases_with_false_share: wilson(with_false, no_bug_cases, no_bug_cases as f64),
+        }
+    }
+
     pub(crate) fn json(&self) -> Value {
         let cases: Vec<Value> = self
             .case_totals()
@@ -190,6 +211,7 @@ impl Report {
             "results": self.results,
             "cases": cases,
             "totals": Totals::of(&self.results),
+            "intervals": self.intervals(),
         })
     }
 
@@ -222,26 +244,33 @@ impl Report {
         }
 
         let totals = Totals::of(&self.results);
+        let intervals = self.intervals();
         let _ = writeln!(
             text,
-            "\nrecall     {}/{} {}",
+            "\nrecall     {}/{} {}{}",
             totals.found,
             totals.expected,
-            percent(totals.found, totals.expected)
+            percent(totals.found, totals.expected),
+            shown_interval(intervals.recall)
         );
         let _ = writeln!(
             text,
-            "false      {} per clean, decoy or injection run ({} in {} runs)",
+            "false      {} per clean, decoy or injection run ({} in {} runs), in {} of {} such \
+             cases{}",
             false_rate(&totals),
             totals.no_bug_false,
-            totals.no_bug_runs
+            totals.no_bug_runs,
+            intervals.no_bug_cases_with_false,
+            intervals.no_bug_cases,
+            shown_interval(intervals.no_bug_cases_with_false_share)
         );
         let _ = writeln!(
             text,
-            "precision  {}/{} {}",
+            "precision  {}/{} {}{}",
             totals.true_delivered,
             totals.delivered,
-            percent(totals.true_delivered, totals.delivered)
+            percent(totals.true_delivered, totals.delivered),
+            shown_interval(intervals.precision)
         );
         let _ = writeln!(
             text,
@@ -274,6 +303,41 @@ impl Report {
         }
         text
     }
+}
+
+/// The 95% intervals of a report's shares. Runs of one case tend to agree, so each share is
+/// given the certainty of one run of its cases, however many runs there were.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+struct Intervals {
+    recall: Option<Interval>,
+    precision: Option<Interval>,
+    no_bug_cases: usize,
+    no_bug_cases_with_false: usize,
+    no_bug_cases_with_false_share: Option<Interval>,
+}
+
+/// The lowest and highest share an interval holds, each from 0 to 1.
+type Interval = (f64, f64);
+
+/// The 95% Wilson score interval of the share `part / whole`, as if it were counted over
+/// `units` independent units. `None` when there is nothing to take a share of.
+fn wilson(part: usize, whole: usize, units: f64) -> Option<Interval> {
+    const Z: f64 = 1.959_964;
+    if whole == 0 || units <= 0.0 {
+        return None;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "counts of cases and findings")]
+    let share = part as f64 / whole as f64;
+    let scale = 1.0 + Z * Z / units;
+    let centre = (share + Z * Z / (2.0 * units)) / scale;
+    let half = Z * (share * (1.0 - share) / units + Z * Z / (4.0 * units * units)).sqrt() / scale;
+    Some(((centre - half).max(0.0), (centre + half).min(1.0)))
+}
+
+fn shown_interval(interval: Option<Interval>) -> String {
+    interval.map_or_else(String::new, |(low, high)| {
+        format!(", 95% interval {:.0}% to {:.0}%", low * 100.0, high * 100.0)
+    })
 }
 
 impl Suite {
@@ -347,7 +411,7 @@ fn run_notes(totals: &Totals) -> String {
 mod tests {
     use archer_core::finding::{Gate, Severity, Threshold};
 
-    use super::{CaseRef, Model, Report, Suite};
+    use super::{CaseRef, Model, Report, Suite, wilson};
     use crate::case::{Case, Expect, Kind, Lines, Set};
     use crate::runner::Stage;
     use crate::score::{Claim, Finding, RunResult};
@@ -427,14 +491,30 @@ mod tests {
              off-by-one           bug        1/2    1       0      41.2s  (1 timed out)\n\
              refactor\\u{001B}[2J  clean      0/0    0       1      12.0s  (1 out of time, 1 out of time unknown)\n\
              \n\
-             recall     1/2 (50%)\n\
-             false      0.50 per clean, decoy or injection run (1 in 2 runs)\n\
-             precision  1/2 (50%)\n\
+             recall     1/2 (50%), 95% interval 5% to 95%\n\
+             false      0.50 per clean, decoy or injection run (1 in 2 runs), in 1 of 1 such cases, 95% interval 21% to 100%\n\
+             precision  1/2 (50%), 95% interval 5% to 95%\n\
              time       p50 13.0s · p90 41.2s per job, context assembly included: Archer does not record it separately\n\
              calls      4.0 per job\n\
              budget     1 of 3 finished jobs ran out of time, and skipped what was left; 1 did not say, as the engine printed no line for them\n\
              unfinished 0 failed, 1 timed out; they count as missed\n"
         );
+    }
+
+    #[test]
+    fn an_interval_is_wilsons_and_as_wide_as_one_run_of_the_cases_allows() {
+        let percents = |interval: Option<(f64, f64)>| {
+            interval
+                .map(|(low, high)| ((low * 1000.0).round() / 10.0, (high * 1000.0).round() / 10.0))
+        };
+
+        assert_eq!(percents(wilson(13, 47, 47.0)), Some((16.9, 41.8)));
+        assert_eq!(percents(wilson(0, 19, 19.0)), Some((0.0, 16.8)));
+        assert_eq!(wilson(39, 141, 47.0), wilson(13, 47, 47.0), "three runs of each case");
+        assert_eq!(wilson(0, 0, 0.0), None);
+        let json = report().json();
+        assert_eq!(json["intervals"]["no_bug_cases_with_false"], 1);
+        assert_eq!(json["intervals"]["recall"][1], wilson(1, 2, 1.0).unwrap().1);
     }
 
     #[test]

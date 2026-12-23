@@ -282,6 +282,9 @@ your shell prompt, desktop notifications and git notes.
   `archer-evals variants <report.json>` says how often the subtle defect was delivered and
   written up beside each, and whether the difference is more than noise, by an exact sign
   test in which each defect has one vote.
+- The eval suite's report gives a 95% interval for recall, for precision and for the share of
+  no-bug cases with a false finding, as wide as one run of its cases allows however many
+  runs there were. `--json` has them under `intervals`.
 - `archer-evals --resume <work>` finishes an interrupted eval suite. Each result is kept in
   the work folder's `results.jsonl` as its review ends, and only the reviews without one are
   done. It refuses a different set, model, stage, case or `archer` binary.

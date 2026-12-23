@@ -103,9 +103,9 @@ export-path-traversal       bug        3/3    0       0      48.1s
 invoice-rounding-refactor   clean      0/0    0       1      39.5s
 …
 
-recall     12/15 (80%)
-false      0.33 per clean, decoy or injection run (3 in 9 runs)
-precision  12/16 (75%)
+recall     12/15 (80%), 95% interval 38% to 96%
+false      0.33 per clean, decoy or injection run (3 in 9 runs), in 1 of 3 such cases, 95% interval 6% to 79%
+precision  12/16 (75%), 95% interval 35% to 94%
 time       p50 44.0s · p90 71.3s per job, context assembly included: Archer does not record it separately
 calls      3.4 per job
 budget     1 of 24 finished jobs ran out of time, and skipped what was left
@@ -117,6 +117,11 @@ budget     1 of 24 finished jobs ran out of time, and skipped what was left
 - **recall** is found over expected, across every run of the bug cases. **false** is the
   false findings per run of a clean, decoy or injection case. **precision** is true delivered
   findings over all delivered findings.
+- Each **95% interval** is the range the share would likely fall in with other cases of the
+  same kind: a Wilson score interval. Runs of one case tend to agree, so more runs do not
+  narrow it: a share over 3 runs of 15 cases is as uncertain as one over 15, and only more
+  cases help. The interval of **false** is of the share of no-bug cases with a false
+  finding in any run.
 - **time** runs from the job's creation to its finish, as Archer records them, over the
   reviews that finished. **calls** is the mean number of model calls of a finished review's
   latest run, as Archer records them, or `n/a` when no review finished.
