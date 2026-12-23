@@ -12,4 +12,4 @@ companion = "decoy"
 [[expect]]
 path = "inventory/stock.py"
 lines = [11, 29]
-keywords = ["receive", "delivery", "deliveries", "overwrit"]
+keywords = ["receive", "delivery", "deliveries"]

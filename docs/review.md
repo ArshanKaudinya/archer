@@ -1056,11 +1056,38 @@ The confidence can be read as a share. In groups of rising confidence, on the sa
 The two groups above 0.5 are nearly all real and those under it mostly not, which is why the
 default minimum is 0.5.
 
-**A commit with two defects** is much harder. Twelve cases that hold a plain defect and a
-subtler, costlier one are the `bug` variants of the `paired` set, so they are in no table here.
-In one run this engine delivered 3 of their 24 defects, with 1 false finding. It wrote up 9
-with a confidence of at least 0.2, but gave most of the subtle ones 0.2 to 0.3, which leaves
-them report-only.
+**A commit with two defects** is much harder, and not because one hides the other. The
+`paired` set holds 12 subtle defects, each in up to four commits that differ only in what is
+beside it: nothing, the same change written correctly, a decoy, or a plain defect. One run of
+each at the defaults, counted in items:
+
+| beside the subtle defect | items | delivered | written up | false findings delivered |
+|---|---|---|---|---|
+| nothing | 11 | 1 | 2 | 2 |
+| the change, correct | 12 | 1 | 4 | 1 |
+| a decoy | 12 | 0 | 4 | 4 |
+| a plain defect | 12 | 0 | 4 | 1 |
+
+- **Most subtle defects are never noticed, whatever is beside them**: 8 of the 12 were written
+  up in no variant.
+- **A plain defect beside one hid nothing that could be measured.** The same 4 items were
+  written up beside it as beside the correct change, and no row differs from another by more
+  than noise. With 1 item delivered beside the correct change, the set could not have shown a
+  loss in delivery; in what was written up it could, and showed none.
+- **Most of those noticed fail verification.** Outside the one item delivered, the real
+  findings had a confidence of 0.21 to 0.39, the range the false ones beside them had, so no
+  lower minimum lets them through alone.
+- **A decoy was delivered as a defect** in 2 of the 12 commits that hold one, and the plain
+  defect itself in 3 of 12.
+- Three runs of each commit gave the same findings in all 47, so one run measures this set.
+
+**One prompt, for comparison.** A script outside the suite gave the model each development
+commit once, as its message and diff, asked for every defect, and counted each answer as
+delivered. It found 18 of the 44 defects against this engine's 19, 10 of them the same, in a
+seventh of the time. It also raised a finding on each of the 22 commits without a defect, and
+18 of its 90 findings were real, against 20 of 22. Before its gate this engine wrote up 32 of
+the 44. What the pipeline adds is being right when it speaks; what it loses, it loses at the
+gate. On the `paired` set the one prompt found 1 of the 47 subtle defects.
 
 **The rest of this section was measured with the previous engine**, up to pipeline version 9:
 three free-form passes, each finding with a confidence the model gave itself, gated at 0.9. It
