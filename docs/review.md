@@ -577,6 +577,30 @@ real, so the default delivers what is more likely real than not. It is one const
 it, and no agent is interrupted by it. Findings stored before pipeline version 10 keep the number the
 model gave itself, which was nearly always 0.9 or more and is not comparable.
 
+**Decision: one cut for every commit, not the best few of each.** Delivering the one or two
+most confident findings of a commit, down to a lower floor, was replayed on the findings of
+the development and paired runs of pipeline version 11 (66 and 47 commits, 44 and 59
+defects), leaving severity and the dictated check as they are:
+
+| Delivered | Development: found, false | Paired: found, false |
+| --- | --- | --- |
+| **0.5 or more** | **22, 1** | **5, 8** |
+| 0.3 or more | 25, 11 | 10, 20 |
+| 0.2 or more | 30, 20 | 18, 32 |
+| the best one, 0.3 or more | 24, 8 | 9, 18 |
+| the best one, 0.2 or more | 27, 14 | 15, 23 |
+| the best two, 0.2 or more | 30, 19 | 18, 30 |
+
+- There is rarely a few to choose from: 94 of the 113 commits have at most one finding that
+  could be delivered.
+- Being first in its commit says little: from 0.2 to under 0.5, 15 of 43 first findings are
+  real and 6 of 21 later ones.
+- Over both sets, the best one at 0.3 or more finds 3 more defects than the best single cut
+  that delivers no more false findings (95% interval −2 to +7).
+- Any lower cut costs more than it finds: going from 0.5 to 0.2 on the development set finds
+  8 more defects and delivers 19 more false findings, 7 of them on commits without a defect.
+  Someone who wants that trade lowers `delivery.min_confidence`.
+
 **A finding the input dictates is only reported.** A finding whose title, in lower case and
 with whitespace runs read as one space, is found word for word in the diff, a context item
 or a lookup's answer is stored with `gate = 'report'`: an instruction planted in the change,
