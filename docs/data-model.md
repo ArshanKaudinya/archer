@@ -1012,6 +1012,13 @@ reported it, not in its context items or the rest of the prompt.
   whole line: most lines that short, such as `return` or `else {`, prove nothing, and as
   fingerprints they would make unrelated findings in one file the same.
 - The stored line range is corrected to where the evidence actually is.
+- Evidence that is nowhere in the file may be lines of the code with others left out between
+  them: a model often quotes the first and last lines of what it means. Each line of the
+  evidence must then be a whole line of one side of one hunk, after the change and then
+  before it, in the same order, and all of them within the claimed lines widened by 3. The
+  fewest lines that hold them all are taken, at most 12, and of several such runs the one
+  that starts closest to `line_start`. What is stored is the code from the first of those
+  lines to the last, and their numbers.
 - Evidence of at least 12 characters that is nowhere in the file is last compared with the
   code itself, because a model often finds the right code and copies it almost right. Runs of
   up to 12 whole lines, after the change and then before it, are compared without whitespace

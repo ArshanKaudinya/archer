@@ -209,7 +209,8 @@ every answer as usual. The commits hold 56 defects.
   same lines for 155 of 202 kinds. The 23 places only a sampled answer reached were all false.
 - **Nothing more is noticed that would be delivered.** The first answers noticed 38 of the 56
   defects and all three 41. Of the 3 more, one was the first answer in other words, one got a
-  confidence of 0.15, and one the first answer had made too and lost to its quote, as below.
+  confidence of 0.15, and one the first answer had made too and then lost to its quote, as
+  below.
 - **How often a place comes back says less than the one confidence.** Of the 115 places a
   first answer reached, 42 are real. The score is how often a real one ranks above a false one:
 
@@ -226,12 +227,15 @@ the best found 26 defects where the confidence alone finds 24, both at 5 false p
 interval of −7 to +10. Two more answers per kind add about a minute to a review that takes 44 seconds.
 Only temperature 0.7, three answers and the default model were tried.
 
-**Known: a quote that leaves a line out is dropped.** Evidence must be consecutive lines of
-the change. Of the 12 first answers above that failed grounding, 3 quoted real lines of one
-hunk with a line between them left out. One was a real defect, the only one in these 78
-commits that asking again recovered, and grounded on the lines from its first quoted line to
-its last it verifies at 0.84. The other two would be a second finding on the lines of one
-already delivered, and one discarded as unlikely.
+**Decision: a quote may leave lines out.** Until pipeline version 11 the evidence had to be
+consecutive lines of the change. Of the 12 first answers above that failed grounding, 3 quoted
+whole lines of one hunk, among the lines they claimed, and left out what is between. One was a real defect, the only one in these 78 commits that asking again recovered.
+Such a quote now counts, as the code from its first line to its last: see
+[Grounding](data-model.md#grounding). On the development set the 3 answers were verified
+instead of dropped, 189 claims against 186: the real defect is delivered at 0.84, and the
+other two merged into findings already on those lines. Nothing changed on the 47 commits of
+the `paired` set. On the validation set one more claim was verified, and what was delivered
+did not change.
 
 ### Verification
 
@@ -1054,14 +1058,16 @@ The development set, 66 cases with 44 expected defects, one run of each at the d
 | | recall | false per clean | precision | p50 | calls per job |
 |---|---|---|---|---|---|
 | previous engine, minimum 0.9 | 17/44 (39%) | 3/22 (0.14) | 18/37 (49%) | 51.8 s | not kept |
-| **this engine, minimum 0.5** | **19/44 (43%)** | **0/22 (0.00)** | **20/22 (91%)** | **44.0 s** | **19.3** |
+| **this engine, minimum 0.5** | **22/44 (50%)** | **0/22 (0.00)** | **23/24 (96%)** | **44.0 s** | **19.4** |
 
 **The numbers in `review/calibration.rs` were tuned on these same cases**, so this says how well
-they fit, not how well the engine does on code it has not seen. Two more true findings were
-withheld as [dictated](#gate), by a guard that has been narrowed since.
+they fit, not how well the engine does on code it has not seen. The time is that of the run
+before pipeline version 11, which asked the same investigations and got answers as long; on
+the run counted here the model server was slower and wrote a token in 56 ms instead of 38.
 
-The two sets nothing was tuned on say that. Each was run once with this engine at the defaults,
-and nothing was changed afterwards because of them:
+The two sets nothing was tuned on say that. Each was run once at the defaults with pipeline
+version 10, and nothing was changed afterwards because of them. The validation set, run
+once more with version 11, gave the same totals:
 
 | | recall | false per clean | precision | p50 | calls per job |
 |---|---|---|---|---|---|
@@ -1075,7 +1081,8 @@ and is wrong far less often: 13 of the 16 findings it delivered were real, again
 it raised none on the 19 changes without a defect, against 5. The sets are small, so on the
 validation set alone `archer-evals compare` calls the difference noise.
 
-The confidence can be read as a share. In groups of rising confidence, on the same run:
+The confidence can be read as a share. In groups of rising confidence, on the development run
+of pipeline version 10:
 
 | confidence stated | share that were real |
 |---|---|
@@ -1117,9 +1124,9 @@ each at the defaults, counted in items:
 
 **One prompt, for comparison.** A script outside the suite gave the model each development
 commit once, as its message and diff, asked for every defect, and counted each answer as
-delivered. It found 18 of the 44 defects against this engine's 19, 10 of them the same, in a
+delivered. It found 18 of the 44 defects against this engine's 22, 13 of them the same, in a
 seventh of the time. It also raised a finding on each of the 22 commits without a defect, and
-18 of its 90 findings were real, against 20 of 22. Before its gate this engine wrote up 32 of
+18 of its 90 findings were real, against 23 of 24. Before its gate this engine wrote up 34 of
 the 44. What the pipeline adds is being right when it speaks; what it loses, it loses at the
 gate. On the `paired` set the one prompt found 1 of the 47 subtle defects.
 

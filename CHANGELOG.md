@@ -161,7 +161,8 @@ your shell prompt, desktop notifications and git notes.
   eval sets nothing was tuned on, this finds as many defects as the three passes it replaces
   did, 13 of 47 against 14, and 13 of the 16 findings it delivers are real, against 14 of 28.
 - A finding must quote code the model was shown, or it is dropped, and a finding you reject is
-  never raised again. An answer that breaks its schema is asked for again once, above
+  never raised again. A quote may leave lines out between whole lines of the change; the
+  finding is then about the code from the first quoted line to the last. An answer that breaks its schema is asked for again once, above
   temperature 0 so that it is not repeated, and the review goes on without it when the second
   is invalid too.
 - Each finding's confidence says how likely it is to be a real defect. The model is asked

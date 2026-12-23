@@ -15,11 +15,11 @@ pub(crate) const MIN_EVIDENCE_CHARS: usize = 8;
 
 /// Lines of slack on each side of the claimed range for code that only resembles a quote.
 const RESEMBLING_SLACK_LINES: u32 = 6;
-/// The most lines of code compared with a quote at once.
-const MAX_RESEMBLING_LINES: usize = 12;
-/// The most characters of code compared with a quote at once, whitespace left out, so that a
-/// minified line is never stored whole for a few words of it.
-const MAX_RESEMBLING_CHARS: usize = 1000;
+/// The most lines of code stored in place of a quote that is not in the code word for word.
+const MAX_STORED_LINES: usize = 12;
+/// The most characters of such code, whitespace left out, so that a minified line is never
+/// stored whole for a few words of it.
+const MAX_STORED_CHARS: usize = 1000;
 /// Shorter quotes resemble too much other code: one character of 12 is all that may differ.
 const MIN_RESEMBLING_CHARS: usize = 12;
 /// How alike two texts are when one holds the other, as [`likeness`] counts it.
@@ -35,7 +35,7 @@ pub(super) enum Location {
     /// No file in the chunk is shown under the finding's path.
     UnknownPath,
     /// The evidence is too short, is at several places far from the claimed lines, or is
-    /// nowhere in the file and resembles no code near those lines.
+    /// nowhere in the file, and near those lines no code resembles it or holds its every line.
     NotFound,
 }
 
@@ -49,7 +49,7 @@ pub(super) struct Grounded {
     /// The position of the last line the evidence covers.
     pub(super) line_end: u32,
     /// The evidence in the form that matched, or the code shown on these lines when the
-    /// evidence only resembles it.
+    /// evidence leaves lines of it out or only resembles it.
     pub(super) evidence: String,
 }
 
@@ -82,9 +82,10 @@ type Place<'a> = (&'a FileDiff, u32, u32);
 /// closest to the first of them wins.
 ///
 /// Every form of the evidence that [`quote_forms`] gives is looked for near the claimed lines
-/// and then everywhere before the next one is. Evidence that is nowhere in
-/// the file in any of them is last compared with the code by [`resembling`], and then the code
-/// itself is what is given back, so text that was not shown is never evidence.
+/// and then everywhere before the next one is. Evidence that is nowhere in the file in any of
+/// them may be whole lines of the code [`with_lines_left_out`], and is last compared with the
+/// code by [`resembling`]. Either way the code itself is what is given back, so text that was
+/// not shown is never evidence.
 pub(super) fn locate(
     chunk: &[FileDiff],
     path: &str,
@@ -109,7 +110,11 @@ pub(super) fn locate(
             Occurrence::Repeated => return Location::NotFound,
         }
     }
-    match resembling(&files, &claimed, evidence) {
+    let code_meant = forms
+        .iter()
+        .find_map(|form| with_lines_left_out(&files, &claimed, form))
+        .or_else(|| resembling(&files, &claimed, evidence));
+    match code_meant {
         Some((place, code)) => found(place, code),
         None => Location::NotFound,
     }
@@ -249,6 +254,71 @@ fn with_its_change(file: &FileDiff, lines: RangeInclusive<u32>) -> RangeInclusiv
     first..=last
 }
 
+/// The code of `files` that `evidence` quotes with lines left out, and its place: the fewest
+/// lines of one side of one hunk that hold every line of the evidence whole and in order, or
+/// of several such runs, the one starting closest to the first of the `claimed` lines.
+///
+/// Every line of the run is within [`SLACK_LINES`] of the `claimed` lines, so the model named
+/// the lines it left out as part of its finding, and the run is within what is stored.
+fn with_lines_left_out<'a>(
+    files: &[&'a FileDiff],
+    claimed: &RangeInclusive<u32>,
+    evidence: &str,
+) -> Option<(Place<'a>, String)> {
+    needle(evidence)?;
+    let quoted: Vec<String> =
+        evidence.lines().map(normalize_evidence).filter(|line| !line.is_empty()).collect();
+    if quoted.len() < 2 {
+        return None;
+    }
+    let window =
+        claimed.start().saturating_sub(SLACK_LINES)..=claimed.end().saturating_add(SLACK_LINES);
+    let mut fewest: Option<((usize, u32), (Place<'a>, String))> = None;
+    for side in [Side::New, Side::Old] {
+        for &file in files {
+            for hunk in &file.hunks {
+                let lines: Vec<(u32, &Line)> = positioned(file, hunk)
+                    .filter(|(position, line)| window.contains(position) && is_on(side, line.kind))
+                    .collect();
+                let code: Vec<String> = lines
+                    .iter()
+                    .map(|(_, line)| normalize_evidence(&escape_for_prompt(&line.text)))
+                    .collect();
+                for start in 0..code.len() {
+                    let Some(more) = lines_until_quoted(&code[start..], &quoted) else { continue };
+                    if more >= MAX_STORED_LINES {
+                        continue;
+                    }
+                    let stored = shown_text(&lines[start..=start + more]);
+                    if stored.chars().filter(|c| !c.is_whitespace()).count() > MAX_STORED_CHARS {
+                        continue;
+                    }
+                    let (first, last) = (lines[start].0, lines[start + more].0);
+                    let rank = (more, first.abs_diff(*claimed.start()));
+                    if fewest.as_ref().is_none_or(|(known, _)| rank < *known) {
+                        fewest = Some((rank, ((file, first, last), stored)));
+                    }
+                }
+            }
+        }
+    }
+    fewest.map(|(_, code_meant)| code_meant)
+}
+
+/// How many lines after the first of `code` the last line of `quoted` is, when `code` starts
+/// with the first quoted line and each later one is the next line of `code` equal to it.
+fn lines_until_quoted(code: &[String], quoted: &[String]) -> Option<usize> {
+    let (first, rest) = quoted.split_first()?;
+    if code.first()? != first {
+        return None;
+    }
+    let mut at = 0;
+    for line in rest {
+        at += 1 + code.get(at + 1..)?.iter().position(|shown| shown == line)?;
+    }
+    Some(at)
+}
+
 /// How good a run of lines is as what a quote was meant to copy: its likeness, whether it is
 /// near the claimed lines, then the fewer lines it has after its first, and the closer that
 /// one is to the first claimed, the better.
@@ -288,11 +358,9 @@ fn resembling<'a>(
     for (file, lines) in sides {
         for (start, &(first, _)) in lines.iter().enumerate() {
             let mut code: Vec<Glyph> = Vec::new();
-            for (more, &(last, line)) in
-                lines[start..].iter().take(MAX_RESEMBLING_LINES).enumerate()
-            {
+            for (more, &(last, line)) in lines[start..].iter().take(MAX_STORED_LINES).enumerate() {
                 code.extend(comparable(&escape_for_prompt(&line.text)));
-                if code.len() > MAX_RESEMBLING_CHARS {
+                if code.len() > MAX_STORED_CHARS {
                     break;
                 }
                 let least = best_rank.map_or(MIN_LIKENESS, |(likeness, ..)| likeness);
@@ -564,6 +632,61 @@ mod tests {
         assert_eq!(span(&new), Some((1, 3)));
         assert_eq!(span(&old), Some((2, 4)));
         assert_eq!(mixed, Location::NotFound);
+    }
+
+    const UNLOCKED: &str = "diff --git a/stats.go b/stats.go\n--- a/stats.go\n+++ b/stats.go\n\
+        @@ -20,5 +20,8 @@ func track() {\n \tc.mu.Lock()\n \tc.visits[path]++\n \tc.mu.Unlock()\n\
+        +\tif cookie, err := r.Cookie(\"visitor\"); err == nil {\n\
+        +\t\tc.visitors[cookie.Value] = struct{}{}\n+\t}\n \tnext.ServeHTTP(w, r)\n }\n";
+
+    #[test]
+    fn a_quote_that_leaves_lines_out_is_stored_as_the_code_from_its_first_line_to_its_last() {
+        let quote = "c.visits[path]++\nc.visitors[cookie.Value] = struct{}{}";
+
+        let Location::Found(grounded) = locate_in(UNLOCKED, "stats.go", 21..=24, quote) else {
+            panic!("a quote of two lines of the change is evidence");
+        };
+
+        assert_eq!((grounded.line_start, grounded.line_end), (21, 24));
+        assert_eq!(
+            grounded.evidence,
+            "\tc.visits[path]++\n\tc.mu.Unlock()\n\
+             \tif cookie, err := r.Cookie(\"visitor\"); err == nil {\n\
+             \t\tc.visitors[cookie.Value] = struct{}{}"
+        );
+        assert!(shows(&parse(UNLOCKED).unwrap(), "stats.go", &(21..=24), &grounded.evidence));
+    }
+
+    #[test]
+    fn a_quote_that_leaves_lines_out_must_be_whole_lines_in_order_near_the_claim() {
+        let reordered = "c.visitors[cookie.Value] = struct{}{}\nc.visits[path]++";
+        let part_of_a_line = "c.visits[path]\nc.visitors[cookie.Value] = struct{}{}";
+        let in_order = "c.visits[path]++\nc.visitors[cookie.Value] = struct{}{}";
+
+        assert_eq!(locate_in(UNLOCKED, "stats.go", 21..=24, reordered), Location::NotFound);
+        assert_eq!(locate_in(UNLOCKED, "stats.go", 21..=24, part_of_a_line), Location::NotFound);
+        assert_eq!(locate_in(UNLOCKED, "stats.go", 40..=44, in_order), Location::NotFound);
+    }
+
+    #[test]
+    fn a_quote_that_leaves_lines_out_takes_the_fewest_lines_that_hold_it() {
+        let idle = "+wait_until_the_queue_is_idle()";
+        let diff = one_hunk(&["+retry(job)", idle, "+retry(job)", idle, "+commit(job)"]);
+
+        let location = locate_in(&diff, "a.py", 1..=5, "retry(job)\ncommit(job)");
+
+        assert_eq!(span(&location), Some((3, 5)));
+    }
+
+    #[test]
+    fn a_quote_that_leaves_out_more_lines_than_are_stored_is_not_evidence() {
+        let mut lines = vec!["+open(path)"];
+        lines.extend(["+step()"; MAX_STORED_LINES - 1]);
+        lines.push("+close(path)");
+
+        let location = locate_in(&one_hunk(&lines), "a.py", 1..=14, "open(path)\nclose(path)");
+
+        assert_eq!(location, Location::NotFound);
     }
 
     #[test]
