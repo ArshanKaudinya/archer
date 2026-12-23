@@ -199,6 +199,40 @@ nothing new, and it never applied to the 12 commits with two defects each of the
 fourth and fifth kinds of those 12 anyway found nothing that would be delivered. What loses
 their second defect is the verification: see [Results](#results).
 
+**Decision: each kind is investigated once.** Asking three times and trusting what comes back
+more than once was tried and dropped. A script outside the suite investigated each kind of 78
+commits, the development set and the 12 `paired` commits with the correct change beside the
+defect, once as the engine does and twice more at temperature 0.7, and grounded and verified
+every answer as usual. The commits hold 56 defects.
+
+- **The model repeats itself, right or wrong.** The three answers of a kind were about the
+  same lines for 155 of 202 kinds. The 23 places only a sampled answer reached were all false.
+- **Nothing more is noticed that would be delivered.** The first answers noticed 38 of the 56
+  defects and all three 41. Of the 3 more, one was the first answer in other words, one got a
+  confidence of 0.15, and one the first answer had made too and lost to its quote, as below.
+- **How often a place comes back says less than the one confidence.** Of the 115 places a
+  first answer reached, 42 are real. The score is how often a real one ranks above a false one:
+
+| Score of a place | Rank | Found and false at 0.5, of 138 places |
+| --- | --- | --- |
+| the confidence of the first answer, as now | 0.877 | 21 and 4 |
+| the mean confidence of its answers | 0.812 | 8 and 1 |
+| the highest confidence of its answers | 0.834 | 26 and 12 |
+| the share of the 9 answers that are about it | 0.773 | |
+
+Weighing the share together with the confidence, on cases the weights were not fitted to,
+changed the rank over all 138 places by 0.00 (95% interval −0.04 to +0.03). Of seven such fits
+the best found 26 defects where the confidence alone finds 24, both at 5 false places, with an
+interval of −7 to +10. Two more answers per kind add about a minute to a review that takes 44 seconds.
+Only temperature 0.7, three answers and the default model were tried.
+
+**Known: a quote that leaves a line out is dropped.** Evidence must be consecutive lines of
+the change. Of the 12 first answers above that failed grounding, 3 quoted real lines of one
+hunk with a line between them left out. One was a real defect, the only one in these 78
+commits that asking again recovered, and grounded on the lines from its first quoted line to
+its last it verifies at 0.84. The other two would be a second finding on the lines of one
+already delivered, and one discarded as unlikely.
+
 ### Verification
 
 A finding whose evidence is in the diff the call showed gets one more yes or no question,
