@@ -365,9 +365,10 @@ commit:
   configuration ignores gives no warnings.
 - **tsc** runs `tsc --noEmit` once for each project that holds a changed TypeScript file:
   the `tsconfig.json` nearest to the file, from its own folder up to the root of the
-  repository. A solution-style config, whose `references` list the real projects as Vite's
-  does, stands for up to 8 of the projects it references, which must be config files inside
-  the worktree. A config Archer cannot read is reported as a failure. tsc's incremental
+  repository, and up to 8 of the projects its `references` list, which must be config files
+  inside the worktree. A solution-style config, such as Vite's, has no files of its own, so
+  only its references are checked. tsc's error that a referenced project was not built is
+  left out, since it says nothing about the code. A config Archer cannot read is reported as a failure. tsc's incremental
   build information goes to Archer's cache, not your worktree.
 - **clippy** runs `cargo-clippy` once for each Cargo workspace that holds a changed `.rs`
   file, on the packages that own the changed files, with `--all-targets`. It is run directly

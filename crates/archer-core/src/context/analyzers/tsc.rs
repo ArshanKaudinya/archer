@@ -18,10 +18,13 @@ use super::{
 const CONFIG: &str = "tsconfig.json";
 /// The most indented lines kept after a message, which tsc prints for a chain of reasons.
 const MAX_CONTINUATION_LINES: usize = 8;
-/// The most projects a solution-style `tsconfig.json` is followed to.
+/// The most projects the references of a `tsconfig.json` are followed to.
 const MAX_REFERENCES: usize = 8;
 /// A `tsconfig.json` larger than this is not read.
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// The error on importing from a referenced project that was not built. It is about the state
+/// of the worktree, not about the code.
+const REFERENCE_NOT_BUILT: &str = "TS6305";
 
 pub(super) fn reads(path: &str) -> bool {
     path.rsplit_once('.')
@@ -75,7 +78,8 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
                 if ran.stderr.trim_ascii().is_empty() { &ran.stdout } else { &ran.stderr };
             return Err(Reason::Failed { detail: failure_detail(ran.status, printed) });
         }
-        warnings.extend(diagnostics.into_iter().filter_map(|diagnostic| {
+        let about_code = diagnostics.into_iter().filter(|d| d.code != REFERENCE_NOT_BUILT);
+        warnings.extend(about_code.filter_map(|diagnostic| {
             Some(Warning {
                 path: repository_path(job.worktree, project, &diagnostic.path)?,
                 start: diagnostic.line,
@@ -101,9 +105,10 @@ fn in_folder(folder: &str, name: &str) -> String {
 }
 
 /// The configs to check for the project whose config is `config`, relative to the worktree:
-/// the projects it references, for a solution-style config such as Vite's, which checks
-/// nothing itself, and otherwise `config` alone. References are followed one level deep, to
-/// at most [`MAX_REFERENCES`] configs, each a regular file inside the worktree.
+/// `config`, for which tsc checks its own files and nothing if it has none, as in a
+/// solution-style config such as Vite's, and the projects it references. References are
+/// followed one level deep, to at most [`MAX_REFERENCES`] configs, each a regular file inside
+/// the worktree.
 fn projects(worktree: &Path, config: &str) -> Result<Vec<String>, Reason> {
     let unreadable = |why: String| Reason::Failed {
         detail: format!("Archer could not read the TypeScript config {config}: {why}"),
@@ -111,23 +116,16 @@ fn projects(worktree: &Path, config: &str) -> Result<Vec<String>, Reason> {
     let text = read_config(&worktree.join(config)).map_err(unreadable)?;
     let parsed: Config =
         serde_json::from_str(&strip_jsonc(&text)).map_err(|error| unreadable(error.to_string()))?;
-    if parsed.references.is_empty() {
-        return Ok(vec![config.to_owned()]);
-    }
     let folder = parent_folder(config).unwrap_or_default();
-    parsed
-        .references
-        .iter()
-        .take(MAX_REFERENCES)
-        .map(|reference| {
-            referenced_config(worktree, folder, &reference.path).ok_or_else(|| {
-                unreadable(format!(
-                    "its reference {:?} is not a config file inside the worktree",
-                    reference.path
-                ))
-            })
+    let referenced = parsed.references.iter().take(MAX_REFERENCES).map(|reference| {
+        referenced_config(worktree, folder, &reference.path).ok_or_else(|| {
+            unreadable(format!(
+                "its reference {:?} is not a config file inside the worktree",
+                reference.path
+            ))
         })
-        .collect()
+    });
+    std::iter::once(Ok(config.to_owned())).chain(referenced).collect()
 }
 
 /// The config a reference names, as a path relative to `folder`, or to a folder holding a
@@ -418,7 +416,7 @@ error TS2688: Cannot find type definition file for 'node'.
     }
 
     #[test]
-    fn a_solution_style_config_stands_for_the_projects_it_references() {
+    fn a_config_is_checked_with_the_projects_it_references() {
         let worktree = TempDir::new().unwrap();
         let root = fs::canonicalize(worktree.path()).unwrap();
         fs::create_dir_all(root.join("web/node")).unwrap();
@@ -434,7 +432,7 @@ error TS2688: Cannot find type definition file for 'node'.
 
         assert_eq!(
             projects(&root, "web/tsconfig.json").unwrap(),
-            ["web/tsconfig.app.json", "web/node/tsconfig.json"]
+            ["web/tsconfig.json", "web/tsconfig.app.json", "web/node/tsconfig.json"]
         );
         assert_eq!(projects(&root, "tsconfig.json").unwrap(), ["tsconfig.json"]);
     }
@@ -479,6 +477,6 @@ error TS2688: Cannot find type definition file for 'node'.
         fs::write(root.join(CONFIG), format!(r#"{{"references": [{}]}}"#, references.join(",")))
             .unwrap();
 
-        assert_eq!(projects(&root, CONFIG).unwrap().len(), 8);
+        assert_eq!(projects(&root, CONFIG).unwrap().len(), 1 + MAX_REFERENCES);
     }
 }

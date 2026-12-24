@@ -2120,11 +2120,11 @@ exit 101"#,
     }
 
     #[test]
-    fn tsc_checks_the_projects_a_solution_config_references_and_reports_each_error_once() {
+    fn tsc_checks_a_config_and_the_projects_it_references_and_reports_each_error_once() {
         let (fixture, changed) = Fixture::new(&[
             (
                 "tsconfig.json",
-                "{ \"files\": [], \"references\": [{ \"path\": \"./tsconfig.app.json\" }, { \"path\": \"./tsconfig.node.json\" },] }\n",
+                "{ \"include\": [\"src\"], \"references\": [{ \"path\": \"./tsconfig.app.json\" }, { \"path\": \"./tsconfig.node.json\" },] }\n",
             ),
             ("tsconfig.app.json", "{}\n"),
             ("tsconfig.node.json", "{}\n"),
@@ -2145,10 +2145,28 @@ exit 2"#,
         let worktree = fixture.repo.worktree().display();
         assert_eq!(
             projects,
-            format!("{worktree}/tsconfig.app.json\n{worktree}/tsconfig.node.json\n")
+            format!(
+                "{worktree}/tsconfig.app.json\n{worktree}/tsconfig.json\n\
+                 {worktree}/tsconfig.node.json\n"
+            )
         );
         let rules: Vec<_> = report.hints.iter().map(|h| h.rule.as_str()).collect();
         assert_eq!(rules, ["TS2322"]);
+    }
+
+    #[test]
+    fn a_reference_that_was_never_built_is_not_an_error_in_the_file_that_imports_it() {
+        let (fixture, changed) = Fixture::new(&[("tsconfig.json", "{}\n"), ("src/a.ts", "x\n")]);
+        fixture.install(
+            "tsc",
+            r#"echo "src/a.ts(1,19): error TS6305: Output file '/r/out/b.d.ts' has not been built from source file '/r/b.ts'."
+exit 2"#,
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Tsc), None);
+        assert_eq!(report.hints, []);
     }
 
     #[test]

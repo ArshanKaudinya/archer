@@ -622,6 +622,9 @@ your shell prompt, desktop notifications and git notes.
   `f` pressed at that moment marked the neighbour fixed, which is final. The status line now
   says `#8 was resolved elsewhere. Now on #9.`, and the next such key does nothing until you
   move or press it again.
+- tsc checks a project whose `tsconfig.json` has both files of its own and `references`.
+  Archer used to check only the projects it references, so an error in its own files was
+  never seen.
 - `archer notify` and `archer hook` exit 0 and print nothing when an argument is not UTF-8.
   They used to print an error and exit 2, the status that wakes an agent, and a commit
   reported so was lost.
