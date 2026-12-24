@@ -37,6 +37,7 @@ use archer_core::queue;
 use archer_core::store::{Store, StoreError};
 use archer_core::time::Timestamp;
 use archer_core::trust::Trust;
+use clap::builder::{OsStringValueParser, TypedValueParser};
 
 use crate::output::{Failure, Message};
 
@@ -45,6 +46,12 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 /// Reads a finding id as the user writes it: `43`, or `#43` quoted for the shell.
 fn parse_id(text: &str) -> Result<FindingId, InvalidFindingId> {
     text.strip_prefix('#').unwrap_or(text).parse()
+}
+
+/// Reads any argument, with U+FFFD for what is not UTF-8. Clap refuses such an argument and
+/// exits 2 by default, which a command run by a hook must never do.
+fn lossy_text() -> impl TypedValueParser<Value = String> {
+    OsStringValueParser::new().map(|argument| argument.to_string_lossy().into_owned())
 }
 
 /// The repository the current directory is in, if it is in one.

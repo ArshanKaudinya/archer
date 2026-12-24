@@ -622,6 +622,9 @@ your shell prompt, desktop notifications and git notes.
   `f` pressed at that moment marked the neighbour fixed, which is final. The status line now
   says `#8 was resolved elsewhere. Now on #9.`, and the next such key does nothing until you
   move or press it again.
+- `archer notify` and `archer hook` exit 0 and print nothing when an argument is not UTF-8.
+  They used to print an error and exit 2, the status that wakes an agent, and a commit
+  reported so was lost.
 - Reviews read the messages you send Claude while it is working. Archer used to read only
   those sent between its turns, so it missed what you corrected or added on the way.
 - A finding whose quote is almost the code near the lines it names, with other quote

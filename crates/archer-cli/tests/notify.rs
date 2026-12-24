@@ -2,8 +2,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -346,6 +348,22 @@ fn an_unknown_agent_exits_0_records_nothing_and_logs_one_line() {
         log.contains("archer notify --agent bogus commit: `bogus` is not a valid agent"),
         "{log}"
     );
+}
+
+#[test]
+fn an_argument_that_is_not_utf8_exits_0_and_loses_no_commit() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+
+    let output = sandbox
+        .notify_command(&sandbox.repo())
+        .args([OsStr::new("commit"), OsStr::from_bytes(b"\xff")])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!((output.stdout, output.stderr), (Vec::new(), Vec::new()));
+    assert_eq!(sandbox.spooled().len(), 1);
 }
 
 #[test]

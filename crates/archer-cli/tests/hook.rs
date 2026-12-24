@@ -4,8 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -123,7 +125,7 @@ impl Sandbox {
         self.hook_args(&["claude", event], input)
     }
 
-    fn hook_args(&self, args: &[&str], input: &str) -> Output {
+    fn hook_args(&self, args: &[impl AsRef<OsStr>], input: &str) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_archer"))
             .arg("hook")
             .args(args)
@@ -688,9 +690,11 @@ fn unknown_events_and_agents_exit_0_and_log_one_line_each() {
     for args in [&["claude", "pre-compact"][..], &["cursor", "stop"], &[], &["--bogus"]] {
         assert_silent_success(&sandbox.hook_args(args, "{}"));
     }
+    let not_utf8 = [OsStr::new("claude"), OsStr::from_bytes(b"\xff")];
+    assert_silent_success(&sandbox.hook_args(&not_utf8, "{}"));
 
     let log = sandbox.log();
-    assert_eq!(log.lines().count(), 4, "{log}");
+    assert_eq!(log.lines().count(), 5, "{log}");
     assert!(
         log.contains("archer hook claude pre-compact: `pre-compact` is not a Claude Code hook"),
         "{log}"

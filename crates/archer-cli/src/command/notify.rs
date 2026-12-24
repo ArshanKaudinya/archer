@@ -13,7 +13,7 @@ use archer_core::ipc::{self, SEND_DEADLINE};
 use archer_core::paths::Paths;
 use archer_core::time::Timestamp;
 
-use super::{current_dir, log_failure, required_repo};
+use super::{current_dir, log_failure, lossy_text, required_repo};
 use crate::output::{Failure, Message, Output};
 
 /// Arguments of `archer notify`. Clap takes them as they are and [`parse`] reads them, so
@@ -25,7 +25,12 @@ pub(crate) struct Args {
     /// `commit` after a commit, or `rewrite amend|rebase` after a rewrite, with git's
     /// `<old> <new>` lines on stdin. `--agent <agent>`, one of the agents Archer supports,
     /// and `--session <id>` name the agent session that caused it.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARGS",
+        value_parser = lossy_text()
+    )]
     args: Vec<String>,
 }
 

@@ -34,7 +34,7 @@ use archer_core::time::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{log_failure, open_existing_store};
+use super::{log_failure, lossy_text, open_existing_store};
 use crate::output::{Failure, Message, Output};
 
 /// An agent sends a few kilobytes; Claude Code cuts a Bash result to about 30,000 characters.
@@ -58,7 +58,12 @@ const WAKE_STATUS: u8 = 2;
 #[command(override_usage = usage())]
 pub(crate) struct Args {
     /// The agent, then its hook event. The event's input is read as JSON from stdin.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARGS",
+        value_parser = lossy_text()
+    )]
     args: Vec<String>,
 }
 
