@@ -70,9 +70,16 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
             .arg(config_path);
         let ran = job.run(&mut command, None)?;
         let diagnostics = parse(&ran.stdout);
-        // 2 means it found errors; 1 means it could not check, such as a broken config.
-        let checked =
-            ran.status.success() || (ran.status.code() == Some(2) && !diagnostics.is_empty());
+        // 2 means it found errors. 1 means that it could not check, as with a broken config,
+        // or that it repeats from its build information the errors of an unchanged project.
+        let checked = match ran.status.code() {
+            Some(0) => true,
+            Some(1) => diagnostics.iter().any(|diagnostic| {
+                Path::new(&diagnostic.path).extension().is_none_or(|extension| extension != "json")
+            }),
+            Some(2) => !diagnostics.is_empty(),
+            _ => false,
+        };
         if !checked {
             let printed =
                 if ran.stderr.trim_ascii().is_empty() { &ran.stdout } else { &ran.stderr };

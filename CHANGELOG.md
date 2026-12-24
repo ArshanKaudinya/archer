@@ -625,6 +625,8 @@ your shell prompt, desktop notifications and git notes.
 - tsc checks a project whose `tsconfig.json` has both files of its own and `references`.
   Archer used to check only the projects it references, so an error in its own files was
   never seen.
+- tsc's errors are read on every run. When a project had not changed since the last run, tsc
+  repeats its errors with another exit status, and Archer said tsc had failed.
 - `archer notify` and `archer hook` exit 0 and print nothing when an argument is not UTF-8.
   They used to print an error and exit 2, the status that wakes an agent, and a commit
   reported so was lost.

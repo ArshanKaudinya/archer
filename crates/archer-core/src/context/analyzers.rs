@@ -2155,6 +2155,34 @@ exit 2"#,
     }
 
     #[test]
+    fn errors_tsc_repeats_from_its_cache_with_status_1_are_warnings() {
+        let (fixture, changed) = Fixture::new(&[("tsconfig.json", "{}\n"), ("src/a.ts", "x\n")]);
+        fixture.install("tsc", "echo 'src/a.ts(1,1): error TS2322: Wrong type.'; exit 1");
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Tsc), None);
+        let rules: Vec<_> = report.hints.iter().map(|h| h.rule.as_str()).collect();
+        assert_eq!(rules, ["TS2322"]);
+    }
+
+    #[test]
+    fn a_config_error_that_kept_tsc_from_checking_the_code_is_a_failure() {
+        let (fixture, changed) = Fixture::new(&[("tsconfig.json", "{}\n"), ("src/a.ts", "x\n")]);
+        fixture.install(
+            "tsc",
+            "echo 'tsconfig.json(1,5): error TS6310: Referenced project may not disable emit.'; exit 1",
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        let Some(Reason::Failed { detail }) = reason(&report, Analyzer::Tsc) else {
+            panic!("{:?}", report.unavailable);
+        };
+        assert!(detail.contains("TS6310"), "{detail}");
+    }
+
+    #[test]
     fn a_reference_that_was_never_built_is_not_an_error_in_the_file_that_imports_it() {
         let (fixture, changed) = Fixture::new(&[("tsconfig.json", "{}\n"), ("src/a.ts", "x\n")]);
         fixture.install(
