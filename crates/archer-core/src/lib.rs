@@ -32,9 +32,11 @@ pub mod number;
 pub mod paths;
 mod process;
 pub mod queue;
+pub mod request_check;
 mod review;
 pub mod store;
 pub mod time;
+mod transcript;
 mod truncate;
 pub mod trust;
 

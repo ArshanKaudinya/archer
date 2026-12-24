@@ -252,6 +252,30 @@ pub enum Activity {
         /// Why.
         detail: String,
     },
+    /// The commits of an agent's finished turn were compared with what you asked for.
+    RequestChecked {
+        /// The worktree the turn worked in.
+        worktree: PathBuf,
+        /// The commits compared.
+        commits: usize,
+        /// The gaps found, which `archer gaps` lists.
+        gaps: usize,
+        /// What it cost, in millionths of a US dollar, when `claude` said.
+        cost_micros: Option<u32>,
+    },
+    /// A finished turn could not be compared with what you asked for. It is not tried again.
+    RequestNotChecked {
+        /// The worktree the turn worked in.
+        worktree: PathBuf,
+        /// Why.
+        detail: String,
+    },
+    /// The request checks stopped until Archer is started again, because the database failed.
+    /// Reviews go on.
+    RequestChecksStopped {
+        /// Why.
+        detail: String,
+    },
 }
 
 impl Activity {
@@ -414,8 +438,47 @@ impl fmt::Display for Activity {
                 "warning  could not write the git note of job {job}: {}",
                 for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
+            Activity::RequestChecked { worktree, commits, gaps, cost_micros } => {
+                write!(
+                    f,
+                    "request  {commits} {} in {}: ",
+                    plural(*commits, "commit", "commits"),
+                    name(worktree)
+                )?;
+                match gaps {
+                    0 => f.write_str("no gap from what you asked")?,
+                    gaps => write!(
+                        f,
+                        "{gaps} {} from what you asked; `archer gaps` shows {}",
+                        plural(*gaps, "gap", "gaps"),
+                        plural(*gaps, "it", "them")
+                    )?,
+                }
+                match cost_micros {
+                    Some(micros) => write!(f, " (${})", dollars(*micros)),
+                    None => Ok(()),
+                }
+            }
+            Activity::RequestNotChecked { worktree, detail } => write!(
+                f,
+                "warning  could not check the last turn in {} against your request: {}",
+                name(worktree),
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+            Activity::RequestChecksStopped { detail } => write!(
+                f,
+                "warning  request checks stopped until Archer is started again: {}",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
         }
     }
+}
+
+/// `micros` millionths of a dollar as dollars and cents, rounded up so that a cost never reads
+/// as nothing.
+fn dollars(micros: u32) -> String {
+    let cents = micros.div_ceil(10_000);
+    format!("{}.{:02}", cents / 100, cents % 100)
 }
 
 /// What an accepted event did to the queue, as `1 queued, already reviewed`.
@@ -1201,6 +1264,28 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&unavailable).unwrap(),
             r#"{"kind":"notifications_unavailable","detail":"osascript is not installed, or not on PATH"}"#
+        );
+    }
+
+    #[test]
+    fn a_request_check_says_what_it_compared_found_and_cost() {
+        let checked = |commits, gaps, cost_micros| {
+            let worktree = "/src/shop".into();
+            Activity::RequestChecked { worktree, commits, gaps, cost_micros }.to_string()
+        };
+
+        assert_eq!(
+            checked(1, 0, Some(80_001)),
+            "request  1 commit in shop: no gap from what you asked ($0.09)"
+        );
+        assert_eq!(
+            checked(3, 1, None),
+            "request  3 commits in shop: 1 gap from what you asked; `archer gaps` shows it"
+        );
+        assert_eq!(
+            checked(3, 2, Some(1_230_000)),
+            "request  3 commits in shop: 2 gaps from what you asked; `archer gaps` shows them \
+             ($1.23)"
         );
     }
 

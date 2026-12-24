@@ -118,6 +118,13 @@ embedding search is used only for prose.
 9. **Refutation**, off by default. A second call must show a failing input, or quote the
    code that prevents the defect, before a deliverable finding is kept or dropped.
 
+### Request check
+
+Off by default, and the one part that sends code away: it asks a hosted model whether a
+finished Claude Code turn did what the user asked, and keeps the gaps nobody admitted. It has
+a thread, tables and a command of its own, because it judges a turn, not a commit, and must
+never hold up a review. [review.md](review.md#the-request-check) has the design.
+
 A job has a time budget, 4 minutes by default. The calls of the plan are asked riskiest
 first, and no model call outlives the budget but the riskiest call's essential work, its
 screening and its most suspicious kind; what the budget leaves no time for is skipped and

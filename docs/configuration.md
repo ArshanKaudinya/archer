@@ -64,6 +64,9 @@ timeout_secs = 120
 cache = true
 refute = false
 time_budget_secs = 240
+
+[request_check]
+enabled = false
 ```
 
 ## Precedence
@@ -105,6 +108,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `review.cache` | `true` | `true` or `false` | Answer a review call the model has answered before from the [call cache](review.md#the-call-cache), so a retried or repeated review makes no call twice. Turn it off to have the model answer every call, as when measuring prompts | No: turning it off can only make your reviews take longer, and, as with `analyzers.timeout_secs`, a repository may not do that |
 | `review.refute` | `false` | `true` or `false` | Give each finding that could reach your agent a second call, which must show how it fails or quote the code that prevents it (see [review.md](review.md#refutation)). Off by default, because on the default model it did not remove enough false findings to pay for its time; turn it on to measure it on another model, as `archer-evals --with refutation` does | No: it decides whether findings are checked before they reach your agent |
 | `review.time_budget_secs` | `240` | 30 to 86400 | How long one review may take, from when it starts running, reading its context included. What it has not done by then is skipped, the riskiest files first having been reviewed, and reported. The riskiest call is always screened and its most suspicious kind of defect looked into, so the worst case is reading the context, plus that work, plus what is left of the budget (see [review.md](review.md#time)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot hold up your reviews longer than you allow |
+| `request_check.enabled` | `false` | `true` or `false` | When a turn of a Claude Code session that made commits ends, compare them with what you asked for, and list what you did not get and were not told of in `archer gaps`. **It sends your requests, the agent's messages, and the turn's commits to a hosted model, Claude Sonnet, through your own `claude`,** in every repository where Archer is installed, and costs what that call costs you, from about 1 cent for a small turn to about 70 for the largest it checks (see [review.md](review.md#the-request-check)) | No: it decides where your code is sent |
 
 How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
 described in [context.md](context.md). Whether eslint, tsc and clippy may run in a
@@ -143,6 +147,7 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
   - the `[model]` table, because it chooses a model, so a repository can never choose the
     model or redirect your code to another server (the environment variables work too);
   - the `[context]` table, because `context.github_issues` turns on the network;
+  - the `[request_check]` table, because it sends your code to a hosted model;
   - `notes.embed_model`, because it chooses a model;
   - `review.cache`, because `review.cache = false` can make your reviews take longer;
   - `review.refute`, because it decides whether findings are checked before they reach

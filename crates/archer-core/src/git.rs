@@ -538,6 +538,15 @@ impl Repo {
         &self.common_dir
     }
 
+    /// The folders where this repository could plant a program Archer would run: its worktree,
+    /// its git directory, and its main worktree.
+    pub(crate) fn own_folders(&self) -> Vec<&Path> {
+        let mut folders = vec![self.worktree(), self.common_dir()];
+        let main = self.common_dir.parent().filter(|_| self.common_dir.ends_with(".git"));
+        folders.extend(main);
+        folders
+    }
+
     /// Resolves any revision git understands, such as `HEAD`, a branch or a short id, to
     /// the full id of the commit it names.
     ///

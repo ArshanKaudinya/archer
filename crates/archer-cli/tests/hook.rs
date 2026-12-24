@@ -502,6 +502,59 @@ fn prompts_and_session_starts_get_unseen_findings_as_additional_context() {
     }
 }
 
+/// Stores a done request check of [`SESSION`] that found `asked`, as the engine does.
+fn seed_gap(sandbox: &Sandbox, asked: &str) {
+    drop(sandbox.store());
+    let db = rusqlite::Connection::open(sandbox.database()).unwrap();
+    db.execute("INSERT OR IGNORE INTO repos (id, git_dir, created_at) VALUES (900, 'x', 0)", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO request_checks (repo_id, worktree, session, transcript, turn_ended_at,
+             turn_started_at, base_commit, head_commit, state, finished_at)
+         VALUES (900, '/x', ?1, '/t', 2, 1, ?2, ?2, 'done', 3)",
+        [SESSION, OTHER_COMMIT],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO request_gaps (check_id, asked, got, consequence)
+         VALUES (last_insert_rowid(), ?1, 'Nothing logs.', 'No trace.')",
+        [asked],
+    )
+    .unwrap();
+}
+
+#[test]
+fn your_prompt_brings_a_gap_once_and_then_the_findings() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    seed(&mut store, &sandbox, OTHER_COMMIT, true, &[refund()]);
+    seed_gap(&sandbox, "log each refund");
+    let input = common(&sandbox, "UserPromptSubmit").to_string();
+    let context = |output: &Output| -> String {
+        let reply: Value = serde_json::from_str(&stdout(output)).unwrap();
+        assert_eq!(reply["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+        reply["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_owned()
+    };
+
+    let first = context(&sandbox.hook("user-prompt-submit", &input));
+    let second = context(&sandbox.hook("user-prompt-submit", &input));
+    let third = sandbox.hook("user-prompt-submit", &input);
+
+    assert!(first.contains("The user asked: \"log each refund\""), "{first}");
+    assert!(first.contains("Tell the user of each that is real"), "{first}");
+    assert!(second.starts_with("Archer has 1 finding you have not seen yet."), "{second}");
+    assert_silent_success(&third);
+}
+
+#[test]
+fn another_session_is_not_sent_the_gap() {
+    let sandbox = Sandbox::new();
+    seed_gap(&sandbox, "log each refund");
+    let input = with(common(&sandbox, "UserPromptSubmit"), json!({ "session_id": "another" }));
+
+    assert_silent_success(&sandbox.hook("user-prompt-submit", &input));
+}
+
 #[test]
 fn a_finding_below_the_minimum_severity_is_never_delivered() {
     let sandbox = Sandbox::new();

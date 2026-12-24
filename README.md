@@ -444,9 +444,13 @@ space, and what to do when a source is unavailable.
 
 ## Privacy
 
-Your code never leaves your machine. Archer's only network traffic is to the model server
+Your code never leaves your machine unless you ask for it. Archer's only network traffic is to the model server
 you configure, which is Ollama on `http://127.0.0.1:11434` unless you change it, and, only
 if you turn on `context.github_issues`, GitHub's `gh` fetching the issue a commit links to.
+One check, off by default, does send code away: with `request_check.enabled` on, each finished
+Claude Code turn is compared with what you asked for by a hosted model, Claude Sonnet, through
+your own `claude`, and [`archer gaps`](docs/commands.md#archer-gaps) lists what you did not get
+and were not told of. [What it sends and costs](docs/review.md#the-request-check).
 A repository's own `.archer/config.toml` cannot change the model or the server or turn on
 the network, so a cloned repository cannot send your code anywhere. The code of a
 repository you [trust](#what-the-reviewer-reads) runs as you, like any build of it.

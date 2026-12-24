@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::ErrorCode;
 
 use super::repository;
+use crate::agent::Agent;
 use crate::escape;
 use crate::event::{Event, EventKind, ReviewTarget};
 use crate::git::{CommitId, GitError, Repo};
 use crate::queue::{self, Enqueued, JobId, NewJob, Priority, QueueError, RepoId, Request, Target};
+use crate::request_check;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -16,7 +18,7 @@ use crate::time::Timestamp;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Accepted {
     /// The repository the event came from.
-    repo: RepoId,
+    pub(super) repo: RepoId,
     /// The jobs the event added, or merged into the existing job for the same target.
     pub(crate) queued: Vec<(JobId, Enqueued)>,
     /// The queued jobs the event made pointless: those of rewritten commits, and the
@@ -68,14 +70,40 @@ pub(crate) fn accept(
     event: &Event,
     now: Timestamp,
 ) -> Result<Accepted, AcceptError> {
-    apply(store, event, now).map_err(|failure| {
+    Ok(apply(store, event, now)?)
+}
+
+/// Queues the request check of the turn whose end `event`, from `repo`, reports, and returns
+/// whether it did: only a turn of Claude Code's has one, since no other agent's transcript can
+/// be read, and only when its session and transcript are known.
+///
+/// # Errors
+///
+/// As [`accept`].
+pub(super) fn queue_request_check(
+    store: &mut Store,
+    repo: RepoId,
+    event: &Event,
+) -> Result<bool, AcceptError> {
+    let (EventKind::TurnEnd, Some(Agent::Claude), Some(session), Some(transcript)) =
+        (event.kind(), event.agent(), event.session(), event.transcript())
+    else {
+        return Ok(false);
+    };
+    request_check::enqueue(store, repo, event.worktree(), session, transcript, event.at())
+        .map_err(Failure::from)?;
+    Ok(true)
+}
+
+impl From<Failure> for AcceptError {
+    fn from(failure: Failure) -> AcceptError {
         let detail = escape::error_line(&failure);
         match class(&failure) {
             Class::Transient => AcceptError::Transient { detail },
             Class::Rejected => AcceptError::Rejected { detail },
             Class::Fatal => AcceptError::Fatal { detail },
         }
-    })
+    }
 }
 
 fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, Failure> {

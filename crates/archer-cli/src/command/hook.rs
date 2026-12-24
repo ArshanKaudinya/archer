@@ -29,6 +29,7 @@ use archer_core::install::{self, CODEX_STOP_HOOK_MAX_WAIT, HookEvent};
 use archer_core::ipc::{self, SEND_DEADLINE, Wake};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, Job, JobState, QueueError, Target};
+use archer_core::request_check;
 use archer_core::store::{Store, StoreError};
 use archer_core::time::Timestamp;
 use serde::Deserialize;
@@ -229,17 +230,22 @@ fn handle(
                 }
                 return Ok(Outcome::Done);
             };
-            let push =
-                if event == HookEvent::UserPromptSubmit { Push::Prompt } else { Push::Unprompted };
-            let delivery = Delivery { agent, session: &session.id, push };
-            deliver_unseen(hook.paths, &repo, delivery, Encoding::JsonString, out, |text| {
+            let context = |text: &str| {
                 Reply::Json(json!({
                     "hookSpecificOutput": {
                         "hookEventName": event.hook_event_name(),
                         "additionalContext": text,
                     }
                 }))
-            })?;
+            };
+            if event == HookEvent::UserPromptSubmit && deliver_gaps(&session.id, out, context)? {
+                start_rounds_over(agent, &session.id)?;
+                return Ok(Outcome::Done);
+            }
+            let push =
+                if event == HookEvent::UserPromptSubmit { Push::Prompt } else { Push::Unprompted };
+            let delivery = Delivery { agent, session: &session.id, push };
+            deliver_unseen(hook.paths, &repo, delivery, Encoding::JsonString, out, context)?;
             Ok(Outcome::Done)
         }
     }
@@ -652,10 +658,33 @@ fn deliver_unseen(
         }
         Claim::Withheld => None,
     };
+    reply.map_or(Ok(()), |reply| print(&reply, out))
+}
+
+/// Prints the reply that `reply` makes of the gaps the request check found in the session's
+/// earlier turns, and returns whether there were any. They go alone, since one hook's output
+/// has room for one message: the findings the session has not seen wait for its next hook.
+fn deliver_gaps(
+    session: &str,
+    out: &mut Output,
+    reply: impl FnOnce(&str) -> Reply,
+) -> Result<bool, Failure> {
+    let Some(mut store) = open_existing_store()? else {
+        return Ok(false);
+    };
+    let gaps = request_check::undelivered(&store, session)?;
+    let Some((text, shown)) = deliver::gaps_message(&gaps, Encoding::JsonString) else {
+        return Ok(false);
+    };
+    request_check::record_delivery(&mut store, &gaps[..shown], Timestamp::now())?;
+    print(&reply(&text), out)?;
+    Ok(true)
+}
+
+fn print(reply: &Reply, out: &mut Output) -> Result<(), Failure> {
     match reply {
-        Some(Reply::Json(value)) => out.foreign_json(&value)?,
-        Some(Reply::Text(text)) => out.line(text)?,
-        None => {}
+        Reply::Json(value) => out.foreign_json(value)?,
+        Reply::Text(text) => out.line(text)?,
     }
     Ok(())
 }

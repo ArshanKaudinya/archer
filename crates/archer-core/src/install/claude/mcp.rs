@@ -16,7 +16,7 @@ use super::super::file::read_capped;
 use super::super::manifest::Manifest;
 use super::super::{
     Change, InstallError, Notice, PerWorktree, Report, Undo, Undone, Unverified, WorktreeId,
-    recorded, repository_folders,
+    recorded,
 };
 use crate::agent::Agent;
 use crate::git::Repo;
@@ -192,7 +192,7 @@ fn server_arguments() -> [&'static str; 3] {
 /// The `claude` on `cli`'s search path outside the repository, its main worktree and the
 /// worktree at `dir`, where a repository could plant one.
 fn find(repo: &Repo, dir: &Path, cli: AgentCli<'_>) -> Option<Program> {
-    let mut outside = repository_folders(Some(repo));
+    let mut outside = repo.own_folders();
     outside.push(dir);
     Program::find(PROGRAM, cli, &outside)
 }

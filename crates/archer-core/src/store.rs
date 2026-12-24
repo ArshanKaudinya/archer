@@ -24,6 +24,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration { sql: include_str!("store/migrations/0007_model_failures.sql"), backfill: None },
     Migration { sql: include_str!("store/migrations/0008_kinds.sql"), backfill: None },
     Migration { sql: include_str!("store/migrations/0009_failed_range.sql"), backfill: None },
+    Migration { sql: include_str!("store/migrations/0010_request_checks.sql"), backfill: None },
 ];
 
 struct Migration {
@@ -620,11 +621,20 @@ mod tests {
     }
 
     #[test]
+    fn the_tenth_migration_is_the_schema_in_the_data_model_doc() {
+        assert_eq!(
+            doc_schema("### Schema version 10"),
+            MIGRATIONS[9].sql,
+            "update docs/data-model.md and 0010_request_checks.sql together"
+        );
+    }
+
+    #[test]
     fn a_fresh_database_reaches_the_current_schema() {
         let (_dir, path) = temp_db();
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         assert_eq!(
             names(&store, "table"),
             BTreeSet::from(
@@ -646,6 +656,8 @@ mod tests {
                     "note_embeddings",
                     "refutations",
                     "repos",
+                    "request_checks",
+                    "request_gaps",
                     "symbol_references",
                     "token_ratios",
                     "verdicts",
@@ -670,6 +682,8 @@ mod tests {
                     "jobs_by_failed_range",
                     "jobs_ready",
                     "model_calls_by_job",
+                    "request_checks_by_repo",
+                    "request_gaps_by_check",
                     "symbol_references_by_blob",
                 ]
                 .map(String::from)
@@ -686,7 +700,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         assert_eq!(count_repos(&store), 1);
     }
 
@@ -711,7 +725,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         migration.commit().unwrap();
 
-        assert_eq!(opener.join().unwrap().unwrap(), 9);
+        assert_eq!(opener.join().unwrap().unwrap(), 10);
     }
 
     #[test]
@@ -724,7 +738,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::SchemaTooNew { path: p, found: 99, supported: 9 } if *p == path
+                StoreError::SchemaTooNew { path: p, found: 99, supported: 10 } if *p == path
             ),
             "{error:?}"
         );
@@ -764,7 +778,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                StoreError::SchemaTooOld { path: p, found: 4, current: 9 } if *p == path
+                StoreError::SchemaTooOld { path: p, found: 4, current: 10 } if *p == path
             ),
             "{error:?}"
         );
@@ -1062,7 +1076,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         for (table, old) in tables.into_iter().zip(expected) {
             assert_eq!(old.len(), 1, "{table}");
             let kept: Vec<_> = rows(&store.conn, table)
@@ -1169,7 +1183,7 @@ mod tests {
                     .collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         assert_eq!(dictated, [0, 0]);
     }
 
@@ -1196,7 +1210,7 @@ mod tests {
 
         let mut store = Store::open(&path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         let old = |table: &str, columns: &str| -> Vec<Value> {
             let query = format!("SELECT {columns} FROM {table}");
             store
@@ -1267,7 +1281,7 @@ mod tests {
 
         migrate(&mut store.conn, &path).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         assert_eq!(schema(&store.conn), schema_before);
         assert_eq!(
             ["repos", "jobs", "findings"].map(|table| rows(&store.conn, table)),

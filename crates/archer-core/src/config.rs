@@ -33,6 +33,7 @@ const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_REVIEW_CACHE: bool = true;
 const DEFAULT_REVIEW_REFUTE: bool = false;
+const DEFAULT_REQUEST_CHECK: bool = false;
 const DEFAULT_TIME_BUDGET_SECS: u64 = 240;
 
 const MODEL_URL_SCHEME: &str = "http://";
@@ -70,6 +71,8 @@ pub struct Config {
     pub(crate) analyzers: AnalyzersConfig,
     /// How the review engine asks the model.
     pub(crate) review: ReviewConfig,
+    /// Whether finished turns are compared with what you asked for.
+    pub request_check: RequestCheckConfig,
 }
 
 /// The `[model]` table.
@@ -147,6 +150,14 @@ pub(crate) struct ReviewConfig {
     pub(crate) refute: bool,
     /// How long one job may take, from when it starts running, its context included.
     pub(crate) time_budget: Duration,
+}
+
+/// The `[request_check]` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCheckConfig {
+    /// Whether the commits of an agent's finished turn are sent, with your requests and the
+    /// agent's report, to a hosted model through your `claude`.
+    pub enabled: bool,
 }
 
 /// Something in a config file that was ignored rather than rejected.
@@ -628,6 +639,9 @@ fn resolve(
         if let Some(review) = user.review {
             settings.apply_review(review, &origin);
         }
+        if let Some(request_check) = user.request_check {
+            settings.apply_request_check(request_check, &origin);
+        }
     }
 
     if let Some((file, text)) = repo {
@@ -641,6 +655,7 @@ fn resolve(
         for (table, keys, reason) in [
             ("model", repo.model, UserOnlyReason::ChoosesAModel),
             ("context", repo.context, UserOnlyReason::TurnsOnTheNetwork),
+            ("request_check", repo.request_check, UserOnlyReason::ChoosesAModel),
         ] {
             warnings.extend(
                 keys.into_iter()
@@ -747,6 +762,7 @@ struct UserFile {
     instructions: Option<InstructionsTable>,
     analyzers: Option<AnalyzersTable>,
     review: Option<ReviewTable>,
+    request_check: Option<RequestCheckTable>,
 }
 
 /// Untrusted: it arrives with `git clone`, so what only the user may set is kept only to
@@ -761,6 +777,7 @@ struct RepoFile {
     instructions: Option<InstructionsTable>,
     analyzers: Option<AnalyzersTable>,
     review: Option<RepoReviewTable>,
+    request_check: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -825,6 +842,12 @@ struct ReviewTable {
     time_budget_secs: Option<u64>,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestCheckTable {
+    enabled: Option<bool>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoReviewTable {
@@ -873,6 +896,7 @@ struct Settings {
     review_cache: Setting<bool>,
     review_refute: Setting<bool>,
     time_budget_secs: Setting<u64>,
+    request_check: Setting<bool>,
 }
 
 impl Default for Settings {
@@ -899,6 +923,7 @@ impl Default for Settings {
             review_cache: Setting::built_in(DEFAULT_REVIEW_CACHE),
             review_refute: Setting::built_in(DEFAULT_REVIEW_REFUTE),
             time_budget_secs: Setting::built_in(DEFAULT_TIME_BUDGET_SECS),
+            request_check: Setting::built_in(DEFAULT_REQUEST_CHECK),
         }
     }
 }
@@ -1006,6 +1031,11 @@ impl Settings {
         self.time_budget_secs.apply(time_budget_secs, origin);
     }
 
+    fn apply_request_check(&mut self, table: RequestCheckTable, origin: &Origin) {
+        let RequestCheckTable { enabled } = table;
+        self.request_check.apply(enabled, origin);
+    }
+
     fn validate(self) -> Result<Config, ConfigError> {
         let Self {
             model_name,
@@ -1029,6 +1059,7 @@ impl Settings {
             review_cache,
             review_refute,
             time_budget_secs,
+            request_check,
         } = self;
         let name = check(
             "model.name",
@@ -1104,6 +1135,7 @@ impl Settings {
             instructions: InstructionsConfig { extra: extra_instructions },
             analyzers,
             review: validate_review(review_cache.value, review_refute.value, time_budget_secs)?,
+            request_check: RequestCheckConfig { enabled: request_check.value },
         })
     }
 }
@@ -1274,8 +1306,9 @@ fn range_requirement<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
 mod tests {
     use super::{
         AnalyzersConfig, Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig,
-        InstructionsConfig, Loaded, LoweredMinimum, ModelConfig, NotesConfig, Origin, ReviewConfig,
-        UserOnlyReason, head_revision, load_at_resolved, load_for_target, load_from, resolve,
+        InstructionsConfig, Loaded, LoweredMinimum, ModelConfig, NotesConfig, Origin,
+        RequestCheckConfig, ReviewConfig, UserOnlyReason, head_revision, load_at_resolved,
+        load_for_target, load_from, resolve,
     };
     use crate::context::analyzers::Analyzer;
     use crate::finding::{MinConfidence, Severity, Threshold};
@@ -1331,6 +1364,7 @@ mod tests {
                 refute: false,
                 time_budget: Duration::from_secs(240),
             },
+            request_check: RequestCheckConfig { enabled: false },
         }
     }
 
@@ -2257,6 +2291,21 @@ mod tests {
         assert_eq!(
             loaded.warnings,
             [ignored("context.github_issues", UserOnlyReason::TurnsOnTheNetwork)]
+        );
+    }
+
+    #[test]
+    fn only_your_own_file_turns_the_request_check_on() {
+        let text = "[request_check]\nenabled = true\n";
+
+        let yours = resolve(Some((Path::new("/config.toml"), text)), None, env(&[])).unwrap();
+        let cloned = repo_only(text);
+
+        assert!(yours.config.request_check.enabled);
+        assert_eq!(cloned.config, defaults());
+        assert_eq!(
+            cloned.warnings,
+            [ignored("request_check.enabled", UserOnlyReason::ChoosesAModel)]
         );
     }
 

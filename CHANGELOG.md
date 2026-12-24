@@ -16,6 +16,12 @@ your shell prompt, desktop notifications and git notes.
 
 ### Added
 
+- The request check, off by default, tells you what you asked an agent for, did not get and were
+  not told of. When a Claude Code turn that made commits ends, it compares them with your
+  request, the commit messages and the agent's last message. `archer gaps` lists what it finds,
+  `archer gaps dismiss` takes one off the list, and your next prompt brings it to Claude, who is
+  asked to tell you. It sends your requests and commits to a hosted model, Claude Sonnet,
+  through your own `claude`, so only `request_check.enabled` in your global config turns it on.
 - `archer` runs the engine in a terminal of its own. It reviews each commit with a local
   model served by Ollama and prints what it reviews and finds. Events that arrive while it
   is stopped are saved and reviewed when it next starts. An event git fails on in its

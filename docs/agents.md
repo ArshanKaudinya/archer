@@ -72,6 +72,18 @@ A hook never gets in the agent's way. It exits 0 with no output when there is no
 do, including when the agent works outside a git repository. A real failure also writes
 one line to `archer.log` in the state directory.
 
+### Gaps
+
+With the [request check](review.md#the-request-check) on, your next prompt in a Claude Code
+session also brings Claude what the check found in the session's earlier turns: what you asked
+for, did not get and were not told of. Claude is asked to tell you, and to fix a gap only if
+you want it, because you may have changed your mind. Nothing wakes Claude for a gap, and a gap
+is not a round.
+
+Each gap is sent once, with your words quoted and the model's words indented, under the same
+size limit as findings. A prompt that brings gaps brings no findings; those wait for the
+session's next hook. `archer gaps` lists the gaps for you.
+
 ### Rounds
 
 An agent fixes a finding and commits, the fix is reviewed, the review finds something, and

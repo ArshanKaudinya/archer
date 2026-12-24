@@ -729,8 +729,10 @@ your global configuration alone.
 
 ## Privacy and safety
 
-- Archer sends nothing off your machine. The only exception is the linked issue, fetched
-  with `gh` only when you turn on `context.github_issues` in your global configuration. In
+- Archer sends nothing off your machine unless you turn it on in your global configuration.
+  `context.github_issues` fetches the linked issue with `gh`, and `request_check.enabled`
+  sends your requests and commits to a hosted model (see
+  [review.md](review.md#the-request-check)). In
   a repository you trust, that repository's own code runs as you and can use the network;
   see [Analyzers](#analyzers).
 - Everything read from a repository, including notes, instruction files, analyzer output

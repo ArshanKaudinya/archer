@@ -2,7 +2,7 @@
 //!
 //! One engine runs per user. The caller's thread drains events from the spool, whenever
 //! the socket wakes it and every 5 seconds, and turns them into jobs; one worker thread runs
-//! the jobs. Everything either thread does is reported to the caller's thread as
+//! the jobs, and another makes the request checks. Everything any of them does is reported to the caller's thread as
 //! [`Activity`].
 
 mod accept;
@@ -13,6 +13,7 @@ mod job;
 mod join;
 mod notification;
 mod repository;
+mod request_checks;
 mod worker;
 
 use std::collections::HashSet;
@@ -24,7 +25,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::thread;
 use std::time::{Duration, Instant};
 
-use self::accept::{AcceptError, Accepted, accept};
+use self::accept::{AcceptError, Accepted, accept, queue_request_check};
 pub use self::activity::{Activity, ReviewStage};
 pub(crate) use self::job::{
     DECIDING_WHAT_IS_LEFT_OUT, ExclusionRules, decides_what_is_left_out, skip_reason,
@@ -33,8 +34,9 @@ pub use self::job::{JobError, Outcome, ReviewSummary};
 pub(crate) use self::notification::Notifier;
 pub use self::notification::{DesktopNotification, NotifyError, desktop_notifier};
 pub use self::repository::repository_of_job;
+use self::request_checks::RequestChecks;
 use self::worker::{Backoff, RECONNECT, Worker};
-use crate::event::{Event, EventType};
+use crate::event::{Event, EventKind, EventType};
 use crate::finding::{self, FindingError};
 use crate::ipc::{DrainError, Drained, EngineLock, IpcError, Listener, spool_drain};
 use crate::model::{Backend, ModelError};
@@ -91,6 +93,7 @@ pub struct Engine {
     paths: Paths,
     store: Store,
     worker_store: Store,
+    checks_store: Store,
     wakeups: Receiver<()>,
     setup: Setup,
     reconnect: Backoff,
@@ -170,6 +173,7 @@ pub fn start(paths: &Paths, setup: Setup) -> Result<Start, EngineError> {
     paths.create_data_dir()?;
     let mut store = Store::open(&paths.database())?;
     let worker_store = Store::open(&paths.database())?;
+    let checks_store = Store::open(&paths.database())?;
     queue::upgrade_old_jobs(&mut store, Timestamp::now())?;
     queue::requeue_interrupted(&mut store, Timestamp::now())?;
     let wakeups = Listener::bind(&lock, paths)?.spawn()?;
@@ -178,6 +182,7 @@ pub fn start(paths: &Paths, setup: Setup) -> Result<Start, EngineError> {
         paths: paths.clone(),
         store,
         worker_store,
+        checks_store,
         wakeups,
         setup,
         reconnect: RECONNECT,
@@ -209,11 +214,31 @@ impl Engine {
     /// directory was deleted, the spool cannot be read, or the worker thread or the socket's
     /// thread ends.
     pub fn run(self, mut report: impl FnMut(&Activity)) -> Result<(), EngineError> {
-        let Engine { mut lock, paths, mut store, worker_store, wakeups, setup, reconnect, stop } =
-            self;
+        let Engine {
+            mut lock,
+            paths,
+            mut store,
+            worker_store,
+            checks_store,
+            wakeups,
+            setup,
+            reconnect,
+            stop,
+        } = self;
         report(&Activity::Listening { socket: paths.socket() });
         let (wake, woken) = mpsc::sync_channel(1);
         let (sender, activities) = mpsc::channel();
+        let (wake_checks, checks_woken) = mpsc::sync_channel(1);
+        // A channel of its own, because the end of the worker's is how its end is noticed.
+        let (checks_sender, checks_activities) = mpsc::channel();
+        let checks = RequestChecks {
+            store: checks_store,
+            paths: paths.clone(),
+            search_path: setup.search_path.clone(),
+            stop: stop.clone(),
+            wake: checks_woken,
+            activity: checks_sender,
+        };
         let worker = Worker {
             store: worker_store,
             paths: paths.clone(),
@@ -229,23 +254,30 @@ impl Engine {
             .name("archer-worker".to_owned())
             .spawn(move || worker.run())
             .map_err(EngineError::SpawnWorker)?;
+        let checks_handle = thread::Builder::new()
+            .name("archer-request-checks".to_owned())
+            .spawn(move || checks.run())
+            .map_err(EngineError::SpawnWorker)?;
 
         let mut ingest = Ingest {
             lock: &mut lock,
             paths: &paths,
             store: &mut store,
             wake: &wake,
+            wake_checks: &wake_checks,
             waiting: false,
         };
-        let served = serve(&mut ingest, &wakeups, &activities, &stop, &mut report);
+        let served =
+            serve(&mut ingest, &wakeups, &activities, &checks_activities, &stop, &mut report);
 
         stop.stop();
-        drop(wake);
-        for activity in &activities {
+        drop((wake, wake_checks));
+        for activity in activities.iter().chain(&checks_activities) {
             report(&activity);
         }
         let worker_result = handle.join().unwrap_or(Err(EngineError::WorkerPanicked));
-        served.and(worker_result)
+        let checks_result = checks_handle.join().map_err(|_| EngineError::WorkerPanicked);
+        served.and(worker_result).and(checks_result)
     }
 }
 
@@ -255,6 +287,8 @@ struct Ingest<'a> {
     paths: &'a Paths,
     store: &'a mut Store,
     wake: &'a SyncSender<()>,
+    /// Wakes the thread that makes the request checks.
+    wake_checks: &'a SyncSender<()>,
     /// Whether events are failing for a reason that may pass, already reported.
     waiting: bool,
 }
@@ -264,6 +298,7 @@ fn serve(
     ingest: &mut Ingest<'_>,
     wakeups: &Receiver<()>,
     activities: &Receiver<Activity>,
+    checks_activities: &Receiver<Activity>,
     stop: &Stop,
     report: &mut impl FnMut(&Activity),
 ) -> Result<(), EngineError> {
@@ -294,6 +329,9 @@ fn serve(
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
+        for activity in checks_activities.try_iter() {
+            report(&activity);
+        }
         if stop.is_requested() {
             return Ok(());
         }
@@ -310,7 +348,7 @@ impl Ingest<'_> {
     /// Accepts every spooled event and reports what became of each. Fails once the state
     /// directory is no longer the one this engine locked, leaving a new one to the next engine.
     fn drain(&mut self, report: &mut impl FnMut(&Activity)) -> Result<NextDrain, EngineError> {
-        let Ingest { lock, paths, store, wake, waiting } = self;
+        let Ingest { lock, paths, store, wake, wake_checks, waiting } = self;
         lock.check_in_place(paths)?;
         let drained = spool_drain(lock, paths, |line| {
             let event = match line {
@@ -320,7 +358,18 @@ impl Ingest<'_> {
                     return Ok(());
                 }
             };
-            match accept_and_wake(store, wake, &event) {
+            let accepted = accept_and_wake(store, wake, &event).and_then(|accepted| {
+                let ends_a_turn = matches!(event.kind(), EventKind::TurnEnd);
+                if ends_a_turn
+                    && request_checks::is_enabled(paths)
+                    && queue_request_check(store, accepted.repo, &event)?
+                {
+                    // As with the worker's wake-up.
+                    let _ = wake_checks.try_send(());
+                }
+                Ok(accepted)
+            });
+            match accepted {
                 Ok(accepted) => {
                     *waiting = false;
                     report(&accepted_activity(&event, &accepted));
@@ -708,6 +757,71 @@ mod tests {
     fn open_findings(paths: &Paths) -> Vec<finding::Finding> {
         let store = Store::open(&paths.database()).unwrap();
         finding::list(&store, &Filter { states: vec![State::Open], ..Filter::default() }).unwrap()
+    }
+
+    /// A finished turn of Claude's in `dir`, long enough ago to be checked at once, whose
+    /// transcript is written to `home`.
+    fn turn_end_event(home: &Path, dir: &Path) -> Event {
+        let transcript = home.join("session.jsonl");
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"Add a total"}}"#;
+        fs::write(&transcript, line).unwrap();
+        let ended_at = Timestamp::from_millis(Timestamp::now().as_millis() - 60_000);
+        Event::new(dir.to_owned(), EventKind::TurnEnd, ended_at)
+            .unwrap()
+            .with_agent(crate::agent::Agent::Claude)
+            .with_session("s1".to_owned())
+            .unwrap()
+            .with_transcript(transcript)
+            .unwrap()
+    }
+
+    /// A repository whose last commit was made during [`turn_end_event`]'s turn, and its first
+    /// before it.
+    fn repo_with_a_commit_of_the_turn() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        let two_minutes_ago = Timestamp::now().as_millis() / 1000 - 120;
+        for (code, second) in [("x = 1\n", 1_000_000_000), ("x = 2\n", two_minutes_ago)] {
+            fs::write(dir.path().join("calc.py"), code).unwrap();
+            run_git(dir.path(), &["add", "-A"]);
+            let committed = Command::new("git")
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(["commit", "-q", "-m", "Set x"])
+                .current_dir(dir.path())
+                .env("GIT_COMMITTER_DATE", format!("@{second} +0000"))
+                .status()
+                .unwrap();
+            assert!(committed.success());
+        }
+        dir
+    }
+
+    #[test]
+    fn a_finished_turn_is_checked_against_the_request_only_once_you_turn_it_on() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let dir = repo_with_a_commit_of_the_turn();
+        let event = turn_end_event(home.path(), dir.path());
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+        let accepted = |activity: &Activity| matches!(activity, Activity::EventAccepted { .. });
+        send_patiently(&paths, event.clone());
+        engine.until(accepted);
+        let store = Store::open(&paths.database()).unwrap();
+        assert_eq!(crate::request_check::next_queued(&store).unwrap(), None);
+
+        let config = fs::read_to_string(paths.config_file()).unwrap();
+        let on = format!("{config}[request_check]\nenabled = true\n");
+        fs::write(paths.config_file(), on).unwrap();
+        send_patiently(&paths, event);
+        let seen = engine.until(|activity| matches!(activity, Activity::RequestNotChecked { .. }));
+        engine.stop();
+
+        // The engine's search path is empty, so it has no `claude` to ask.
+        let Some(Activity::RequestNotChecked { worktree: checked, detail }) = seen.last() else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(checked, dir.path());
+        assert!(detail.starts_with("`claude` was not found"), "{detail}");
     }
 
     #[test]

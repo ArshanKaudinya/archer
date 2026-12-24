@@ -41,6 +41,7 @@ Every command:
 | [`archer`](#archer) | Runs the engine that reviews commits, and shows what it reviews, what it found and what the agents did with it |
 | [`archer status`](#archer-status) | Says whether the engine, the model and the queue are working |
 | [`archer findings`](#archer-findings) | Lists the findings to act on in this repository, or those you choose |
+| [`archer gaps`](#archer-gaps) | Lists what you asked an agent for, did not get and were not told of |
 | [`archer show`](#archer-show) | Prints one finding in full |
 | [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
 | [`archer snooze`](#archer-snooze) | Hides a finding for a while |
@@ -549,8 +550,12 @@ The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
 `config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `commits_joined`,
 `job_started`, `job_finished`, `notified`, `notification_failed`,
 `notifications_unavailable`, `git_note_failed`, `snoozes_reopened`, `index_pruned`,
-`index_prune_failed`, `call_cache_prune_failed`, `calls_not_kept`, `findings_closed` and
-`findings_not_closed`. `config_invalid`, `config_warning`, `notification_failed`, `notifications_unavailable`, `git_note_failed`,
+`index_prune_failed`, `call_cache_prune_failed`, `calls_not_kept`, `findings_closed`,
+`findings_not_closed`, and, for the [request check](review.md#the-request-check),
+`request_checked`, with the `worktree`, how many `commits` and `gaps`, and `cost_micros`, in
+millionths of a dollar, `null` when `claude` does not say; `request_not_checked`, with the
+`worktree`; and `request_checks_stopped`. Both of the last two, `config_invalid`,
+`config_warning`, `notification_failed`, `notifications_unavailable`, `git_note_failed`,
 `index_prune_failed`, `call_cache_prune_failed`, `calls_not_kept` and `findings_not_closed`
 carry the message as `detail`; `calls_not_kept`, for a review that failed and whose model
 calls could not be recorded either, `findings_not_closed`, for a review that could not check
@@ -877,6 +882,43 @@ report-only finding and `deliver` for any other:
 
 **Exit status:** 1 when the current directory is not in a git worktree and `--all-repos`
 is not given.
+
+## `archer gaps`
+
+```text
+archer gaps [--json]
+archer gaps dismiss <id> [--json]
+```
+
+Lists what the [request check](review.md#the-request-check) found in this repository, newest
+first: what you asked an agent for that its commits do not do and that it did not tell you. The
+check is off until you set `enabled = true` under `[request_check]` in your global config; when
+it is off, the command says so, and still lists what was found before.
+
+```text
+#7  You asked: "log each refund"
+    What you got: Refunds are capped, but nothing writes a log line.
+    What goes wrong: A refund leaves no trace for support to look up.
+    In commits 4abc2bb..3c697c4, found 2026-01-02
+
+A hosted model found these, so check them. `archer gaps dismiss <number>` removes one.
+Last checked: 2026-01-02 03:04:05Z.
+```
+
+The last line says instead why the last turn could not be checked, if it could not, such as when
+`claude` is not signed in. `archer gaps dismiss 7` takes a gap off the list for good, because it
+is wrong or no longer matters, and prints `Dismissed #7.`, or `#7 was already dismissed.` Gaps
+are numbered apart from findings, in all repositories together.
+
+**JSON:** times are in Unix milliseconds. `last_check` is `null` when no turn was checked here,
+and its `error` when the check gave an answer. `dismiss` prints `{"v": 1, "id": 7, "changed": true}`.
+
+```json
+{"v": 1, "enabled": true, "last_check": {"finished_at": 1767323045000, "error": null}, "gaps": [{"id": 7, "asked": "log each refund", "got": "…", "consequence": "…", "base_commit": "4abc2bb…", "head_commit": "3c697c4…", "found_at": 1767323045000}]}
+```
+
+**Exit status:** 1 outside a git repository, when your config is invalid, or when there is no
+such gap.
 
 ## `archer show`
 
@@ -1638,7 +1680,7 @@ commits, reports the end of its turns, and delivers findings.
 | --- | --- | --- |
 | `post-tool-use`, `post-tool-use-failure` | The commit's findings on stderr, if its review found any | 2 when it printed, so Claude wakes; otherwise 0 |
 | `stop` | `{"decision": "block", "reason": "…"}` when there are findings Claude has not seen | 0 |
-| `user-prompt-submit`, `session-start` | `{"hookSpecificOutput": {"hookEventName": "…", "additionalContext": "…"}}` when there are findings Claude has not seen | 0 |
+| `user-prompt-submit`, `session-start` | `{"hookSpecificOutput": {"hookEventName": "…", "additionalContext": "…"}}` when there are findings Claude has not seen, or, with your prompt, [gaps](agents.md#gaps) | 0 |
 
 For Codex:
 

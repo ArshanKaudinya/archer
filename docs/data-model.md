@@ -30,6 +30,7 @@ that read and write it, see [commands.md](commands.md).
 | Draining spool    | `$XDG_STATE_HOME/archer/spool.draining`                         | Events a drain took from the spool and has not finished  |
 | Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
 | Analyzer builds   | `$XDG_CACHE_HOME/archer/<hash>/` (`~/.cache/archer/`)           | clippy's and tsc's build folders, one per repository, named by a hash of its git common dir. clippy's is roughly the size of a debug build; safe to delete |
+| Request check     | `$XDG_CACHE_HOME/archer/request-check/`                         | An empty folder that `claude` runs in, only with `request_check.enabled` on |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
 | Notes             | `<repo>/.archer/notes/*.md`                                     | The default `notes.dir`; see [Notes](#notes); safe to commit |
 | Proposed notes    | `<repo>/.archer/proposed-notes/*.md`                            | Written by agents, never read by reviews; see [agents.md](agents.md#mcp-server) |
@@ -712,6 +713,67 @@ CREATE INDEX jobs_by_failed_range ON jobs (failed_range) WHERE failed_range IS N
 `failed_range` is set when a range job ends as `failed`, on each commit job it had joined, and
 stays set; see [Joining queued commits](#joining-queued-commits). The commits of a range that
 failed before this version are not known.
+
+### Schema version 10
+
+Keeps the [request check](review.md#the-request-check): the turns to check, and the gaps found.
+
+```sql
+-- One row per finished turn of a Claude Code session waiting for its request check, or checked.
+-- A turn that made no commit, or none since it was last checked, leaves no row.
+CREATE TABLE request_checks (
+  id              INTEGER PRIMARY KEY,
+  repo_id         INTEGER NOT NULL REFERENCES repos (id),
+  worktree        TEXT    NOT NULL,
+  session         TEXT    NOT NULL,
+  transcript      TEXT    NOT NULL,
+  turn_ended_at   INTEGER NOT NULL,
+  -- When you sent the prompt that began the turn; known once the transcript has been read.
+  turn_started_at INTEGER,
+  -- The commits of the turn are those after base_commit up to head_commit.
+  base_commit     TEXT,
+  head_commit     TEXT,
+  state           TEXT    NOT NULL CHECK (state IN ('queued', 'done', 'failed')),
+  -- Why a failed check has no answer.
+  error           TEXT,
+  -- What the check cost, in millionths of a US dollar, as `claude` reported it.
+  cost_micros     INTEGER,
+  finished_at     INTEGER,
+  UNIQUE (session, turn_ended_at)
+);
+CREATE INDEX request_checks_by_repo ON request_checks (repo_id, id);
+
+-- What you asked for that a checked turn's commits do not do and its report does not say.
+CREATE TABLE request_gaps (
+  id           INTEGER PRIMARY KEY,
+  check_id     INTEGER NOT NULL REFERENCES request_checks (id) ON DELETE CASCADE,
+  -- Your words, quoted from the turn.
+  asked        TEXT    NOT NULL,
+  -- The model's words.
+  got          TEXT    NOT NULL,
+  consequence  TEXT    NOT NULL,
+  delivered_at INTEGER,
+  dismissed_at INTEGER
+);
+CREATE INDEX request_gaps_by_check ON request_gaps (check_id);
+```
+
+- **Not findings.** A finding quotes lines of code and has a place in a file. A gap is about
+  code that is not there, so it has neither, and no fingerprint, severity or lifecycle: it is
+  listed until you dismiss it.
+- **A turn** is told by its `session` and `turn_started_at`. A turn that goes on after its check,
+  because a hook or a background task kept it going, is checked again once it ends with new
+  commits, and that check replaces the earlier one and its gaps.
+- **A queued check** is due 30 seconds after the turn ended, so that the transcript is whole.
+  It is deleted when the turn made no commit, none since its last check, or went on; when it
+  waited over a day, as when Archer was not running; and when `request_check.enabled` was
+  turned off meanwhile.
+- **A failed check is not tried again.** `error` says why, and `archer gaps` shows the latest.
+  One that Archer was stopped during stays `queued` and is made at the next start.
+- **`delivered_at`** is set when a hook of the turn's session was given the gap, and
+  `dismissed_at` when you dismissed it. A gap with either is not delivered; one that is
+  dismissed is not listed either.
+- **`session`** is always one of Claude Code's, the only agent whose transcript Archer reads.
 
 ## Repositories
 

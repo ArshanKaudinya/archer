@@ -1258,6 +1258,57 @@ A change to these numbers changes what the same commit finds, so raise the pipel
 says to report at most 5, and explains a `confidence` that no answer has any more. The numbers
 were measured with those sentences, so they go with the next measurement.
 
+## The request check
+
+A review asks whether the code is right. The request check asks another question: did you get
+what you asked for, and if not, did anyone tell you? It is off by default. With
+`request_check.enabled` on in your global config, it compares each finished turn of a Claude
+Code session that made commits with your request, and raises only what the commits do not do
+and neither the commit messages nor the agent's last message admits.
+
+**It sends your work to a hosted model.** Unlike a review, it goes to Claude Sonnet, through the
+`claude` you are already signed in to, and is paid for as any other use of it. What it sends is
+listed below; a repository can never turn it on. The local model was not good enough at it.
+
+**A turn, not a commit.** Whether you were told is known only once the agent has written its
+last message, which comes after its commits. So the check runs when the turn ends, 30 seconds
+later, on a thread of its own: no review waits for it. It is made of:
+
+- what you sent in the turn, whole;
+- the agent's last message before it, because "yes" or "fix both" means nothing without it;
+- the messages and the joint diff of the commits that lead to `HEAD` and were made during the
+  turn, with what a review leaves out, such as files `.archerignore` matches, left out;
+- the names, never the contents, of those files and of files with uncommitted changes, so that
+  a gap they might close is not raised;
+- the agent's last message of the turn.
+
+**What counts.** The model must quote your words, or those of the agent's message you agreed to,
+and Archer drops a gap whose quote is not there. It counts only if you plainly asked for it, the
+diff shows it was not done, nobody said so, and you would send the work back for it. A different
+name, an extra limit or a missing test does not count.
+
+**What it cannot check.** Archer says so in `archer gaps`, and asks nothing, when the turn made
+a merge or the repository's first commit, or when its requests and changes together are over
+400 KiB, since a part of a change cannot show what the whole leaves undone. `claude` has 3
+minutes to answer. A request made in an earlier turn is not seen, so a gap from it is missed.
+
+**It is safe to point at any repository.** `claude` runs in an empty folder of Archer's, with no
+tools, settings, hooks, MCP servers or saved session, so nothing in the prompt can make it do
+more than answer, and Archer's own hooks do not run because of it. It is looked for only outside
+the repository. Each part of the prompt sits between marks it cannot contain.
+
+**Measured.** On 50 large commits of this repository made from written task briefs, none of them
+used to tune the question, it raised 19 gaps on 16 commits. Reading each against the code, 10
+were worth knowing, 8 true but small, and 1 had been told. That cost about 27 cents a commit. On
+17 turns of the kind people type, such as "fix both", it raised 1, at about 8 cents a turn. Both
+were measured with a script that asks the same question. Archer itself, on 10 turns that partly
+overlap those, raised none on the 8 it could check, at 2 to 66 cents each, and found the other 2
+too large. The gap the script raised has not been confirmed as real. How many gaps it misses has
+not been measured.
+
+`archer gaps` lists what it found ([commands.md](commands.md#archer-gaps)), and your next prompt
+in the same session brings it to Claude ([agents.md](agents.md#gaps)).
+
 ## Time
 
 Targets on the default 14B model on an Apple M2 Max, measured by the eval runner, for the
