@@ -351,7 +351,9 @@ commit:
   `..` in it, or through a link out of the repository, the analyzer does not run, because
   it would read that file. The same goes for a configuration file that is a symbolic link,
   is not a regular file, is larger than 1 MiB or is not valid TOML. gitleaks'
-  `[extend] useDefault`, which adds its built-in rules, is fine.
+  `[extend] useDefault`, which adds its built-in rules, is fine. gitleaks reads the names in
+  its configuration in any case, and `"extend.path"` as `[extend] path`, so Archer checks
+  every spelling, and gitleaks does not run when a file uses more than one of them.
 - **semgrep** runs only with the repository's own rules, in `.semgrep.yml`, `.semgrep.yaml`
   or a `.semgrep/` folder, on copies of the changed files in a private temporary folder.
   It never uses `--config auto` or registry rules, and runs with `--metrics=off`. A rules

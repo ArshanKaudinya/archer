@@ -756,8 +756,10 @@ enum ExtendBase {
     ConfigFolder,
 }
 
-/// What a configuration file, given by its path and its content, extends, if anything.
-type ExtendedFn = for<'t> fn(&str, &'t toml::Table) -> Option<&'t toml::Value>;
+/// What a configuration file, given by its path and its content, extends, if anything, or
+/// why that cannot be told.
+type ExtendedFn =
+    for<'t> fn(&str, &'t toml::Table) -> Result<Option<&'t toml::Value>, &'static str>;
 
 /// Checks that the configuration file at `config`, relative to `worktree`, and each file it
 /// extends in turn, is a regular file inside the worktree, so that the analyzer reading it
@@ -773,7 +775,9 @@ fn check_extends(
         let Some(table) = read_config(worktree, &current)? else {
             return Ok(());
         };
-        let Some(target) = extended(&current, &table) else {
+        let target = extended(&current, &table)
+            .map_err(|why| Reason::UnsafeConfig { detail: format!("`{current}` {why}") })?;
+        let Some(target) = target else {
             return Ok(());
         };
         let shown = target.as_str().map_or_else(|| target.to_string(), str::to_owned);
@@ -1366,6 +1370,45 @@ echo '[{"RuleID": "generic-api-key", "Description": "A key", "StartLine": 1, "En
                 format!("`.gitleaks.toml` extends `{path}`, which {why}")
             );
             assert_eq!(report.hints, []);
+        }
+    }
+
+    #[test]
+    fn every_spelling_gitleaks_reads_as_extend_path_is_checked() {
+        for config in [
+            "[Extend]\npath = \"/etc/x.toml\"\n",
+            "[extend]\nPATH = \"/etc/x.toml\"\n",
+            "\"extend.path\" = \"/etc/x.toml\"\n",
+            "\"Extend.Path\" = \"/etc/x.toml\"\n",
+        ] {
+            let (fixture, changed) = gitleaks_with_config(config);
+
+            let report = run(&fixture.request(&changed)).unwrap();
+
+            assert_eq!(
+                unsafe_config(&report, Analyzer::Gitleaks),
+                "`.gitleaks.toml` extends `/etc/x.toml`, which is not a plain path relative to it",
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn gitleaks_whose_configuration_spells_extend_path_twice_does_not_run() {
+        for config in [
+            "[extend]\npath = \"base.toml\"\nPath = \"/etc/x.toml\"\n",
+            "[extend]\npath = \"base.toml\"\n[Extend]\npath = \"/etc/x.toml\"\n",
+            "\"extend.path\" = \"/etc/x.toml\"\n[extend]\npath = \"base.toml\"\n",
+        ] {
+            let (fixture, changed) = gitleaks_with_config(config);
+
+            let report = run(&fixture.request(&changed)).unwrap();
+
+            assert_eq!(
+                unsafe_config(&report, Analyzer::Gitleaks),
+                "`.gitleaks.toml` names the file it extends more than once",
+                "{config}"
+            );
         }
     }
 

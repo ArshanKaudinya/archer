@@ -552,7 +552,8 @@ your shell prompt, desktop notifications and git notes.
   and where it came from, as every other range is, instead of as a parse error.
 - ruff and gitleaks do not run when their configuration in the repository extends a file
   outside it. gitleaks is given the `.gitleaks.toml` Archer checked, and does not run when
-  a `.gitleaks.json` beside it would be read in its place.
+  a `.gitleaks.json` beside it would be read in its place. Every spelling gitleaks accepts
+  is checked, such as `[Extend] Path` or `"extend.path"`; only `[extend] path` was before.
 - A cloned repository can no longer hold up every review for minutes or fill the disk:
   a changed file over 1 MiB is left out as binary instead of read line by line, unless the
   repository names a `diff` driver for it, a review reads at most 8 MiB of diff, leaving out

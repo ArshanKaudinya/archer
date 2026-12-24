@@ -89,8 +89,25 @@ fn has_config(worktree: &Path) -> bool {
 
 /// The file `[extend] path` names, which gitleaks reads from the folder it runs in. Its other
 /// way to extend, `useDefault`, adds only gitleaks' own rules.
-fn extended<'t>(_: &str, config: &'t toml::Table) -> Option<&'t toml::Value> {
-    config.get("extend")?.get("path")
+///
+/// viper, which reads the file for gitleaks, ignores the case of names and takes a quoted
+/// `"extend.path"` for the same setting. Which of several spellings wins is up to viper, so
+/// more than one is refused.
+fn extended<'t>(_: &str, config: &'t toml::Table) -> Result<Option<&'t toml::Value>, &'static str> {
+    let dotted = named(config, "extend.path");
+    let nested = named(config, "extend")
+        .filter_map(toml::Value::as_table)
+        .flat_map(|extend| named(extend, "path"));
+    let mut paths = dotted.chain(nested);
+    match (paths.next(), paths.next()) {
+        (path, None) => Ok(path),
+        (_, Some(_)) => Err("names the file it extends more than once"),
+    }
+}
+
+/// The values of `table` whose name is `name` in any case.
+fn named<'t>(table: &'t toml::Table, name: &str) -> impl Iterator<Item = &'t toml::Value> {
+    table.iter().filter(move |(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value)
 }
 
 /// The fields of a gitleaks finding that Archer reads. Leaving out the rest means the secret
