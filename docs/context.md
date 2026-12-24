@@ -115,8 +115,8 @@ The reviewer is told what the change was meant to do, so it can tell a bug from 
 
 - **Your latest requests to the coding agent,** up to 3, newest last, each cut to 2 KiB.
   They come from the agent's session transcript, whose path the agent's hook reports with
-  its commit or the end of its turn (see [agents.md](agents.md)). Only the last 8 MiB of
-  the transcript is read. Archer understands Claude Code's transcript format and skips
+  its commit or the end of its turn (see [agents.md](agents.md)). A message you send while
+  the agent is working counts too. Only the last 8 MiB of the transcript is read. Archer understands Claude Code's transcript format and skips
   every line it does not understand, so a Codex session's transcript gives no requests. The
   first commit of a Claude session, or every commit when Claude Code does not name its
   session, waits up to 10 seconds for its transcript, and is then reviewed without it (see [data-model.md](data-model.md#waiting-for-the-transcript)). A

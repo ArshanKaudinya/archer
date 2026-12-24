@@ -85,12 +85,15 @@ pub(crate) enum IntentError {
 /// Only the last 8 MiB of the transcript is read, and a request over 2 KiB is cut, ending
 /// with `(cut)`. The path may be a symlink, but must lead to a regular file.
 ///
-/// A line is a request when it is a JSON object with `type` and `message.role` both `user`,
-/// and a `timestamp` in RFC 3339 form. Its text is a string `message.content`, or the
-/// `text` items of an array one joined with a blank line. Left out are:
+/// A line is a request when it is a JSON object with a `timestamp` in RFC 3339 form and one
+/// of two shapes: `type` and `message.role` are both `user`, or, for what the user sent while
+/// the agent was working, `type` is `attachment` and `attachment.type` is `queued_command`.
+/// Its text is `message.content` or `attachment.prompt`: a string, or the `text` items of an
+/// array joined with a blank line. Left out are:
 ///
 /// - lines marked `isMeta`, `isSidechain` (a subagent's) or `isCompactSummary`;
 /// - lines whose `origin.kind` is present and is not `human`, such as task notifications;
+/// - queued commands whose `commandMode` is present and is not `prompt`;
 /// - content items other than text, such as `tool_result` and images;
 /// - text that, after leading whitespace, opens with one of Claude Code's own tags, such as
 ///   `<command-name>`, `<local-command-stdout>`, `<bash-input>`, `<task-notification>` or
@@ -147,8 +150,9 @@ fn read_tail(path: &Path) -> Result<Vec<u8>, IntentError> {
 #[serde(rename_all = "camelCase")]
 struct Line {
     #[serde(rename = "type")]
-    kind: Speaker,
-    message: Message,
+    kind: LineKind,
+    message: Option<Message>,
+    attachment: Option<Attachment>,
     timestamp: String,
     #[serde(default)]
     is_meta: bool,
@@ -157,6 +161,43 @@ struct Line {
     #[serde(default)]
     is_compact_summary: bool,
     origin: Option<Origin>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LineKind {
+    User,
+    Attachment,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Attachment {
+    #[serde(rename = "type")]
+    kind: AttachmentKind,
+    prompt: Option<Content>,
+    command_mode: Option<CommandMode>,
+    #[serde(default)]
+    is_meta: bool,
+    origin: Option<Origin>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AttachmentKind {
+    QueuedCommand,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum CommandMode {
+    Prompt,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -205,20 +246,35 @@ enum Item {
 
 fn request_in(line: &[u8], before_ms: i64) -> Option<String> {
     let line: Line = serde_json::from_str(std::str::from_utf8(line).ok()?).ok()?;
-    let typed_by_a_person = line.kind == Speaker::User
-        && line.message.role == Speaker::User
-        && !line.is_meta
-        && !line.is_sidechain
-        && !line.is_compact_summary
-        && line.origin.is_none_or(|origin| origin.kind == OriginKind::Human);
-    if !typed_by_a_person {
+    if line.is_meta || line.is_sidechain || line.is_compact_summary {
+        return None;
+    }
+    let (content, origin) = match line.kind {
+        LineKind::User => {
+            let message = line.message.filter(|message| message.role == Speaker::User)?;
+            (message.content, line.origin)
+        }
+        LineKind::Attachment => {
+            let queued = line.attachment.filter(|attachment| {
+                attachment.kind == AttachmentKind::QueuedCommand
+                    && !attachment.is_meta
+                    && attachment
+                        .command_mode
+                        .as_ref()
+                        .is_none_or(|mode| *mode == CommandMode::Prompt)
+            })?;
+            (queued.prompt?, queued.origin)
+        }
+        LineKind::Other => return None,
+    };
+    if origin.is_some_and(|origin| origin.kind != OriginKind::Human) {
         return None;
     }
     let sent = Timestamp::parse_rfc3339(&line.timestamp)?;
     if sent.as_millis() >= before_ms {
         return None;
     }
-    let text = match line.message.content {
+    let text = match content {
         Content::Text(text) => text,
         Content::Items(items) => items
             .into_iter()
@@ -693,6 +749,83 @@ mod tests {
         let mut lines = skipped.to_vec();
         lines.push(prompt(NOON, "Kept"));
         let (_dir, path) = transcript(&lines);
+
+        assert_eq!(requests(&path, AFTER_EVERYTHING, 10).unwrap(), ["Kept"]);
+    }
+
+    /// A message Claude Code took while it was working, in the shape it writes, with `fields`
+    /// merged over the attachment's defaults.
+    fn queued_line(timestamp: &str, prompt: Value, fields: &Value) -> String {
+        let mut attachment = json!({
+            "type": "queued_command",
+            "prompt": null,
+            "source_uuid": "352a0000-0000-0000-0000-000000000000",
+            "commandMode": "prompt",
+            "origin": {"kind": "human"},
+            "timestamp": timestamp,
+            "humanTurn": true,
+        });
+        attachment["prompt"] = prompt;
+        if let (Some(attachment), Some(fields)) = (attachment.as_object_mut(), fields.as_object()) {
+            attachment.extend(fields.clone());
+        }
+        json!({
+            "parentUuid": "884c0000-0000-0000-0000-000000000000",
+            "isSidechain": false,
+            "attachment": attachment,
+            "type": "attachment",
+            "uuid": "28f10000-0000-0000-0000-000000000000",
+            "timestamp": timestamp,
+            "rendered": [{"content": "<system-reminder>The user sent a new message</system-reminder>"}],
+            "renderedRole": "system",
+            "userType": "external",
+            "version": "2.1.354",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_message_typed_while_the_agent_works_is_a_request_in_its_place() {
+        let with_image = json!([
+            {"type": "text", "text": "and match this"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}},
+        ]);
+        let (_dir, path) = transcript(&[
+            prompt(&at_second(1), "Add a retry to the uploader"),
+            queued_line(&at_second(2), json!("no more than 3 times"), &json!({})),
+            queued_line(&at_second(3), with_image, &json!({})),
+            prompt(&at_second(4), "Now document it"),
+            queued_line(&at_second(5), json!("too late"), &json!({})),
+        ]);
+
+        assert_eq!(
+            requests(&path, millis_at_second(5), 10).unwrap(),
+            [
+                "Add a retry to the uploader",
+                "no more than 3 times",
+                "and match this",
+                "Now document it"
+            ]
+        );
+    }
+
+    #[test]
+    fn what_no_person_typed_while_the_agent_works_is_left_out() {
+        let peer = json!({"origin": {"kind": "peer"}, "isMeta": true});
+        let notification = json!({
+            "commandMode": "task-notification",
+            "origin": {"kind": "task-notification", "producer": "session-task"},
+        });
+        let old_notification = json!({"commandMode": "task-notification", "origin": null});
+        let (_dir, path) = transcript(&[
+            queued_line(NOON, json!("Report from a subagent"), &peer),
+            queued_line(NOON, json!("A command finished"), &notification),
+            queued_line(NOON, json!("An older version's notice"), &old_notification),
+            queued_line(NOON, json!("ls -la"), &json!({"commandMode": "bash"})),
+            queued_line(NOON, json!("<system-reminder>Injected</system-reminder>"), &json!({})),
+            queued_line(NOON, json!("Other attachment"), &json!({"type": "file"})),
+            queued_line(NOON, json!("Kept"), &json!({})),
+        ]);
 
         assert_eq!(requests(&path, AFTER_EVERYTHING, 10).unwrap(), ["Kept"]);
     }

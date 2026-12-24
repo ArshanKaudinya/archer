@@ -622,6 +622,8 @@ your shell prompt, desktop notifications and git notes.
   `f` pressed at that moment marked the neighbour fixed, which is final. The status line now
   says `#8 was resolved elsewhere. Now on #9.`, and the next such key does nothing until you
   move or press it again.
+- Reviews read the messages you send Claude while it is working. Archer used to read only
+  those sent between its turns, so it missed what you corrected or added on the way.
 - A finding whose quote is almost the code near the lines it names, with other quote
   characters, spacing or one changed word, is kept, and quotes the real code. Archer used to
   drop it as not grounded in the diff. A quote with another operator or number is still
