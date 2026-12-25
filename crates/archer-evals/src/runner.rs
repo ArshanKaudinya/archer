@@ -54,11 +54,19 @@ const HOOK_WAIT_SECS: i64 = 10;
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     pub(crate) runs: u32,
-    /// `None` for Archer's own default.
-    pub(crate) model: Option<String>,
+    pub(crate) model: ChosenModel,
     pub(crate) work: PathBuf,
     /// The stages of the review, off by default, turned on to measure what each adds.
     pub(crate) with: Vec<Stage>,
+}
+
+/// The model to review with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChosenModel {
+    /// Archer's own default.
+    Default,
+    Local(String),
+    Hosted,
 }
 
 archer_core::closed_set! {
@@ -124,7 +132,7 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> RunE
 /// soon as it has it.
 pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Report, RunError> {
     let work = Work::create(&settings.work, archer_binary()?, RESUMED_ROOM)?;
-    let plan = work.plan(set, settings.model.as_deref(), settings.runs, &settings.with, cases)?;
+    let plan = work.plan(set, &settings.model, settings.runs, &settings.with, cases)?;
     let mut record = Record::create(&work.root, plan)?;
     eprintln!(
         "archer-evals: if this is interrupted, finish it with --resume {}",
@@ -138,8 +146,13 @@ pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Repor
 pub(crate) fn resume(mut record: Record, cases: &[Case]) -> Result<Report, RunError> {
     let work = Work::create(&record.unused_dir(), archer_binary()?, 0)?;
     let Suite { set, model, runs_per_case, with, .. } = record.suite();
+    let chosen = if model.url.is_some() {
+        ChosenModel::Local(model.name.clone())
+    } else {
+        ChosenModel::Hosted
+    };
     let unchanged = work
-        .plan(*set, Some(&model.name), *runs_per_case, with, cases)
+        .plan(*set, &chosen, *runs_per_case, with, cases)
         .and_then(|now| Ok(record.check_unchanged(&now)?));
     if let Err(error) = unchanged {
         // This call made the folder, and nothing ran in it.
@@ -285,7 +298,7 @@ impl Work {
     fn plan(
         &self,
         set: Set,
-        model: Option<&str>,
+        model: &ChosenModel,
         runs_per_case: u32,
         with: &[Stage],
         cases: &[Case],
@@ -310,11 +323,15 @@ impl Work {
     /// names turned on, the agent's commit hook waiting as little as it may, and desktop
     /// notifications pinned off, though it is the default, so that a critical finding never
     /// shows a real one if the default changes.
-    fn write_config(&self, model: Option<&str>, with: &[Stage]) -> Result<(), RunError> {
+    fn write_config(&self, model: &ChosenModel, with: &[Stage]) -> Result<(), RunError> {
         let mut config = toml::Table::new();
-        if let Some(model) = model {
-            let mut table = toml::Table::new();
-            table.insert("name".to_owned(), toml::Value::String(model.to_owned()));
+        let chosen = match model {
+            ChosenModel::Default => None,
+            ChosenModel::Local(name) => Some(("name", toml::Value::String(name.clone()))),
+            ChosenModel::Hosted => Some(("hosted", toml::Value::Boolean(true))),
+        };
+        if let Some((key, value)) = chosen {
+            let table = toml::Table::from_iter([(key.to_owned(), value)]);
             config.insert("model".to_owned(), toml::Value::Table(table));
         }
         let mut review = toml::Table::new();
@@ -406,25 +423,22 @@ impl Work {
         #[derive(Deserialize)]
         struct StatusModel {
             name: String,
-            url: String,
+            url: Option<String>,
             ready: bool,
             detail: Option<String>,
         }
         let command = "archer status --json";
         let status: Status = parse(command, &self.archer(&["status", "--json"], &self.home())?)?;
         check_version(command, status.v, 2)?;
-        if !status.model.ready {
-            let detail = status.model.detail.unwrap_or_default();
+        let StatusModel { name, url, ready, detail } = status.model;
+        let model = Model { name, url };
+        if !ready {
+            let detail = detail.unwrap_or_default();
             return Err(RunError::ModelNotReady {
-                detail: format!(
-                    "{} at {}: {}",
-                    escape::for_display(&status.model.name),
-                    escape::for_display(&status.model.url),
-                    escape::for_display(&detail)
-                ),
+                detail: format!("{model}: {}", escape::for_display(&detail)),
             });
         }
-        Ok(Model { name: status.model.name, url: status.model.url })
+        Ok(model)
     }
 
     /// Builds `case` as a fresh repository, has Archer review its commit, and scores the
@@ -886,13 +900,17 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Stage, Work, fs, reported_out_of_time, shell_quoted};
+    use super::{ChosenModel, Stage, Work, fs, reported_out_of_time, shell_quoted};
 
     fn written_config(with: &[Stage]) -> toml::Table {
+        config_of(&ChosenModel::Default, with)
+    }
+
+    fn config_of(model: &ChosenModel, with: &[Stage]) -> toml::Table {
         let dir = TempDir::new().unwrap();
         let work = Work::create(dir.path(), PathBuf::from("archer"), 0).unwrap();
 
-        work.write_config(None, with).unwrap();
+        work.write_config(model, with).unwrap();
 
         let text = fs::read_to_string(work.root.join("config/archer/config.toml")).unwrap();
         text.parse().unwrap()
@@ -911,6 +929,18 @@ mod tests {
         assert_eq!(review(&written_config(&[Stage::Refutation])).get("refute"), Some(&true.into()));
         assert_eq!(review(&written_config(&[])).get("refute"), None);
         assert_eq!(review(&written_config(&[])).get("cache"), Some(&false.into()));
+    }
+
+    #[test]
+    fn the_model_chosen_is_the_one_archer_reviews_with() {
+        let chosen = |model: &ChosenModel| config_of(model, &[]).get("model").cloned();
+        let table = |key: &str, value: toml::Value| {
+            Some(toml::Value::Table(toml::Table::from_iter([(key.to_owned(), value)])))
+        };
+
+        assert_eq!(chosen(&ChosenModel::Default), None);
+        assert_eq!(chosen(&ChosenModel::Local("m:7b".to_owned())), table("name", "m:7b".into()));
+        assert_eq!(chosen(&ChosenModel::Hosted), table("hosted", true.into()));
     }
 
     #[test]

@@ -3,8 +3,9 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use super::ask::{AskError, Asked, Claude, MAX_PROMPT_BYTES, NewGap};
+use super::ask::{Asked, MAX_PROMPT_BYTES, NewGap, ask};
 use super::{QueuedCheck, is_checked, turn};
+use crate::claude::{Claude, ClaudeError};
 use crate::context::{self, ContextError};
 use crate::diff;
 use crate::git::{CommitId, GitError, Repo};
@@ -61,7 +62,7 @@ pub(crate) enum CheckError {
     #[error(transparent)]
     Context(#[from] ContextError),
     #[error(transparent)]
-    Ask(#[from] AskError),
+    Ask(#[from] ClaudeError),
     #[error("the turn made the merge {}, whose changes are not all its own", .0.short())]
     Merge(CommitId),
     #[error("the turn made the repository's first commit, so there is nothing to compare it with")]
@@ -115,8 +116,9 @@ impl Checker<'_> {
         if bytes > MAX_PROMPT_BYTES {
             return Err(CheckError::TooLarge { bytes });
         }
-        let claude = Claude::find(self.search_path, &repo.own_folders())?;
-        let reply = claude.ask(&asked, self.dir)?;
+        let claude =
+            Claude::new(self.search_path.to_owned(), &repo.own_folders(), self.dir.to_owned());
+        let reply = ask(&claude, &asked)?;
         Ok(Checked::Answered(Answer {
             turn_started_at: turn.started_at,
             base: made.base,
@@ -558,7 +560,7 @@ mod tests {
 
         let error = checker.check(&session.store, &session.queued()).unwrap_err();
 
-        assert!(matches!(error, CheckError::Ask(AskError::NotFound)), "{error:?}");
+        assert!(matches!(error, CheckError::Ask(ClaudeError::NotFound)), "{error:?}");
         assert!(!session.path("prompt").exists());
     }
 }

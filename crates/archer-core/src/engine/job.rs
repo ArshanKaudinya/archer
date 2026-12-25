@@ -127,6 +127,10 @@ pub struct ReviewSummary {
     /// Reads and writes of the call cache that failed: a read that fails asks the model, and
     /// a write that fails leaves the answer out of the cache.
     pub(crate) cache_errors: u32,
+    /// What a hosted model's calls cost, in millionths of a US dollar; left out of the JSON of
+    /// a review that asked none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cost_micros: Option<u32>,
     /// Findings stored as new.
     pub(crate) inserted: usize,
     /// Findings that were already stored and moved to this review.
@@ -447,7 +451,8 @@ fn review_and_store(
                 return Err(error.into());
             }
         };
-    if reviewer.config.review.refute {
+    // The refutation was measured only against a local model's findings.
+    if reviewer.config.review.refute && !reviewer.config.model.hosted {
         let read = |path: &str| refute::read_from_tree(&repo, &changed.head, path);
         let refuting = Refuting {
             job,
@@ -492,6 +497,7 @@ fn review_and_store(
         cached: u32::try_from(review.calls.iter().filter(|call| is_cached(call)).count())
             .unwrap_or(u32::MAX),
         cache_errors,
+        cost_micros: cost_of(&review.calls),
         dropped: dropped_claims(&review),
         refuted: review.findings.iter().filter(|found| is_refuted(found)).count(),
         truncated: review
@@ -1044,7 +1050,18 @@ fn report_print(report: &Report) -> Fingerprint {
 }
 
 fn is_answered_by_model(call: &ModelCall) -> bool {
-    call.reply.as_ref().is_ok_and(|reply| matches!(reply.answered_by, AnsweredBy::Model(_)))
+    call.reply.as_ref().is_ok_and(|reply| reply.answered_by != AnsweredBy::Cache)
+}
+
+/// What `calls` cost in all, or `None` when none says.
+fn cost_of(calls: &[ModelCall]) -> Option<u32> {
+    calls
+        .iter()
+        .filter_map(|call| match call.reply.as_ref().ok()?.answered_by {
+            AnsweredBy::Hosted { cost_micros } => cost_micros,
+            AnsweredBy::Model(_) | AnsweredBy::Cache => None,
+        })
+        .reduce(u32::saturating_add)
 }
 
 /// Whether the model was asked and the time budget ran out before it answered.
@@ -1136,7 +1153,7 @@ fn keep_calls(
         let reply = call.reply.as_ref().ok();
         let timings = match reply.map(|reply| reply.answered_by) {
             Some(AnsweredBy::Model(timings)) => timings,
-            Some(AnsweredBy::Cache) | None => Timings::default(),
+            Some(AnsweredBy::Hosted { .. } | AnsweredBy::Cache) | None => Timings::default(),
         };
         let outcome = match &call.reply {
             Err(NoReply::Failed(_)) => "failed",
@@ -1623,16 +1640,17 @@ mod tests {
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
 
     use super::*;
     use crate::agent::Agent;
+    use crate::claude::fake::FakeClaude;
     use crate::finding::{
         Actor, Category, Filter, Finding, MinConfidence, NewFinding, Pass, Severity, Verdict,
     };
     use crate::git::CommitId;
-    use crate::model::with_default_tag;
+    use crate::model::{self, with_default_tag};
     use crate::model::{Replay, Timings, YesNoAnswer};
     use crate::paths::Paths;
     use crate::queue::{JobState, NewJob, Priority, RepoId, Request as JobRequest};
@@ -6113,5 +6131,86 @@ mod tests {
         assert_eq!(backend.wanted(), [NEXT, Wants::Investigation(DefectKind::Units)]);
         assert_eq!((again.calls, again.cached, again.updated), (CALLS + 1, essential, 1));
         assert_eq!(again.out_of_time, OutOfTime::default());
+    }
+
+    /// A setting in which the hosted model reviews.
+    fn hosted() -> Setting {
+        let mut setting = Setting::new();
+        setting.config.model.hosted = true;
+        setting
+    }
+
+    /// Runs `job` with the hosted model asked through `claude`.
+    fn run_hosted(
+        setting: &Setting,
+        store: &mut Store,
+        claude: &FakeClaude,
+        job: &Job,
+    ) -> Result<Ran, JobError> {
+        let search_path = claude.search_path();
+        let backend =
+            model::connect(&setting.config.model, &search_path, &[], setting.cache.path()).unwrap();
+        setting.run(store, &*backend, job, &|| FINISHED)
+    }
+
+    fn hosted_defect(evidence: &str) -> Value {
+        json!({
+            "path": "calc.py", "evidence": evidence, "line_start": 2, "line_end": 2,
+            "title": "The total is one too low", "body": "One is taken from the sum.",
+            "category": "logic", "severity": "high",
+        })
+    }
+
+    #[test]
+    fn a_hosted_review_asks_once_and_stores_what_the_diff_shows() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = hosted();
+        setting.config.review.refute = true;
+        let claude = FakeClaude::answering(
+            &json!({ "findings": [hosted_defect(EVIDENCE), hosted_defect("nowhere()")] }),
+        );
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let summary = run_hosted(&setting, &mut store, &claude, &job).unwrap().review.unwrap();
+
+        assert_eq!((claude.questions(), summary.calls), (1, 1), "no refutation was asked");
+        assert_eq!((summary.inserted, summary.dropped), (1, 1));
+        assert_eq!(summary.cost_micros, Some(12_000));
+        assert!(claude.prompt().contains("The last item is a header."), "{}", claude.prompt());
+        let [finding] = findings(&store).try_into().unwrap();
+        assert_eq!((finding.pass, finding.model.as_str()), (Pass::Hosted, "claude-sonnet-5-6"));
+        assert_eq!((finding.gate, finding.line_start), (Gate::Deliver, 2));
+        assert!((finding.confidence - 0.8).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_hosted_review_run_again_is_answered_from_the_cache_and_costs_nothing() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let claude = FakeClaude::answering(&json!({ "findings": [] }));
+        let target = Target::Commit(second);
+        let setting = hosted();
+        let first = claim(&mut store, repo, dir.path(), target.clone());
+        run_hosted(&setting, &mut store, &claude, &first).unwrap();
+
+        let again = claim(&mut store, repo, dir.path(), target);
+        let summary = run_hosted(&setting, &mut store, &claude, &again).unwrap().review.unwrap();
+
+        assert_eq!((claude.questions(), summary.cached, summary.cost_micros), (1, 1, None));
+    }
+
+    #[test]
+    fn a_hosted_review_claude_refused_stores_nothing_and_says_why() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let claude = FakeClaude::printing(r#"{"result":"Usage limit reached"}"#, 1);
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = run_hosted(&hosted(), &mut store, &claude, &job).unwrap();
+
+        let Outcome::Retry { error, .. } = &ran.outcome else { panic!("{:?}", ran.outcome) };
+        assert!(error.contains("Usage limit reached"), "{error}");
+        assert_eq!(findings(&store), []);
     }
 }

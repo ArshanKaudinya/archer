@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::claude;
 use crate::context::analyzers::Analyzer;
 use crate::context::governing_revision;
 use crate::escape;
@@ -19,10 +20,14 @@ use crate::glob::Glob;
 use crate::paths::{DEFAULT_NOTES_DIR, Paths, REPO_CONFIG, repo_config};
 use crate::queue::Target;
 
+const DEFAULT_HOSTED: bool = false;
 const DEFAULT_MODEL_NAME: &str = "qwen2.5-coder:14b";
 const DEFAULT_MODEL_URL: &str = "http://127.0.0.1:11434";
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CONTEXT_TOKENS: u32 = 16_384;
+/// The window each call of the hosted model is planned for: room for almost any commit whole,
+/// and a bound on what one call can cost.
+const HOSTED_CONTEXT_TOKENS: u32 = 100_000;
 const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
 const DEFAULT_WAIT_SECS: u64 = 540;
 const DEFAULT_DESKTOP_NOTIFICATIONS: bool = false;
@@ -78,13 +83,16 @@ pub struct Config {
 /// The `[model]` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelConfig {
-    /// The Ollama model tag.
+    /// Whether a hosted model, asked through your `claude`, reviews in place of the local one.
+    pub hosted: bool,
+    /// The Ollama model tag, or the hosted model.
     pub name: String,
-    /// The Ollama server's base URL, always `http://`.
+    /// The Ollama server's base URL, always `http://`. The hosted model has none.
     pub url: String,
     /// How long one model call may take.
     pub timeout: Duration,
-    /// The context window requested from the model (`num_ctx`).
+    /// The context window a call is planned for, which is also requested from Ollama
+    /// (`num_ctx`).
     pub context_tokens: u32,
 }
 
@@ -783,6 +791,7 @@ struct RepoFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelTable {
+    hosted: Option<bool>,
     name: Option<String>,
     url: Option<String>,
     timeout_secs: Option<u64>,
@@ -874,6 +883,7 @@ impl<T> Setting<T> {
 }
 
 struct Settings {
+    hosted: Setting<bool>,
     model_name: Setting<String>,
     model_url: Setting<String>,
     timeout_secs: Setting<u64>,
@@ -902,6 +912,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            hosted: Setting::built_in(DEFAULT_HOSTED),
             model_name: Setting::built_in(DEFAULT_MODEL_NAME.to_owned()),
             model_url: Setting::built_in(DEFAULT_MODEL_URL.to_owned()),
             timeout_secs: Setting::built_in(DEFAULT_TIMEOUT_SECS),
@@ -930,7 +941,8 @@ impl Default for Settings {
 
 impl Settings {
     fn apply_model(&mut self, table: ModelTable, origin: &Origin) {
-        let ModelTable { name, url, timeout_secs, context_tokens } = table;
+        let ModelTable { hosted, name, url, timeout_secs, context_tokens } = table;
+        self.hosted.apply(hosted, origin);
         self.model_name.apply(name, origin);
         self.model_url.apply(url, origin);
         self.timeout_secs.apply(timeout_secs, origin);
@@ -1038,6 +1050,7 @@ impl Settings {
 
     fn validate(self) -> Result<Config, ConfigError> {
         let Self {
+            hosted,
             model_name,
             model_url,
             timeout_secs,
@@ -1061,33 +1074,6 @@ impl Settings {
             time_budget_secs,
             request_check,
         } = self;
-        let name = check(
-            "model.name",
-            model_name,
-            |name| !name.is_empty() && !has_whitespace_or_control(name),
-            "must be non-empty and contain no whitespace or control characters".to_owned(),
-        )?;
-        let url = check(
-            "model.url",
-            model_url,
-            |url| is_http_url_with_host(url),
-            format!(
-                "must be {MODEL_URL_SCHEME} followed by a host, with no spaces, \
-                 such as {DEFAULT_MODEL_URL}"
-            ),
-        )?;
-        let timeout_secs = check(
-            "model.timeout_secs",
-            timeout_secs,
-            |secs| TIMEOUT_SECS_RANGE.contains(secs),
-            range_requirement(&TIMEOUT_SECS_RANGE),
-        )?;
-        let context_tokens = check(
-            "model.context_tokens",
-            context_tokens,
-            |tokens| CONTEXT_TOKENS_RANGE.contains(tokens),
-            range_requirement(&CONTEXT_TOKENS_RANGE),
-        )?;
         let notes_dir = check(
             "notes.dir",
             notes_dir,
@@ -1110,12 +1096,13 @@ impl Settings {
         let analyzers =
             validate_analyzers(disabled_analyzers, repo_disabled_analyzers, analyzer_timeout_secs)?;
         Ok(Config {
-            model: ModelConfig {
-                name,
-                url,
-                timeout: Duration::from_secs(timeout_secs),
+            model: validate_model(
+                hosted.value,
+                model_name,
+                model_url,
+                timeout_secs,
                 context_tokens,
-            },
+            )?,
             delivery: validate_delivery(
                 max_findings_per_commit,
                 wait_secs,
@@ -1138,6 +1125,54 @@ impl Settings {
             request_check: RequestCheckConfig { enabled: request_check.value },
         })
     }
+}
+
+fn validate_model(
+    hosted: bool,
+    model_name: Setting<String>,
+    model_url: Setting<String>,
+    timeout_secs: Setting<u64>,
+    context_tokens: Setting<u32>,
+) -> Result<ModelConfig, ConfigError> {
+    let name = check(
+        "model.name",
+        model_name,
+        |name| !name.is_empty() && !has_whitespace_or_control(name),
+        "must be non-empty and contain no whitespace or control characters".to_owned(),
+    )?;
+    let url = check(
+        "model.url",
+        model_url,
+        |url| is_http_url_with_host(url),
+        format!(
+            "must be {MODEL_URL_SCHEME} followed by a host, with no spaces, \
+             such as {DEFAULT_MODEL_URL}"
+        ),
+    )?;
+    let timeout_secs = check(
+        "model.timeout_secs",
+        timeout_secs,
+        |secs| TIMEOUT_SECS_RANGE.contains(secs),
+        range_requirement(&TIMEOUT_SECS_RANGE),
+    )?;
+    let context_tokens = check(
+        "model.context_tokens",
+        context_tokens,
+        |tokens| CONTEXT_TOKENS_RANGE.contains(tokens),
+        range_requirement(&CONTEXT_TOKENS_RANGE),
+    )?;
+    let (name, context_tokens) = if hosted {
+        (claude::MODEL.to_owned(), HOSTED_CONTEXT_TOKENS)
+    } else {
+        (name, context_tokens)
+    };
+    Ok(ModelConfig {
+        hosted,
+        name,
+        url,
+        timeout: Duration::from_secs(timeout_secs),
+        context_tokens,
+    })
 }
 
 fn validate_delivery(
@@ -1306,9 +1341,9 @@ fn range_requirement<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
 mod tests {
     use super::{
         AnalyzersConfig, Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig,
-        InstructionsConfig, Loaded, LoweredMinimum, ModelConfig, NotesConfig, Origin,
-        RequestCheckConfig, ReviewConfig, UserOnlyReason, head_revision, load_at_resolved,
-        load_for_target, load_from, resolve,
+        HOSTED_CONTEXT_TOKENS, InstructionsConfig, Loaded, LoweredMinimum, ModelConfig,
+        NotesConfig, Origin, RequestCheckConfig, ReviewConfig, UserOnlyReason, head_revision,
+        load_at_resolved, load_for_target, load_from, resolve,
     };
     use crate::context::analyzers::Analyzer;
     use crate::finding::{MinConfidence, Severity, Threshold};
@@ -1333,6 +1368,7 @@ mod tests {
     fn defaults() -> Config {
         Config {
             model: ModelConfig {
+                hosted: false,
                 name: "qwen2.5-coder:14b".to_owned(),
                 url: "http://127.0.0.1:11434".to_owned(),
                 timeout: Duration::from_secs(300),
@@ -2292,6 +2328,22 @@ mod tests {
             loaded.warnings,
             [ignored("context.github_issues", UserOnlyReason::TurnsOnTheNetwork)]
         );
+    }
+
+    #[test]
+    fn only_your_own_file_chooses_the_hosted_model() {
+        let text = "[model]\nhosted = true\nname = \"mine:7b\"\ncontext_tokens = 8192\n";
+
+        let yours = resolve(Some((Path::new("/config.toml"), text)), None, env(&[])).unwrap();
+        let cloned = repo_only("[model]\nhosted = true\n");
+
+        let ModelConfig { hosted, name, context_tokens, .. } = yours.config.model;
+        assert_eq!(
+            (hosted, name.as_str(), context_tokens),
+            (true, "claude-sonnet-5-6", HOSTED_CONTEXT_TOKENS)
+        );
+        assert_eq!(cloned.config, defaults());
+        assert_eq!(cloned.warnings.len(), 1, "{:?}", cloned.warnings);
     }
 
     #[test]

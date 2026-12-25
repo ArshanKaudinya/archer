@@ -540,7 +540,8 @@ impl Repo {
 
     /// The folders where this repository could plant a program Archer would run: its worktree,
     /// its git directory, and its main worktree.
-    pub(crate) fn own_folders(&self) -> Vec<&Path> {
+    #[must_use]
+    pub fn own_folders(&self) -> Vec<&Path> {
         let mut folders = vec![self.worktree(), self.common_dir()];
         let main = self.common_dir.parent().filter(|_| self.common_dir.ends_with(".git"));
         folders.extend(main);

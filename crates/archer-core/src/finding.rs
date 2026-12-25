@@ -123,6 +123,8 @@ closed_set! {
         Intent = "intent",
         /// Looks across the whole change for what one chunk cannot show.
         WholeChange = "whole_change",
+        /// Looks for every defect at once, with the hosted model.
+        Hosted = "hosted",
     }
 }
 
@@ -2128,7 +2130,7 @@ mod tests {
         );
         assert_eq!(
             texts(&Pass::ALL.map(Pass::as_str)),
-            ["correctness", "security", "intent", "whole_change"]
+            ["correctness", "security", "intent", "whole_change", "hosted"]
         );
         assert_eq!(
             texts(&State::ALL.map(State::as_str)),

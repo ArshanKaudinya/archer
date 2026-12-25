@@ -314,7 +314,10 @@ mod tests {
         Report {
             suite: Suite {
                 set: Set::Dev,
-                model: Model { name: "m:14b".to_owned(), url: "http://127.0.0.1:1".to_owned() },
+                model: Model {
+                    name: "m:14b".to_owned(),
+                    url: Some("http://127.0.0.1:1".to_owned()),
+                },
                 runs_per_case,
                 with: Vec::new(),
                 gate: Some(ran_with().into()),

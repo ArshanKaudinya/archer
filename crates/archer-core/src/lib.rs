@@ -1,7 +1,7 @@
 //! Core library for Archer, a local code reviewer that runs beside your coding agent.
 //!
 //! It holds everything that is not user interface: the engine that takes events from git,
-//! agents and the CLI, the job queue, the review of a diff by a local model, the findings
+//! agents and the CLI, the job queue, the review of a diff by a model, the findings
 //! store, delivery to agents, and what `archer init` installs. The `archer` binary in
 //! `archer-cli` is a thin layer over it.
 //!
@@ -13,6 +13,7 @@
 
 pub mod actionable;
 pub mod agent;
+mod claude;
 pub mod closed_set;
 pub mod config;
 pub mod context;

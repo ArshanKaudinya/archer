@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings"],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "evidence",
+          "line_start",
+          "line_end",
+          "title",
+          "body",
+          "category",
+          "severity"
+        ],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "evidence": { "type": "string", "minLength": 1, "maxLength": 600 },
+          "line_start": { "type": "integer", "minimum": 1 },
+          "line_end": { "type": "integer", "minimum": 1 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "category": {
+            "type": "string",
+            "enum": ["logic", "contract", "error_handling", "resource_leak", "security", "intent"]
+          },
+          "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] }
+        }
+      }
+    }
+  }
+}

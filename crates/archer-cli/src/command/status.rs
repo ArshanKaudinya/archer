@@ -4,6 +4,7 @@
 //! look at all. It starts nothing, pulls no model and creates no database or lock file.
 //! With `--count` it prints only how many findings you can act on, for a shell prompt.
 
+use std::env;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use archer_core::escape;
 use archer_core::git::Repo;
 use archer_core::install;
 use archer_core::ipc::{self, EngineLock};
-use archer_core::model::{ModelError, Ollama};
+use archer_core::model::{self, ModelError};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, JobCounts, NextTry, Problem};
 use archer_core::store::Store;
@@ -90,7 +91,10 @@ pub(crate) fn run(args: &Args, out: &mut Output) -> Result<(), Failure> {
     out.config_warnings(&loaded.warnings);
     let model = loaded.config.model;
     let engine_running = engine_running(&paths)?;
-    let model_check = Ollama::connect(&model.url, &model.name, MODEL_TIMEOUT).map(drop);
+    let folders = repo.as_ref().map(Repo::own_folders).unwrap_or_default();
+    let search_path = env::var_os("PATH").unwrap_or_default();
+    let asked = ModelConfig { timeout: MODEL_TIMEOUT, ..model.clone() };
+    let model_check = model::connect(&asked, &search_path, &folders, paths.cache_dir()).map(drop);
 
     let database = paths.database();
     let store = if exists(&database)? { Some(Store::open(&database)?) } else { None };
@@ -258,7 +262,12 @@ fn model_text(model: &ModelConfig, error: Option<&ModelError>) -> String {
             escape::for_display_truncated(&error.to_string(), MAX_ERROR_CHARS).into_owned()
         }
     };
-    format!("{} at {} · {state}", escape::for_display(&model.name), escape::for_display(&model.url))
+    let name = escape::for_display(&model.name);
+    if model.hosted {
+        format!("{name} through `claude` · {state}")
+    } else {
+        format!("{name} at {} · {state}", escape::for_display(&model.url))
+    }
 }
 
 fn hooks_text(hooks: &Hooks) -> String {
@@ -326,7 +335,8 @@ const STATUS_VERSION: u32 = 2;
 fn to_json(status: &Status) -> Value {
     let mut model = json!({
         "name": status.model.name,
-        "url": status.model.url,
+        "hosted": status.model.hosted,
+        "url": (!status.model.hosted).then_some(&status.model.url),
         "ready": status.model_check.is_ok(),
     });
     if let Err(error) = &status.model_check {
@@ -392,7 +402,7 @@ mod tests {
     use std::time::Duration;
 
     use archer_core::config::ModelConfig;
-    use archer_core::model::ModelError;
+    use archer_core::model::{ClaudeError, ModelError};
     use archer_core::queue::{JobCounts, NextTry, Problem, Target};
     use archer_core::time::Timestamp;
     use serde_json::json;
@@ -405,6 +415,7 @@ mod tests {
 
     fn model() -> ModelConfig {
         ModelConfig {
+            hosted: false,
             name: "qwen2.5-coder:14b".to_owned(),
             url: "http://127.0.0.1:11434".to_owned(),
             timeout: Duration::from_secs(300),
@@ -531,6 +542,26 @@ mod tests {
     }
 
     #[test]
+    fn a_hosted_model_has_no_address_and_says_what_to_install() {
+        let mut status = healthy();
+        status.model =
+            ModelConfig { hosted: true, name: "claude-sonnet-5-6".to_owned(), ..model() };
+
+        assert_eq!(to_lines(&status)[1], "model     claude-sonnet-5-6 through `claude` · ready");
+        assert_eq!(
+            to_json(&status)["model"],
+            json!({ "name": "claude-sonnet-5-6", "hosted": true, "url": null, "ready": true })
+        );
+
+        status.model_check = Err(ModelError::Hosted(ClaudeError::NotFound));
+        assert!(
+            to_lines(&status)[1].contains("install Claude Code, or turn off model.hosted"),
+            "{:?}",
+            to_lines(&status)
+        );
+    }
+
+    #[test]
     fn json_gives_counts_the_model_detail_and_null_findings_outside_a_repository() {
         let mut status = nothing_set_up();
         status.findings = Findings::NotInRepository;
@@ -544,6 +575,7 @@ mod tests {
                 "engine": { "running": false },
                 "model": {
                     "name": "qwen2.5-coder:14b",
+                    "hosted": false,
                     "url": "http://127.0.0.1:11434",
                     "ready": false,
                     "detail": "cannot connect to the model server at http://127.0.0.1:11434: is \
@@ -662,7 +694,7 @@ mod tests {
         );
         assert_eq!(
             json["model"],
-            json!({ "name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true })
+            json!({ "name": "qwen2.5-coder:14b", "hosted": false, "url": "http://127.0.0.1:11434", "ready": true })
         );
         assert_eq!(json["findings"], json!({ "to_act_on": 3, "accepted": 0 }));
         assert_eq!(json["trust"], json!({ "trusted": true, "since": 1_765_532_400_000_i64 }));

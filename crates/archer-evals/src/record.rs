@@ -238,10 +238,7 @@ impl Plan {
             return Some("the archer binary is not the one it began with".to_owned());
         }
         if then_model != now_model {
-            return Some(format!(
-                "it began with the model {} at {}, and now has {} at {}",
-                then_model.name, then_model.url, now_model.name, now_model.url
-            ));
+            return Some(format!("it began with the model {then_model}, and now has {now_model}"));
         }
         let edited = self.suite.cases.iter().find(|case| !now.suite.cases.contains(case));
         if let Some(case) = edited {
@@ -275,7 +272,10 @@ mod tests {
             archer: "a1".to_owned(),
             suite: Suite {
                 set: Set::Dev,
-                model: Model { name: "m:14b".to_owned(), url: "http://127.0.0.1:1".to_owned() },
+                model: Model {
+                    name: "m:14b".to_owned(),
+                    url: Some("http://127.0.0.1:1".to_owned()),
+                },
                 runs_per_case: 2,
                 with: Vec::new(),
                 gate: Some(Threshold::DEFAULT.into()),

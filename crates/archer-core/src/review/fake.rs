@@ -74,6 +74,8 @@ pub(crate) enum Wants {
     WholeChangePlan,
     WholeChange,
     Refutation,
+    /// Every defect at once, which only [`FakeReviewer::saying`] answers.
+    Hosted,
     /// The rules of an instruction file, which no review asks for.
     Rules,
 }
@@ -91,6 +93,7 @@ impl Wants {
             "whole_change_plan" => Wants::WholeChangePlan,
             "whole_change" => Wants::WholeChange,
             "refutation" => Wants::Refutation,
+            "hosted" => Wants::Hosted,
             other => panic!("no stage has the task {other}"),
         }
     }

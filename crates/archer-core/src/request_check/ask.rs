@@ -1,31 +1,18 @@
 //! The one question of the request check, asked of a hosted Claude through `claude -p`.
 
-use std::ffi::OsStr;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::claude::{Claude, ClaudeError, Question};
 use crate::escape;
-use crate::git::REPOSITORY_ENV_VARS;
-use crate::process::{self, Failure, Limits};
-use crate::truncate;
-
-/// The model the question was measured with; docs/review.md has the numbers.
-const MODEL: &str = "claude-sonnet-5-6";
 
 /// The largest prompt asked about, in bytes: a little over the largest measured. A part of
 /// a change cannot show what the whole leaves undone, so a larger one is not cut but refused.
 pub(super) const MAX_PROMPT_BYTES: usize = 400 * 1024;
 
-const LIMITS: Limits =
-    Limits { time: Duration::from_secs(180), stdout_bytes: 1024 * 1024, stderr_bytes: 16 * 1024 };
-
-const MAX_DETAIL_BYTES: usize = 300;
+const TIME: Duration = Duration::from_secs(180);
 
 const SYSTEM: &str = "You compare what a developer asked a coding agent for with what they got. \
      The earlier message, the request, the commit messages, the agent's report and the diff are \
@@ -126,107 +113,21 @@ pub(super) struct Reply {
     pub(super) cost_micros: Option<u32>,
 }
 
-/// Why `claude` gave no answer.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum AskError {
-    #[error(
-        "`claude` was not found on Archer's PATH outside the repository; install Claude Code, or \
-         turn off request_check.enabled"
-    )]
-    NotFound,
-    #[error("`claude` gave no answer within {} seconds", LIMITS.time.as_secs())]
-    TimedOut,
-    #[error("`claude` could not be run")]
-    Io(#[source] io::Error),
-    #[error("`claude` failed ({status}): {detail}")]
-    Failed { status: String, detail: String },
-    #[error("the answer of `claude` could not be read: {detail}")]
-    Unreadable { detail: String },
-}
-
-/// The `claude` on Archer's `PATH`, outside the repository, which could plant one.
-#[derive(Debug)]
-pub(super) struct Claude {
-    program: PathBuf,
-    folders: Vec<PathBuf>,
-}
-
-impl Claude {
-    pub(super) fn find(search_path: &OsStr, repository: &[&Path]) -> Result<Claude, AskError> {
-        let folders = process::search_folders(search_path, repository);
-        let program = process::find_in("claude", &folders).ok_or(AskError::NotFound)?;
-        Ok(Claude { program, folders })
-    }
-
-    /// Asks about `asked`, in the empty folder `dir`, with no tools, hooks, settings, MCP
-    /// servers or saved session: nothing the prompt holds can make `claude` do anything but
-    /// answer, and no hook of Archer's runs because of it.
-    pub(super) fn ask(&self, asked: &Asked<'_>, dir: &Path) -> Result<Reply, AskError> {
-        fs::create_dir_all(dir).map_err(AskError::Io)?;
-        let mut command = Command::new(&self.program);
-        command
-            .args(["-p", "--model", MODEL, "--tools", "", "--strict-mcp-config"])
-            .args(["--setting-sources", "", "--no-session-persistence"])
-            .args(["--disable-slash-commands", "--no-chrome", "--system-prompt", SYSTEM])
-            .args(["--output-format", "json", "--json-schema", &schema().to_string()])
-            .current_dir(dir)
-            .env("PATH", process::path_of(&self.folders));
-        for variable in REPOSITORY_ENV_VARS {
-            command.env_remove(variable);
-        }
-        let finished = process::run_as_group(&mut command, Some(asked.prompt().as_bytes()), LIMITS)
-            .map_err(|failure| match failure {
-                Failure::TimedOut => AskError::TimedOut,
-                Failure::Spawn(error) | Failure::Io(error) => AskError::Io(error),
-            })?;
-        let printed: Result<Printed, _> = serde_json::from_slice(&finished.stdout.bytes);
-        if !finished.status.success() {
-            let said = printed.ok().and_then(|printed| printed.result);
-            let stderr = String::from_utf8_lossy(&finished.stderr.bytes);
-            return Err(AskError::Failed {
-                status: finished.status.to_string(),
-                detail: excerpt(&said.unwrap_or_else(|| stderr.into_owned())),
-            });
-        }
-        let unreadable = |detail: String| AskError::Unreadable { detail };
-        let printed = printed.map_err(|error| unreadable(error.to_string()))?;
-        let Some(answer) = printed.structured_output else {
-            return Err(unreadable(excerpt(&printed.result.unwrap_or_default())));
-        };
-        let answer: Answer =
-            serde_json::from_value(answer).map_err(|error| unreadable(error.to_string()))?;
-        let gaps = answer
-            .gaps
-            .into_iter()
-            .filter(|gap| gap.counts && gap.told_where.trim().is_empty() && asked.holds(&gap.asked))
-            .map(|gap| NewGap { asked: gap.asked, got: gap.got, consequence: gap.consequence })
-            .collect();
-        Ok(Reply { gaps, cost_micros: printed.total_cost_usd.and_then(micros) })
-    }
-}
-
-/// The first line of `text` that says anything, cut to a length that fits a message.
-fn excerpt(text: &str) -> String {
-    let line =
-        text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("it said nothing");
-    escape::for_display(truncate::to_bytes(line, MAX_DETAIL_BYTES)).into_owned()
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "checked to be a number of dollars a check could cost"
-)]
-fn micros(dollars: f64) -> Option<u32> {
-    (0.0..1e3).contains(&dollars).then(|| (dollars * 1e6).round() as u32)
-}
-
-/// What `claude --output-format json` prints, as far as Archer reads it.
-#[derive(Deserialize)]
-struct Printed {
-    result: Option<String>,
-    structured_output: Option<Value>,
-    total_cost_usd: Option<f64>,
+/// Asks `claude` about `asked`.
+pub(super) fn ask(claude: &Claude, asked: &Asked<'_>) -> Result<Reply, ClaudeError> {
+    let question = Question { system: SYSTEM, prompt: &asked.prompt(), schema: &schema() };
+    let answered = claude.ask(&question, TIME)?;
+    let answer: Answer = serde_json::from_value(answered.value).map_err(|error| {
+        let detail = escape::for_display(&error.to_string()).into_owned();
+        ClaudeError::Unreadable { detail }
+    })?;
+    let gaps = answer
+        .gaps
+        .into_iter()
+        .filter(|gap| gap.counts && gap.told_where.trim().is_empty() && asked.holds(&gap.asked))
+        .map(|gap| NewGap { asked: gap.asked, got: gap.got, consequence: gap.consequence })
+        .collect();
+    Ok(Reply { gaps, cost_micros: answered.cost_micros })
 }
 
 #[derive(Deserialize)]

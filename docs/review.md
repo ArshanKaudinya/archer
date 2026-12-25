@@ -5,7 +5,8 @@ act on. It asks the model many short, narrow questions rather than one big one: 
 the change has each kind of defect, what the most suspicious ones are, and whether each claim
 is real. Every finding has to quote the diff, its confidence is measured rather than reported
 by the model about itself, and only one severe and confident enough is pushed to an agent;
-the rest are only listed. A check that tries to refute each finding before an agent sees it is
+the rest are only listed. This page is about the local model, but for [the hosted
+review](#the-hosted-review), which asks one question instead. A check that tries to refute each finding before an agent sees it is
 built, and off by default, as its measurement decided. This page is the design.
 [architecture.md](architecture.md) shows where the engine sits.
 
@@ -1023,7 +1024,7 @@ Schema version 3:
   values after merge and refutation; each report keeps the raw ones. A finding refuted
   `not_real` has `gate = 'report'`.
 
-`Pass` gains `security`, `intent` and `whole_change`.
+`Pass` gains `security`, `intent`, `whole_change` and `hosted`.
 [data-model.md](data-model.md) holds the exact schema.
 
 ## Measuring it: the eval suite
@@ -1257,6 +1258,54 @@ A change to these numbers changes what the same commit finds, so raise the pipel
 **Known.** `reviewer.md` still describes the free-form findings of the previous engine: it
 says to report at most 5, and explains a `confidence` that no answer has any more. The numbers
 were measured with those sentences, so they go with the next measurement.
+
+## The hosted review
+
+`model.hosted`, off by default, has Claude Sonnet review in place of the local model. The queue,
+the context, the grounding, the merge, the gate, the store and the delivery stay as they are;
+steps 2, 3, 5 and 7 of [the pipeline](#the-pipeline) become one question.
+
+**It sends your code to a hosted model,** through the `claude` you are already signed in to, and
+is paid for as any other use of it. It sends what `archer context` shows for the change: the
+diff, the code around it, the commit message, your requests to the agent that made it, notes,
+past findings and analyzer warnings. Files left out of a review are left out of this. Only your
+global config turns it on.
+
+**One question per call.** It asks for every defect the change introduces, at most 10, in the
+[schema](../crates/archer-core/prompts/hosted.schema.json) Archer checks the answer against. The
+kinds, the screening and the verification exist because a small model needs narrow questions and
+the probability of its answers; Sonnet does not need the first and `claude` does not give the
+second. A call is planned for 100,000 tokens, so almost any commit is one call.
+
+**No other model is asked.** Refutation was measured only on a local model's findings, so it does
+not run. Neither do the rules of instruction files and the search for notes by meaning, which ask
+Ollama, so a hosted review works without it. Notes that name a changed file or symbol are still
+read.
+
+**Confidence.** The model gives none that means anything, so every finding has 0.8, about the
+share that held up when 34 findings on 65 ordinary commits of this repository were read against
+the code: 28 did. A `delivery.min_confidence` above that delivers nothing.
+
+**When `claude` fails,** because it is not signed in, reached a usage limit or timed out, the job
+is tried again a few times and then fails, and `archer status` says why. Archer never falls back
+to the local model, whose findings are not comparable. Without a `claude` at all, reviews wait
+until there is one. It is run as in [the request check](#the-request-check): in an empty folder,
+without tools, and never one from the repository.
+
+**Measured**, with `archer-evals --hosted`, one run of each case:
+
+| Set | Defects found | False findings | Cases without a defect that got one |
+| --- | --- | --- | --- |
+| Development | 41 of 44 | 9 | 1 of 22 |
+| Validation | 23 of 24 | 2 | 1 of 12 |
+
+The prompt was changed once after a look at the development set, never after the validation set.
+On 23 commits that put back a real bug this project had fixed, 22 got a finding that names the
+bug. 3 of those were report-only: 1 for its low severity, 2 because their words also stand in the
+reviewed text, so that they are marked [dictated](#gate). That was judged by reading the titles,
+and such commits are easier than ones where a bug hides among other work. They cost 6 cents at
+the median and $1.52 together. The 0.8 was measured with a plainer prompt without Archer's context,
+and has not been measured again with this one.
 
 ## The request check
 

@@ -13,7 +13,7 @@ use archer_core::config::Config;
 use archer_core::engine::{self, Activity, Connect, Setup, Start};
 use archer_core::escape;
 use archer_core::git::Repo;
-use archer_core::model::{Backend, Ollama};
+use archer_core::model;
 use archer_core::paths::Paths;
 use archer_core::time::Timestamp;
 use serde::Serialize;
@@ -42,14 +42,13 @@ pub(crate) fn run(out: &mut Output, plain: bool) -> Result<ExitCode, Failure> {
     let repo = current_repo()?;
     let loaded = Config::load(&paths, repo.as_ref().map(Repo::worktree))?;
     out.config_warnings(&loaded.warnings);
-    let model = loaded.config.model;
-    let name = escape::for_display(&model.name).into_owned();
+    let name = escape::for_display(&loaded.config.model.name).into_owned();
     let on_screen = shown(&Attached::now(), out.is_json(), plain) == Shown::Screen;
-    let connect: Connect = Box::new(move || {
-        Ollama::connect(&model.url, &model.name, model.timeout)
-            .map(|ollama| Box::new(ollama) as Box<dyn Backend>)
-    });
     let search_path = env::var_os("PATH").unwrap_or_default();
+    let connect: Connect = Box::new({
+        let (search_path, cache_dir) = (search_path.clone(), paths.cache_dir().to_owned());
+        move |model, repository| model::connect(model, &search_path, repository, &cache_dir)
+    });
     let setup = Setup {
         connect,
         notifier: engine::desktop_notifier(search_path.clone()),

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::calibration::UNSCREENED;
-use super::claim::{Claim, within_max_length};
+use super::claim::{Claim, Claims, ListedDefect, within_max_length};
 use super::lookup::{Lookup, parse_plan};
 use super::triage::{Risk, Tag, Triage};
 use super::verification::{Verified, verify};
@@ -25,7 +25,7 @@ use crate::context::item::{Item, Source};
 use crate::context::token_ratio::TokenRatio;
 use crate::diff::{FileDiff, escape_for_prompt, escape_path, render};
 use crate::escape;
-use crate::finding::{Category, Pass, Severity};
+use crate::finding::{Category, Pass};
 
 /// The instructions that end the user message of the pass's first call, which asks for
 /// lookups. Its prompt version is pinned in the prompts' hash test.
@@ -245,15 +245,6 @@ fn keep_verified(
     Ok(())
 }
 
-/// The claims of an answer.
-#[derive(Debug)]
-struct Claims {
-    /// Those that hold what the schema constrains, in the answer's order.
-    valid: Vec<Claim>,
-    /// Which claim, from 0, and what was wrong, escaped, for each that did not.
-    invalid: Vec<String>,
-}
-
 /// The model's answer, as the schema describes it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,62 +252,14 @@ struct Answer {
     /// The model's look at the change, which it writes before any finding so that its findings
     /// follow from it; only its length is checked.
     reasoning: String,
-    findings: Vec<Finding>,
+    findings: Vec<ListedDefect>,
 }
 
-/// One finding of the answer.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Finding {
-    path: String,
-    evidence: String,
-    line_start: u32,
-    line_end: u32,
-    title: String,
-    body: String,
-    category: Category,
-    severity: Severity,
-}
-
-/// The claims of an answer that deserializes into the schema, each checked alone, so that one
-/// bad claim costs only itself.
 fn parse_answer(content: &str) -> Result<Claims, String> {
     let answer: Answer = serde_json::from_str(content).map_err(|error| error.to_string())?;
-    if answer.findings.len() > MAX_FINDINGS {
-        return Err(format!(
-            "{} findings, more than the {MAX_FINDINGS} allowed",
-            answer.findings.len()
-        ));
-    }
     within_max_length(&ANSWER_SCHEMA["properties"], "reasoning", &answer.reasoning)?;
     let properties = &ANSWER_SCHEMA["properties"]["findings"]["items"]["properties"];
-    let mut claims = Claims { valid: Vec::new(), invalid: Vec::new() };
-    for (index, finding) in answer.findings.into_iter().enumerate() {
-        let claim = Claim {
-            pass: Pass::WholeChange,
-            kind: None,
-            category: finding.category,
-            severity: finding.severity,
-            path: finding.path,
-            line_start: finding.line_start,
-            line_end: finding.line_end,
-            title: finding.title,
-            body: finding.body,
-            evidence: finding.evidence,
-        };
-        let checked = if CATEGORIES.contains(&claim.category) {
-            claim.check(properties)
-        } else {
-            Err(format!("category {} is not one the pass reports", claim.category))
-        };
-        match checked {
-            Ok(()) => claims.valid.push(claim),
-            Err(problem) => claims
-                .invalid
-                .push(escape::for_display(&format!("finding {index}: {problem}")).into_owned()),
-        }
-    }
-    Ok(claims)
+    Claims::checked(answer.findings, MAX_FINDINGS, Pass::WholeChange, &CATEGORIES, properties)
 }
 
 /// The model's answer to `prompt` for `stage`, read with `parse`, or `None` when there is none
@@ -515,7 +458,7 @@ mod tests {
     use super::super::{Budget, CallTime, NoReply, Report, merge};
     use super::*;
     use crate::diff::parse;
-    use crate::finding::{MinConfidence, NewFinding, Threshold};
+    use crate::finding::{MinConfidence, NewFinding, Severity, Threshold};
     use crate::model::{AnsweredBy, Backend, Cached, ModelError, YesNoAnswer};
     use crate::store::Store;
     use crate::time::Timestamp;

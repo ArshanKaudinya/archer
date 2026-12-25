@@ -614,8 +614,10 @@ server refused it in a way asking again would repeat, or the window had no room 
 diff; `out_of_time`, only when the review's [time budget](review.md#time) ran out, with the
 `calls` it did not make or that the deadline stopped, once per pass and call, and whether
 the `whole_change` pass was skipped, and the findings `not_refuted`, as `"out_of_time":
-{"calls": 3, "whole_change": true, "not_refuted": 1}`; the `context` the review read; and
-its `triage`:
+{"calls": 3, "whole_change": true, "not_refuted": 1}`; `cost_micros`, only for a [hosted
+review](review.md#the-hosted-review) that asked its model, what that cost in millionths of a US
+dollar, which the text shows as `(1 call, $0.05)`; the `context` the review read; and its
+`triage`:
 
 ```json
 {"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 19, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 2, "dropped": 0, "refuted": 0, "fixed": 0, "stale": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
@@ -744,7 +746,7 @@ trust     not trusted · see `archer trust`
 | Line | Shows |
 | --- | --- |
 | `engine` | `running`, or `` not running · start it with `archer` `` |
-| `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
+| `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer. With `model.hosted` on, it reads `claude-sonnet-5-6 through `` `claude` `` · ready`: Archer checks that `claude` is installed, not that it is signed in |
 | `hooks` | Only in a repository: `installed`; `` not installed here · run `archer init` so commits are reviewed ``; or why that cannot be read |
 | `queue` | Jobs running, queued, and failed and not reviewed since, in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued. Queued jobs that failed before and wait for another try are counted too, as `2 queued (1 to be tried again)`. While events such as commits wait for the engine to take them, as they do when it is not running, it ends with how many, such as `empty · 2 events wait for the engine` |
 | `last problem` | Only when a job failed and has not been reviewed since: the most recent one's target and error, on one line, and when it is tried again, if it is, such as `3c697c4, next try at 10:52:36Z: the model server answered with HTTP status 500: …` |
@@ -756,9 +758,10 @@ It starts nothing, pulls no model, and creates no database or lock file.
 **JSON:**
 
 ```json
-{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "hooks": {"installed": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0, "events_waiting": 0}, "findings": {"to_act_on": 1, "accepted": 0}, "trust": {"trusted": false, "since": null}}
+{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "hosted": false, "url": "http://127.0.0.1:11434", "ready": true}, "hooks": {"installed": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0, "events_waiting": 0}, "findings": {"to_act_on": 1, "accepted": 0}, "trust": {"trusted": false, "since": null}}
 ```
 
+- `model.url` is `null` when `model.hosted` is `true`.
 - `model.detail` is the error's message when `ready` is `false`.
 - `hooks` is `null` outside a repository. `hooks.installed` is `null` when it cannot be read,
   and `hooks.detail` says why.

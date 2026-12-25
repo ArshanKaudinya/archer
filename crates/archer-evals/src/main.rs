@@ -25,7 +25,7 @@ use crate::case::Set;
 use crate::compare::Comparison;
 use crate::record::Record;
 use crate::report::{Report, Suite};
-use crate::runner::{GUARD_ENGINE, Settings, Stage};
+use crate::runner::{ChosenModel, GUARD_ENGINE, Settings, Stage};
 use crate::sweep::Sweep;
 use crate::variants::Variants;
 
@@ -55,6 +55,10 @@ struct Cli {
     /// The model to review with, instead of Archer's default.
     #[arg(long)]
     model: Option<String>,
+    /// Review with the hosted model, through your `claude`, which must be signed in under any
+    /// home: set `CLAUDE_CODE_OAUTH_TOKEN` to what `claude setup-token` prints.
+    #[arg(long, conflicts_with = "model")]
+    hosted: bool,
     /// Review with this stage, which Archer leaves off by default, to measure what it adds.
     /// Repeat it for several.
     #[arg(long, value_name = "STAGE", value_parser = stage_parser())]
@@ -216,7 +220,11 @@ fn run(cli: Cli) -> Result<(), String> {
         });
         let settings = Settings {
             runs: cli.runs.unwrap_or(DEFAULT_RUNS),
-            model: cli.model,
+            model: match cli.model {
+                _ if cli.hosted => ChosenModel::Hosted,
+                Some(name) => ChosenModel::Local(name),
+                None => ChosenModel::Default,
+            },
             work: cwd.join(work),
             with: cli.with,
         };
@@ -238,6 +246,7 @@ fn other_option(cli: &Cli, suite: &Suite) -> Option<&'static str> {
         ("--case", !cli.cases.is_empty() && !same_cases()),
         ("--runs", cli.runs.is_some_and(|runs| runs != suite.runs_per_case)),
         ("--model", cli.model.as_ref().is_some_and(|model| *model != suite.model.name)),
+        ("--hosted", cli.hosted && suite.model.url.is_some()),
         ("--with", !cli.with.is_empty() && !same_stages()),
     ]
     .into_iter()
@@ -292,7 +301,7 @@ mod tests {
         };
         let suite = Suite {
             set: Set::Dev,
-            model: Model { name: "m:14b".to_owned(), url: "http://127.0.0.1:1".to_owned() },
+            model: Model { name: "m:14b".to_owned(), url: Some("http://127.0.0.1:1".to_owned()) },
             runs_per_case: 3,
             with: vec![Stage::Refutation],
             gate: None,
@@ -325,10 +334,22 @@ mod tests {
         assert_eq!(other(&["--case", "a"]), Some("--case"));
         assert_eq!(other(&["--runs", "5"]), Some("--runs"));
         assert_eq!(other(&["--model", "m:32b"]), Some("--model"));
+        assert_eq!(other(&["--hosted"]), Some("--hosted"));
+        let hosted_suite = Suite {
+            model: Model { name: "claude-sonnet-5-6".to_owned(), url: None },
+            ..suite.clone()
+        };
+        let hosted = Cli::try_parse_from(["archer-evals", "--resume", "w", "--hosted"]).unwrap();
+        assert_eq!(other_option(&hosted, &hosted_suite), None);
         let without_stages = Suite { with: Vec::new(), ..suite.clone() };
         let refutation =
             Cli::try_parse_from(["archer-evals", "--resume", "w", "--with", "refutation"]).unwrap();
         assert_eq!(other_option(&refutation, &without_stages), Some("--with"));
+    }
+
+    #[test]
+    fn a_suite_has_one_model() {
+        assert!(Cli::try_parse_from(["archer-evals", "--hosted", "--model", "m:14b"]).is_err());
     }
 
     #[test]

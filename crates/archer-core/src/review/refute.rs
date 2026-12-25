@@ -1106,7 +1106,8 @@ mod tests {
         );
         let files = parse(DIFF).unwrap();
         let passes = super::super::passes_for(&files, &[], false);
-        let messages = super::super::call_messages(&files, &[&note], &passes);
+        let messages =
+            super::super::call_messages(&files, &[&note], &super::super::Method::ByKind(passes));
         let backend = Scripted::new(&[answer("cart.items = []", "", "real")]);
 
         refute_with(

@@ -47,7 +47,7 @@ use crate::glob::Glob;
 use crate::index;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Target};
-use crate::review::{self, Budget, Deadline, Messages, ReviewPass, Risk, TopLevel, Triage, triage};
+use crate::review::{self, Budget, Deadline, Messages, Method, Risk, TopLevel, Triage, triage};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 use crate::trust;
@@ -172,9 +172,10 @@ pub struct Context {
     /// What the change touches and how risky it is.
     #[serde(skip)]
     pub(crate) triage: Triage,
-    /// The passes the review runs, as the triage and the items chose them.
+    /// How the review asks for defects: with the passes the triage and the items chose, or of
+    /// the hosted model.
     #[serde(skip)]
-    pub(crate) passes: Vec<ReviewPass>,
+    pub(crate) method: Method,
     /// The analyzers' warnings on the changed lines, which a finding on the same line
     /// gathers when the review merges its findings.
     #[serde(skip)]
@@ -189,7 +190,7 @@ impl Context {
     /// The messages the model receives in `call`.
     #[must_use]
     pub fn messages(&self, call: &Call) -> Messages {
-        review::call_messages(&call.files, &self.kept(call), &self.passes)
+        review::call_messages(&call.files, &self.kept(call), &self.method)
     }
 
     /// The items besides the diff that `call` reads, in prompt order.
@@ -513,7 +514,7 @@ fn assemble_within(
         code: CodeItems::default(),
         top_level: TopLevel::new(),
         triage: Triage::default(),
-        passes: Vec::new(),
+        method: Method::ByKind(Vec::new()),
         warnings: Vec::new(),
         notes: Vec::new(),
     };
@@ -567,17 +568,18 @@ fn assemble_within(
     progress(Step::Packing);
     items.sort_by_key(Item::source);
     let triage = triage::assess(&files, &code.touched);
-    let passes = review::passes_for(&files, &items, intent_states_purpose);
-    let plan = review::plan_calls(&files, &items, &code.items, &window, &code.top_level, &passes);
+    let method = sources.method(&items, intent_states_purpose);
+    let fixed = method.instruction_bytes();
+    let plan = review::plan_calls(&files, &items, &code.items, &window, &code.top_level, fixed);
     record_unplanned(&plan, &code.items, &mut missing);
-    let (numbered, mut calls) = numbered(&files, plan, &passes, window.ratio);
+    let (numbered, mut calls) = numbered(&files, plan, &method, window.ratio);
     score_risks(&mut calls, &files, &code.touched);
     context.items = numbered;
     context.calls = calls;
     context.code = code.items;
     context.top_level = code.top_level;
     context.triage = triage;
-    context.passes = passes;
+    context.method = method;
     context.warnings = warnings;
     context.notes = loaded.notes;
     (context.unavailable, context.left_out) = missing.sorted();
@@ -933,6 +935,21 @@ impl Share {
 }
 
 impl Sources<'_> {
+    /// Whether the sources that ask a model, the rules and the search by meaning, are left out:
+    /// a hosted review needs no local model, and pays for no call but its own.
+    fn asks_no_other_model(&self) -> bool {
+        self.request.config.model.hosted
+    }
+
+    /// How a review that reads `items` asks for defects.
+    fn method(&self, items: &[Item], intent_states_purpose: bool) -> Method {
+        if self.request.config.model.hosted {
+            Method::Hosted
+        } else {
+            Method::ByKind(review::passes_for(self.files, items, intent_states_purpose))
+        }
+    }
+
     /// Adds the intent item, and returns its text and whether it holds a request.
     fn intent(&self, items: &mut Vec<Item>, missing: &mut Missing) -> (String, bool) {
         let request = intent::Request {
@@ -1217,6 +1234,9 @@ impl Sources<'_> {
         missing: &mut Missing,
     ) -> Option<ModelError> {
         let config = self.request.config;
+        if self.asks_no_other_model() {
+            return None;
+        }
         let listed = self.head_files.map(|head| {
             instructions::discover_listed(
                 self.request.repo,
@@ -1373,7 +1393,7 @@ impl Sources<'_> {
         missing: &mut Missing,
     ) -> Option<ModelError> {
         let rest: Vec<&Note> = searched.rest().collect();
-        if rest.is_empty() {
+        if rest.is_empty() || self.asks_no_other_model() {
             return None;
         }
         let unsearched = |missing: &mut Missing, error: &dyn fmt::Display| {
@@ -1660,7 +1680,7 @@ fn record_unplanned(plan: &review::CallPlan, code: &CodeItems, missing: &mut Mis
 fn numbered(
     files: &[FileDiff],
     plan: review::CallPlan,
-    passes: &[ReviewPass],
+    method: &Method,
     ratio: TokenRatio,
 ) -> (Vec<NumberedItem>, Vec<Call>) {
     let pieces: Vec<&FileDiff> = plan.calls.iter().flat_map(|call| &call.files).collect();
@@ -1693,7 +1713,7 @@ fn numbered(
             let kept = call.packed.kept.iter().map(|&planned| id_of_planned[planned]);
             ids.extend(kept.clone());
             let context: Vec<&Item> = kept.map(|id| &numbered[id - 1].item).collect();
-            let messages = review::call_messages(&call.files, &context, passes);
+            let messages = review::call_messages(&call.files, &context, method);
             Call {
                 items: ids,
                 tokens: ratio.tokens(messages.largest_prompt_bytes()),
@@ -3383,5 +3403,26 @@ mod tests {
             ]
         );
         assert_eq!(skipped, [("lib/data.txt".to_owned(), "binary")]);
+    }
+
+    #[test]
+    fn a_hosted_review_reads_the_code_and_the_notes_but_asks_no_other_model() {
+        let mut fixture = Fixture::new();
+        fixture.config.model.hosted = true;
+        fixture.config.notes.embed_model = Some("nomic-embed-text".to_owned());
+        let asked = &|| -> Result<NoteEmbedder, ModelError> { panic!("searched by meaning") };
+
+        let context = fixture.assemble_with(Ok(&Replay::new(MODEL, [])), asked);
+
+        let sources: Vec<Source> =
+            context.items.iter().map(|numbered| numbered.item.source()).collect();
+        assert!(sources.contains(&Source::ChangedSymbols), "{sources:?}");
+        assert!(sources.contains(&Source::Notes), "{sources:?}");
+        assert!(!sources.contains(&Source::Rules), "{sources:?}");
+        assert!(matches!(context.method, Method::Hosted));
+        let [call] = &context.calls[..] else { panic!("one call: {:?}", context.calls.len()) };
+        let stages: Vec<&str> =
+            context.messages(call).tasks().iter().map(review::Task::stage).collect();
+        assert_eq!(stages, ["hosted"]);
     }
 }

@@ -2,21 +2,27 @@
 //! the replay backends that tests use, behind the `test-support` feature outside this crate.
 
 mod cached;
+mod hosted;
 mod ollama;
 #[cfg(test)]
 mod replay;
 #[cfg(any(test, feature = "test-support"))]
 mod replay_embedder;
 
+use std::ffi::OsStr;
+use std::path::Path;
 use std::time::Duration;
 
 pub(crate) use cached::Cached;
-pub use ollama::Ollama;
+use ollama::Ollama;
 pub(crate) use ollama::{OllamaEmbedder, with_default_tag};
 #[cfg(test)]
 pub(crate) use replay::Replay;
 #[cfg(any(test, feature = "test-support"))]
 pub use replay_embedder::ReplayEmbedder;
+
+pub use crate::claude::ClaudeError;
+use crate::config::ModelConfig;
 
 /// One prompt sent to a model, with the JSON schema its answer must follow.
 #[derive(Debug, Clone, Copy)]
@@ -127,6 +133,11 @@ impl Probability {
 pub(crate) enum AnsweredBy {
     /// The model, in the time the server reported.
     Model(Timings),
+    /// A hosted model, which does not say how long it took.
+    Hosted {
+        /// What it cost, in millionths of a US dollar, when `claude` said.
+        cost_micros: Option<u32>,
+    },
     /// The call cache, which kept the model's earlier answer to the same request. Its token
     /// counts are those of that answer.
     Cache,
@@ -152,6 +163,27 @@ pub(crate) struct Timings {
     pub(crate) prompt: Option<Duration>,
     /// Writing the answer.
     pub(crate) output: Option<Duration>,
+}
+
+/// Connects to the model `config` reviews with. The hosted one is asked through the `claude` of
+/// `search_path` outside the folders of `repository`, run in the empty folder `claude` of
+/// `cache_dir`.
+///
+/// # Errors
+///
+/// Returns a [`ModelError`] saying why the model cannot be asked now.
+pub fn connect(
+    config: &ModelConfig,
+    search_path: &OsStr,
+    repository: &[&Path],
+    cache_dir: &Path,
+) -> Result<Box<dyn Backend>, ModelError> {
+    Ok(if config.hosted {
+        let dir = cache_dir.join("claude");
+        Box::new(hosted::Hosted::connect(search_path, repository, &dir, config.timeout)?)
+    } else {
+        Box::new(Ollama::connect(&config.url, &config.name, config.timeout)?)
+    })
 }
 
 /// Something that answers a prompt with structured JSON, or a question with yes or no.
@@ -298,6 +330,9 @@ pub enum ModelError {
         /// What was wrong with it.
         detail: String,
     },
+    /// The hosted model gave no answer.
+    #[error(transparent)]
+    Hosted(#[from] ClaudeError),
     /// The backend cannot give the probability of a yes or no answer.
     #[error("model `{model}` cannot be asked how probable a yes or no answer is")]
     YesNoUnsupported {
@@ -326,6 +361,14 @@ impl ModelError {
         }
     }
 
+    /// Whether the model was stopped before it answered.
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            ModelError::Timeout { .. } | ModelError::Hosted(ClaudeError::TimedOut { .. })
+        )
+    }
+
     /// Whether asking the same again later may succeed, rather than fail the same way.
     pub(crate) fn may_pass(&self) -> bool {
         match self {
@@ -333,7 +376,10 @@ impl ModelError {
             | ModelError::Transport { .. }
             | ModelError::Timeout { .. }
             // The user may still pull the model.
-            | ModelError::ModelNotFound { .. } => true,
+            | ModelError::ModelNotFound { .. }
+            // The user may sign in or a usage limit pass, and the same question can get
+            // another answer.
+            | ModelError::Hosted(_) => true,
             // A server error or rate limit may pass; any other status repeats for the same
             // request.
             ModelError::Http { status, .. } => *status == 429 || *status >= 500,

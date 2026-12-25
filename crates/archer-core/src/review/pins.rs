@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::claim::Claim;
 use super::kinds::{Kind, PROMPT_VERSION};
-use super::{SYSTEM_PROMPT, investigation, refute, screening, verification, whole_change};
+use super::{SYSTEM_PROMPT, hosted, investigation, refute, screening, verification, whole_change};
 use crate::finding::{Category, Pass, Severity};
 
 /// The prompts about kinds of defect, whose version their findings store.
@@ -19,6 +19,8 @@ const WHOLE_CHANGE_ANSWER: (u32, &str) =
 /// The refutation. Nothing stores its version, so it lives here.
 const REFUTATION: (u32, &str) =
     (2, "505e31b59369449b2d1f8553e0e2654945cca3e4ca6f671bebbe42cfd1ebfb76");
+/// The hosted model's review, whose version its findings store.
+const HOSTED: (u32, &str) = (1, "b2fe590cbaa917a3e1494c53f1add60d8ded33c8c4fc69d7431258b60d4ac33e");
 
 fn hash_of(parts: &[&str]) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -95,4 +97,11 @@ fn a_refutation_prompt_that_changes_gets_a_new_version() {
     let actual = hash_of(&[SYSTEM_PROMPT, refute::INSTRUCTIONS, &schema]);
 
     assert_pinned("the refutation", REFUTATION.0, &actual, REFUTATION);
+}
+
+#[test]
+fn a_hosted_prompt_that_changes_gets_a_new_version() {
+    let actual = hash_of(&[hosted::SYSTEM_PROMPT, &hosted::task(), hosted::SCHEMA_TEXT]);
+
+    assert_pinned("the hosted review", hosted::PROMPT_VERSION, &actual, HOSTED);
 }

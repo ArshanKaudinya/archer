@@ -1,11 +1,13 @@
 //! A defect the model claims, before anything judged how likely it is to be real.
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::grounding::{self, Location};
 use super::kinds::Kind;
 use super::{Dropped, Found};
 use crate::diff::FileDiff;
+use crate::escape;
 use crate::finding::{Category, NewFinding, Pass, Report, Severity};
 
 /// A defect as the model stated it. It becomes a finding only once its evidence was found in
@@ -13,8 +15,8 @@ use crate::finding::{Category, NewFinding, Pass, Report, Severity};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Claim {
     pub(crate) pass: Pass,
-    /// The kind of defect it was asked for; `None` from the whole-change pass, which asks for
-    /// no single kind.
+    /// The kind of defect it was asked for; `None` from the whole-change and the hosted pass,
+    /// which ask for no single kind.
     pub(crate) kind: Option<Kind>,
     pub(crate) category: Category,
     pub(crate) severity: Severity,
@@ -105,6 +107,73 @@ impl Claim {
             evidence: self.evidence,
         };
         Found::reported(Report { finding, prompt_version })
+    }
+}
+
+/// One defect of an answer that lists several.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ListedDefect {
+    path: String,
+    evidence: String,
+    line_start: u32,
+    line_end: u32,
+    title: String,
+    body: String,
+    category: Category,
+    severity: Severity,
+}
+
+/// The claims of an answer that lists defects.
+#[derive(Debug)]
+pub(super) struct Claims {
+    /// Those that hold what the schema constrains, in the answer's order.
+    pub(super) valid: Vec<Claim>,
+    /// Which claim, from 0, and what was wrong, escaped, for each that did not.
+    pub(super) invalid: Vec<String>,
+}
+
+impl Claims {
+    /// The claims `pass` makes with the defects `listed`, each checked alone against the
+    /// `categories` it may have and the `properties` its schema gives one, so that one bad
+    /// claim costs only itself. An answer with more than `most` is refused whole.
+    pub(super) fn checked(
+        listed: Vec<ListedDefect>,
+        most: usize,
+        pass: Pass,
+        categories: &[Category],
+        properties: &Value,
+    ) -> Result<Claims, String> {
+        if listed.len() > most {
+            return Err(format!("{} findings, more than the {most} allowed", listed.len()));
+        }
+        let mut claims = Claims { valid: Vec::new(), invalid: Vec::new() };
+        for (index, defect) in listed.into_iter().enumerate() {
+            let claim = Claim {
+                pass,
+                kind: None,
+                category: defect.category,
+                severity: defect.severity,
+                path: defect.path,
+                line_start: defect.line_start,
+                line_end: defect.line_end,
+                title: defect.title,
+                body: defect.body,
+                evidence: defect.evidence,
+            };
+            let checked = if categories.contains(&claim.category) {
+                claim.check(properties)
+            } else {
+                Err(format!("category {} is not one the pass reports", claim.category))
+            };
+            match checked {
+                Ok(()) => claims.valid.push(claim),
+                Err(problem) => claims
+                    .invalid
+                    .push(escape::for_display(&format!("finding {index}: {problem}")).into_owned()),
+            }
+        }
+        Ok(claims)
     }
 }
 

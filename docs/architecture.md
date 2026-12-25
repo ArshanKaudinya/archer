@@ -8,10 +8,10 @@ Back to the [README](../README.md).
 
 ## What Archer is
 
-Archer reviews every commit with a model running on your own machine and sends its findings
-back to whoever wrote the code: a coding agent such as Claude Code or Codex, or you. You
-run `archer` in a terminal beside your agent, and it shows what it is reviewing, what it
-found, and what the agent said in reply.
+Archer reviews every commit with a model running on your own machine, or with a hosted one
+if you choose that, and sends its findings back to whoever wrote the code: a coding agent
+such as Claude Code or Codex, or you. You run `archer` in a terminal beside your agent, and
+it shows what it is reviewing, what it found, and what the agent said in reply.
 
 ## Principles
 
@@ -118,9 +118,12 @@ embedding search is used only for prose.
 9. **Refutation**, off by default. A second call must show a failing input, or quote the
    code that prevents the defect, before a deliverable finding is kept or dropped.
 
+With `model.hosted` on, a hosted model reviews instead: one question takes the place of steps 2,
+3, 5 and 7, and refutation does not run. [review.md](review.md#the-hosted-review) has the design.
+
 ### Request check
 
-Off by default, and the one part that sends code away: it asks a hosted model whether a
+Off by default. Like the hosted review, it sends code away: it asks a hosted model whether a
 finished Claude Code turn did what the user asked, and keeps the gaps nobody admitted. It has
 a thread, tables and a command of its own, because it judges a turn, not a commit, and must
 never hold up a review. [review.md](review.md#the-request-check) has the design.
@@ -173,11 +176,13 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   enough for the 50 ms hook budget.
 - **Git through the `git` command.** This respects the user's own git configuration and
   needs no C library.
-- **One trait for model backends,** implemented by Ollama, and in tests by a replay backend
-  that serves the responses a test records for it. Only `archer-core`'s test builds compile
-  it. Its embedding counterpart, `ReplayEmbedder`, and the `ModelError::NoRecording` it
-  returns are public only behind `archer-core`'s `test-support` feature, which only
-  `archer-cli`'s dev-dependencies enable, so the shipped binary carries neither.
+- **One trait for model backends,** implemented by Ollama and by the hosted model, which is
+  asked through the user's own `claude`, so Archer holds no key and speaks no TLS, and in
+  tests by a replay backend that serves the responses a test records for it. Only
+  `archer-core`'s test builds compile it. Its embedding counterpart, `ReplayEmbedder`, and
+  the `ModelError::NoRecording` it returns are public only behind `archer-core`'s
+  `test-support` feature, which only `archer-cli`'s dev-dependencies enable, so the shipped
+  binary carries neither.
   A backend answers a prompt with JSON (`chat`) or a yes or no question with the probability
   of yes (`ask_yes_no`). The second is refused by default, for a backend that cannot see
   probabilities.

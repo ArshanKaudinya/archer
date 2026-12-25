@@ -43,6 +43,8 @@ closed_set! {
         WholeChangePlan = "whole_change_plan",
         /// The whole-change pass answering with its findings.
         WholeChange = "whole_change",
+        /// Asking the hosted model for every defect at once.
+        Hosted = "hosted",
         /// A call refuting one finding.
         Refutation = "refutation",
     }
@@ -58,6 +60,7 @@ impl From<Stage> for ReviewStage {
             }
             Stage::WholeChangePlan => ReviewStage::WholeChangePlan,
             Stage::WholeChange => ReviewStage::WholeChange,
+            Stage::Hosted { .. } => ReviewStage::Hosted,
             Stage::Refutation { .. } => ReviewStage::Refutation,
         }
     }
@@ -582,6 +585,9 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
             let _ = write!(calls, ", {errors} cache errors");
         }
     }
+    if let Some(micros) = summary.cost_micros {
+        let _ = write!(calls, ", ${}", dollars(micros));
+    }
     write!(f, "found    {counts}  in {target} ({calls})")?;
     let context = &summary.context;
     if context.items > 0 {
@@ -830,7 +836,10 @@ mod tests {
         let failing = ReviewSummary { calls: 2, cache_errors: 1, ..ReviewSummary::default() };
         let failed = ReviewSummary { calls: 2, cached: 1, cache_errors: 2, ..failing.clone() };
 
+        let hosted =
+            ReviewSummary { calls: 1, cost_micros: Some(41_200), ..ReviewSummary::default() };
         assert_eq!(finished_with(summary), "found    nothing  in 9fceb02 (3 calls, 2 cached)");
+        assert_eq!(finished_with(hosted), "found    nothing  in 9fceb02 (1 call, $0.05)");
         assert_eq!(finished_with(failing), "found    nothing  in 9fceb02 (2 calls, 1 cache error)");
         assert_eq!(
             finished_with(failed),

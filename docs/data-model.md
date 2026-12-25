@@ -30,6 +30,7 @@ that read and write it, see [commands.md](commands.md).
 | Draining spool    | `$XDG_STATE_HOME/archer/spool.draining`                         | Events a drain took from the spool and has not finished  |
 | Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
 | Analyzer builds   | `$XDG_CACHE_HOME/archer/<hash>/` (`~/.cache/archer/`)           | clippy's and tsc's build folders, one per repository, named by a hash of its git common dir. clippy's is roughly the size of a debug build; safe to delete |
+| Hosted review     | `$XDG_CACHE_HOME/archer/claude/`                                | An empty folder that `claude` runs in, only with `model.hosted` on |
 | Request check     | `$XDG_CACHE_HOME/archer/request-check/`                         | An empty folder that `claude` runs in, only with `request_check.enabled` on |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
 | Notes             | `<repo>/.archer/notes/*.md`                                     | The default `notes.dir`; see [Notes](#notes); safe to commit |
@@ -694,7 +695,9 @@ CREATE INDEX discarded_by_job ON discarded (job_id);
 - `model_calls.stage` is now one of `screening`, `investigation`, `verification`,
   `whole_change_plan`, `whole_change` and `refutation`. Rows of a job reviewed before this
   version keep the stages `correctness`, `security` and `intent`. A `verification` of the
-  whole-change pass has neither `chunk` nor `kind`.
+  whole-change pass has neither `chunk` nor `kind`. A [hosted
+  review](review.md#the-hosted-review) has the one stage `hosted`, with no `kind`; its findings
+  have the pass `hosted`, and `claude-sonnet-5-6` as their `model`.
 - `probability` is the model's own answer, before any number measured by Archer is applied to
   it, so the suspicion and the confidence can be computed again with other numbers.
   [review.md](review.md#tuning) has the queries.

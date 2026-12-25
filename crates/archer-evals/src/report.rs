@@ -2,7 +2,7 @@
 //! reading that JSON back.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -22,7 +22,18 @@ const VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Model {
     pub(crate) name: String,
-    pub(crate) url: String,
+    /// The local model server, or `None` for the hosted model.
+    pub(crate) url: Option<String>,
+}
+
+impl fmt::Display for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&escape::for_display(&self.name))?;
+        match &self.url {
+            Some(url) => write!(f, " at {}", escape::for_display(url)),
+            None => f.write_str(" through `claude`"),
+        }
+    }
 }
 
 /// A case a suite ran.
@@ -344,12 +355,11 @@ impl Suite {
     /// What was measured, on one line.
     pub(crate) fn title(&self) -> String {
         let mut title = format!(
-            "{} · {} cases × {} runs · {} at {}",
+            "{} · {} cases × {} runs · {}",
             self.set.as_str(),
             self.cases.len(),
             self.runs_per_case,
-            escape::for_display(&self.model.name),
-            escape::for_display(&self.model.url),
+            self.model,
         );
         for stage in &self.with {
             let _ = write!(title, " · with {}", stage.as_str());
@@ -463,7 +473,7 @@ mod tests {
                 set: Set::Dev,
                 model: Model {
                     name: "qwen2.5-coder:14b".to_owned(),
-                    url: "http://127.0.0.1:11434".to_owned(),
+                    url: Some("http://127.0.0.1:11434".to_owned()),
                 },
                 runs_per_case: 2,
                 with: Vec::new(),

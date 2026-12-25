@@ -16,6 +16,12 @@ your shell prompt, desktop notifications and git notes.
 
 ### Added
 
+- `model.hosted`, off by default, has a hosted model, Claude Sonnet, review your commits in place
+  of the local one, through your own `claude`. It asks one question a commit, needs no Ollama, and
+  found 23 of the 24 planted bugs of the validation set, with 2 false findings. It sends each
+  change and its context to that model, at about 6 cents for a typical commit, so only your global
+  config turns it on. The engine says what each review cost, and `archer-evals --hosted` measures
+  it.
 - The request check, off by default, tells you what you asked an agent for, did not get and were
   not told of. When a Claude Code turn that made commits ends, it compares them with your
   request, the commit messages and the agent's last message. `archer gaps` lists what it finds,

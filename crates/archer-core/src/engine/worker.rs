@@ -11,6 +11,7 @@ use super::job::{self, JobError, Outcome, Ran, Reviewer};
 use super::notification;
 use super::{EngineError, Setup, Stop, git_note, is_busy, join, repository};
 use crate::config::{Config, ConfigError, Loaded};
+use crate::git::Repo;
 use crate::index;
 use crate::model::{Backend, Cached};
 use crate::paths::Paths;
@@ -83,7 +84,18 @@ impl Worker {
                 next_prune = Timestamp::now().saturating_add(PRUNE_EVERY);
             }
             let Some(model) = backend.as_mut() else {
-                match (self.setup.connect)() {
+                // Read again at each try, so that another model takes over without a restart.
+                let config = match Config::load(&self.paths, None) {
+                    Ok(loaded) => loaded.config.model,
+                    Err(error) => {
+                        let why = || Activity::ConfigInvalid { detail: error.to_string() };
+                        if !self.wait_out(why, &mut outage_reported, &mut delay) {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                match (self.setup.connect)(&config, &[]) {
                     Ok(connected) => {
                         self.report(Activity::ModelReady {
                             model: connected.model_id().to_owned(),
@@ -166,14 +178,17 @@ impl Worker {
             Err(QueueError::Store(error)) if is_busy(&error) => job,
             Err(error) => return Err(error.into()),
         };
-        let loaded = match review_config(&self.store, &self.paths, &job) {
+        // The job reads its change with the same git calls, and fails saying why.
+        let repo = repository::open(&self.store, &job).ok();
+        let loaded = match review_config(repo.as_ref(), &self.paths, &job) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.release(job.id)?;
                 return Ok(Next::ConfigInvalid(error));
             }
         };
-        let Ok(current) = (self.setup.connect)() else {
+        let folders = repo.as_ref().map_or_else(|| vec![job.worktree.as_path()], Repo::own_folders);
+        let Ok(current) = (self.setup.connect)(&loaded.config.model, &folders) else {
             self.release(job.id)?;
             return Ok(Next::LostModel);
         };
@@ -319,11 +334,10 @@ impl Worker {
 /// The configuration `job` is reviewed with: the repository's file as the commit before the
 /// change records it, as its `.archerignore` is read, so that neither the change nor an
 /// uncommitted edit can set how it is reviewed.
-fn review_config(store: &Store, paths: &Paths, job: &Job) -> Result<Loaded, ConfigError> {
-    match repository::open(store, job) {
-        Ok(repo) => Config::load_for_change(paths, &repo, &job.target),
-        // The job reads its change with the same git calls, and fails saying why.
-        Err(_) => Config::load(paths, None),
+fn review_config(repo: Option<&Repo>, paths: &Paths, job: &Job) -> Result<Loaded, ConfigError> {
+    match repo {
+        Some(repo) => Config::load_for_change(paths, repo, &job.target),
+        None => Config::load(paths, None),
     }
 }
 

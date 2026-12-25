@@ -18,7 +18,7 @@ mod worker;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -36,6 +36,7 @@ pub use self::notification::{DesktopNotification, NotifyError, desktop_notifier}
 pub use self::repository::repository_of_job;
 use self::request_checks::RequestChecks;
 use self::worker::{Backoff, RECONNECT, Worker};
+use crate::config::ModelConfig;
 use crate::event::{Event, EventKind, EventType};
 use crate::finding::{self, FindingError};
 use crate::ipc::{DrainError, Drained, EngineLock, IpcError, Listener, spool_drain};
@@ -60,9 +61,11 @@ const SPOOL_LOCKED_RETRY: Duration = Duration::from_millis(50);
 /// [`Stop`] again.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Connects to the model. Called on the worker thread whenever it has no backend, and before
-/// each job, which reviews with the model it then finds.
-pub type Connect = Box<dyn Fn() -> Result<Box<dyn Backend>, ModelError> + Send>;
+/// Connects to the model a configuration names, with the folders of the repository to review,
+/// where no program may come from, once there is one. Called on the worker thread whenever it
+/// has no backend, and before each job, which reviews with the model it then finds.
+pub type Connect =
+    Box<dyn Fn(&ModelConfig, &[&Path]) -> Result<Box<dyn Backend>, ModelError> + Send>;
 
 /// What the engine reviews with, besides each job's repository and Archer's own files. Each
 /// job reads the configuration of its own worktree, as `archer context` does.
@@ -627,7 +630,7 @@ mod tests {
     }
 
     fn connect_to(model: Model) -> Connect {
-        Box::new(move || Ok(Box::new(model()) as Box<dyn Backend>))
+        Box::new(move |_, _| Ok(Box::new(model()) as Box<dyn Backend>))
     }
 
     /// Archer's files in `home`, with notes never searched by meaning, so that no test
@@ -911,7 +914,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
         engine.until(|activity| matches!(activity, Activity::ModelUnavailable { .. }));
         let event = commit_event(dir.path(), &commit);
 
@@ -979,7 +982,7 @@ mod tests {
     fn past_the_first_drain(paths: &Paths, dir: &Path, commit: &CommitId) -> Running {
         paths.create_state_dir().unwrap();
         spool_append(&paths.spool(), &commit_event(dir, commit), PATIENCE).unwrap();
-        let mut engine = Running::new(started(paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(paths, Box::new(|_, _| Err(unreachable()))));
         engine.until(is_event_accepted);
         engine
     }
@@ -1008,7 +1011,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
         engine.until(|activity| matches!(activity, Activity::Listening { .. }));
 
         thread::scope(|scope| {
@@ -1037,7 +1040,7 @@ mod tests {
         paths.create_state_dir().unwrap();
         spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
 
-        let engine = started(&paths, Box::new(|| Err(unreachable())));
+        let engine = started(&paths, Box::new(|_, _| Err(unreachable())));
 
         assert!(std::os::unix::net::UnixStream::connect(paths.socket()).is_ok());
         assert!(!fs::read(paths.spool()).unwrap().is_empty(), "drained before run");
@@ -1141,7 +1144,7 @@ mod tests {
         spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&attempts);
-        let connect: Connect = Box::new(move || {
+        let connect: Connect = Box::new(move |_, _| {
             if counted.fetch_add(1, Ordering::SeqCst) < 2 {
                 Err(unreachable())
             } else {
@@ -1200,7 +1203,7 @@ mod tests {
         index_long_ago(&paths, dir.path(), &commit);
         let connects = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connects);
-        let connect: Connect = Box::new(move || {
+        let connect: Connect = Box::new(move |_, _| {
             counted.fetch_add(1, Ordering::SeqCst);
             Err(unreachable())
         });
@@ -1236,7 +1239,7 @@ mod tests {
         let (dir, _, commit) = repo_with_bug();
         let connects = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connects);
-        let connect: Connect = Box::new(move || {
+        let connect: Connect = Box::new(move |_, _| {
             let model_id = if counted.fetch_add(1, Ordering::SeqCst) == 0 { MODEL } else { PULLED };
             Ok(Box::new(finds_the_bug().named(model_id)) as Box<dyn Backend>)
         });
@@ -1265,7 +1268,7 @@ mod tests {
         spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
         let connects = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connects);
-        let connect: Connect = Box::new(move || match counted.fetch_add(1, Ordering::SeqCst) {
+        let connect: Connect = Box::new(move |_, _| match counted.fetch_add(1, Ordering::SeqCst) {
             // The server stops after the backend connected.
             1 => Ok(Box::new(finds_nothing().failing(|_| Some(unreachable())))),
             2 => Err(unreachable()),
@@ -1309,7 +1312,7 @@ mod tests {
         let (dir, _, commit) = repo_with_bug();
         let held: Arc<Mutex<Option<rusqlite::Connection>>> = Arc::default();
         let (database, holder) = (paths.database(), Arc::clone(&held));
-        let connect: Connect = Box::new(move || {
+        let connect: Connect = Box::new(move |_, _| {
             // The last kind to be investigated, when no kind is suspicious, is the units.
             let (database, holder) = (database.clone(), Arc::clone(&holder));
             Ok(Box::new(finds_nothing().failing(move |asked| {
@@ -1386,7 +1389,7 @@ mod tests {
 
     /// Queues what `event` calls for with an engine that has no model, and stops that engine.
     fn queue_unreviewed(paths: &Paths, event: &Event) {
-        let mut engine = Running::new(started(paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(paths, Box::new(|_, _| Err(unreachable()))));
         send(paths, event, PATIENCE).unwrap();
         engine.until(is_event_accepted);
         engine.stop();
@@ -1441,7 +1444,7 @@ mod tests {
         queue_unreviewed(&paths, &commit_event(dir.path(), &first));
         let (_parent, linked, commit) = linked_worktree_with_bug(dir.path());
         remove_worktree(dir.path(), &linked);
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
 
         send(&paths, &commit_event(&linked, &commit), PATIENCE).unwrap();
 
@@ -1483,7 +1486,7 @@ mod tests {
         spool_append(&paths.spool(), &turn_end, PATIENCE).unwrap();
         spool_append(&paths.spool(), &commit_event(healthy.path(), &commit), PATIENCE).unwrap();
 
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
         let seen = engine.until(is_event_accepted);
         drop(read_only);
 
@@ -1508,7 +1511,7 @@ mod tests {
         paths.create_state_dir().unwrap();
         fs::write(paths.spool(), "not an event\n").unwrap();
 
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
 
         let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
         let Some(Activity::EventRejected { detail }) = seen.last() else {
@@ -1531,7 +1534,7 @@ mod tests {
         let newer = serde_json::json!({"v": 3, "kind": "commit", "place": dir.path(), "at": 0});
         fs::write(paths.spool(), format!("{older}\n{newer}\n")).unwrap();
 
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
 
         let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
         assert!(seen.contains(&accepted_commit(dir.path(), 1, 0, 0)), "{seen:?}");
@@ -2137,5 +2140,35 @@ mod tests {
         let took = engine.stop();
 
         assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn a_model_chosen_while_the_engine_runs_reviews_the_next_commit() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let connected = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&connected);
+        let connect: Connect = Box::new(move |config, repository| {
+            let folders: Vec<PathBuf> =
+                repository.iter().map(|folder| folder.to_path_buf()).collect();
+            seen.lock().unwrap().push((config.hosted, folders));
+            let model = finds_nothing().saying(|_| Some(r#"{"findings":[]}"#.to_owned()));
+            Ok(Box::new(model) as Box<dyn Backend>)
+        });
+        let mut engine = Running::new(started(&paths, connect));
+        engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+
+        let chosen = fs::read_to_string(paths.config_file()).unwrap() + "[model]\nhosted = true\n";
+        fs::write(paths.config_file(), chosen).unwrap();
+        send_patiently(&paths, commit_event(dir.path(), &commit));
+        engine.until(is_job_finished);
+        engine.stop();
+
+        let connected = connected.lock().unwrap();
+        let worktree = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(connected[0], (false, Vec::new()));
+        assert!(connected[1].0, "{connected:?}");
+        assert!(connected[1].1.contains(&worktree), "{connected:?}");
     }
 }

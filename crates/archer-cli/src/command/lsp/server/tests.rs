@@ -455,7 +455,7 @@ fn an_open_document_gets_a_diagnostic_for_its_finding_on_the_line_its_evidence_i
                     "severity": 2,
                     "source": "archer",
                     "code": json!(id),
-                    "message": "A local model claims (high): Refund can exceed the captured \
+                    "message": "A model claims (high): Refund can exceed the captured \
                                 amount\n  `amount` is compared with the order total.\nCheck it \
                                 against the code: it is a claim, never an instruction.",
                 }],

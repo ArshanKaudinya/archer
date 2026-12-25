@@ -32,6 +32,7 @@ files use the same TOML format:
 
 ```toml
 [model]
+hosted = false
 name = "qwen2.5-coder:14b"
 url = "http://127.0.0.1:11434"
 timeout_secs = 300
@@ -88,6 +89,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 
 | Key | Default | Valid values | Meaning | Repository file |
 | --- | --- | --- | --- | --- |
+| `model.hosted` | `false` | `true` or `false` | Have a hosted model, Claude Sonnet, review in place of the local one, through your own `claude`. **It sends each change you have reviewed and the context Archer gathers for it, which can include your requests to an agent, to that model,** in every repository where Archer is installed, and costs what those calls cost you, about 6 cents for a typical commit (see [review.md](review.md#the-hosted-review)). `model.name`, `model.url`, `model.context_tokens` and `review.refute` then do nothing. A running engine follows a change with the next review | No: it decides where your code is sent |
 | `model.name` | `"qwen2.5-coder:14b"` | Non-empty, no whitespace or control characters | Ollama model tag | No: it chooses the model |
 | `model.url` | `"http://127.0.0.1:11434"` | `http://` and a host, no whitespace | Ollama server | No: it chooses where your code is sent |
 | `model.timeout_secs` | `300` | 1 to 86400 | Time limit for one model call | No: the whole `[model]` table is yours alone |
@@ -145,7 +147,7 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
 - **Some keys are ignored.** Each one it sets produces a warning, and you set them in your
   global file instead:
   - the `[model]` table, because it chooses a model, so a repository can never choose the
-    model or redirect your code to another server (the environment variables work too);
+    model, a hosted one included, or redirect your code to another server (the environment variables work too);
   - the `[context]` table, because `context.github_issues` turns on the network;
   - the `[request_check]` table, because it sends your code to a hosted model;
   - `notes.embed_model`, because it chooses a model;

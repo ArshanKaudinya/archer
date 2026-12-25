@@ -13,7 +13,7 @@ use archer_core::context::notes::NoteEmbedder;
 use archer_core::context::{self, Context, NumberedItem, RatioSource, Request, Step};
 use archer_core::escape;
 use archer_core::event::ReviewTarget;
-use archer_core::model::{Backend, Ollama};
+use archer_core::model;
 use archer_core::number::grouped;
 use archer_core::paths::Paths;
 use archer_core::queue::Target;
@@ -78,10 +78,11 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     paths.create_data_dir()?;
     let mut store = Store::open(&paths.database())?;
     let model = &config.model;
-    let reviewer = Ollama::connect(&model.url, &model.name, model.timeout);
     let embedder =
         || NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout);
     let search_path = env::var_os("PATH").unwrap_or_default();
+    let reviewer =
+        model::connect(&config.model, &search_path, &repo.own_folders(), paths.cache_dir());
     let home_instructions = home_instructions();
     let request = Request {
         repo: &repo,
@@ -89,7 +90,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         transcript: None,
         config,
         config_warnings: &loaded.warnings,
-        reviewer: reviewer.as_ref().map(|ollama| ollama as &dyn Backend),
+        reviewer: reviewer.as_ref().map(AsRef::as_ref),
         embedder: &embedder,
         search_path: &search_path,
         cache_dir: paths.cache_dir(),

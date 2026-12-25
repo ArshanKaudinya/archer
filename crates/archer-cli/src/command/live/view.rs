@@ -273,6 +273,7 @@ fn stage_label(stage: ReviewStage) -> &'static str {
         ReviewStage::Verification => "verifying a finding",
         ReviewStage::WholeChangePlan => "whole-change pass, planning lookups",
         ReviewStage::WholeChange => "whole-change pass",
+        ReviewStage::Hosted => "asking the hosted model",
         ReviewStage::Refutation => "refuting findings",
     }
 }
