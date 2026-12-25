@@ -1305,9 +1305,12 @@ has read, so what a review costs is mostly what goes in, times its steps:
   review that runs out of time fails at once, since every try would cost as much.
 
 On the same 12 commits, one review each, `codex` read 0.92 million tokens where it had read 1.18
-million, 22% less. 11 of 12 reviews of 8 commits that put back a bug found it, the one that missed
-it finding it in two more tries, and 4 ordinary commits got no finding. On 2 commits, `claude` cost
-32 cents where it had cost 51.
+million, 22% less. 11 of 12 reviews of 8 commits that put back a bug found it, and 4 ordinary
+commits got no finding. On 2 commits, `claude` cost 32 cents where it had cost 51.
+
+Callers and definitions were still sent in those reviews. Without them, 6 of 8 reviews of 4 of the
+commits found the bug, where 7 of 8 had, and each commit's bug was found at least once. They read
+about 5% less on average, which is within the spread between two reviews of one commit.
 
 **No other model is asked.** Refutation was measured only on a local model's findings, so it does
 not run. Neither do the rules of instruction files and the search for notes by meaning, which ask

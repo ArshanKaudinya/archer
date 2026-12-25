@@ -137,6 +137,11 @@ impl CodeItems {
         matches!(source, Source::ChangedSymbols | Source::Callers | Source::Definitions)
     }
 
+    pub(crate) fn keep_only_symbols(&mut self) {
+        self.callers.clear();
+        self.definitions.clear();
+    }
+
     /// The items about the piece `reviewed` of the change, for a prompt whose diff is
     /// `shown`: changed symbols, then callers, then definitions. Callers and definitions that
     /// `shown` already holds are left out.

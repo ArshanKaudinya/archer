@@ -382,10 +382,6 @@ struct DiffLimits {
 /// more, where the local model needs whole functions because it cannot.
 const HOSTED_CONTEXT_LINES: usize = 10;
 
-/// What a hosted model finds itself when it needs it. Sent with every step of its search, they
-/// cost more than they save, and it found as many defects without them.
-const FOUND_BY_SEARCHING: [Source; 3] = [Source::Callers, Source::Definitions, Source::Tests];
-
 /// The deciding files may take 1 MiB, the size past which git shows a file as binary: far
 /// more than they hold in any honest repository. The rest may take 8 times that, room for
 /// several of the largest files Archer reads, while no change can make a review read and
@@ -554,7 +550,7 @@ fn assemble_within(
     let found = sources.notes(&loaded, &mut items, &mut missing);
     progress(Step::PastFindings);
     let repo_id = sources.past_findings(store, &mut items, &mut missing);
-    let code = sources.code_sources(store, progress, &mut items, &mut missing);
+    let mut code = sources.code_sources(store, progress, &mut items, &mut missing);
     progress(Step::LineHistory);
     sources.line_history(&mut items, &mut missing);
     progress(Step::Rules);
@@ -578,7 +574,7 @@ fn assemble_within(
     items.sort_by_key(Item::source);
     let triage = triage::assess(&files, &code.touched);
     let method = sources.method(&items, intent_states_purpose);
-    items.retain(|item| is_sent_to(&method, item));
+    leave_out_what_a_hosted_model_finds(&method, &mut items, &mut code.items);
     let fixed = method.instruction_bytes();
     let shown = shown_to(&method, &files);
     let plan = review::plan_calls(&shown, &items, &code.items, &window, &code.top_level, fixed);
@@ -597,8 +593,17 @@ fn assemble_within(
     Ok(context)
 }
 
-fn is_sent_to(method: &Method, item: &Item) -> bool {
-    matches!(method, Method::ByKind(_)) || !FOUND_BY_SEARCHING.contains(&item.source())
+/// Leaves out the callers, definitions and tests, which a hosted model finds itself when it needs
+/// them, instead of paying for them again with every step of its search.
+fn leave_out_what_a_hosted_model_finds(
+    method: &Method,
+    items: &mut Vec<Item>,
+    code: &mut CodeItems,
+) {
+    if matches!(method, Method::Hosted(_)) {
+        items.retain(|item| item.source() != Source::Tests);
+        code.keep_only_symbols();
+    }
 }
 
 /// The part of `files` a model asked by `method` is shown.
@@ -3441,7 +3446,9 @@ mod tests {
             context.items.iter().map(|numbered| numbered.item.source()).collect();
         assert!(sources.contains(&Source::ChangedSymbols), "{sources:?}");
         assert!(sources.contains(&Source::Notes), "{sources:?}");
-        assert!(!sources.contains(&Source::Rules), "{sources:?}");
+        for left_out in [Source::Rules, Source::Callers, Source::Definitions, Source::Tests] {
+            assert!(!sources.contains(&left_out), "{left_out:?}: {sources:?}");
+        }
         assert!(matches!(context.method, Method::Hosted(_)));
         let [call] = &context.calls[..] else { panic!("one call: {:?}", context.calls.len()) };
         let near = diff::near_changes(&call.files, HOSTED_CONTEXT_LINES);
