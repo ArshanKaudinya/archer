@@ -6135,9 +6135,9 @@ mod tests {
     }
 
     /// A setting in which the hosted model reviews.
-    fn hosted() -> Setting {
+    fn hosted(provider: Provider) -> Setting {
         let mut setting = Setting::new();
-        setting.config.model.provider = Some(Provider::Claude);
+        setting.config.model.provider = Some(provider);
         setting
     }
 
@@ -6166,7 +6166,7 @@ mod tests {
     fn a_hosted_review_asks_once_and_stores_what_the_diff_shows() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let mut setting = hosted();
+        let mut setting = hosted(Provider::Claude);
         setting.config.review.refute = true;
         let claude = FakeProgram::answering(
             Provider::Claude,
@@ -6187,12 +6187,29 @@ mod tests {
     }
 
     #[test]
+    fn a_finding_of_gpt_is_listed_but_does_not_interrupt_an_agent() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let codex = FakeProgram::answering(
+            Provider::Codex,
+            &json!({ "findings": [hosted_defect(EVIDENCE)] }),
+        );
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        run_hosted(&hosted(Provider::Codex), &mut store, &codex, &job).unwrap();
+
+        let [finding] = findings(&store).try_into().unwrap();
+        assert_eq!((finding.gate, finding.model.as_str()), (Gate::Report, "gpt-6-luna"));
+        assert!((finding.confidence - 0.2).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn a_hosted_review_run_again_is_answered_from_the_cache_and_costs_nothing() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
         let claude = FakeProgram::answering(Provider::Claude, &json!({ "findings": [] }));
         let target = Target::Commit(second);
-        let setting = hosted();
+        let setting = hosted(Provider::Claude);
         let first = claim(&mut store, repo, dir.path(), target.clone());
         run_hosted(&setting, &mut store, &claude, &first).unwrap();
 
@@ -6210,7 +6227,7 @@ mod tests {
             FakeProgram::printing(Provider::Claude, r#"{"result":"Usage limit reached"}"#, 1);
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
 
-        let ran = run_hosted(&hosted(), &mut store, &claude, &job).unwrap();
+        let ran = run_hosted(&hosted(Provider::Claude), &mut store, &claude, &job).unwrap();
 
         let Outcome::Retry { error, .. } = &ran.outcome else { panic!("{:?}", ran.outcome) };
         assert!(error.contains("Usage limit reached"), "{error}");

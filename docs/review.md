@@ -1262,16 +1262,15 @@ were measured with those sentences, so they go with the next measurement.
 ## The hosted review
 
 `model.provider`, unset by default, has a hosted model review in place of the local one: Claude
-Sonnet with `"claude"`, or GPT-6 Luna with `"codex"`. The queue,
-the context, the grounding, the merge, the gate, the store and the delivery stay as they are;
-steps 2, 3, 5 and 7 of [the pipeline](#the-pipeline) become one question.
+Sonnet with `"claude"`, or GPT-6 Luna with `"codex"`. The queue, the context, the grounding, the
+merge, the gate, the store and the delivery stay as they are; steps 2, 3, 5 and 7 of [the
+pipeline](#the-pipeline) become one question.
 
 **It sends your code to a hosted model,** through the `claude` or `codex` you are already signed
 in to, and counts as any other use of it. [Asking a hosted model](#asking-a-hosted-model) says
-how. It sends what `archer context` shows for the change: the
-diff, the code around it, the commit message, your requests to the agent that made it, notes,
-past findings and analyzer warnings. Files left out of a review are left out of this. Only your
-global config turns it on.
+how. It sends what `archer context` shows for the change: the diff, the code around it, the
+commit message, your requests to the agent that made it, notes, past findings and analyzer
+warnings. Files left out of a review are left out of this. Only your global config turns it on.
 
 **One question per call.** It asks for every defect the change introduces, at most 10, in the
 [schema](../crates/archer-core/prompts/hosted.schema.json) Archer checks the answer against. The
@@ -1284,9 +1283,19 @@ not run. Neither do the rules of instruction files and the search for notes by m
 Ollama, so a hosted review works without it. Notes that name a changed file or symbol are still
 read.
 
-**Confidence.** The model gives none that means anything, so every finding has 0.8, about the
-share that held up when 34 findings of Sonnet on 65 ordinary commits of this repository were read
-against the code: 28 did. A `delivery.min_confidence` above that delivers nothing.
+**Confidence.** The model gives none that means anything, so every finding has the share that held
+up when findings on ordinary commits of this repository were read against the code:
+
+| Provider | Commits | Findings | Held up | Confidence |
+| --- | --- | --- | --- | --- |
+| `claude` | 65 | 34 | 28 | 0.8 |
+| `codex` | 23 | 23 | 5 | 0.2 |
+
+**So a finding of `codex` is listed, not pushed.** 0.2 is under the default
+`delivery.min_confidence` of 0.5, so `archer findings` shows it to you and no agent is
+interrupted by it. Set the minimum to 0.2 to have it pushed anyway. The 5 that held up were true
+but small: none was a bug worth fixing. 8 of the others came from one commit of test cases,
+where it took files it was not shown for missing.
 
 **When the program fails,** because it is not signed in, reached a usage limit or timed out, the job
 is tried again a few times and then fails, and `archer status` says why. Archer never falls back
@@ -1303,9 +1312,13 @@ program at all, reviews wait until there is one.
 | Validation | `codex` | 23 of 24 | 4 | 4 of 12 |
 
 The prompt was written for Sonnet, changed once after a look at the development set, and never
-after the validation set. So `codex` finds nearly as much but raises more that is not there. On 6
-findings it made on 5 commits of this repository, read against the code, 1 was a real defect worth
-fixing and 1 was true but harmless.
+after the validation set. So `codex` finds a planted bug nearly as often, and raises more where
+there is none. Its rows count every finding, as `archer-evals sweep` does at a minimum of 0.2.
+
+**Decision: `codex` is not asked to check its own findings.** On the development set and 25
+ordinary commits, a second question that shows it the findings and has it look for what rules
+each out kept 62 of 67, most of the false ones among them. Telling it that it may be shown only
+part of a change traded those false alarms for others.
 
 The rest was measured with `claude` only. On 23 commits that put back a real bug this project
 had fixed, 22 got a finding that names the bug. 3 of those were report-only: 1 for its low

@@ -45,6 +45,7 @@ use crate::context::{Context, LeftOut, Unavailable};
 use crate::diff::{FileDiff, render};
 use crate::escape;
 use crate::finding::{NewFinding, Pass, Report, Threshold};
+use crate::hosted::Provider;
 use crate::model::{
     AnsweredBy, Backend, ChatRequest, ModelError, Probability, Sampling, StopReason, YesNoAnswer,
     YesNoQuestion,
@@ -664,7 +665,9 @@ pub(crate) fn review(
         let part = &mut by_call[index];
         let reviewed = match &context.method {
             Method::ByKind(passes) => review_call(&asking, &planned, passes, part),
-            Method::Hosted => hosted::review_call(&asking, &planned, part).map(|()| None),
+            Method::Hosted(provider) => {
+                hosted::review_call(*provider, &asking, &planned, part).map(|()| None)
+            }
         };
         match reviewed {
             Ok(measured) => ratio = measured.map_or(ratio, |measured| ratio.stricter(measured)),
@@ -1307,8 +1310,8 @@ impl ReviewPass {
 pub(crate) enum Method {
     /// About each kind of defect of these passes in turn, as a local model needs.
     ByKind(Vec<ReviewPass>),
-    /// For every defect at once, of the hosted model.
-    Hosted,
+    /// For every defect at once, of this provider's model.
+    Hosted(Provider),
 }
 
 impl Method {
@@ -1316,7 +1319,7 @@ impl Method {
     pub(crate) fn instruction_bytes(&self) -> usize {
         match self {
             Method::ByKind(passes) => instruction_bytes(passes),
-            Method::Hosted => hosted::SYSTEM_PROMPT.len() + hosted::task().len(),
+            Method::Hosted(_) => hosted::SYSTEM_PROMPT.len() + hosted::task().len(),
         }
     }
 }
@@ -1355,7 +1358,7 @@ pub(crate) fn passes_for(
 pub(crate) fn call_messages(files: &[FileDiff], context: &[&Item], method: &Method) -> Messages {
     let (system, questions) = match method {
         Method::ByKind(passes) => (SYSTEM_PROMPT, Questions::Kinds(kinds_asked(context, passes))),
-        Method::Hosted => (hosted::SYSTEM_PROMPT, Questions::Hosted),
+        Method::Hosted(_) => (hosted::SYSTEM_PROMPT, Questions::Hosted),
     };
     Messages { system, user_start: context_message(files, context), questions }
 }

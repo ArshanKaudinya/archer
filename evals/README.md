@@ -26,7 +26,7 @@ measures the code it was built from.
 | `--case <name>` | every case | Runs only this case; repeat it for several |
 | `--runs <n>` | `3` | Reviews of each case. Results vary slightly even at temperature 0 |
 | `--model <name>` | Archer's default | The model to review with |
-| `--provider claude\|codex` | | Reviews with this provider's [hosted model](../docs/review.md#the-hosted-review) instead, which sends the cases to it and, with `claude`, costs about 2 cents a case. Archer runs with a home of its own, where neither program is signed in, so set `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, or `CODEX_HOME` to your own Codex folder |
+| `--provider claude\|codex` | | Reviews with this provider's [hosted model](../docs/review.md#the-hosted-review) instead, which sends the cases to it and, with `claude`, costs about 2 cents a case. Archer runs with a home of its own, where neither program is signed in, so set `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, or `CODEX_HOME` to your own Codex folder. A finding of `codex` is under the minimum for delivery, so read its report with [`sweep`](#sweeping-the-confidence-minimum) |
 | `--with refutation` | | Reviews with [refutation](../docs/review.md#refutation), which Archer leaves off by default, by writing `review.refute = true` into Archer's config, to measure what it adds. The report's first line ends `· with refutation`, and its JSON lists it under `with`. Without it the suite measures Archer's defaults |
 | `--work <dir>` | `target/evals/<unix time>` | A new or empty folder for the repositories and Archer's home |
 | `--resume <dir>` | | Finishes the interrupted suite in this work folder ([below](#finishing-an-interrupted-run)) |

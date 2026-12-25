@@ -13,6 +13,7 @@ use super::{
     context_message, delimited_task, display_paths, skip_for_time, truncated,
 };
 use crate::finding::{Category, Pass};
+use crate::hosted::Provider;
 
 pub(super) const SYSTEM_PROMPT: &str = include_str!("../../prompts/hosted.md");
 
@@ -40,9 +41,14 @@ const CATEGORIES: [Category; 6] = [
 
 const MAX_FINDINGS: usize = 10;
 
-/// The confidence of every finding: the share of them that held up on real commits, as
-/// docs/review.md says, since the model gives none of its own that means anything.
-pub(crate) const CONFIDENCE: f64 = 0.8;
+/// The confidence of every finding of `provider`'s model: the share of them that held up on
+/// real commits, as docs/review.md says, since it gives none of its own that means anything.
+const fn confidence_in(provider: Provider) -> f64 {
+    match provider {
+        Provider::Claude => 0.8,
+        Provider::Codex => 0.2,
+    }
+}
 
 /// Far over the window its calls are planned for, so that a prompt that takes more tokens than
 /// planned is not mistaken for one that was cut: a provider refuses one it has no room for.
@@ -76,6 +82,7 @@ fn parse_answer(content: &str) -> Result<Claims, String> {
 ///
 /// [`ReviewError::Model`] if the model gave no answer.
 pub(super) fn review_call(
+    provider: Provider,
     asking: &Asking<'_>,
     planned: &Planned<'_>,
     review: &mut Review,
@@ -110,7 +117,9 @@ pub(super) fn review_call(
     }
     for claim in claims.valid {
         match claim.grounded(files) {
-            Ok(claim) => review.findings.push(claim.into_found(CONFIDENCE, PROMPT_VERSION)),
+            Ok(claim) => {
+                review.findings.push(claim.into_found(confidence_in(provider), PROMPT_VERSION));
+            }
             Err(ungrounded) => review.dropped.push(ungrounded),
         }
     }

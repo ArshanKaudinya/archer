@@ -943,10 +943,9 @@ impl Sources<'_> {
 
     /// How a review that reads `items` asks for defects.
     fn method(&self, items: &[Item], intent_states_purpose: bool) -> Method {
-        if self.asks_no_other_model() {
-            Method::Hosted
-        } else {
-            Method::ByKind(review::passes_for(self.files, items, intent_states_purpose))
+        match self.request.config.model.provider {
+            Some(provider) => Method::Hosted(provider),
+            None => Method::ByKind(review::passes_for(self.files, items, intent_states_purpose)),
         }
     }
 
@@ -3419,7 +3418,7 @@ mod tests {
         assert!(sources.contains(&Source::ChangedSymbols), "{sources:?}");
         assert!(sources.contains(&Source::Notes), "{sources:?}");
         assert!(!sources.contains(&Source::Rules), "{sources:?}");
-        assert!(matches!(context.method, Method::Hosted));
+        assert!(matches!(context.method, Method::Hosted(_)));
         let [call] = &context.calls[..] else { panic!("one call: {:?}", context.calls.len()) };
         let stages: Vec<&str> =
             context.messages(call).tasks().iter().map(review::Task::stage).collect();
