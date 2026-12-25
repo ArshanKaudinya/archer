@@ -15,10 +15,12 @@ pub(super) const APP_FOLDER: &str = "/Applications/ChatGPT.app/Contents/Resource
 /// How long the model thinks. At `medium` it answered most questions without thinking at all.
 const EFFORT: &str = "high";
 
-/// What would give the model something to do besides answering. Codex has no one switch for it.
-const FEATURES_OFF: [&str; 13] = [
-    "shell_tool",
-    "unified_exec",
+/// What runs commands, which is how the model reads files.
+const SHELL_FEATURES: [&str; 2] = ["shell_tool", "unified_exec"];
+
+/// What else would give the model something to do besides answering. Codex has no one switch for
+/// it.
+const FEATURES_OFF: [&str; 11] = [
     "hooks",
     "plugins",
     "apps",
@@ -34,7 +36,7 @@ const FEATURES_OFF: [&str; 13] = [
 
 /// Settings that keep the web, approvals, and what Codex tells the model of your computer and
 /// skills out of the question.
-const SETTINGS: [&str; 7] = [
+const SETTINGS: [&str; 8] = [
     "web_search=\"disabled\"",
     "approval_policy=\"never\"",
     "skills.include_instructions=false",
@@ -42,27 +44,47 @@ const SETTINGS: [&str; 7] = [
     "include_environment_context=false",
     "include_permissions_instructions=false",
     "include_apps_instructions=false",
+    "project_doc_max_bytes=0",
 ];
 
-/// Runs in an empty folder in `dir`, without your settings or a saved session. The tools Codex
-/// always gives the model are left with nothing to use: a script of them reaches no file,
-/// network or command, and the read-only sandbox refuses a patch. Your own `AGENTS.md` in the
-/// Codex folder is still read; Codex cannot leave it out.
+/// What a command may touch: it reads the folder Codex runs in and the system's own programs,
+/// writes nothing, has no network, and sees none of Archer's environment.
+const SANDBOX: [&str; 4] = [
+    "default_permissions=\"archer\"",
+    "permissions.archer.filesystem={\":minimal\"=\"read\",\":slash_tmp\"=\"deny\",\
+     \":tmpdir\"=\"deny\",\":workspace_roots\"={\".\"=\"read\"}}",
+    "permissions.archer.network={enabled=false}",
+    "shell_environment_policy={inherit=\"none\",set={PATH=\"/usr/bin:/bin\"}}",
+];
+
+/// Runs in the folder of the question's files, or without files in an empty folder in `dir` with
+/// no shell, and without your settings or a saved session. The [`SANDBOX`] holds for every tool
+/// Codex gives the model. With `--strict-config` a Codex too old to know the sandbox's settings
+/// fails, where it would otherwise let the model read everything you can. Your own `AGENTS.md`
+/// in the Codex folder is still read; Codex cannot leave it out.
 pub(super) fn command(program: &Path, dir: &Path, question: &Question<'_>) -> io::Result<Command> {
-    let empty = dir.join("empty");
-    fs::create_dir_all(&empty)?;
     let system = kept(dir, "md", question.system)?;
     let schema = kept(dir, "json", &question.schema.to_string())?;
     let mut command = Command::new(program);
     command
         .args(["exec", "--model", Provider::Codex.model(), "--json", "--color", "never"])
-        .args(["--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check"])
+        .args(["--strict-config", "--ephemeral", "--skip-git-repo-check"])
         .args(["--ignore-user-config", "--ignore-rules", "--no-subagents"]);
     for feature in FEATURES_OFF {
         command.args(["--disable", feature]);
     }
-    for setting in SETTINGS {
+    for setting in SETTINGS.iter().chain(&SANDBOX) {
         command.args(["-c", setting]);
+    }
+    if let Some(files) = question.files {
+        command.current_dir(files);
+    } else {
+        for feature in SHELL_FEATURES {
+            command.args(["--disable", feature]);
+        }
+        let empty = dir.join("empty");
+        fs::create_dir_all(&empty)?;
+        command.current_dir(empty);
     }
     command
         .args(["-c", &format!("model_reasoning_effort=\"{EFFORT}\"")])
@@ -71,8 +93,7 @@ pub(super) fn command(program: &Path, dir: &Path, question: &Question<'_>) -> io
         .arg(format!("model_instructions_file={}", system.display()))
         .arg("--output-schema")
         .arg(schema)
-        .arg("-")
-        .current_dir(empty);
+        .arg("-");
     Ok(command)
 }
 
@@ -167,10 +188,14 @@ mod tests {
     use crate::hosted::{HostedError, HostedModel};
 
     fn ask(codex: &FakeProgram) -> Result<Answer, HostedError> {
+        ask_with(codex, None)
+    }
+
+    fn ask_with(codex: &FakeProgram, files: Option<&Path>) -> Result<Answer, HostedError> {
         let dir = codex.folder().with_file_name("kept");
         let model = HostedModel::new(Provider::Codex, codex.search_path(), &[], dir);
         let schema = json!({ "type": "object" });
-        let question = Question { system: "Review.", prompt: "<diff>", schema: &schema };
+        let question = Question { system: "Review.", prompt: "<diff>", schema: &schema, files };
         model.ask(&question, Duration::from_secs(60))
     }
 
@@ -185,23 +210,49 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_given_nothing_to_use_and_runs_in_an_empty_folder() {
+    fn without_files_codex_is_given_nothing_to_use_and_runs_in_an_empty_folder() {
         let codex = FakeProgram::answering(Provider::Codex, &json!({}));
 
         ask(&codex).unwrap();
 
         let arguments = codex.arguments();
-        assert_eq!(given(&arguments, "--sandbox"), "read-only");
         assert_eq!(given(&arguments, "--model"), "gpt-6-luna");
         for argument in ["--ephemeral", "--ignore-user-config", "--ignore-rules", "--no-subagents"]
         {
             assert!(arguments.lines().any(|given| given == argument), "{argument}");
         }
+        assert_sandboxed(&arguments);
         for feature in ["shell_tool", "unified_exec", "hooks", "plugins", "apps", "view_image"] {
             assert!(arguments.contains(&format!("--disable\n{feature}\n")), "{feature}");
         }
         assert!(arguments.contains("web_search=\"disabled\"\n"));
         assert_eq!(fs::read_dir(codex.ran_in()).unwrap().count(), 0);
+    }
+
+    /// `--sandbox` would replace the settings, and without `--strict-config` a Codex that does
+    /// not know them would run without them.
+    fn assert_sandboxed(arguments: &str) {
+        assert!(arguments.lines().any(|given| given == "--strict-config"));
+        assert!(arguments.lines().all(|given| given != "--sandbox"));
+        for setting in SANDBOX {
+            assert!(arguments.contains(&format!("-c\n{setting}\n")), "{setting}");
+        }
+    }
+
+    #[test]
+    fn with_files_codex_runs_among_them_with_a_sandboxed_shell() {
+        let codex = FakeProgram::answering(Provider::Codex, &json!({}));
+        let files = codex.folder().with_file_name("checkout");
+        fs::create_dir(&files).unwrap();
+        fs::write(files.join("a.py"), "x = 1").unwrap();
+
+        ask_with(&codex, Some(&files)).unwrap();
+
+        let arguments = codex.arguments();
+        assert_eq!(codex.files(), ["a.py"]);
+        assert_sandboxed(&arguments);
+        assert!(!arguments.contains("shell_tool") && !arguments.contains("unified_exec"));
+        assert!(arguments.contains("--disable\nhooks\n"));
     }
 
     #[test]

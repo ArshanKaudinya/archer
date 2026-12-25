@@ -2275,6 +2275,7 @@ mod tests {
             system: include_str!("../../prompts/rules.md"),
             user,
             schema: &schema,
+            files: None,
             sampling: Sampling {
                 temperature: 0.0,
                 seed: 0,

@@ -1266,17 +1266,30 @@ Sonnet with `"claude"`, or GPT-6 Luna with `"codex"`. The queue, the context, th
 merge, the gate, the store and the delivery stay as they are; steps 2, 3, 5 and 7 of [the
 pipeline](#the-pipeline) become one question.
 
+[`archer reviewer`](commands.md#archer-reviewer) sets it. It is made for one use above all: an
+agent of one vendor writes the code, and a model of another looks for its bugs.
+
 **It sends your code to a hosted model,** through the `claude` or `codex` you are already signed
 in to, and counts as any other use of it. [Asking a hosted model](#asking-a-hosted-model) says
 how. It sends what `archer context` shows for the change: the diff, the code around it, the
 commit message, your requests to the agent that made it, notes, past findings and analyzer
-warnings. Files left out of a review are left out of this. Only your global config turns it on.
+warnings. **The model can also read any other file the reviewed commit holds.** Files left out of
+a review, such as those in `.archerignore`, are left out of this too, as are files over 1 MiB,
+links and everything in `.git`. Only your global config turns it on.
+
+**It reads the project itself.** Most bugs of an agent show only next to code the diff leaves
+out. So Archer copies the files of the reviewed commit to a folder of its own, the model searches
+and opens them there, and the folder is deleted after the review. It sees the commit, never what
+you have changed since, and it can neither run nor change anything.
 
 **One question per call.** It asks for every defect the change introduces, at most 10, in the
-[schema](../crates/archer-core/prompts/hosted.schema.json) Archer checks the answer against. The
-kinds, the screening and the verification exist because a small model needs narrow questions and
-the probability of its answers; a hosted one does not need the first and its program does not
-give the second. A call is planned for 100,000 tokens, so almost any commit is one call.
+[schema](../crates/archer-core/prompts/hosted.schema.json) Archer checks the answer against. For
+each, the model must first write down the `trace` of files and lines it followed to the wrong
+result, what shows the behaviour is `meant`, if anything does, and how it `happens`. A defect the
+model itself calls `contrived` is dropped. The kinds, the screening and the verification exist
+because a small model needs narrow questions and the probability of its answers; a hosted one
+does not need the first and its program does not give the second. A call is planned for 100,000
+tokens, so almost any commit is one call.
 
 **No other model is asked.** Refutation was measured only on a local model's findings, so it does
 not run. Neither do the rules of instruction files and the search for notes by meaning, which ask
@@ -1289,20 +1302,41 @@ up when findings on ordinary commits of this repository were read against the co
 | Provider | Commits | Findings | Held up | Confidence |
 | --- | --- | --- | --- | --- |
 | `claude` | 65 | 34 | 28 | 0.8 |
-| `codex` | 23 | 23 | 5 | 0.2 |
+| `codex` | 55 | 6 | 4 | 0.7 |
 
-**So a finding of `codex` is listed, not pushed.** 0.2 is under the default
-`delivery.min_confidence` of 0.5, so `archer findings` shows it to you and no agent is
-interrupted by it. Set the minimum to 0.2 to have it pushed anyway. The 5 that held up were true
-but small: none was a bug worth fixing. 8 of the others came from one commit of test cases,
-where it took files it was not shown for missing.
+For `codex` those are the findings of medium severity or higher, which can be pushed, from asking
+its program directly with this prompt and the same files, without the rest of Archer's context. One of the
+other two was trivial and one was wrong. Before it could read files and had to trace each defect,
+5 of its 23 findings on 23 commits held up, and none was pushed. The 0.8 of `claude` is from
+before it could read files. Both counts are small, so take them as rough.
 
 **When the program fails,** because it is not signed in, reached a usage limit or timed out, the job
 is tried again a few times and then fails, and `archer status` says why. Archer never falls back
 to the local model or to the other provider, whose findings are not comparable. Without the
-program at all, reviews wait until there is one.
+program at all, reviews wait until there is one. A new Claude Code or Codex session starts with a
+line that tells you when nothing is being reviewed, and why, because otherwise it would look the
+same as commits without bugs.
 
-**Measured**, with `archer-evals --provider`, one run of each case:
+**Measured** on commits of this repository, one review each, with a built Archer:
+
+| Provider | Commits | Got a finding | Notes |
+| --- | --- | --- | --- |
+| `codex` | 23 that put back a bug this project had fixed | 22 | 20 name the bug. About 17 would be pushed: the others are of low severity or marked [dictated](#gate) |
+| `codex` | 8 ordinary ones | 3 | None would be pushed |
+| `claude` | 2 that put back a bug | 2 | Both pushed |
+| `claude` | 4 ordinary ones | 2 | 1 of them would be pushed: 3 findings, 2 on the same defect, all true of that commit |
+
+Commits that put back a bug are easier than ones where a bug hides among other work: some also take
+out the comment that explained the fix. A free ChatGPT plan ran out during these measurements,
+which is why there are not more ordinary commits.
+
+**Time and cost.** A review with `codex` took 18 to 42 seconds, and with `claude` half a minute to
+three minutes. Reading files costs: the 6 commits above cost 21 cents to $1.12 with `claude`, 32
+cents at the median, where a typical commit was 6 cents before. `codex` does not say what it
+costs, but each review reads tens of thousands of tokens, and **a free ChatGPT plan covers a
+limited number of reviews**. Once it is used up, nothing is reviewed until it renews.
+
+**Before it could read files**, `archer-evals --provider` gave, with one run of each case:
 
 | Set | Provider | Defects found | False findings | Cases without a defect that got one |
 | --- | --- | --- | --- | --- |
@@ -1311,36 +1345,32 @@ program at all, reviews wait until there is one.
 | Validation | `claude` | 23 of 24 | 2 | 1 of 12 |
 | Validation | `codex` | 23 of 24 | 4 | 4 of 12 |
 
-The prompt was written for Sonnet, changed once after a look at the development set, and never
-after the validation set. So `codex` finds a planted bug nearly as often, and raises more where
-there is none. Its rows count every finding, as `archer-evals sweep` does at a minimum of 0.2.
+It has not been run again since. Its cases are small projects of a few files, where there is
+little more to read.
 
-**Decision: `codex` is not asked to check its own findings.** On the development set and 25
-ordinary commits, a second question that shows it the findings and has it look for what rules
-each out kept 62 of 67, most of the false ones among them. Telling it that it may be shown only
-part of a change traded those false alarms for others.
-
-The rest was measured with `claude` only. On 23 commits that put back a real bug this project
-had fixed, 22 got a finding that names the bug. 3 of those were report-only: 1 for its low
-severity, 2 because their words also stand in the reviewed text, so that they are marked
-[dictated](#gate). That was judged by reading the titles, and such commits are easier than ones
-where a bug hides among other work. They cost 6 cents at the median and $1.52 together. The 0.8
-was measured with a plainer prompt without Archer's context, and has not been measured again
-with this one.
+**Decision: a hosted model is not asked to check its own findings.** On the development set and 25
+ordinary commits, a second question that shows `codex` the findings and has it look for what rules
+each out kept 62 of 67, most of the false ones among them. Having it trace each defect while it
+can still open the files did what the second question did not.
 
 ### Asking a hosted model
 
 Archer holds no key and opens no connection of its own: it runs the provider's program, which you
 installed and signed in to. It is looked for on Archer's `PATH`, only outside the repository, and
 `codex` also in the ChatGPT app for macOS, which comes with one. Nothing in the prompt can make it
-do more than answer, since it gets nothing to do more with:
+do more than read the folder of files it is given and answer:
 
-- **`claude`** runs in an empty folder with no tools, settings, hooks, MCP servers or saved session.
-- **`codex`** runs in an empty folder without your settings, rules, hooks, plugins, web search,
-  shell or saved session, in its read-only sandbox. It has no switch that takes every tool away.
-  What stays is a script runner without files, network or commands, and a patch tool the sandbox
-  refuses. When a stand-in for the model called each of them, nothing was read or written. That
-  was checked with version 0.179.0: check again when Codex gains a tool.
+- **`claude`** runs in that folder with three tools, which read, search and list files, and without
+  settings, hooks, MCP servers or a saved session. It refused to read outside the folder.
+- **`codex`** runs in that folder without your settings, rules, hooks, plugins, web search or saved
+  session. It reads files with shell commands, which its sandbox lets read only the folder and the
+  system's own programs. They see none of your environment. Reading your home folder or `/tmp`,
+  writing anywhere and using the network were each tried and refused, with version 0.179.0 on
+  macOS; Linux was not tried. A `codex` too old for this sandbox refuses to start rather than run
+  without it.
+
+The [request check](#the-request-check) gives no files: its model runs in an empty folder, `claude`
+without any tool and `codex` without its shell.
 
 `codex` also sends your own `AGENTS.md` in the Codex folder, if you have one, because it cannot be
 told not to. It says nothing about cost, so Archer reports none.

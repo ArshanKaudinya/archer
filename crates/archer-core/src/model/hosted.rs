@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{AnsweredBy, Backend, ChatRequest, ChatResponse, ModelError, StopReason};
+use crate::checkout::Checkout;
 use crate::hosted::{HostedError, HostedModel, Provider, Question};
 
 /// It answers in JSON but cannot say how probable an answer was, so it refuses
@@ -37,8 +38,12 @@ impl Hosted {
 impl Backend for Hosted {
     /// The sampling is not sent: no provider's program has such options.
     fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
-        let question =
-            Question { system: request.system, prompt: request.user, schema: request.schema };
+        let question = Question {
+            system: request.system,
+            prompt: request.user,
+            schema: request.schema,
+            files: request.files.map(Checkout::folder),
+        };
         let time = request.time_limit.map_or(self.timeout, |limit| limit.min(self.timeout));
         let answer = self.model.ask(&question, time)?;
         Ok(ChatResponse {
@@ -73,6 +78,7 @@ mod tests {
             system: "Review.",
             user: "<diff>",
             schema: &json!({ "type": "object" }),
+            files: None,
             sampling: Sampling {
                 temperature: 0.0,
                 seed: 0,

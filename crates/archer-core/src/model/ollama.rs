@@ -591,6 +591,7 @@ mod tests {
             system: "You review code.",
             user: "Review this diff.",
             schema,
+            files: None,
             sampling: Sampling {
                 temperature: 0.5,
                 seed: 7,

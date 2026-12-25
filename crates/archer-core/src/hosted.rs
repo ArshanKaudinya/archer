@@ -65,7 +65,8 @@ impl Provider {
     }
 
     /// Asks `question`, which is given on stdin, with nothing the model could use to do
-    /// anything but answer. What the program reads besides is written in `dir`.
+    /// anything but read the question's files and answer. What the program reads besides is
+    /// written in `dir`.
     fn command(self, program: &Path, dir: &Path, question: &Question<'_>) -> io::Result<Command> {
         match self {
             Provider::Claude => claude::command(program, dir, question),
@@ -88,6 +89,9 @@ pub(crate) struct Question<'a> {
     /// The JSON schema of the answer. Every object in it requires each of its properties and
     /// allows no other, or `OpenAI` refuses it.
     pub(crate) schema: &'a Value,
+    /// The folder the model may search and read before it answers, and nothing outside it.
+    /// Without one it can only answer.
+    pub(crate) files: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -199,8 +203,8 @@ impl HostedModel {
         self.find().is_ok()
     }
 
-    /// Asks `question`. Nothing the prompt holds can make the program do anything but answer,
-    /// and no hook of Archer's runs because of it.
+    /// Asks `question`. Nothing the prompt or the files hold can make the program do anything
+    /// but read those files and answer, and no hook of Archer's runs because of it.
     pub(crate) fn ask(
         &self,
         question: &Question<'_>,
@@ -215,6 +219,9 @@ impl HostedModel {
         for variable in REPOSITORY_ENV_VARS {
             command.env_remove(variable);
         }
+        // The program runs git where it starts. The files there may be made to look like a
+        // repository, whose config can name commands, so no folder is one.
+        command.env("GIT_DIR", "/dev/null");
         let limits =
             Limits { time, stdout_bytes: MAX_STDOUT_BYTES, stderr_bytes: MAX_STDERR_BYTES };
         let finished =

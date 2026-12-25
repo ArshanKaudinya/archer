@@ -14,6 +14,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use super::activity::{Activity, ReviewStage};
 use super::closing::{self, Closed};
 use super::repository::{self, OpenError};
+use crate::checkout::{Checkout, CheckoutError};
 use crate::config::{Config, ConfigWarning};
 use crate::context::code;
 use crate::context::item::{Item, Source};
@@ -32,9 +33,9 @@ use crate::model::{AnsweredBy, Backend, Cached, ModelError, Probability, Timings
 use crate::queue::{self, Job, JobId, QueueError, RepoId, Target};
 use crate::review::lookup::{self, Lookup};
 use crate::review::{
-    self, CallOutcome, Claim, ContextSummary, Deadline, Dropped, Found, Model, ModelCall, NoReply,
-    NothingToReview, Recovery, Refutation, RefutationVerdict, Review, ReviewError, SkipCause,
-    Stage, Triage, Unfinished, refute, triage,
+    self, CallOutcome, Claim, ContextSummary, Deadline, Dropped, Found, Method, Model, ModelCall,
+    NoReply, NothingToReview, Recovery, Refutation, RefutationVerdict, Review, ReviewError,
+    SkipCause, Stage, Triage, Unfinished, refute, triage,
 };
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -443,14 +444,22 @@ fn review_and_store(
     }
     progress.began(ReviewStage::Context);
     let context = context_of(store, reviewer, &repo, job, &changed, deadline, started)?;
-    let (mut review, mut cache_errors) =
-        match run_review(store, reviewer, &repo, &context, deadline, &on_ask, started) {
-            Ok(ran) => ran,
-            Err(Unfinished { error, calls }) => {
-                keep_failed_calls(store, reviewer, job.id, &calls, finished());
-                return Err(error.into());
-            }
-        };
+    let files = match context.method {
+        Method::ByKind(_) => None,
+        Method::Hosted(_) => {
+            let folder = reviewer.cache_dir.join("checkout");
+            Some(Checkout::create(&repo, &changed.head, &changed.exclusions, folder)?)
+        }
+    };
+    let reviewing =
+        Reviewing { repo: &repo, context: &context, files: files.as_ref(), deadline, now: started };
+    let (mut review, mut cache_errors) = match run_review(store, reviewer, &reviewing, &on_ask) {
+        Ok(ran) => ran,
+        Err(Unfinished { error, calls }) => {
+            keep_failed_calls(store, reviewer, job.id, &calls, finished());
+            return Err(error.into());
+        }
+    };
     // The refutation was measured only against a local model's findings.
     if reviewer.config.review.refute && reviewer.config.model.provider.is_none() {
         let read = |path: &str| refute::read_from_tree(&repo, &changed.head, path);
@@ -1295,19 +1304,28 @@ fn note_embedder(config: &Config) -> Result<NoteEmbedder, ModelError> {
     NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout)
 }
 
-/// Reviews `context` through the call cache, unless the config turns it off, within
-/// `deadline`, and counts the cache's reads and writes that failed. Only review calls are
+/// The change a job reviews, and what the review reads.
+#[derive(Clone, Copy)]
+struct Reviewing<'a> {
+    repo: &'a Repo,
+    context: &'a Context,
+    /// The files a hosted model may read.
+    files: Option<&'a Checkout>,
+    deadline: &'a Deadline<'a>,
+    now: Timestamp,
+}
+
+/// Reviews a change through the call cache, unless the config turns it off, within
+/// its deadline, and counts the cache's reads and writes that failed. Only review calls are
 /// cached here: the rules of instruction files have their own cache. The whole-change pass's
-/// lookups read `repo` and the job's own connection, between model calls.
+/// lookups read the repository and the job's own connection, between model calls.
 fn run_review(
     store: &mut Store,
     reviewer: &Reviewer<'_>,
-    repo: &Repo,
-    context: &Context,
-    deadline: &Deadline<'_>,
+    reviewing: &Reviewing<'_>,
     on_ask: &dyn Fn(Stage),
-    now: Timestamp,
 ) -> Result<(Review, u32), Unfinished> {
+    let Reviewing { repo, context, files, deadline, now } = *reviewing;
     let config = reviewer.config;
     let threshold = config.delivery.threshold;
     let embedder = || note_embedder(config);
@@ -1316,12 +1334,12 @@ fn run_review(
         let store = RefCell::new(store);
         let lookups = |lookup: &Lookup| sources.run(&mut store.borrow_mut(), lookup);
         let model = Model { backend: reviewer.backend, on_ask };
-        return Ok((review::review(model, context, &lookups, deadline, threshold)?, 0));
+        return Ok((review::review(model, context, &lookups, files, deadline, threshold)?, 0));
     }
     let cached = Cached::new(reviewer.backend, store, now);
     let lookups = |lookup: &Lookup| cached.with_store(|store| sources.run(store, lookup));
     let model = Model { backend: &cached, on_ask };
-    let review = review::review(model, context, &lookups, deadline, threshold)?;
+    let review = review::review(model, context, &lookups, files, deadline, threshold)?;
     Ok((review, cached.errors()))
 }
 
@@ -1483,6 +1501,8 @@ enum Failure {
     Git(#[from] GitError),
     #[error(transparent)]
     Diff(#[from] DiffError),
+    #[error("{0}")]
+    CopyingFiles(CheckoutError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("the model server stopped answering while the context was read: {0}")]
@@ -1502,6 +1522,15 @@ impl From<ContextError> for Failure {
             ContextError::Git(error) => Failure::Git(error),
             ContextError::Diff(error) => Failure::Diff(error),
             ContextError::Store(error) => Failure::Store(error),
+        }
+    }
+}
+
+impl From<CheckoutError> for Failure {
+    fn from(error: CheckoutError) -> Self {
+        match error {
+            CheckoutError::Git(error) => Failure::Git(error),
+            io @ CheckoutError::Io { .. } => Failure::CopyingFiles(io),
         }
     }
 }
@@ -1538,6 +1567,8 @@ fn kind(failure: &Failure) -> Kind {
             // Installing git fixes it, without any change to the repository.
             | GitError::GitNotFound,
         )
+        // A full disk, for one, may have room again.
+        | Failure::CopyingFiles(_)
         // Rules or notes would be missing from a review now, and never added after.
         | Failure::ModelOutage(_)
         // A model server that answers nothing in minutes is stuck, not done reviewing.
@@ -6157,6 +6188,7 @@ mod tests {
     fn hosted_defect(evidence: &str) -> Value {
         json!({
             "path": "calc.py", "evidence": evidence, "line_start": 2, "line_end": 2,
+            "trace": "calc.py:2", "meant": "", "happens": "ordinary",
             "title": "The total is one too low", "body": "One is taken from the sum.",
             "category": "logic", "severity": "high",
         })
@@ -6180,6 +6212,8 @@ mod tests {
         assert_eq!((summary.inserted, summary.dropped), (1, 1));
         assert_eq!(summary.cost_micros, Some(12_000));
         assert!(claude.prompt().contains("The last item is a header."), "{}", claude.prompt());
+        assert_eq!(claude.files(), ["calc.py"], "the files it could read");
+        assert!(!claude.ran_in().exists(), "their copy is gone");
         let [finding] = findings(&store).try_into().unwrap();
         assert_eq!((finding.pass, finding.model.as_str()), (Pass::Hosted, "claude-sonnet-5-6"));
         assert_eq!((finding.gate, finding.line_start), (Gate::Deliver, 2));
@@ -6187,7 +6221,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_of_gpt_is_listed_but_does_not_interrupt_an_agent() {
+    fn a_finding_of_gpt_reaches_the_agent() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
         let codex = FakeProgram::answering(
@@ -6199,8 +6233,7 @@ mod tests {
         run_hosted(&hosted(Provider::Codex), &mut store, &codex, &job).unwrap();
 
         let [finding] = findings(&store).try_into().unwrap();
-        assert_eq!((finding.gate, finding.model.as_str()), (Gate::Report, "gpt-6-luna"));
-        assert!((finding.confidence - 0.2).abs() < f64::EPSILON);
+        assert_eq!((finding.gate, finding.model.as_str()), (Gate::Deliver, "gpt-6-luna"));
     }
 
     #[test]

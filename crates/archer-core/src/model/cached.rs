@@ -344,6 +344,7 @@ mod tests {
             system: "system",
             user: "user",
             schema,
+            files: None,
             sampling: Sampling {
                 temperature: 0.0,
                 seed: 0,

@@ -115,7 +115,8 @@ pub(super) struct Reply {
 
 /// Asks `model` about `asked`.
 pub(super) fn ask(model: &HostedModel, asked: &Asked<'_>) -> Result<Reply, HostedError> {
-    let question = Question { system: SYSTEM, prompt: &asked.prompt(), schema: &schema() };
+    let question =
+        Question { system: SYSTEM, prompt: &asked.prompt(), schema: &schema(), files: None };
     let answered = model.ask(&question, TIME)?;
     let answer: Answer = serde_json::from_value(answered.value).map_err(|error| {
         let detail = escape::for_display(&error.to_string()).into_owned();

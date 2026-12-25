@@ -149,6 +149,7 @@ pub(super) fn review_change(
     };
     let asking = Asking {
         model,
+        files: None,
         deadline: *deadline,
         context_tokens: start.context_tokens,
         essential_always: false,

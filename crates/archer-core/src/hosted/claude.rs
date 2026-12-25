@@ -9,17 +9,22 @@ use serde_json::Value;
 
 use super::{Answer, NoAnswer, Provider, Question};
 
-/// Runs in `dir`, which stays empty, with no tools, hooks, settings, MCP servers or saved
+/// The tools that read files. In `dontAsk` mode they are refused outside the folder it runs in.
+const READING: &str = "Read,Grep,Glob";
+
+/// Runs in the folder of the question's files with the tools that read them, or without files
+/// in `dir`, which stays empty, with no tools. It has no hooks, settings, MCP servers or saved
 /// session.
 #[expect(clippy::unnecessary_wraps, reason = "the other provider writes files for its command")]
 pub(super) fn command(program: &Path, dir: &Path, question: &Question<'_>) -> io::Result<Command> {
     let mut command = Command::new(program);
     command
-        .args(["-p", "--model", Provider::Claude.model(), "--tools", "", "--strict-mcp-config"])
+        .args(["-p", "--model", Provider::Claude.model(), "--strict-mcp-config"])
+        .args(["--tools", question.files.map_or("", |_| READING), "--permission-mode", "dontAsk"])
         .args(["--setting-sources", "", "--no-session-persistence"])
         .args(["--disable-slash-commands", "--no-chrome", "--system-prompt", question.system])
         .args(["--output-format", "json", "--json-schema", &question.schema.to_string()])
-        .current_dir(dir);
+        .current_dir(question.files.unwrap_or(dir));
     Ok(command)
 }
 
@@ -74,5 +79,50 @@ impl Usage {
         self.uncached_input
             .saturating_add(self.newly_cached_input)
             .saturating_add(self.cached_input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::hosted::HostedModel;
+    use crate::hosted::fake::FakeProgram;
+
+    /// The tools and the permission mode `claude` was given, and the files where it ran.
+    fn given(files: &[&str]) -> (String, Vec<String>) {
+        let claude = FakeProgram::answering(Provider::Claude, &json!({}));
+        let folder = claude.folder().with_file_name("checkout");
+        fs::create_dir(&folder).unwrap();
+        for file in files {
+            fs::write(folder.join(file), "").unwrap();
+        }
+        let dir = claude.folder().with_file_name("kept");
+        let model = HostedModel::new(Provider::Claude, claude.search_path(), &[], dir);
+        let question = Question {
+            system: "Review.",
+            prompt: "<diff>",
+            schema: &json!({}),
+            files: (!files.is_empty()).then_some(folder.as_path()),
+        };
+
+        model.ask(&question, Duration::from_secs(60)).unwrap();
+
+        let arguments = claude.arguments();
+        let tools = arguments.lines().skip_while(|argument| *argument != "--tools");
+        (tools.skip(1).take(3).collect::<Vec<_>>().join(" "), claude.files())
+    }
+
+    #[test]
+    fn claude_can_only_read_and_only_the_files_it_is_given() {
+        assert_eq!(
+            given(&["a.py"]),
+            ("Read,Grep,Glob --permission-mode dontAsk".to_owned(), vec!["a.py".to_owned()])
+        );
+        assert_eq!(given(&[]), (" --permission-mode dontAsk".to_owned(), vec![]));
     }
 }

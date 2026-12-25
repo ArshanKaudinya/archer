@@ -49,7 +49,8 @@ impl FakeProgram {
         fs::write(dir.path().join("printed"), printed).unwrap();
         let script = format!(
             "#!/bin/sh\necho asked >> '{folder}/questions'\n\
-             printf '%s\\n' \"$@\" > '{folder}/arguments'\npwd > '{folder}/ran-in'\ncat > '{folder}/prompt'\n\
+             printf '%s\\n' \"$@\" > '{folder}/arguments'\npwd > '{folder}/ran-in'\n\
+             find . -type f > '{folder}/files'\ncat > '{folder}/prompt'\n\
              cat '{folder}/printed'\nexit {status}\n"
         );
         // Written by a child process, so that no other thread's child can hold it open for
@@ -82,6 +83,14 @@ impl FakeProgram {
     /// The folder it last ran in.
     pub(crate) fn ran_in(&self) -> PathBuf {
         PathBuf::from(fs::read_to_string(self.dir.path().join("ran-in")).unwrap().trim_end())
+    }
+
+    /// The files in the folder it last ran in, sorted.
+    pub(crate) fn files(&self) -> Vec<String> {
+        let files = fs::read_to_string(self.dir.path().join("files")).unwrap();
+        let mut files: Vec<String> = files.lines().map(|path| path[2..].to_owned()).collect();
+        files.sort();
+        files
     }
 
     /// How many questions it was asked.

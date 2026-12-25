@@ -119,7 +119,8 @@ embedding search is used only for prose.
    code that prevents the defect, before a deliverable finding is kept or dropped.
 
 With `model.provider` set, a hosted model reviews instead: one question takes the place of steps 2,
-3, 5 and 7, and refutation does not run. [review.md](review.md#the-hosted-review) has the design.
+3, 5 and 7, and refutation does not run. The model gets a read-only copy of the reviewed commit's
+files, made for the review and deleted after it. [review.md](review.md#the-hosted-review) has the design.
 
 ### Request check
 

@@ -114,14 +114,14 @@ impl Claim {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ListedDefect {
-    path: String,
-    evidence: String,
-    line_start: u32,
-    line_end: u32,
-    title: String,
-    body: String,
-    category: Category,
-    severity: Severity,
+    pub(super) path: String,
+    pub(super) evidence: String,
+    pub(super) line_start: u32,
+    pub(super) line_end: u32,
+    pub(super) title: String,
+    pub(super) body: String,
+    pub(super) category: Category,
+    pub(super) severity: Severity,
 }
 
 /// The claims of an answer that lists defects.

@@ -21,6 +21,7 @@ pub(crate) use replay::Replay;
 #[cfg(any(test, feature = "test-support"))]
 pub use replay_embedder::ReplayEmbedder;
 
+use crate::checkout::Checkout;
 use crate::config::ModelConfig;
 pub use crate::hosted::{HostedError, Provider};
 
@@ -33,6 +34,8 @@ pub struct ChatRequest<'a> {
     pub(crate) user: &'a str,
     /// The JSON schema the model's answer is constrained to.
     pub(crate) schema: &'a serde_json::Value,
+    /// The files the model may read before it answers, if any. Only a hosted model can.
+    pub(crate) files: Option<&'a Checkout>,
     /// How the model samples its answer.
     pub(crate) sampling: Sampling,
     /// The most time the call may take, when that is less than the backend's own time limit;
@@ -412,6 +415,9 @@ pub(crate) fn request_key(request: &ChatRequest<'_>) -> String {
     hasher.update(&request.sampling.seed.to_le_bytes());
     hasher.update(&request.sampling.context_tokens.to_le_bytes());
     hasher.update(&request.sampling.answer_tokens.to_le_bytes());
+    if let Some(files) = request.files {
+        hash_with_length(&mut hasher, files.revision());
+    }
     hasher.finalize().to_hex().to_string()
 }
 
@@ -466,7 +472,7 @@ mod tests {
         Sampling { temperature: 0.0, seed: 0, context_tokens: 8192, answer_tokens: 2048 };
 
     fn key_of(system: &str, user: &str, schema: &serde_json::Value, sampling: Sampling) -> String {
-        request_key(&ChatRequest { system, user, schema, sampling, time_limit: None })
+        request_key(&ChatRequest { system, user, schema, files: None, sampling, time_limit: None })
     }
 
     #[test]
@@ -510,6 +516,7 @@ mod tests {
             system: "s",
             user: "u",
             schema: &schema,
+            files: None,
             sampling: SAMPLING,
             time_limit,
         };
@@ -517,6 +524,27 @@ mod tests {
             request_key(&request(None)),
             request_key(&request(Some(Duration::from_secs(12))))
         );
+    }
+
+    #[test]
+    fn request_key_tells_apart_the_files_the_model_could_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let schema = json!({});
+        let key = |revision: Option<&str>| {
+            let files = revision.map(|name| Checkout::empty(dir.path().join(name), name));
+            request_key(&ChatRequest {
+                system: "s",
+                user: "u",
+                schema: &schema,
+                files: files.as_ref(),
+                sampling: SAMPLING,
+                time_limit: None,
+            })
+        };
+
+        assert_eq!(key(Some("a")), key(Some("a")));
+        assert_ne!(key(Some("a")), key(Some("b")));
+        assert_ne!(key(Some("a")), key(None));
     }
 
     #[test]

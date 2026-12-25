@@ -31,6 +31,7 @@ that read and write it, see [commands.md](commands.md).
 | Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
 | Analyzer builds   | `$XDG_CACHE_HOME/archer/<hash>/` (`~/.cache/archer/`)           | clippy's and tsc's build folders, one per repository, named by a hash of its git common dir. clippy's is roughly the size of a debug build; safe to delete |
 | Hosted review     | `$XDG_CACHE_HOME/archer/claude/` or `codex/`                    | What [the provider's program](review.md#asking-a-hosted-model) needs, only with `model.provider` set: an empty folder to run in and, for `codex`, the instructions and the schema as files |
+| Files under review | `$XDG_CACHE_HOME/archer/checkout/`                             | A copy of the reviewed commit's files, for a hosted model to read, there only while it reviews; safe to delete |
 | Request check     | `$XDG_CACHE_HOME/archer/request-check/`                         | The same for the request check, in a folder named for the provider, only with `request_check.enabled` on |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
 | Notes             | `<repo>/.archer/notes/*.md`                                     | The default `notes.dir`; see [Notes](#notes); safe to commit |

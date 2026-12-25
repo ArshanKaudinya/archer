@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::checkout::Checkout;
 use crate::context::budget::{self, Chunk, Packed, Window};
 use crate::context::code::CodeItems;
 use crate::context::item::{Item, Source};
@@ -619,7 +620,8 @@ pub(crate) struct Unfinished {
 /// describes. The calls are asked most valuable first, as [`by_value`] orders them. The passes
 /// are the context's, chosen by its triage. A call whose prompt the model server may have cut
 /// is reported as [`Dropped::Truncated`] and asked again smaller, once. A risky or cross-file
-/// change then gets the whole-change pass, whose lookups `lookups` answers. Then the findings
+/// change then gets the whole-change pass, whose lookups `lookups` answers. A hosted model is
+/// instead asked once for each call, and may read `files` before it answers. Then the findings
 /// about the same defect are merged into one, each worded by one claim as the gate at
 /// `threshold` weighs them, and each finding gathers the context's analyzer warnings on its
 /// lines.
@@ -639,6 +641,7 @@ pub(crate) fn review(
     model: Model<'_>,
     context: &Context,
     lookups: &dyn Fn(&lookup::Lookup) -> Item,
+    files: Option<&Checkout>,
     deadline: &Deadline<'_>,
     threshold: Threshold,
 ) -> Result<Review, Unfinished> {
@@ -649,6 +652,7 @@ pub(crate) fn review(
     for (asked, index) in by_value(&context.calls).into_iter().enumerate() {
         let asking = Asking {
             model,
+            files,
             deadline: *deadline,
             context_tokens: budget.context_tokens,
             essential_always: asked == 0,
@@ -999,6 +1003,7 @@ pub(crate) fn capped_request(
         system: prompt.system,
         user: &prompt.user,
         schema: prompt.schema,
+        files: None,
         sampling: Sampling { temperature, seed, context_tokens, answer_tokens },
         time_limit: None,
     }
@@ -1464,6 +1469,8 @@ struct Cut {
 #[derive(Clone, Copy)]
 struct Asking<'a> {
     model: Model<'a>,
+    /// The files the model may read before it answers.
+    files: Option<&'a Checkout>,
     deadline: Deadline<'a>,
     /// The window of every call.
     context_tokens: u32,
@@ -1523,9 +1530,10 @@ fn timed_call<R>(
 }
 
 /// Adds a prompt of `bytes` that the model read whole as `prompt_tokens` to what `review`
-/// measured, unless the answer was cached and so measured before.
+/// measured, unless the answer was cached and so measured before, or the tokens of a hosted
+/// model also count the files it read.
 fn measure(review: &mut Review, answered_by: AnsweredBy, bytes: u64, prompt_tokens: u32) {
-    if answered_by != AnsweredBy::Cache {
+    if matches!(answered_by, AnsweredBy::Model(_)) {
         review.whole_prompt_bytes += bytes;
         review.whole_prompt_tokens += u64::from(prompt_tokens);
     }
@@ -1547,7 +1555,10 @@ fn ask<T>(
     let bytes = u64::try_from(prompt.bytes()).unwrap_or(u64::MAX);
     let mut problems = Vec::with_capacity(SEEDS.len());
     for seed in SEEDS {
-        let request = capped_request(prompt, seed, context_tokens, answer_tokens);
+        let request = ChatRequest {
+            files: asking.files,
+            ..capped_request(prompt, seed, context_tokens, answer_tokens)
+        };
         let answer = timed_call(
             asking,
             stage,
@@ -1765,7 +1776,13 @@ index 1111111..2222222 100644
     fn asking<'a>(backend: &'a dyn Backend, budget: &Budget) -> Asking<'a> {
         let context_tokens = budget.context_tokens;
         let model = Model { backend, on_ask: &|_| {} };
-        Asking { model, deadline: Deadline::never(), context_tokens, essential_always: false }
+        Asking {
+            model,
+            files: None,
+            deadline: Deadline::never(),
+            context_tokens,
+            essential_always: false,
+        }
     }
 
     /// Reviews `files` in one call that reads all of `context`, as `asking` says.

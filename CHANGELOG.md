@@ -19,11 +19,13 @@ your shell prompt, desktop notifications and git notes.
 - `model.provider`, unset by default, has a hosted model review your commits in place of the
   local one: Claude Sonnet through your own `claude`, or GPT-6 Luna through your own `codex`,
   for which a free ChatGPT plan is enough. It asks one question a commit and needs no Ollama.
-  Each found 23 of the 24 planted bugs of the validation set, Claude with 2 false findings and
-  GPT with 4. On ordinary commits few of GPT's findings held up, so Archer lists them without
-  interrupting your agent. It sends each change and its context to that model, at about 6 cents
-  for a typical commit with Claude, so only your global config turns it on. The engine says what
-  a review cost when the program does, and `archer-evals --provider` measures it.
+  The model reads the files of the reviewed commit itself, in a read-only copy, and must trace
+  each bug before it reports it. Of 23 commits that put back a bug of this project, GPT had a
+  finding on 22; on 55 ordinary ones, 4 of its 6 findings of medium severity or higher held up.
+  It sends each change and its context to that model, which can read the commit's other files,
+  so only your global config turns it on. A commit costs about 20 cents to a dollar with Claude,
+  and a free ChatGPT plan covers a limited number. The engine says what a review cost when the
+  program does, and `archer-evals --provider` measures it.
 - `archer reviewer` shows who reviews your commits, and `archer reviewer codex`, `claude` or
   `local` chooses, without editing the config by hand.
 - A new Claude Code or Codex session tells you when your commits are not being reviewed, because

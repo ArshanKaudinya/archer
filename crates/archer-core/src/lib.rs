@@ -13,6 +13,7 @@
 
 pub mod actionable;
 pub mod agent;
+mod checkout;
 pub mod closed_set;
 pub mod config;
 pub mod context;

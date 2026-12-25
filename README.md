@@ -38,6 +38,11 @@ fix the real ones. Your code never leaves your computer unless you
 - Hooks save events to a spool, so commits made while Archer is stopped are reviewed when
   it next starts.
 
+**Has one agent check another, if you want.** `archer reviewer codex` has GPT look for the bugs in
+what Claude commits, through your own ChatGPT plan, and `archer reviewer claude` the other way
+round. The reviewer opens the project's files, read-only, and traces each bug before it reports
+it. That sends your code to its provider, so it is [off until you choose it](#privacy).
+
 **Delivers findings where you work.**
 
 - **Claude Code.** `archer init` adds Archer's hooks, registers its MCP server and offers
@@ -450,8 +455,9 @@ the model server you configure, which is Ollama on `http://127.0.0.1:11434` unle
 it, and, only if you turn on `context.github_issues`, GitHub's `gh` fetching the issue a
 commit links to. Two settings, both off by default, do send code away, to a hosted model:
 Claude through your own `claude`, or GPT through your own `codex`, for which a free ChatGPT plan is
-enough. With `model.provider` set, it reviews your commits in
-place of the local model and finds far more: [what it sends, finds and
+enough until its limit. With `model.provider` set, as [`archer
+reviewer`](docs/commands.md#archer-reviewer) does, it reviews your commits in place of the local
+model, can read the project's other committed files, and finds far more: [what it sends, finds and
 costs](docs/review.md#the-hosted-review). With `request_check.enabled` on, each finished
 Claude Code turn is compared with what you asked for, and [`archer
 gaps`](docs/commands.md#archer-gaps) lists what you did not get and were not told of. [What it

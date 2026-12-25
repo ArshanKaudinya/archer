@@ -391,7 +391,9 @@ mod tests {
         session.answer();
 
         let arguments = fs::read_to_string(session.path("arguments")).unwrap();
-        assert!(arguments.contains("--tools\n\n--strict-mcp-config\n--setting-sources\n\n"));
+        assert!(arguments.contains(
+            "--strict-mcp-config\n--tools\n\n--permission-mode\ndontAsk\n--setting-sources\n\n"
+        ));
         assert!(arguments.contains("--no-session-persistence\n"), "{arguments}");
         assert!(arguments.contains("--model\nclaude-sonnet-5-6\n"), "{arguments}");
         let ran_in = fs::read_to_string(session.path("ran-in")).unwrap();

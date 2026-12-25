@@ -132,7 +132,8 @@ pub(crate) fn refute(
     review: &mut Review,
 ) -> Result<(), ReviewError> {
     let sent = std::mem::take(&mut review.sent);
-    let asking = Asking { model, deadline: *deadline, context_tokens, essential_always: false };
+    let asking =
+        Asking { model, files: None, deadline: *deadline, context_tokens, essential_always: false };
     let refuter = Refuter { asking, diff, read };
     let outcome = refute_sent(&refuter, &sent, refutable, review);
     review.sent = sent;

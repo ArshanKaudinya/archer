@@ -20,7 +20,7 @@ const WHOLE_CHANGE_ANSWER: (u32, &str) =
 const REFUTATION: (u32, &str) =
     (2, "505e31b59369449b2d1f8553e0e2654945cca3e4ca6f671bebbe42cfd1ebfb76");
 /// The hosted model's review, whose version its findings store.
-const HOSTED: (u32, &str) = (1, "b2fe590cbaa917a3e1494c53f1add60d8ded33c8c4fc69d7431258b60d4ac33e");
+const HOSTED: (u32, &str) = (2, "20df99322de96dc8d0d5bff8e909a40c20c0db2c888dba38a2d89d13955b17b6");
 
 fn hash_of(parts: &[&str]) -> String {
     let mut hasher = blake3::Hasher::new();
