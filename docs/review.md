@@ -1362,7 +1362,8 @@ Code session that made commits with your request, and raises only what the commi
 and neither the commit messages nor the agent's last message admits.
 
 **It sends your work to a hosted model,** whichever model reviews: `request_check.provider`
-chooses it, `"claude"` by default or `"codex"`, and [Asking a hosted
+chooses it. Without it, the hosted model that reviews your commits is asked, or Claude when a
+local one does. [Asking a hosted
 model](#asking-a-hosted-model) says how it is asked. What it sends is listed below; a repository
 can never turn it on. The local model was not good enough at it. Choosing the provider that did
 not do the work gives you a second opinion on it.

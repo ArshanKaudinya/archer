@@ -481,6 +481,7 @@ fn prompts_and_session_starts_get_unseen_findings_as_additional_context() {
         [("user-prompt-submit", "UserPromptSubmit"), ("session-start", "SessionStart")]
     {
         let sandbox = Sandbox::new();
+        let _engine = sandbox.engine_socket();
         let mut store = sandbox.store();
         let ids = seed(&mut store, &sandbox, OTHER_COMMIT, true, &[refund()]);
         let input =
@@ -500,6 +501,73 @@ fn prompts_and_session_starts_get_unseen_findings_as_additional_context() {
         assert_silent_success(&second);
         assert!(sandbox.spooled().is_empty(), "{event} reports no event");
     }
+}
+
+/// A Claude session that starts for `source`.
+fn session_start(sandbox: &Sandbox, source: &str) -> Output {
+    let input = with(common(sandbox, "SessionStart"), json!({ "source": source }));
+    sandbox.hook("session-start", &input)
+}
+
+/// Has a review fail for good with `error`.
+fn fail_review(store: &mut Store, sandbox: &Sandbox, error: &str) {
+    let ids = seed(store, sandbox, OTHER_COMMIT, true, &[]);
+    assert_eq!(ids, []);
+    rusqlite::Connection::open(sandbox.database())
+        .unwrap()
+        .execute("UPDATE jobs SET state = 'failed', error = ?1", [error])
+        .unwrap();
+}
+
+#[test]
+fn a_new_session_tells_the_user_when_archer_is_not_running() {
+    let sandbox = Sandbox::new();
+
+    let stopped = session_start(&sandbox, "startup");
+    let resumed = session_start(&sandbox, "compact");
+    let _engine = sandbox.engine_socket();
+    let running = session_start(&sandbox, "startup");
+
+    let output: Value = serde_json::from_str(&stdout(&stopped)).unwrap();
+    assert_eq!(
+        output,
+        json!({ "systemMessage": "Archer is not running, so your commits are not reviewed. Run \
+                                  `archer` in a terminal to start it." })
+    );
+    assert_silent_success(&resumed);
+    assert_silent_success(&running);
+}
+
+#[test]
+fn a_new_session_tells_the_user_when_the_last_review_failed_until_one_succeeds() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    let _engine = sandbox.engine_socket();
+    fail_review(&mut store, &sandbox, "`codex` failed: You've hit your usage limit.");
+
+    let failing = session_start(&sandbox, "startup");
+    seed(&mut store, &sandbox, &fake_commit(7), true, &[]);
+    let reviewed = session_start(&sandbox, "startup");
+
+    let output: Value = serde_json::from_str(&stdout(&failing)).unwrap();
+    assert_eq!(
+        output["systemMessage"],
+        "Archer is not reviewing your commits: `codex` failed: You've hit your usage limit. \
+         `archer status` says more, and `archer reviewer` chooses who reviews."
+    );
+    assert_silent_success(&reviewed);
+}
+
+#[test]
+fn the_note_that_archer_is_not_running_comes_beside_the_findings() {
+    let sandbox = Sandbox::new();
+    seed(&mut sandbox.store(), &sandbox, OTHER_COMMIT, true, &[refund()]);
+
+    let output: Value = serde_json::from_str(&stdout(&session_start(&sandbox, "startup"))).unwrap();
+
+    assert!(output["systemMessage"].as_str().unwrap().contains("not running"), "{output}");
+    let context = output["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(context.starts_with("Archer has 1 finding"), "{context}");
 }
 
 /// Stores a done request check of [`SESSION`] that found `asked`, as the engine does.

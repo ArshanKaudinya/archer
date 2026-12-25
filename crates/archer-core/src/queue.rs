@@ -1563,6 +1563,21 @@ pub fn counts(store: &Store) -> Result<JobCounts, QueueError> {
     })?)
 }
 
+/// The [`last_problem`], if no review has finished since: Archer reviews nothing now, as when a
+/// hosted model's usage limit is reached.
+///
+/// # Errors
+///
+/// As [`last_problem`].
+pub fn problem_since_last_review(store: &Store) -> Result<Option<Problem>, QueueError> {
+    let Some(problem) = last_problem(store)? else { return Ok(None) };
+    let reviewed_since = store.read(|conn| {
+        let sql = "SELECT EXISTS (SELECT 1 FROM jobs WHERE state = 'done' AND updated_at > ?1)";
+        Ok(conn.query_row(sql, [problem.at.as_millis()], |row| row.get(0))?)
+    })?;
+    Ok(if reviewed_since { None } else { Some(problem) })
+}
+
 /// The most recent failure of a job that is not reviewed since: one that failed for good, or
 /// that is tried again.
 ///

@@ -69,7 +69,7 @@ What a session is sent:
   model writes, so it must not be able to steer the agent.
 
 A hook never gets in the agent's way. It exits 0 with no output when there is nothing to
-do, including when the agent works outside a git repository. A real failure also writes
+do or to tell you, including when the agent works outside a git repository. A real failure also writes
 one line to `archer.log` in the state directory.
 
 ### Gaps
@@ -128,7 +128,7 @@ hand. Each runs `archer hook claude <event>`:
 | `PostToolUseFailure`, for `Bash` | The same, for a command that failed after its commit, such as `git commit -m x && cargo test` with a failing test |
 | `Stop` | Reports the end of the turn, so uncommitted changes are reviewed. If there are findings Claude has not seen, Claude keeps working on them instead of stopping, unless the session has had its rounds |
 | `UserPromptSubmit` | Starts the session's rounds over, and adds findings Claude has not seen to your prompt |
-| `SessionStart` | Adds findings Claude has not seen to the start of the session, unless it has had its rounds |
+| `SessionStart` | Adds findings Claude has not seen to the start of the session, unless it has had its rounds. As a new session starts, tells you if your commits are not being reviewed, because the engine is not running or its last review failed |
 
 ```json
 {
@@ -393,7 +393,7 @@ they are not there yet, it says once that `--codex` would add them. Each hook ru
 | `PostToolUse`, for `Bash` | After a command that runs `git commit`, tags the new commit as Codex's, as Claude's hook does, and returns at once |
 | `Stop` | Reports the end of the turn. If the review of a commit the session made is still running, waits for it while the engine runs, at most `delivery.wait_secs` and never more than 20 seconds. Then, if there are findings Codex has not seen, Codex keeps working on them instead of stopping, unless the session has had its [rounds](#rounds) |
 | `UserPromptSubmit` | Starts the session's rounds over, and prints nothing |
-| `SessionStart` | Adds findings Codex has not seen to the start of the session, unless it has had its rounds |
+| `SessionStart` | Adds findings Codex has not seen to the start of the session, unless it has had its rounds. As a new session starts, tells you if your commits are not being reviewed, because the engine is not running or its last review failed |
 
 ```json
 {

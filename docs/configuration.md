@@ -67,7 +67,6 @@ time_budget_secs = 240
 
 [request_check]
 enabled = false
-provider = "claude"
 ```
 
 ## Precedence
@@ -111,7 +110,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `review.refute` | `false` | `true` or `false` | Give each finding that could reach your agent a second call, which must show how it fails or quote the code that prevents it (see [review.md](review.md#refutation)). Off by default, because on the default model it did not remove enough false findings to pay for its time; turn it on to measure it on another model, as `archer-evals --with refutation` does | No: it decides whether findings are checked before they reach your agent |
 | `review.time_budget_secs` | `240` | 30 to 86400 | How long one review may take, from when it starts running, reading its context included. What it has not done by then is skipped, the riskiest files first having been reviewed, and reported. The riskiest call is always screened and its most suspicious kind of defect looked into, so the worst case is reading the context, plus that work, plus what is left of the budget (see [review.md](review.md#time)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot hold up your reviews longer than you allow |
 | `request_check.enabled` | `false` | `true` or `false` | When a turn of a Claude Code session that made commits ends, compare them with what you asked for, and list what you did not get and were not told of in `archer gaps`. **It sends your requests, the agent's messages, and the turn's commits to a hosted model, through your own `claude` or `codex`,** in every repository where Archer is installed, and counts as your own use of it, with `claude` from about 1 cent for a small turn to about 70 for the largest it checks (see [review.md](review.md#the-request-check)) | No: it decides where your code is sent |
-| `request_check.provider` | `"claude"` | `"claude"` or `"codex"` | Whose hosted model the request check asks, as for `model.provider`. Neither setting follows the other | No: it decides where your code is sent |
+| `request_check.provider` | `model.provider`, or `"claude"` without one | `"claude"` or `"codex"` | Whose hosted model the request check asks, as for `model.provider` | No: it decides where your code is sent |
 
 How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
 described in [context.md](context.md). Whether eslint, tsc and clippy may run in a

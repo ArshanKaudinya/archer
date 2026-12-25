@@ -24,13 +24,17 @@ your shell prompt, desktop notifications and git notes.
   interrupting your agent. It sends each change and its context to that model, at about 6 cents
   for a typical commit with Claude, so only your global config turns it on. The engine says what
   a review cost when the program does, and `archer-evals --provider` measures it.
+- `archer reviewer` shows who reviews your commits, and `archer reviewer codex`, `claude` or
+  `local` chooses, without editing the config by hand.
+- A new Claude Code or Codex session tells you when your commits are not being reviewed, because
+  the engine is not running or the last review failed, as when a plan's limit is reached.
 - The request check, off by default, tells you what you asked an agent for, did not get and were
   not told of. When a Claude Code turn that made commits ends, it compares them with your
   request, the commit messages and the agent's last message. `archer gaps` lists what it finds,
   `archer gaps dismiss` takes one off the list, and your next prompt brings it to Claude, who is
   asked to tell you. It sends your requests and commits to a hosted model, so only
   `request_check.enabled` in your global config turns it on, and `request_check.provider`
-  chooses Claude, the default, or GPT.
+  chooses Claude or GPT: by default the one that reviews your commits, or else Claude.
 - `archer` runs the engine in a terminal of its own. It reviews each commit with a local
   model served by Ollama and prints what it reviews and finds. Events that arrive while it
   is stopped are saved and reviewed when it next starts. An event git fails on in its

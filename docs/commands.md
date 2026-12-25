@@ -42,6 +42,7 @@ Every command:
 | [`archer status`](#archer-status) | Says whether the engine, the model and the queue are working |
 | [`archer findings`](#archer-findings) | Lists the findings to act on in this repository, or those you choose |
 | [`archer gaps`](#archer-gaps) | Lists what you asked an agent for, did not get and were not told of |
+| [`archer reviewer`](#archer-reviewer) | Shows or chooses who reviews your commits: a local model, or a hosted one |
 | [`archer show`](#archer-show) | Prints one finding in full |
 | [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
 | [`archer snooze`](#archer-snooze) | Hides a finding for a while |
@@ -923,6 +924,36 @@ and its `error` when the check gave an answer. `dismiss` prints `{"v": 1, "id": 
 
 **Exit status:** 1 outside a git repository, when your config is invalid, or when there is no
 such gap.
+
+## `archer reviewer`
+
+```text
+archer reviewer [local|claude|codex] [--json]
+```
+
+Shows who reviews your commits, or chooses who does from the next one on, in every repository:
+`local` is the model on your computer, `claude` is Claude Sonnet through your own `claude`, and
+`codex` is GPT-6 Luna through your own `codex`. A hosted reviewer is sent your code; [the hosted
+review](review.md#the-hosted-review) says what, and what it finds and costs.
+
+```text
+gpt-6-luna reviews your commits, through `codex`. It is sent each change with its context, and can read the project's committed files, without those Archer leaves out of review. Undo with `archer reviewer local`.
+```
+
+It sets `model.provider` in your [global config](configuration.md) and changes no other line of
+it. A running engine follows with its next review. It does not check that you are signed in: a
+review that fails for that is in [`archer status`](#archer-status), and a new agent session tells
+you.
+
+**JSON:** `provider` is `null` for the local model.
+
+```json
+{"v": 1, "provider": "codex", "model": "gpt-6-luna", "changed": true}
+```
+
+**Exit status:** 1, with nothing changed, when the provider's program is not installed, when your
+config is invalid, or when it sets the provider in a way Archer would have to rewrite, such as
+`model = { … }`; the message then says which line to write.
 
 ## `archer show`
 

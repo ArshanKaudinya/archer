@@ -40,6 +40,8 @@ enum Command {
     Status(command::status::Args),
     /// List findings in this repository.
     Findings(command::findings::Args),
+    /// Show or choose who reviews your commits: a local model, or a hosted one.
+    Reviewer(command::reviewer::Args),
     /// List what you asked an agent for, did not get and were not told of.
     Gaps(command::gaps::Args),
     /// Show one finding in full.
@@ -105,6 +107,7 @@ fn main() -> ExitCode {
         Some(Command::Context(args)) => command::context::run(args, &mut out),
         Some(Command::Status(args)) => command::status::run(&args, &mut out),
         Some(Command::Findings(args)) => command::findings::run(args, &mut out),
+        Some(Command::Reviewer(args)) => command::reviewer::run(&args, &mut out),
         Some(Command::Gaps(args)) => command::gaps::run(&args, &mut out),
         Some(Command::Show(args)) => command::show::run(args, &mut out),
         Some(Command::Resolve(args)) => command::resolve::run(args, &mut out),

@@ -1,5 +1,7 @@
 //! Configuration: defaults, the global and repository files, and environment overrides.
 
+mod reviewer;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
@@ -8,6 +10,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use reviewer::{ChooseReviewerError, choose_reviewer};
 use serde::Deserialize;
 
 use crate::context::analyzers::Analyzer;
@@ -166,7 +169,7 @@ pub struct RequestCheckConfig {
     /// Whether the commits of an agent's finished turn are sent, with your requests and the
     /// agent's report, to a hosted model.
     pub enabled: bool,
-    /// Whose hosted model.
+    /// Whose hosted model: the one that reviews commits, unless you choose another.
     pub provider: Provider,
 }
 
@@ -910,7 +913,7 @@ struct Settings {
     review_refute: Setting<bool>,
     time_budget_secs: Setting<u64>,
     request_check: Setting<bool>,
-    request_check_provider: Setting<Provider>,
+    request_check_provider: Setting<Option<Provider>>,
 }
 
 impl Default for Settings {
@@ -939,7 +942,7 @@ impl Default for Settings {
             review_refute: Setting::built_in(DEFAULT_REVIEW_REFUTE),
             time_budget_secs: Setting::built_in(DEFAULT_TIME_BUDGET_SECS),
             request_check: Setting::built_in(DEFAULT_REQUEST_CHECK),
-            request_check_provider: Setting::built_in(DEFAULT_REQUEST_CHECK_PROVIDER),
+            request_check_provider: Setting::built_in(None),
         }
     }
 }
@@ -1051,7 +1054,7 @@ impl Settings {
     fn apply_request_check(&mut self, table: RequestCheckTable, origin: &Origin) {
         let RequestCheckTable { enabled, provider } = table;
         self.request_check.apply(enabled, origin);
-        self.request_check_provider.apply(provider, origin);
+        self.request_check_provider.apply(provider.map(Some), origin);
     }
 
     fn validate(self) -> Result<Config, ConfigError> {
@@ -1131,7 +1134,10 @@ impl Settings {
             review: validate_review(review_cache.value, review_refute.value, time_budget_secs)?,
             request_check: RequestCheckConfig {
                 enabled: request_check.value,
-                provider: request_check_provider.value,
+                provider: request_check_provider
+                    .value
+                    .or(provider.value)
+                    .unwrap_or(DEFAULT_REQUEST_CHECK_PROVIDER),
             },
         })
     }
@@ -2379,6 +2385,10 @@ mod tests {
         let file = Some((Path::new("/config.toml"), by_default));
         let default = resolve(file, None, env(&[])).unwrap().config.request_check.provider;
         assert_eq!(default, Provider::Claude);
+        let reviewed_by_codex = "[model]\nprovider = \"codex\"\n";
+        let file = Some((Path::new("/config.toml"), reviewed_by_codex));
+        let reviewers = resolve(file, None, env(&[])).unwrap().config.request_check.provider;
+        assert_eq!(reviewers, Provider::Codex);
         assert_eq!(cloned.config, defaults());
         assert_eq!(
             cloned.warnings,
