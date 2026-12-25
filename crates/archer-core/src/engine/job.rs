@@ -287,7 +287,14 @@ pub(crate) fn run(
             }
         }
     };
-    record(store, job.id, conclusion, finished())
+    let hosted_answered = reviewer.config.model.provider.is_some()
+        && matches!(&conclusion, Conclusion::Reviewed { summary, .. } if summary.calls > summary.cached);
+    let ran = record(store, job.id, conclusion, finished())?;
+    if hosted_answered {
+        // The next review that is answered tries again.
+        let _ = queue::requeue_refused_commits(store, finished());
+    }
+    Ok(ran)
 }
 
 /// Records `conclusion` as the outcome of the running job `job`.
@@ -1700,7 +1707,7 @@ mod tests {
         Actor, Category, Filter, Finding, MinConfidence, NewFinding, Pass, Severity, Verdict,
     };
     use crate::git::CommitId;
-    use crate::hosted::fake::FakeProgram;
+    use crate::hosted::{HostedError, fake::FakeProgram};
     use crate::model::{self, with_default_tag};
     use crate::model::{Replay, Timings, YesNoAnswer};
     use crate::paths::Paths;
@@ -6093,6 +6100,54 @@ mod tests {
 
         assert_eq!((kind(&hosted), kind(&local)), (Kind::Permanent, Kind::Transient));
         assert!(hosted.to_string().contains("`archer review` asks once more"), "{hosted}");
+    }
+
+    #[test]
+    fn a_hosted_model_that_used_your_plan_without_an_answer_is_not_asked_again() {
+        let provider = Provider::Codex;
+        let detail = || "said".to_owned();
+        let of = |error| kind(&Failure::Review(ReviewError::Model(ModelError::Hosted(error))));
+
+        assert_eq!(of(HostedError::Unreadable { provider, detail: detail() }), Kind::Permanent);
+        assert_eq!(
+            of(HostedError::TimedOut { provider, after: Duration::from_secs(300) }),
+            Kind::Permanent
+        );
+        let refused = HostedError::Failed { provider, status: detail(), detail: detail() };
+        assert_eq!(of(refused), Kind::Transient);
+    }
+
+    #[test]
+    fn a_hosted_answer_outside_the_schema_is_not_paid_for_twice() {
+        let (dir, _, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let claude = FakeProgram::answering(Provider::Claude, &json!({ "bugs": [] }));
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        let ran = run_hosted(&hosted(Provider::Claude), &mut store, &claude, &job).unwrap();
+
+        assert_eq!((claude.questions(), ran.review.unwrap().passes_not_reviewed), (1, 1));
+    }
+
+    #[test]
+    fn a_commit_refused_at_a_usage_limit_is_queued_again_once_a_hosted_model_answers() {
+        let (dir, first, second) = repo_with_bug();
+        let (mut store, repo) = open_store(dir.path());
+        let setting = hosted(Provider::Codex);
+        let limit = r#"{"type":"turn.failed","error":{"message":"usage limit"}}"#;
+        let refusing = FakeProgram::printing(Provider::Codex, limit, 1);
+        let refused = claim(&mut store, repo, dir.path(), Target::Commit(first));
+        run_hosted(&setting, &mut store, &refusing, &refused).unwrap();
+        store
+            .write(|tx| Ok(tx.execute("UPDATE jobs SET state = 'failed', model_failures = 8", [])?))
+            .unwrap();
+        let answering = FakeProgram::answering(Provider::Codex, &json!({ "findings": [] }));
+        let next = claim(&mut store, repo, dir.path(), Target::Commit(second));
+
+        run_hosted(&setting, &mut store, &answering, &next).unwrap();
+
+        let state = |id| queue::get(&store, id).unwrap().unwrap().state;
+        assert_eq!((state(refused.id), state(next.id)), (JobState::Queued, JobState::Done));
     }
 
     #[test]

@@ -1540,9 +1540,9 @@ fn measure(review: &mut Review, answered_by: AnsweredBy, bytes: u64, prompt_toke
 }
 
 /// Asks the model `prompt` for `stage`, whose answer may take `answer_tokens`, and reads its
-/// answer with `parse`, retrying once with another seed if the answer is invalid, and records
-/// each call in `review`. A call is timed as [`timed_call`] says, and one the deadline cuts is
-/// not asked again.
+/// answer with `parse`, retrying once with another seed if the answer is invalid, unless a hosted
+/// model gave it, which would cost as much again, and records each call in `review`. A call is
+/// timed as [`timed_call`] says, and one the deadline cuts is not asked again.
 fn ask<T>(
     asking: &Asking<'_>,
     stage: Stage,
@@ -1553,8 +1553,9 @@ fn ask<T>(
 ) -> Result<Asked<T>, ReviewError> {
     let context_tokens = asking.context_tokens;
     let bytes = u64::try_from(prompt.bytes()).unwrap_or(u64::MAX);
-    let mut problems = Vec::with_capacity(SEEDS.len());
-    for seed in SEEDS {
+    let seeds = if matches!(stage, Stage::Hosted { .. }) { &SEEDS[..1] } else { &SEEDS[..] };
+    let mut problems = Vec::with_capacity(seeds.len());
+    for &seed in seeds {
         let request = ChatRequest {
             files: asking.files,
             ..capped_request(prompt, seed, context_tokens, answer_tokens)

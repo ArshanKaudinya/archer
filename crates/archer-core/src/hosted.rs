@@ -162,6 +162,20 @@ pub enum HostedError {
     },
 }
 
+impl HostedError {
+    /// Whether to ask the same again later. Not once the model has worked on the question, since
+    /// every try uses up your plan as much again.
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            // You may install it, sign in, or have a usage limit pass.
+            HostedError::NotFound { .. } | HostedError::Io { .. } | HostedError::Failed { .. } => {
+                true
+            }
+            HostedError::TimedOut { .. } | HostedError::Unreadable { .. } => false,
+        }
+    }
+}
+
 /// A hosted model, asked through its provider's program on Archer's `PATH`, outside the
 /// repository, which could plant one.
 #[derive(Debug, Clone)]

@@ -160,17 +160,16 @@ fn apply(
             };
             job(target, Priority::UserCommit, Request::Review { force: *force })
         }
-        EventKind::TurnEnd => {
-            let to_review = match uncommitted {
-                Uncommitted::Reviewed => repo.uncommitted_changes()?,
-                Uncommitted::LeftToTheirCommit => None,
-            };
-            let Some(snapshot) = to_review else {
+        EventKind::TurnEnd => match (repo.uncommitted_changes()?, uncommitted) {
+            (None, _) => {
                 let cancelled = queue::cancel_queued_snapshots(store, repo_id, &worktree, now)?;
                 return Ok(Accepted { cancelled, ..nothing });
-            };
-            job(Target::Snapshot(snapshot), Priority::Uncommitted, Request::Event)
-        }
+            }
+            (Some(_), Uncommitted::LeftToTheirCommit) => return Ok(nothing),
+            (Some(snapshot), Uncommitted::Reviewed) => {
+                job(Target::Snapshot(snapshot), Priority::Uncommitted, Request::Event)
+            }
+        },
         EventKind::Rewrite(rewrites) => {
             repo.check_commits_exist(&commits_named_by(event))?;
             let replaced = queue::replace_queued_commits(store, repo_id, &worktree, rewrites, now)?;
@@ -676,17 +675,26 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_end_whose_changes_are_left_to_their_commit_queues_nothing() {
+    fn a_turn_end_whose_changes_are_left_to_their_commit_keeps_the_review_you_asked_for() {
         let (dir, _, _) = repo_with_two_commits();
-        fs::write(dir.path().join("new.py"), "x = 1\n").unwrap();
+        let new = dir.path().join("new.py");
+        fs::write(&new, "x = 1\n").unwrap();
         let mut store = Store::open_in_memory().unwrap();
-        let end = event(dir.path(), EventKind::TurnEnd);
-        let accepted = accept_ok(&mut store, &end);
-        let queued = the_one_job(&store, &accepted).id;
+        let mut accept_leaving = |kind| {
+            let event = event(dir.path(), kind);
+            accept(&mut store, &event, Uncommitted::LeftToTheirCommit, T0).unwrap()
+        };
+        let review = EventKind::Review { target: ReviewTarget::Worktree, force: false };
+        let [(asked_for, Enqueued::New(_))] = accept_leaving(review).queued[..] else {
+            panic!("the review was not queued")
+        };
 
-        let left = accept(&mut store, &end, Uncommitted::LeftToTheirCommit, T0).unwrap();
+        let still_uncommitted = accept_leaving(EventKind::TurnEnd);
+        fs::remove_file(new).unwrap();
+        let nothing_left = accept_leaving(EventKind::TurnEnd);
 
-        assert_eq!((left.queued, left.cancelled), (Vec::new(), vec![queued]));
+        assert_eq!((still_uncommitted.queued, still_uncommitted.cancelled), (vec![], vec![]));
+        assert_eq!((nothing_left.queued, nothing_left.cancelled), (vec![], vec![asked_for]));
     }
 
     #[test]

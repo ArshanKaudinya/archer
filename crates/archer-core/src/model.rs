@@ -381,10 +381,8 @@ impl ModelError {
             | ModelError::Transport { .. }
             | ModelError::Timeout { .. }
             // The user may still pull the model.
-            | ModelError::ModelNotFound { .. }
-            // The user may sign in or a usage limit pass, and the same question can get
-            // another answer.
-            | ModelError::Hosted(_) => true,
+            | ModelError::ModelNotFound { .. } => true,
+            ModelError::Hosted(error) => error.may_pass(),
             // A server error or rate limit may pass; any other status repeats for the same
             // request.
             ModelError::Http { status, .. } => *status == 429 || *status >= 500,

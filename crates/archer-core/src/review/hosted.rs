@@ -1,6 +1,7 @@
 //! A hosted model's review: one question for every defect of a call of the plan, which the
-//! model answers after reading what it wants of the files under review. It needs the screening nor the verification that make a local model's findings worth
-//! reading, and could not answer them: it does not say how probable an answer is.
+//! model answers after reading what it wants of the files under review. It needs neither the
+//! screening nor the verification that make a local model's findings worth reading, and could not
+//! answer them: it does not say how probable an answer is.
 
 use std::sync::LazyLock;
 

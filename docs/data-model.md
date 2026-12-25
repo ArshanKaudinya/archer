@@ -994,8 +994,14 @@ Job states move `queued → running → done | failed | cancelled`.
   engine but then timed out, broke the connection, or answered 429 or 5xx, in 8 runs of the
   job, about 11 minutes of waiting. `model_failures` counts those runs. A server that cannot be reached and a
   model that is not installed are not counted, so a job waits for them as long as it takes.
+  A hosted model that gave no answer in time, or one that cannot be read, fails the job at once,
+  since each try uses up your plan. `model_failures` is 0 in a job that failed for any reason but
+  those 8 runs.
   Asking for the job again with `archer review` puts it back in the queue with `attempts`,
   `model_failures` and `error` cleared.
+- Once a hosted model answers a review, the commits that failed because one refused them 8 times,
+  as at a usage limit, and were not reviewed since go back to `queued` with `error` cleared. They
+  keep `model_failures`, so each gets one try, and stays `failed` once that count is 12.
 - When the engine starts, jobs still marked `running` were interrupted by a stop or a
   crash, and are set back to `queued`. A job interrupted for the first time is due at
   once, so a review stopped with Ctrl-C resumes on the next start. A job claimed *n* times

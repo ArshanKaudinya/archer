@@ -1302,7 +1302,8 @@ has read, so what a review costs is mostly what goes in, times its steps:
   left.
 - **Each change is paid for once.** The end of a turn does not have uncommitted changes reviewed, as
   it does with the local model: they are when they are committed, or when `archer review` asks. A
-  review that runs out of time fails at once, since every try would cost as much.
+  review that runs out of time fails at once, since every try would cost as much, and so does one
+  whose answer cannot be read. An answer that breaks the schema is not asked for again.
 
 On the same 12 commits, one review each, `codex` read 0.92 million tokens where it had read 1.18
 million, 22% less. 11 of 12 reviews of 8 commits that put back a bug found it, and 4 ordinary
@@ -1356,7 +1357,10 @@ which is why there are not more ordinary commits. They were made before the savi
 three minutes. Reading files costs: the 6 commits above cost 21 cents to $1.12 with `claude`, 32
 cents at the median, before the savings, and 6 cents before it read files. `codex` does not say what it
 costs, but each review reads tens of thousands of tokens, and **a free ChatGPT plan covers a
-limited number of reviews**. Once it is used up, nothing is reviewed until it renews.
+limited number of reviews**. Once it is used up, nothing is reviewed until it renews. A commit
+refused meanwhile is tried 8 times over about 11 minutes, which costs nothing, then waits as failed.
+Once the hosted model answers a later review, it is queued again, for one try each time, up to 4
+times.
 
 **Before it could read files**, `archer-evals --provider` gave, with one run of each case:
 

@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::agent::Agent;
 use crate::closed_set;
 use crate::escape;
+use crate::finding::Pass;
 use crate::git::{CommitId, Snapshot};
 use crate::review::Triage;
 use crate::store::{Store, StoreError};
@@ -32,6 +33,10 @@ const TRANSCRIPT_WAIT: Duration = Duration::from_secs(10);
 /// about 11 minutes of waits between them: a server that answers but never manages a review
 /// would otherwise have it tried again for ever.
 const MAX_MODEL_FAILURES: u32 = 8;
+
+/// How many more times a commit a hosted model refused that often is tried once it answers again:
+/// a backlog can reach the usage limit again, but a commit that always fails must end.
+const MAX_CATCH_UPS: u32 = 4;
 
 const JOB_COLUMNS: &str = "id, repo_id, worktree, target_kind, target, priority, state, attempts, \
                            agent, session, transcript, error";
@@ -1287,7 +1292,13 @@ pub(crate) fn cancel(
 /// does not exist, or another error if the database fails.
 pub fn fail(store: &mut Store, id: JobId, error: &str, now: Timestamp) -> Result<(), QueueError> {
     let refused = store.write(|tx| {
-        if fail_in(tx, id, error, now)? { Ok(None) } else { Ok(Some(current_state(tx, id)?)) }
+        if fail_in(tx, id, error, now)? {
+            // Only a job the model server failed for good keeps its count.
+            tx.execute("UPDATE jobs SET model_failures = 0 WHERE id = ?1", [id.0])?;
+            Ok(None)
+        } else {
+            Ok(Some(current_state(tx, id)?))
+        }
     })?;
     match refused {
         None => Ok(()),
@@ -1308,6 +1319,34 @@ fn fail_in(tx: &Connection, id: JobId, error: &str, now: Timestamp) -> rusqlite:
     tx.execute("UPDATE jobs SET failed_range = joined_into WHERE joined_into = ?1", [id.0])?;
     requeue_joined_in(tx, id, now)?;
     Ok(true)
+}
+
+/// Puts the commits that failed for good because a hosted model refused each try, as it does at a
+/// usage limit, back in the queue, unless they were reviewed since. Run once a hosted model has
+/// answered. Each gets one try, at most [`MAX_CATCH_UPS`] times.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn requeue_refused_commits(store: &mut Store, now: Timestamp) -> Result<(), QueueError> {
+    let sql = format!(
+        "UPDATE jobs SET state = 'queued', error = NULL, next_attempt_at = ?1, updated_at = ?1
+         WHERE state = 'failed' AND target_kind = 'commit' AND pipeline_version = ?2
+           AND model_failures >= ?3 AND model_failures < ?4
+           AND EXISTS (SELECT 1 FROM model_calls WHERE job_id = jobs.id AND stage = ?5
+                                                   AND outcome = 'failed')
+           AND NOT {}",
+        reviewed_since("jobs", "jobs")
+    );
+    let last = MAX_MODEL_FAILURES + MAX_CATCH_UPS;
+    let stage = Pass::Hosted.as_str();
+    Ok(store.write(|tx| {
+        tx.execute(
+            &sql,
+            params![now.as_millis(), PIPELINE_VERSION, MAX_MODEL_FAILURES, last, stage],
+        )?;
+        Ok(())
+    })?)
 }
 
 /// Moves every queued or running job of an older [`PIPELINE_VERSION`] to the current one,
@@ -2820,6 +2859,78 @@ mod tests {
         let review = NewJob { requested: Request::Review { force: false }, ..new };
         assert_eq!(enqueue(&mut store, &review, now).unwrap(), Enqueued::Requeued(id));
         assert!(model_fails(&mut store, id, now).is_some(), "it starts from none");
+    }
+
+    /// A commit job that failed for good after the model server failed it `failures` times, last
+    /// in a call for `stage`.
+    fn failed_by_the_model(
+        store: &mut Store,
+        repo: RepoId,
+        c: char,
+        stage: &str,
+        failures: u32,
+    ) -> JobId {
+        let id = run_to_failure(store, &new_job(repo, Target::Commit(commit(c))));
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE jobs SET model_failures = ?2 WHERE id = ?1",
+                    params![id.0, failures],
+                )?;
+                tx.execute(
+                    "INSERT INTO model_calls (job_id, stage, seed, cached, outcome, at)
+                     VALUES (?1, ?2, 0, 0, 'failed', 0)",
+                    params![id.0, stage],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn only_commits_a_hosted_model_refused_to_the_end_are_queued_again_when_it_answers() {
+        let (mut store, repo) = setup();
+        let refused = failed_by_the_model(&mut store, repo, 'a', "hosted", 8);
+        let local = failed_by_the_model(&mut store, repo, 'b', "correctness", 8);
+        let another_reason = failed_by_the_model(&mut store, repo, 'c', "hosted", 0);
+        let caught_up_enough = failed_by_the_model(&mut store, repo, 'd', "hosted", 12);
+
+        requeue_refused_commits(&mut store, at(1)).unwrap();
+
+        assert_eq!(job_state(&store, refused), JobState::Queued);
+        for id in [local, another_reason, caught_up_enough] {
+            assert_eq!(job_state(&store, id), JobState::Failed);
+        }
+    }
+
+    #[test]
+    fn a_commit_queued_again_when_a_hosted_model_answers_gets_one_try_each_time() {
+        let (mut store, repo) = setup();
+        let id = failed_by_the_model(&mut store, repo, 'a', "hosted", 8);
+        let mut tries = 0;
+
+        for _ in 0..10 {
+            requeue_refused_commits(&mut store, at(1)).unwrap();
+            if job_state(&store, id) == JobState::Queued {
+                tries += 1;
+                assert_eq!(model_fails(&mut store, id, at(1)), None);
+            }
+        }
+        assert_eq!(tries, MAX_CATCH_UPS);
+    }
+
+    #[test]
+    fn a_job_that_ends_for_another_reason_is_not_queued_again_when_a_hosted_model_answers() {
+        let (mut store, repo) = setup();
+        let id = failed_by_the_model(&mut store, repo, 'a', "hosted", 8);
+        requeue_refused_commits(&mut store, at(1)).unwrap();
+        claim_next(&mut store, at(1)).unwrap().unwrap();
+        fail(&mut store, id, "the answer could not be read", at(1)).unwrap();
+
+        requeue_refused_commits(&mut store, at(2)).unwrap();
+
+        assert_eq!(job_state(&store, id), JobState::Failed);
     }
 
     #[test]
