@@ -9,6 +9,7 @@ use super::activity::Activity;
 use super::{Stop, is_busy};
 use crate::config::Config;
 use crate::escape;
+use crate::hosted::Provider;
 use crate::paths::Paths;
 use crate::request_check::{self, Checked, Checker, QueuedCheck};
 use crate::store::{Store, StoreError};
@@ -20,7 +21,7 @@ const BUSY_RETRY: Duration = Duration::from_secs(1);
 pub(super) struct RequestChecks {
     pub(super) store: Store,
     pub(super) paths: Paths,
-    /// Where to look for `claude`, in the form of `PATH`.
+    /// Where to look for the provider's program, in the form of `PATH`.
     pub(super) search_path: OsString,
     pub(super) stop: Stop,
     /// A message means a check was queued; disconnection means stop.
@@ -64,17 +65,16 @@ impl RequestChecks {
         if let Ok(left @ 1..) = u64::try_from(left) {
             return Ok(Some(Duration::from_millis(left)));
         }
-        if check.is_stale(now) || !is_enabled(&self.paths) {
-            request_check::forget(&mut self.store, &check)?;
-        } else {
-            self.make(&check)?;
+        match chosen_provider(&self.paths).filter(|_| !check.is_stale(now)) {
+            Some(provider) => self.make(&check, provider)?,
+            None => request_check::forget(&mut self.store, &check)?,
         }
         Ok(Some(Duration::ZERO))
     }
 
-    fn make(&mut self, check: &QueuedCheck) -> Result<(), StoreError> {
-        let dir = self.paths.cache_dir().join("request-check");
-        let checker = Checker { search_path: &self.search_path, dir: &dir };
+    fn make(&mut self, check: &QueuedCheck, provider: Provider) -> Result<(), StoreError> {
+        let dir = self.paths.cache_dir().join("request-check").join(provider.as_str());
+        let checker = Checker { provider, search_path: &self.search_path, dir: &dir };
         let outcome = checker.check(&self.store, check);
         let now = Timestamp::now();
         match outcome {
@@ -123,8 +123,10 @@ impl RequestChecks {
     }
 }
 
-/// Whether you have turned the request check on. A config that cannot be read turns it off,
-/// because nothing may be sent unless you clearly asked for it; the worker reports why.
-pub(super) fn is_enabled(paths: &Paths) -> bool {
-    Config::load(paths, None).is_ok_and(|loaded| loaded.config.request_check.enabled)
+/// Whose model you have had the request check ask, or `None` when it is off. A config that
+/// cannot be read turns it off, because nothing may be sent unless you clearly asked for it;
+/// the worker reports why.
+pub(super) fn chosen_provider(paths: &Paths) -> Option<Provider> {
+    let request_check = Config::load(paths, None).ok()?.config.request_check;
+    request_check.enabled.then_some(request_check.provider)
 }

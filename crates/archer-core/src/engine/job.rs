@@ -452,7 +452,7 @@ fn review_and_store(
             }
         };
     // The refutation was measured only against a local model's findings.
-    if reviewer.config.review.refute && !reviewer.config.model.hosted {
+    if reviewer.config.review.refute && reviewer.config.model.provider.is_none() {
         let read = |path: &str| refute::read_from_tree(&repo, &changed.head, path);
         let refuting = Refuting {
             job,
@@ -1645,11 +1645,12 @@ mod tests {
 
     use super::*;
     use crate::agent::Agent;
-    use crate::claude::fake::FakeClaude;
     use crate::finding::{
         Actor, Category, Filter, Finding, MinConfidence, NewFinding, Pass, Severity, Verdict,
     };
     use crate::git::CommitId;
+    use crate::hosted::Provider;
+    use crate::hosted::fake::FakeProgram;
     use crate::model::{self, with_default_tag};
     use crate::model::{Replay, Timings, YesNoAnswer};
     use crate::paths::Paths;
@@ -6136,7 +6137,7 @@ mod tests {
     /// A setting in which the hosted model reviews.
     fn hosted() -> Setting {
         let mut setting = Setting::new();
-        setting.config.model.hosted = true;
+        setting.config.model.provider = Some(Provider::Claude);
         setting
     }
 
@@ -6144,7 +6145,7 @@ mod tests {
     fn run_hosted(
         setting: &Setting,
         store: &mut Store,
-        claude: &FakeClaude,
+        claude: &FakeProgram,
         job: &Job,
     ) -> Result<Ran, JobError> {
         let search_path = claude.search_path();
@@ -6167,7 +6168,8 @@ mod tests {
         let (mut store, repo) = open_store(dir.path());
         let mut setting = hosted();
         setting.config.review.refute = true;
-        let claude = FakeClaude::answering(
+        let claude = FakeProgram::answering(
+            Provider::Claude,
             &json!({ "findings": [hosted_defect(EVIDENCE), hosted_defect("nowhere()")] }),
         );
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
@@ -6188,7 +6190,7 @@ mod tests {
     fn a_hosted_review_run_again_is_answered_from_the_cache_and_costs_nothing() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let claude = FakeClaude::answering(&json!({ "findings": [] }));
+        let claude = FakeProgram::answering(Provider::Claude, &json!({ "findings": [] }));
         let target = Target::Commit(second);
         let setting = hosted();
         let first = claim(&mut store, repo, dir.path(), target.clone());
@@ -6204,7 +6206,8 @@ mod tests {
     fn a_hosted_review_claude_refused_stores_nothing_and_says_why() {
         let (dir, _, second) = repo_with_bug();
         let (mut store, repo) = open_store(dir.path());
-        let claude = FakeClaude::printing(r#"{"result":"Usage limit reached"}"#, 1);
+        let claude =
+            FakeProgram::printing(Provider::Claude, r#"{"result":"Usage limit reached"}"#, 1);
         let job = claim(&mut store, repo, dir.path(), Target::Commit(second));
 
         let ran = run_hosted(&hosted(), &mut store, &claude, &job).unwrap();

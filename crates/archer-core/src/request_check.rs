@@ -2,7 +2,7 @@
 //! or the agent told you what they do not do.
 //!
 //! It is off until you turn on `request_check.enabled`, because it sends the turn's requests,
-//! commits and report to a hosted model through your own `claude`. docs/review.md says what
+//! commits and report to a hosted model through its provider's program. docs/review.md says what
 //! it asks and why.
 
 mod ask;

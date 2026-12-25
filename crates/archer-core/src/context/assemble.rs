@@ -938,12 +938,12 @@ impl Sources<'_> {
     /// Whether the sources that ask a model, the rules and the search by meaning, are left out:
     /// a hosted review needs no local model, and pays for no call but its own.
     fn asks_no_other_model(&self) -> bool {
-        self.request.config.model.hosted
+        self.request.config.model.provider.is_some()
     }
 
     /// How a review that reads `items` asks for defects.
     fn method(&self, items: &[Item], intent_states_purpose: bool) -> Method {
-        if self.request.config.model.hosted {
+        if self.asks_no_other_model() {
             Method::Hosted
         } else {
             Method::ByKind(review::passes_for(self.files, items, intent_states_purpose))
@@ -3408,7 +3408,7 @@ mod tests {
     #[test]
     fn a_hosted_review_reads_the_code_and_the_notes_but_asks_no_other_model() {
         let mut fixture = Fixture::new();
-        fixture.config.model.hosted = true;
+        fixture.config.model.provider = Some(crate::hosted::Provider::Claude);
         fixture.config.notes.embed_model = Some("nomic-embed-text".to_owned());
         let asked = &|| -> Result<NoteEmbedder, ModelError> { panic!("searched by meaning") };
 

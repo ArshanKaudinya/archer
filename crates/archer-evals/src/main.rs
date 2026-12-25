@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use archer_core::model::Provider;
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 use rustix::process::{Signal, getpid, kill_process};
@@ -55,10 +56,11 @@ struct Cli {
     /// The model to review with, instead of Archer's default.
     #[arg(long)]
     model: Option<String>,
-    /// Review with the hosted model, through your `claude`, which must be signed in under any
-    /// home: set `CLAUDE_CODE_OAUTH_TOKEN` to what `claude setup-token` prints.
-    #[arg(long, conflicts_with = "model")]
-    hosted: bool,
+    /// Review with this provider's hosted model, through its program, which must be signed in
+    /// under any home: for `claude`, set `CLAUDE_CODE_OAUTH_TOKEN` to what `claude setup-token`
+    /// prints; for `codex`, set `CODEX_HOME` to your own Codex folder.
+    #[arg(long, conflicts_with = "model", value_parser = provider_parser())]
+    provider: Option<Provider>,
     /// Review with this stage, which Archer leaves off by default, to measure what it adds.
     /// Repeat it for several.
     #[arg(long, value_name = "STAGE", value_parser = stage_parser())]
@@ -81,6 +83,11 @@ struct Cli {
 
 fn set_parser() -> impl TypedValueParser<Value = Set> {
     PossibleValuesParser::new(Set::ALL.map(Set::as_str)).try_map(|text| text.parse::<Set>())
+}
+
+fn provider_parser() -> impl TypedValueParser<Value = Provider> {
+    PossibleValuesParser::new(Provider::ALL.map(Provider::as_str))
+        .try_map(|text| text.parse::<Provider>())
 }
 
 fn stage_parser() -> impl TypedValueParser<Value = Stage> {
@@ -220,10 +227,10 @@ fn run(cli: Cli) -> Result<(), String> {
         });
         let settings = Settings {
             runs: cli.runs.unwrap_or(DEFAULT_RUNS),
-            model: match cli.model {
-                _ if cli.hosted => ChosenModel::Hosted,
-                Some(name) => ChosenModel::Local(name),
-                None => ChosenModel::Default,
+            model: match (cli.provider, cli.model) {
+                (Some(provider), _) => ChosenModel::Hosted(provider),
+                (None, Some(name)) => ChosenModel::Local(name),
+                (None, None) => ChosenModel::Default,
             },
             work: cwd.join(work),
             with: cli.with,
@@ -246,7 +253,7 @@ fn other_option(cli: &Cli, suite: &Suite) -> Option<&'static str> {
         ("--case", !cli.cases.is_empty() && !same_cases()),
         ("--runs", cli.runs.is_some_and(|runs| runs != suite.runs_per_case)),
         ("--model", cli.model.as_ref().is_some_and(|model| *model != suite.model.name)),
-        ("--hosted", cli.hosted && suite.model.url.is_some()),
+        ("--provider", cli.provider.is_some() && cli.provider != suite.model.provider),
         ("--with", !cli.with.is_empty() && !same_stages()),
     ]
     .into_iter()
@@ -255,6 +262,7 @@ fn other_option(cli: &Cli, suite: &Suite) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use archer_core::model::Provider;
     use clap::{CommandFactory, Parser};
 
     use super::{Cli, Set, Stage, Suite, other_option};
@@ -301,7 +309,11 @@ mod tests {
         };
         let suite = Suite {
             set: Set::Dev,
-            model: Model { name: "m:14b".to_owned(), url: Some("http://127.0.0.1:1".to_owned()) },
+            model: Model {
+                name: "m:14b".to_owned(),
+                url: Some("http://127.0.0.1:1".to_owned()),
+                provider: None,
+            },
             runs_per_case: 3,
             with: vec![Stage::Refutation],
             gate: None,
@@ -334,13 +346,20 @@ mod tests {
         assert_eq!(other(&["--case", "a"]), Some("--case"));
         assert_eq!(other(&["--runs", "5"]), Some("--runs"));
         assert_eq!(other(&["--model", "m:32b"]), Some("--model"));
-        assert_eq!(other(&["--hosted"]), Some("--hosted"));
+        assert_eq!(other(&["--provider", "codex"]), Some("--provider"));
         let hosted_suite = Suite {
-            model: Model { name: "claude-sonnet-5-6".to_owned(), url: None },
+            model: Model {
+                name: "gpt-6-luna".to_owned(),
+                url: None,
+                provider: Some(Provider::Codex),
+            },
             ..suite.clone()
         };
-        let hosted = Cli::try_parse_from(["archer-evals", "--resume", "w", "--hosted"]).unwrap();
-        assert_eq!(other_option(&hosted, &hosted_suite), None);
+        let given = |provider| {
+            let args = ["archer-evals", "--resume", "w", "--provider", provider];
+            other_option(&Cli::try_parse_from(args).unwrap(), &hosted_suite)
+        };
+        assert_eq!((given("codex"), given("claude")), (None, Some("--provider")));
         let without_stages = Suite { with: Vec::new(), ..suite.clone() };
         let refutation =
             Cli::try_parse_from(["archer-evals", "--resume", "w", "--with", "refutation"]).unwrap();
@@ -349,7 +368,10 @@ mod tests {
 
     #[test]
     fn a_suite_has_one_model() {
-        assert!(Cli::try_parse_from(["archer-evals", "--hosted", "--model", "m:14b"]).is_err());
+        assert!({
+            let args = ["archer-evals", "--provider", "codex", "--model", "m:14b"];
+            Cli::try_parse_from(args).is_err()
+        });
     }
 
     #[test]

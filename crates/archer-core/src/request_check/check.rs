@@ -5,10 +5,10 @@ use std::path::Path;
 
 use super::ask::{Asked, MAX_PROMPT_BYTES, NewGap, ask};
 use super::{QueuedCheck, is_checked, turn};
-use crate::claude::{Claude, ClaudeError};
 use crate::context::{self, ContextError};
 use crate::diff;
 use crate::git::{CommitId, GitError, Repo};
+use crate::hosted::{HostedError, HostedModel, Provider};
 use crate::queue::Target;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -21,9 +21,10 @@ const MAX_COMMITS: usize = 200;
 /// What checks are made with.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Checker<'a> {
-    /// Where to look for `claude`, in the form of `PATH`.
+    pub(crate) provider: Provider,
+    /// Where to look for its program, in the form of `PATH`.
     pub(crate) search_path: &'a OsStr,
-    /// The empty folder `claude` runs in.
+    /// The folder of what the program needs.
     pub(crate) dir: &'a Path,
 }
 
@@ -62,7 +63,7 @@ pub(crate) enum CheckError {
     #[error(transparent)]
     Context(#[from] ContextError),
     #[error(transparent)]
-    Ask(#[from] ClaudeError),
+    Ask(#[from] HostedError),
     #[error("the turn made the merge {}, whose changes are not all its own", .0.short())]
     Merge(CommitId),
     #[error("the turn made the repository's first commit, so there is nothing to compare it with")]
@@ -116,9 +117,13 @@ impl Checker<'_> {
         if bytes > MAX_PROMPT_BYTES {
             return Err(CheckError::TooLarge { bytes });
         }
-        let claude =
-            Claude::new(self.search_path.to_owned(), &repo.own_folders(), self.dir.to_owned());
-        let reply = ask(&claude, &asked)?;
+        let model = HostedModel::new(
+            self.provider,
+            self.search_path.to_owned(),
+            &repo.own_folders(),
+            self.dir.to_owned(),
+        );
+        let reply = ask(&model, &asked)?;
         Ok(Checked::Answered(Answer {
             turn_started_at: turn.started_at,
             base: made.base,
@@ -312,8 +317,11 @@ mod tests {
         fn check(&self) -> Result<Checked, CheckError> {
             // `cat` and `pwd` are found beside the fake `claude`.
             let search_path = format!("{}:/bin:/usr/bin", self.path("bin").display());
-            let checker =
-                Checker { search_path: OsStr::new(&search_path), dir: &self.path("claude") };
+            let checker = Checker {
+                provider: Provider::Claude,
+                search_path: OsStr::new(&search_path),
+                dir: &self.path("claude"),
+            };
             checker.check(&self.store, &self.queued())
         }
 
@@ -556,11 +564,15 @@ mod tests {
         session.commit("pay.py", CAPPED, "Cap refunds", 20);
         let planted = session.path("repo/bin");
         fs::rename(session.path("bin"), &planted).unwrap();
-        let checker = Checker { search_path: planted.as_os_str(), dir: &session.path("claude") };
+        let checker = Checker {
+            provider: Provider::Claude,
+            search_path: planted.as_os_str(),
+            dir: &session.path("claude"),
+        };
 
         let error = checker.check(&session.store, &session.queued()).unwrap_err();
 
-        assert!(matches!(error, CheckError::Ask(ClaudeError::NotFound)), "{error:?}");
+        assert!(matches!(error, CheckError::Ask(HostedError::NotFound { .. })), "{error:?}");
         assert!(!session.path("prompt").exists());
     }
 }

@@ -13,7 +13,6 @@
 
 pub mod actionable;
 pub mod agent;
-mod claude;
 pub mod closed_set;
 pub mod config;
 pub mod context;
@@ -25,6 +24,7 @@ pub mod event;
 pub mod finding;
 pub mod git;
 mod glob;
+mod hosted;
 mod index;
 pub mod install;
 pub mod ipc;

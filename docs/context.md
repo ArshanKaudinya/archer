@@ -730,7 +730,7 @@ your global configuration alone.
 ## Privacy and safety
 
 - Archer sends nothing off your machine unless you turn it on in your global configuration.
-  `context.github_issues` fetches the linked issue with `gh`, and `model.hosted`
+  `context.github_issues` fetches the linked issue with `gh`, and `model.provider`
   and `request_check.enabled` send your requests and commits to a hosted model (see
   [the hosted review](review.md#the-hosted-review) and
   [the request check](review.md#the-request-check)). In

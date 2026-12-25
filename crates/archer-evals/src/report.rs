@@ -8,6 +8,7 @@ use std::{fs, io};
 
 use archer_core::escape;
 use archer_core::finding::{Severity, Threshold};
+use archer_core::model::Provider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -22,17 +23,23 @@ const VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Model {
     pub(crate) name: String,
-    /// The local model server, or `None` for the hosted model.
+    /// The local model server, or `None` for a hosted model.
     pub(crate) url: Option<String>,
+    /// Whose hosted model it is, or `None` for a local one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider: Option<Provider>,
 }
 
 impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&escape::for_display(&self.name))?;
-        match &self.url {
-            Some(url) => write!(f, " at {}", escape::for_display(url)),
-            None => f.write_str(" through `claude`"),
+        if let Some(url) = &self.url {
+            write!(f, " at {}", escape::for_display(url))?;
         }
+        if let Some(provider) = self.provider {
+            write!(f, " through `{}`", provider.program())?;
+        }
+        Ok(())
     }
 }
 
@@ -474,6 +481,7 @@ mod tests {
                 model: Model {
                     name: "qwen2.5-coder:14b".to_owned(),
                     url: Some("http://127.0.0.1:11434".to_owned()),
+                    provider: None,
                 },
                 runs_per_case: 2,
                 with: Vec::new(),

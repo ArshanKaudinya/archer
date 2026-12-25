@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use archer_core::escape;
 use archer_core::finding::Threshold;
 use archer_core::git::CommitId;
+use archer_core::model::Provider;
 use archer_core::queue::{self, Job, JobId, JobState, QueueError, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -66,7 +67,7 @@ pub(crate) enum ChosenModel {
     /// Archer's own default.
     Default,
     Local(String),
-    Hosted,
+    Hosted(Provider),
 }
 
 archer_core::closed_set! {
@@ -146,11 +147,8 @@ pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Repor
 pub(crate) fn resume(mut record: Record, cases: &[Case]) -> Result<Report, RunError> {
     let work = Work::create(&record.unused_dir(), archer_binary()?, 0)?;
     let Suite { set, model, runs_per_case, with, .. } = record.suite();
-    let chosen = if model.url.is_some() {
-        ChosenModel::Local(model.name.clone())
-    } else {
-        ChosenModel::Hosted
-    };
+    let chosen =
+        model.provider.map_or_else(|| ChosenModel::Local(model.name.clone()), ChosenModel::Hosted);
     let unchanged = work
         .plan(*set, &chosen, *runs_per_case, with, cases)
         .and_then(|now| Ok(record.check_unchanged(&now)?));
@@ -328,7 +326,9 @@ impl Work {
         let chosen = match model {
             ChosenModel::Default => None,
             ChosenModel::Local(name) => Some(("name", toml::Value::String(name.clone()))),
-            ChosenModel::Hosted => Some(("hosted", toml::Value::Boolean(true))),
+            ChosenModel::Hosted(provider) => {
+                Some(("provider", toml::Value::String(provider.to_string())))
+            }
         };
         if let Some((key, value)) = chosen {
             let table = toml::Table::from_iter([(key.to_owned(), value)]);
@@ -424,14 +424,15 @@ impl Work {
         struct StatusModel {
             name: String,
             url: Option<String>,
+            provider: Option<Provider>,
             ready: bool,
             detail: Option<String>,
         }
         let command = "archer status --json";
         let status: Status = parse(command, &self.archer(&["status", "--json"], &self.home())?)?;
         check_version(command, status.v, 2)?;
-        let StatusModel { name, url, ready, detail } = status.model;
-        let model = Model { name, url };
+        let StatusModel { name, url, provider, ready, detail } = status.model;
+        let model = Model { name, url, provider };
         if !ready {
             let detail = detail.unwrap_or_default();
             return Err(RunError::ModelNotReady {
@@ -900,7 +901,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{ChosenModel, Stage, Work, fs, reported_out_of_time, shell_quoted};
+    use super::{ChosenModel, Provider, Stage, Work, fs, reported_out_of_time, shell_quoted};
 
     fn written_config(with: &[Stage]) -> toml::Table {
         config_of(&ChosenModel::Default, with)
@@ -940,7 +941,10 @@ mod tests {
 
         assert_eq!(chosen(&ChosenModel::Default), None);
         assert_eq!(chosen(&ChosenModel::Local("m:7b".to_owned())), table("name", "m:7b".into()));
-        assert_eq!(chosen(&ChosenModel::Hosted), table("hosted", true.into()));
+        assert_eq!(
+            chosen(&ChosenModel::Hosted(Provider::Codex)),
+            table("provider", "codex".into())
+        );
     }
 
     #[test]

@@ -448,8 +448,9 @@ space, and what to do when a source is unavailable.
 Your code never leaves your machine unless you ask for it. Archer's only network traffic is to
 the model server you configure, which is Ollama on `http://127.0.0.1:11434` unless you change
 it, and, only if you turn on `context.github_issues`, GitHub's `gh` fetching the issue a
-commit links to. Two settings, both off by default, do send code away, to a hosted model,
-Claude Sonnet, through your own `claude`. With `model.hosted` on, it reviews your commits in
+commit links to. Two settings, both off by default, do send code away, to a hosted model:
+Claude through your own `claude`, or GPT through your own `codex`, for which a free ChatGPT plan is
+enough. With `model.provider` set, it reviews your commits in
 place of the local model and finds far more: [what it sends, finds and
 costs](docs/review.md#the-hosted-review). With `request_check.enabled` on, each finished
 Claude Code turn is compared with what you asked for, and [`archer

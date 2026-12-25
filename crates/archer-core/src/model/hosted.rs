@@ -1,43 +1,46 @@
-//! A hosted model as a backend, asked through the user's own `claude`.
+//! A hosted model as a backend, asked through the program of its provider.
 
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
 
 use super::{AnsweredBy, Backend, ChatRequest, ChatResponse, ModelError, StopReason};
-use crate::claude::{self, Claude, ClaudeError, Question};
+use crate::hosted::{HostedError, HostedModel, Provider, Question};
 
 /// It answers in JSON but cannot say how probable an answer was, so it refuses
 /// [`Backend::ask_yes_no`].
 pub(super) struct Hosted {
-    claude: Claude,
+    model: HostedModel,
     timeout: Duration,
 }
 
 impl Hosted {
-    /// The hosted model through the `claude` of `search_path`. One that only `repository`
+    /// The model of `provider` through its program in `search_path`. One that only `repository`
     /// holds counts as installed here, but is never run: each question then fails.
     pub(super) fn connect(
+        provider: Provider,
         search_path: &OsStr,
         repository: &[&Path],
         dir: &Path,
         timeout: Duration,
     ) -> Result<Hosted, ModelError> {
-        if !Claude::new(search_path.to_owned(), &[], dir.to_owned()).is_installed() {
-            return Err(ClaudeError::NotFound.into());
+        let model = |repository| {
+            HostedModel::new(provider, search_path.to_owned(), repository, dir.to_owned())
+        };
+        if !model(&[]).is_installed() {
+            return Err(HostedError::NotFound { provider }.into());
         }
-        let claude = Claude::new(search_path.to_owned(), repository, dir.to_owned());
-        Ok(Hosted { claude, timeout })
+        Ok(Hosted { model: model(repository), timeout })
     }
 }
 
 impl Backend for Hosted {
-    /// The sampling is not sent: `claude` has no such options.
+    /// The sampling is not sent: no provider's program has such options.
     fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
         let question =
             Question { system: request.system, prompt: request.user, schema: request.schema };
         let time = request.time_limit.map_or(self.timeout, |limit| limit.min(self.timeout));
-        let answer = self.claude.ask(&question, time)?;
+        let answer = self.model.ask(&question, time)?;
         Ok(ChatResponse {
             content: answer.value.to_string(),
             prompt_tokens: answer.prompt_tokens,
@@ -48,7 +51,7 @@ impl Backend for Hosted {
     }
 
     fn model_id(&self) -> &str {
-        claude::MODEL
+        self.model.provider().model()
     }
 }
 
@@ -60,7 +63,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::claude::fake::FakeClaude;
+    use crate::hosted::fake::FakeProgram;
     use crate::model::{Sampling, YesNoQuestion};
 
     const TIMEOUT: Duration = Duration::from_secs(60);
@@ -80,64 +83,88 @@ mod tests {
         })
     }
 
-    fn connect(claude: &FakeClaude, repository: &[&Path]) -> Result<Hosted, ModelError> {
-        let dir = claude.folder().with_file_name("empty");
-        Hosted::connect(&claude.search_path(), repository, &dir, TIMEOUT)
+    fn connect(
+        provider: Provider,
+        program: &FakeProgram,
+        repository: &[&Path],
+    ) -> Result<Hosted, ModelError> {
+        let dir = program.folder().with_file_name("kept");
+        Hosted::connect(provider, &program.search_path(), repository, &dir, TIMEOUT)
     }
 
     #[test]
-    fn an_answer_comes_with_its_tokens_and_what_it_cost() {
-        let claude = FakeClaude::answering(&json!({ "findings": [] }));
-        let hosted = connect(&claude, &[]).unwrap();
+    fn an_answer_comes_with_its_tokens_and_what_it_cost_where_the_program_says() {
+        for (provider, model, cost_micros) in [
+            (Provider::Claude, "claude-sonnet-5-6", Some(12_000)),
+            (Provider::Codex, "gpt-6-luna", None),
+        ] {
+            let program = FakeProgram::answering(provider, &json!({ "findings": [] }));
+            let hosted = connect(provider, &program, &[]).unwrap();
 
-        let answer = chat(&hosted).unwrap();
+            let answer = chat(&hosted).unwrap();
 
-        assert_eq!(
-            serde_json::from_str::<Value>(&answer.content).unwrap(),
-            json!({ "findings": [] })
-        );
-        assert_eq!((answer.prompt_tokens, answer.output_tokens), (2400, 100));
-        assert_eq!(answer.answered_by, AnsweredBy::Hosted { cost_micros: Some(12_000) });
-        assert_eq!((hosted.model_id(), claude.prompt().as_str()), ("claude-sonnet-5-6", "<diff>"));
+            assert_eq!(
+                serde_json::from_str::<Value>(&answer.content).unwrap(),
+                json!({ "findings": [] })
+            );
+            assert_eq!((answer.prompt_tokens, answer.output_tokens), (2400, 100));
+            assert_eq!(answer.answered_by, AnsweredBy::Hosted { cost_micros });
+            assert_eq!((hosted.model_id(), program.prompt().as_str()), (model, "<diff>"));
+        }
     }
 
     #[test]
-    fn a_claude_that_is_not_signed_in_is_no_answer_and_says_why() {
-        let claude = FakeClaude::printing(r#"{"result":"Not logged in"}"#, 1);
+    fn a_program_that_is_not_signed_in_is_no_answer_and_says_why() {
+        for (provider, printed, message) in [
+            (
+                Provider::Claude,
+                r#"{"result":"Not logged in"}"#,
+                "`claude` failed (exit status: 1): Not logged in",
+            ),
+            (
+                Provider::Codex,
+                r#"{"type":"turn.failed","error":{"message":"Not logged in"}}"#,
+                "`codex` failed (exit status: 1): Not logged in",
+            ),
+        ] {
+            let program = FakeProgram::printing(provider, printed, 1);
 
-        let error = chat(&connect(&claude, &[]).unwrap()).unwrap_err();
+            let error = chat(&connect(provider, &program, &[]).unwrap()).unwrap_err();
 
-        assert_eq!(error.to_string(), "`claude` failed (exit status: 1): Not logged in");
-        assert!(!error.is_timeout());
+            assert_eq!(error.to_string(), message);
+            assert!(!error.is_timeout());
+        }
     }
 
+    // Only of `claude`: `codex` may also be in the ChatGPT app of the Mac the tests run on.
     #[test]
-    fn without_a_claude_there_is_no_hosted_model() {
+    fn without_the_program_there_is_no_hosted_model() {
         let empty = TempDir::new().unwrap();
+        let path = empty.path();
 
-        let connected = Hosted::connect(empty.path().as_os_str(), &[], empty.path(), TIMEOUT);
+        let connected = Hosted::connect(Provider::Claude, path.as_os_str(), &[], path, TIMEOUT);
 
-        assert!(matches!(connected, Err(ModelError::Hosted(ClaudeError::NotFound))));
+        assert!(matches!(connected, Err(ModelError::Hosted(HostedError::NotFound { .. }))));
     }
 
     #[test]
-    fn a_claude_only_the_repository_holds_is_never_run() {
-        let claude = FakeClaude::answering(&json!({ "findings": [] }));
+    fn a_program_only_the_repository_holds_is_never_run() {
+        let claude = FakeProgram::answering(Provider::Claude, &json!({ "findings": [] }));
         let repository = fs::canonicalize(claude.folder()).unwrap();
 
-        let hosted = connect(&claude, &[&repository]).unwrap();
+        let hosted = connect(Provider::Claude, &claude, &[&repository]).unwrap();
 
-        assert!(matches!(chat(&hosted), Err(ModelError::Hosted(ClaudeError::NotFound))));
+        assert!(matches!(chat(&hosted), Err(ModelError::Hosted(HostedError::NotFound { .. }))));
         assert_eq!(claude.questions(), 0);
     }
 
     #[test]
     fn it_refuses_a_question_whose_answer_must_be_a_probability() {
-        let claude = FakeClaude::answering(&json!({}));
+        let claude = FakeProgram::answering(Provider::Claude, &json!({}));
         let question =
             YesNoQuestion { system: "", user: "", context_tokens: 8192, time_limit: None };
 
-        assert!(connect(&claude, &[]).unwrap().ask_yes_no(&question).is_err());
+        assert!(connect(Provider::Claude, &claude, &[]).unwrap().ask_yes_no(&question).is_err());
         assert_eq!(claude.questions(), 0);
     }
 }

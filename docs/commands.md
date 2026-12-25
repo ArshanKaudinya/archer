@@ -746,7 +746,7 @@ trust     not trusted · see `archer trust`
 | Line | Shows |
 | --- | --- |
 | `engine` | `running`, or `` not running · start it with `archer` `` |
-| `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer. With `model.hosted` on, it reads `claude-sonnet-5-6 through `` `claude` `` · ready`: Archer checks that `claude` is installed, not that it is signed in |
+| `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer. With `model.provider` set, it reads, for `claude`, `claude-sonnet-5-6 through `` `claude` `` · ready`: Archer checks that the program is installed, not that it is signed in |
 | `hooks` | Only in a repository: `installed`; `` not installed here · run `archer init` so commits are reviewed ``; or why that cannot be read |
 | `queue` | Jobs running, queued, and failed and not reviewed since, in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued. Queued jobs that failed before and wait for another try are counted too, as `2 queued (1 to be tried again)`. While events such as commits wait for the engine to take them, as they do when it is not running, it ends with how many, such as `empty · 2 events wait for the engine` |
 | `last problem` | Only when a job failed and has not been reviewed since: the most recent one's target and error, on one line, and when it is tried again, if it is, such as `3c697c4, next try at 10:52:36Z: the model server answered with HTTP status 500: …` |
@@ -758,10 +758,11 @@ It starts nothing, pulls no model, and creates no database or lock file.
 **JSON:**
 
 ```json
-{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "hosted": false, "url": "http://127.0.0.1:11434", "ready": true}, "hooks": {"installed": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0, "events_waiting": 0}, "findings": {"to_act_on": 1, "accepted": 0}, "trust": {"trusted": false, "since": null}}
+{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "provider": null, "url": "http://127.0.0.1:11434", "ready": true}, "hooks": {"installed": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0, "events_waiting": 0}, "findings": {"to_act_on": 1, "accepted": 0}, "trust": {"trusted": false, "since": null}}
 ```
 
-- `model.url` is `null` when `model.hosted` is `true`.
+- `model.provider` is `"claude"` or `"codex"` when a hosted model reviews, and `model.url` is then
+  `null`.
 - `model.detail` is the error's message when `ready` is `false`.
 - `hooks` is `null` outside a repository. `hooks.installed` is `null` when it cannot be read,
   and `hooks.detail` says why.

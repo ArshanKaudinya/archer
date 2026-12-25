@@ -329,6 +329,7 @@ mod tests {
                 model: Model {
                     name: "m:14b".to_owned(),
                     url: Some("http://127.0.0.1:1".to_owned()),
+                    provider: None,
                 },
                 runs_per_case: 1,
                 with: Vec::new(),

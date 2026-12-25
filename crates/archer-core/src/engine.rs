@@ -364,7 +364,7 @@ impl Ingest<'_> {
             let accepted = accept_and_wake(store, wake, &event).and_then(|accepted| {
                 let ends_a_turn = matches!(event.kind(), EventKind::TurnEnd);
                 if ends_a_turn
-                    && request_checks::is_enabled(paths)
+                    && request_checks::chosen_provider(paths).is_some()
                     && queue_request_check(store, accepted.repo, &event)?
                 {
                     // As with the worker's wake-up.
@@ -2152,14 +2152,15 @@ mod tests {
         let connect: Connect = Box::new(move |config, repository| {
             let folders: Vec<PathBuf> =
                 repository.iter().map(|folder| folder.to_path_buf()).collect();
-            seen.lock().unwrap().push((config.hosted, folders));
+            seen.lock().unwrap().push((config.provider, folders));
             let model = finds_nothing().saying(|_| Some(r#"{"findings":[]}"#.to_owned()));
             Ok(Box::new(model) as Box<dyn Backend>)
         });
         let mut engine = Running::new(started(&paths, connect));
         engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
 
-        let chosen = fs::read_to_string(paths.config_file()).unwrap() + "[model]\nhosted = true\n";
+        let chosen =
+            fs::read_to_string(paths.config_file()).unwrap() + "[model]\nprovider = \"codex\"\n";
         fs::write(paths.config_file(), chosen).unwrap();
         send_patiently(&paths, commit_event(dir.path(), &commit));
         engine.until(is_job_finished);
@@ -2167,8 +2168,8 @@ mod tests {
 
         let connected = connected.lock().unwrap();
         let worktree = fs::canonicalize(dir.path()).unwrap();
-        assert_eq!(connected[0], (false, Vec::new()));
-        assert!(connected[1].0, "{connected:?}");
+        assert_eq!(connected[0], (None, Vec::new()));
+        assert_eq!(connected[1].0, Some(crate::hosted::Provider::Codex));
         assert!(connected[1].1.contains(&worktree), "{connected:?}");
     }
 }

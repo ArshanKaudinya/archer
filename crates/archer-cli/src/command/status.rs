@@ -263,10 +263,9 @@ fn model_text(model: &ModelConfig, error: Option<&ModelError>) -> String {
         }
     };
     let name = escape::for_display(&model.name);
-    if model.hosted {
-        format!("{name} through `claude` · {state}")
-    } else {
-        format!("{name} at {} · {state}", escape::for_display(&model.url))
+    match model.provider {
+        Some(provider) => format!("{name} through `{}` · {state}", provider.program()),
+        None => format!("{name} at {} · {state}", escape::for_display(&model.url)),
     }
 }
 
@@ -335,8 +334,8 @@ const STATUS_VERSION: u32 = 2;
 fn to_json(status: &Status) -> Value {
     let mut model = json!({
         "name": status.model.name,
-        "hosted": status.model.hosted,
-        "url": (!status.model.hosted).then_some(&status.model.url),
+        "provider": status.model.provider,
+        "url": status.model.provider.is_none().then_some(&status.model.url),
         "ready": status.model_check.is_ok(),
     });
     if let Err(error) = &status.model_check {
@@ -402,7 +401,7 @@ mod tests {
     use std::time::Duration;
 
     use archer_core::config::ModelConfig;
-    use archer_core::model::{ClaudeError, ModelError};
+    use archer_core::model::{HostedError, ModelError, Provider};
     use archer_core::queue::{JobCounts, NextTry, Problem, Target};
     use archer_core::time::Timestamp;
     use serde_json::json;
@@ -415,7 +414,7 @@ mod tests {
 
     fn model() -> ModelConfig {
         ModelConfig {
-            hosted: false,
+            provider: None,
             name: "qwen2.5-coder:14b".to_owned(),
             url: "http://127.0.0.1:11434".to_owned(),
             timeout: Duration::from_secs(300),
@@ -544,18 +543,22 @@ mod tests {
     #[test]
     fn a_hosted_model_has_no_address_and_says_what_to_install() {
         let mut status = healthy();
-        status.model =
-            ModelConfig { hosted: true, name: "claude-sonnet-5-6".to_owned(), ..model() };
+        status.model = ModelConfig {
+            provider: Some(Provider::Codex),
+            name: "gpt-6-luna".to_owned(),
+            ..model()
+        };
 
-        assert_eq!(to_lines(&status)[1], "model     claude-sonnet-5-6 through `claude` · ready");
+        assert_eq!(to_lines(&status)[1], "model     gpt-6-luna through `codex` · ready");
         assert_eq!(
             to_json(&status)["model"],
-            json!({ "name": "claude-sonnet-5-6", "hosted": true, "url": null, "ready": true })
+            json!({ "name": "gpt-6-luna", "provider": "codex", "url": null, "ready": true })
         );
 
-        status.model_check = Err(ModelError::Hosted(ClaudeError::NotFound));
+        status.model_check =
+            Err(ModelError::Hosted(HostedError::NotFound { provider: Provider::Codex }));
         assert!(
-            to_lines(&status)[1].contains("install Claude Code, or turn off model.hosted"),
+            to_lines(&status)[1].contains("install Codex or the ChatGPT app, or change"),
             "{:?}",
             to_lines(&status)
         );
@@ -575,7 +578,7 @@ mod tests {
                 "engine": { "running": false },
                 "model": {
                     "name": "qwen2.5-coder:14b",
-                    "hosted": false,
+                    "provider": null,
                     "url": "http://127.0.0.1:11434",
                     "ready": false,
                     "detail": "cannot connect to the model server at http://127.0.0.1:11434: is \
@@ -694,7 +697,7 @@ mod tests {
         );
         assert_eq!(
             json["model"],
-            json!({ "name": "qwen2.5-coder:14b", "hosted": false, "url": "http://127.0.0.1:11434", "ready": true })
+            json!({ "name": "qwen2.5-coder:14b", "provider": null, "url": "http://127.0.0.1:11434", "ready": true })
         );
         assert_eq!(json["findings"], json!({ "to_act_on": 3, "accepted": 0 }));
         assert_eq!(json["trust"], json!({ "trusted": true, "since": 1_765_532_400_000_i64 }));

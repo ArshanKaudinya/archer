@@ -263,7 +263,7 @@ pub enum Activity {
         commits: usize,
         /// The gaps found, which `archer gaps` lists.
         gaps: usize,
-        /// What it cost, in millionths of a US dollar, when `claude` said.
+        /// What it cost, in millionths of a US dollar, when its program said.
         cost_micros: Option<u32>,
     },
     /// A finished turn could not be compared with what you asked for. It is not tried again.

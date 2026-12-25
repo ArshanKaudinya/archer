@@ -21,8 +21,8 @@ pub(crate) use replay::Replay;
 #[cfg(any(test, feature = "test-support"))]
 pub use replay_embedder::ReplayEmbedder;
 
-pub use crate::claude::ClaudeError;
 use crate::config::ModelConfig;
+pub use crate::hosted::{HostedError, Provider};
 
 /// One prompt sent to a model, with the JSON schema its answer must follow.
 #[derive(Debug, Clone, Copy)]
@@ -135,7 +135,7 @@ pub(crate) enum AnsweredBy {
     Model(Timings),
     /// A hosted model, which does not say how long it took.
     Hosted {
-        /// What it cost, in millionths of a US dollar, when `claude` said.
+        /// What it cost, in millionths of a US dollar, when its program said.
         cost_micros: Option<u32>,
     },
     /// The call cache, which kept the model's earlier answer to the same request. Its token
@@ -165,9 +165,9 @@ pub(crate) struct Timings {
     pub(crate) output: Option<Duration>,
 }
 
-/// Connects to the model `config` reviews with. The hosted one is asked through the `claude` of
-/// `search_path` outside the folders of `repository`, run in the empty folder `claude` of
-/// `cache_dir`.
+/// Connects to the model `config` reviews with. A hosted one is asked through its provider's
+/// program in `search_path` outside the folders of `repository`, which keeps what it needs in a
+/// folder of `cache_dir` named for the provider.
 ///
 /// # Errors
 ///
@@ -178,11 +178,13 @@ pub fn connect(
     repository: &[&Path],
     cache_dir: &Path,
 ) -> Result<Box<dyn Backend>, ModelError> {
-    Ok(if config.hosted {
-        let dir = cache_dir.join("claude");
-        Box::new(hosted::Hosted::connect(search_path, repository, &dir, config.timeout)?)
-    } else {
-        Box::new(Ollama::connect(&config.url, &config.name, config.timeout)?)
+    Ok(match config.provider {
+        Some(provider) => {
+            let dir = cache_dir.join(provider.as_str());
+            let timeout = config.timeout;
+            Box::new(hosted::Hosted::connect(provider, search_path, repository, &dir, timeout)?)
+        }
+        None => Box::new(Ollama::connect(&config.url, &config.name, config.timeout)?),
     })
 }
 
@@ -332,7 +334,7 @@ pub enum ModelError {
     },
     /// The hosted model gave no answer.
     #[error(transparent)]
-    Hosted(#[from] ClaudeError),
+    Hosted(#[from] HostedError),
     /// The backend cannot give the probability of a yes or no answer.
     #[error("model `{model}` cannot be asked how probable a yes or no answer is")]
     YesNoUnsupported {
@@ -365,7 +367,7 @@ impl ModelError {
     pub(crate) fn is_timeout(&self) -> bool {
         matches!(
             self,
-            ModelError::Timeout { .. } | ModelError::Hosted(ClaudeError::TimedOut { .. })
+            ModelError::Timeout { .. } | ModelError::Hosted(HostedError::TimedOut { .. })
         )
     }
 

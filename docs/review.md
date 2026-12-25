@@ -1261,12 +1261,14 @@ were measured with those sentences, so they go with the next measurement.
 
 ## The hosted review
 
-`model.hosted`, off by default, has Claude Sonnet review in place of the local model. The queue,
+`model.provider`, unset by default, has a hosted model review in place of the local one: Claude
+Sonnet with `"claude"`, or GPT-6 Luna with `"codex"`. The queue,
 the context, the grounding, the merge, the gate, the store and the delivery stay as they are;
 steps 2, 3, 5 and 7 of [the pipeline](#the-pipeline) become one question.
 
-**It sends your code to a hosted model,** through the `claude` you are already signed in to, and
-is paid for as any other use of it. It sends what `archer context` shows for the change: the
+**It sends your code to a hosted model,** through the `claude` or `codex` you are already signed
+in to, and counts as any other use of it. [Asking a hosted model](#asking-a-hosted-model) says
+how. It sends what `archer context` shows for the change: the
 diff, the code around it, the commit message, your requests to the agent that made it, notes,
 past findings and analyzer warnings. Files left out of a review are left out of this. Only your
 global config turns it on.
@@ -1274,8 +1276,8 @@ global config turns it on.
 **One question per call.** It asks for every defect the change introduces, at most 10, in the
 [schema](../crates/archer-core/prompts/hosted.schema.json) Archer checks the answer against. The
 kinds, the screening and the verification exist because a small model needs narrow questions and
-the probability of its answers; Sonnet does not need the first and `claude` does not give the
-second. A call is planned for 100,000 tokens, so almost any commit is one call.
+the probability of its answers; a hosted one does not need the first and its program does not
+give the second. A call is planned for 100,000 tokens, so almost any commit is one call.
 
 **No other model is asked.** Refutation was measured only on a local model's findings, so it does
 not run. Neither do the rules of instruction files and the search for notes by meaning, which ask
@@ -1283,29 +1285,60 @@ Ollama, so a hosted review works without it. Notes that name a changed file or s
 read.
 
 **Confidence.** The model gives none that means anything, so every finding has 0.8, about the
-share that held up when 34 findings on 65 ordinary commits of this repository were read against
-the code: 28 did. A `delivery.min_confidence` above that delivers nothing.
+share that held up when 34 findings of Sonnet on 65 ordinary commits of this repository were read
+against the code: 28 did. A `delivery.min_confidence` above that delivers nothing.
 
-**When `claude` fails,** because it is not signed in, reached a usage limit or timed out, the job
+**When the program fails,** because it is not signed in, reached a usage limit or timed out, the job
 is tried again a few times and then fails, and `archer status` says why. Archer never falls back
-to the local model, whose findings are not comparable. Without a `claude` at all, reviews wait
-until there is one. It is run as in [the request check](#the-request-check): in an empty folder,
-without tools, and never one from the repository.
+to the local model or to the other provider, whose findings are not comparable. Without the
+program at all, reviews wait until there is one.
 
-**Measured**, with `archer-evals --hosted`, one run of each case:
+**Measured**, with `archer-evals --provider`, one run of each case:
 
-| Set | Defects found | False findings | Cases without a defect that got one |
-| --- | --- | --- | --- |
-| Development | 41 of 44 | 9 | 1 of 22 |
-| Validation | 23 of 24 | 2 | 1 of 12 |
+| Set | Provider | Defects found | False findings | Cases without a defect that got one |
+| --- | --- | --- | --- | --- |
+| Development | `claude` | 41 of 44 | 9 | 1 of 22 |
+| Development | `codex` | 38 of 44 | 12 | 7 of 22 |
+| Validation | `claude` | 23 of 24 | 2 | 1 of 12 |
+| Validation | `codex` | 23 of 24 | 4 | 4 of 12 |
 
-The prompt was changed once after a look at the development set, never after the validation set.
-On 23 commits that put back a real bug this project had fixed, 22 got a finding that names the
-bug. 3 of those were report-only: 1 for its low severity, 2 because their words also stand in the
-reviewed text, so that they are marked [dictated](#gate). That was judged by reading the titles,
-and such commits are easier than ones where a bug hides among other work. They cost 6 cents at
-the median and $1.52 together. The 0.8 was measured with a plainer prompt without Archer's context,
-and has not been measured again with this one.
+The prompt was written for Sonnet, changed once after a look at the development set, and never
+after the validation set. So `codex` finds nearly as much but raises more that is not there. On 6
+findings it made on 5 commits of this repository, read against the code, 1 was a real defect worth
+fixing and 1 was true but harmless.
+
+The rest was measured with `claude` only. On 23 commits that put back a real bug this project
+had fixed, 22 got a finding that names the bug. 3 of those were report-only: 1 for its low
+severity, 2 because their words also stand in the reviewed text, so that they are marked
+[dictated](#gate). That was judged by reading the titles, and such commits are easier than ones
+where a bug hides among other work. They cost 6 cents at the median and $1.52 together. The 0.8
+was measured with a plainer prompt without Archer's context, and has not been measured again
+with this one.
+
+### Asking a hosted model
+
+Archer holds no key and opens no connection of its own: it runs the provider's program, which you
+installed and signed in to. It is looked for on Archer's `PATH`, only outside the repository, and
+`codex` also in the ChatGPT app for macOS, which comes with one. Nothing in the prompt can make it
+do more than answer, since it gets nothing to do more with:
+
+- **`claude`** runs in an empty folder with no tools, settings, hooks, MCP servers or saved session.
+- **`codex`** runs in an empty folder without your settings, rules, hooks, plugins, web search,
+  shell or saved session, in its read-only sandbox. It has no switch that takes every tool away.
+  What stays is a script runner without files, network or commands, and a patch tool the sandbox
+  refuses. When a stand-in for the model called each of them, nothing was read or written. That
+  was checked with version 0.179.0: check again when Codex gains a tool.
+
+`codex` also sends your own `AGENTS.md` in the Codex folder, if you have one, because it cannot be
+told not to. It says nothing about cost, so Archer reports none.
+
+**What the provider keeps is between you and it.** On a free, Plus or Pro ChatGPT plan, OpenAI may
+train on what is sent unless you turn off **Improve the model for everyone** under Settings, Data
+controls. Do that before you point Archer at code that is not public.
+
+**Two providers, not any model.** Each program needs its own way to be kept from acting, and each
+model its own measurement, so a provider is added in code once both are done, and `model.name`
+does not choose a hosted model.
 
 ## The request check
 
@@ -1315,9 +1348,11 @@ what you asked for, and if not, did anyone tell you? It is off by default. With
 Code session that made commits with your request, and raises only what the commits do not do
 and neither the commit messages nor the agent's last message admits.
 
-**It sends your work to a hosted model.** Unlike a review, it goes to Claude Sonnet, through the
-`claude` you are already signed in to, and is paid for as any other use of it. What it sends is
-listed below; a repository can never turn it on. The local model was not good enough at it.
+**It sends your work to a hosted model,** whichever model reviews: `request_check.provider`
+chooses it, `"claude"` by default or `"codex"`, and [Asking a hosted
+model](#asking-a-hosted-model) says how it is asked. What it sends is listed below; a repository
+can never turn it on. The local model was not good enough at it. Choosing the provider that did
+not do the work gives you a second opinion on it.
 
 **A turn, not a commit.** Whether you were told is known only once the agent has written its
 last message, which comes after its commits. So the check runs when the turn ends, 30 seconds
@@ -1338,22 +1373,24 @@ name, an extra limit or a missing test does not count.
 
 **What it cannot check.** Archer says so in `archer gaps`, and asks nothing, when the turn made
 a merge or the repository's first commit, or when its requests and changes together are over
-400 KiB, since a part of a change cannot show what the whole leaves undone. `claude` has 3
+400 KiB, since a part of a change cannot show what the whole leaves undone. The model has 3
 minutes to answer. A request made in an earlier turn is not seen, so a gap from it is missed.
 
-**It is safe to point at any repository.** `claude` runs in an empty folder of Archer's, with no
-tools, settings, hooks, MCP servers or saved session, so nothing in the prompt can make it do
-more than answer, and Archer's own hooks do not run because of it. It is looked for only outside
-the repository. Each part of the prompt sits between marks it cannot contain.
+**It is safe to point at any repository.** The model can do nothing but answer, Archer's own hooks
+do not run because of it, and each part of the prompt sits between marks it cannot contain.
 
-**Measured.** On 50 large commits of this repository made from written task briefs, none of them
-used to tune the question, it raised 19 gaps on 16 commits. Reading each against the code, 10
-were worth knowing, 8 true but small, and 1 had been told. That cost about 27 cents a commit. On
-17 turns of the kind people type, such as "fix both", it raised 1, at about 8 cents a turn. Both
-were measured with a script that asks the same question. Archer itself, on 10 turns that partly
-overlap those, raised none on the 8 it could check, at 2 to 66 cents each, and found the other 2
-too large. The gap the script raised has not been confirmed as real. How many gaps it misses has
-not been measured.
+**Measured** with `claude`. On 50 large commits of this repository made from written task
+briefs, none of them used to tune the question, it raised 19 gaps on 16 commits. Reading each
+against the code, 10 were worth knowing, 8 true but small, and 1 had been told. That cost about
+27 cents a commit. On 17 turns of the kind people type, such as "fix both", it raised 1, at
+about 8 cents a turn. Both were measured with a script that asks the same question. Archer
+itself, on 10 turns that partly overlap those, raised none on the 8 it could check, at 2 to 66
+cents each, and found the other 2 too large. The gap the script raised has not been confirmed
+as real. How many gaps it misses has not been measured.
+
+With `codex`, Archer raised none on 8 such turns and found 4 more too large. On a made-up turn whose
+commit leaves out half the request, it raised that gap in 3 of 3 runs, and none in 3 of 3 where the
+agent had said so. That shows that it works, not how often it is right.
 
 `archer gaps` lists what it found ([commands.md](commands.md#archer-gaps)), and your next prompt
 in the same session brings it to Claude ([agents.md](agents.md#gaps)).

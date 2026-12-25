@@ -118,7 +118,7 @@ embedding search is used only for prose.
 9. **Refutation**, off by default. A second call must show a failing input, or quote the
    code that prevents the defect, before a deliverable finding is kept or dropped.
 
-With `model.hosted` on, a hosted model reviews instead: one question takes the place of steps 2,
+With `model.provider` set, a hosted model reviews instead: one question takes the place of steps 2,
 3, 5 and 7, and refutation does not run. [review.md](review.md#the-hosted-review) has the design.
 
 ### Request check
@@ -176,8 +176,8 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   enough for the 50 ms hook budget.
 - **Git through the `git` command.** This respects the user's own git configuration and
   needs no C library.
-- **One trait for model backends,** implemented by Ollama and by the hosted model, which is
-  asked through the user's own `claude`, so Archer holds no key and speaks no TLS, and in
+- **One trait for model backends,** implemented by Ollama and by the hosted models, which are
+  asked through the user's own `claude` or `codex`, so Archer holds no key and speaks no TLS, and in
   tests by a replay backend that serves the responses a test records for it. Only
   `archer-core`'s test builds compile it. Its embedding counterpart, `ReplayEmbedder`, and
   the `ModelError::NoRecording` it returns are public only behind `archer-core`'s

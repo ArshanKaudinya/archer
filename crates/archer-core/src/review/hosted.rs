@@ -1,4 +1,4 @@
-//! The hosted model's review: one question for every defect of a call of the plan. It needs
+//! A hosted model's review: one question for every defect of a call of the plan. It needs
 //! neither the screening nor the verification that make a local model's findings worth
 //! reading, and could not answer them: it does not say how probable an answer is.
 
@@ -44,12 +44,12 @@ const MAX_FINDINGS: usize = 10;
 /// docs/review.md says, since the model gives none of its own that means anything.
 pub(crate) const CONFIDENCE: f64 = 0.8;
 
-/// The window of the model itself, far over the one its calls are planned for, so that a
-/// prompt that takes more tokens than planned is not mistaken for one that was cut.
+/// Far over the window its calls are planned for, so that a prompt that takes more tokens than
+/// planned is not mistaken for one that was cut: a provider refuses one it has no room for.
 const MODEL_WINDOW: u32 = 1_000_000;
 
-/// The most tokens an answer may take. `claude` has no option for it, so it only tells one
-/// kept answer from another.
+/// The most tokens an answer may take. No provider's program has an option for it, so it only
+/// tells one kept answer from another.
 const ANSWER_TOKENS: u32 = super::ANSWER_ROOM;
 
 /// The end of the user message.
@@ -123,6 +123,7 @@ mod tests {
 
     use super::*;
     use crate::finding::Severity;
+    use crate::hosted::fake::is_strict;
 
     fn defect() -> Value {
         json!({
@@ -142,6 +143,11 @@ mod tests {
         for category in CATEGORIES {
             assert!(SYSTEM_PROMPT.contains(&format!("`{category}`")), "{category}");
         }
+    }
+
+    #[test]
+    fn the_schema_is_one_every_provider_takes() {
+        assert!(is_strict(&SCHEMA));
     }
 
     #[test]

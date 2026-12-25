@@ -1,12 +1,12 @@
-//! The one question of the request check, asked of a hosted Claude through `claude -p`.
+//! The one question of the request check, asked of a hosted model.
 
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::claude::{Claude, ClaudeError, Question};
 use crate::escape;
+use crate::hosted::{HostedError, HostedModel, Question};
 
 /// The largest prompt asked about, in bytes: a little over the largest measured. A part of
 /// a change cannot show what the whole leaves undone, so a larger one is not cut but refused.
@@ -109,17 +109,17 @@ pub(crate) struct NewGap {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Reply {
     pub(super) gaps: Vec<NewGap>,
-    /// In millionths of a US dollar, when `claude` said.
+    /// In millionths of a US dollar, when its program said.
     pub(super) cost_micros: Option<u32>,
 }
 
-/// Asks `claude` about `asked`.
-pub(super) fn ask(claude: &Claude, asked: &Asked<'_>) -> Result<Reply, ClaudeError> {
+/// Asks `model` about `asked`.
+pub(super) fn ask(model: &HostedModel, asked: &Asked<'_>) -> Result<Reply, HostedError> {
     let question = Question { system: SYSTEM, prompt: &asked.prompt(), schema: &schema() };
-    let answered = claude.ask(&question, TIME)?;
+    let answered = model.ask(&question, TIME)?;
     let answer: Answer = serde_json::from_value(answered.value).map_err(|error| {
         let detail = escape::for_display(&error.to_string()).into_owned();
-        ClaudeError::Unreadable { detail }
+        HostedError::Unreadable { provider: model.provider(), detail }
     })?;
     let gaps = answer
         .gaps
@@ -169,4 +169,15 @@ fn schema() -> Value {
             },
         } } },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::schema;
+    use crate::hosted::fake::is_strict;
+
+    #[test]
+    fn the_schema_is_one_every_provider_takes() {
+        assert!(is_strict(&schema()));
+    }
 }

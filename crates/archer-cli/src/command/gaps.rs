@@ -124,8 +124,8 @@ fn lines(listing: &Listing) -> Vec<String> {
     if !listing.enabled {
         lines.push(
             "The request check is off. To turn it on, set `enabled = true` under `[request_check]` \
-             in your global config; it sends your requests and commits to a hosted model through \
-             your `claude`."
+             in your global config; it sends your requests and commits to a hosted model, \
+             through your `claude` or, with `provider = \"codex\"`, your `codex`."
                 .to_owned(),
         );
     }
