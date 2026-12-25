@@ -14,6 +14,10 @@ use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 use crate::transcript::TranscriptError;
 
+/// The unchanged lines shown on each side of a change: enough to tell what was changed, which is
+/// all the question needs.
+const CONTEXT_LINES: usize = 3;
+
 /// The most commits of one turn that are checked together. The diff of more is past
 /// [`MAX_PROMPT_BYTES`] anyway, and each is read with one git call.
 const MAX_COMMITS: usize = 200;
@@ -104,7 +108,7 @@ impl Checker<'_> {
         let mut not_shown: Vec<String> =
             changed.skipped.iter().map(|file| diff::escape_path(&file.path).into_owned()).collect();
         not_shown.extend(uncommitted_paths(&repo)?);
-        let shown = diff::render(&changed.reviewed);
+        let shown = diff::render(&diff::near_changes(&changed.reviewed, CONTEXT_LINES));
         let asked = Asked {
             answers: turn.answers.as_deref(),
             requests: &turn.requests,
@@ -467,6 +471,24 @@ mod tests {
         ]);
 
         assert!(session.asked_nothing());
+    }
+
+    #[test]
+    fn only_lines_near_a_change_are_sent() {
+        let session = Session::new();
+        let long = |last: &str| {
+            let kept: String =
+                (0..30).fold(String::new(), |lines, n| lines + &format!("    kept_{n}\n"));
+            format!("def refund(amount):\n{kept}    return {last}\n")
+        };
+        session.commit("pay.py", &long("amount"), "Refund", -50);
+        session.commit("pay.py", &long("min(amount, 100)"), "Cap refunds", 20);
+
+        session.answer();
+
+        let prompt = session.prompt();
+        assert!(prompt.contains("kept_27\n") && !prompt.contains("kept_26\n"), "{prompt}");
+        assert!(prompt.contains("@@ def refund(amount):\n"), "{prompt}");
     }
 
     #[test]

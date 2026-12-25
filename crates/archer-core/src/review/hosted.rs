@@ -20,7 +20,7 @@ pub(super) const SYSTEM_PROMPT: &str = include_str!("../../prompts/hosted.md");
 const TASK: &str = "Report the defects that this change introduces.\n";
 
 /// Stored with its findings. Raise it whenever `hosted.md`, [`TASK`] or the schema changes.
-pub(super) const PROMPT_VERSION: u32 = 2;
+pub(super) const PROMPT_VERSION: u32 = 3;
 
 pub(super) const SCHEMA_TEXT: &str = include_str!("../../prompts/hosted.schema.json");
 

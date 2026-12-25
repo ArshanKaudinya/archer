@@ -68,9 +68,18 @@ pub(crate) enum AcceptError {
 pub(crate) fn accept(
     store: &mut Store,
     event: &Event,
+    uncommitted: Uncommitted,
     now: Timestamp,
 ) -> Result<Accepted, AcceptError> {
-    Ok(apply(store, event, now)?)
+    Ok(apply(store, event, uncommitted, now)?)
+}
+
+/// What happens to the changes a turn leaves uncommitted when it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Uncommitted {
+    Reviewed,
+    /// They are reviewed once, when they are committed, or when you ask.
+    LeftToTheirCommit,
 }
 
 /// Queues the request check of the turn whose end `event`, from `repo`, reports, and returns
@@ -106,7 +115,12 @@ impl From<Failure> for AcceptError {
     }
 }
 
-fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, Failure> {
+fn apply(
+    store: &mut Store,
+    event: &Event,
+    uncommitted: Uncommitted,
+    now: Timestamp,
+) -> Result<Accepted, Failure> {
     let (repo, worktree) = repository_of(store, event)?;
     let repo_id = queue::register_repo(store, repo.common_dir(), now)?;
     if let (Some(agent), Some(session), Some(transcript)) =
@@ -147,7 +161,11 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
             job(target, Priority::UserCommit, Request::Review { force: *force })
         }
         EventKind::TurnEnd => {
-            let Some(snapshot) = repo.uncommitted_changes()? else {
+            let to_review = match uncommitted {
+                Uncommitted::Reviewed => repo.uncommitted_changes()?,
+                Uncommitted::LeftToTheirCommit => None,
+            };
+            let Some(snapshot) = to_review else {
                 let cancelled = queue::cancel_queued_snapshots(store, repo_id, &worktree, now)?;
                 return Ok(Accepted { cancelled, ..nothing });
             };
@@ -396,7 +414,7 @@ mod tests {
     }
 
     fn accept_ok(store: &mut Store, event: &Event) -> Accepted {
-        accept(store, event, T0).unwrap()
+        accept(store, event, Uncommitted::Reviewed, T0).unwrap()
     }
 
     fn the_one_job(store: &Store, accepted: &Accepted) -> Job {
@@ -483,13 +501,19 @@ mod tests {
         let range = ReviewTarget::Range { base: first, head: missing.clone() };
 
         assert_rejected(
-            accept(&mut store, &event(dir.path(), EventKind::Commit(missing.clone())), T0),
+            accept(
+                &mut store,
+                &event(dir.path(), EventKind::Commit(missing.clone())),
+                Uncommitted::Reviewed,
+                T0,
+            ),
             missing.as_str(),
         );
         assert_rejected(
             accept(
                 &mut store,
                 &event(dir.path(), EventKind::Review { target: range, force: false }),
+                Uncommitted::Reviewed,
                 T0,
             ),
             missing.as_str(),
@@ -504,7 +528,7 @@ mod tests {
 
         for path in [dir.path().to_owned(), dir.path().join("missing")] {
             assert_rejected(
-                accept(&mut store, &event(&path, EventKind::TurnEnd), T0),
+                accept(&mut store, &event(&path, EventKind::TurnEnd), Uncommitted::Reviewed, T0),
                 "not a directory inside a git worktree",
             );
         }
@@ -649,6 +673,20 @@ mod tests {
 
         let job = the_one_job(&store, &accepted);
         assert_eq!(job.priority, Priority::Uncommitted);
+    }
+
+    #[test]
+    fn a_turn_end_whose_changes_are_left_to_their_commit_queues_nothing() {
+        let (dir, _, _) = repo_with_two_commits();
+        fs::write(dir.path().join("new.py"), "x = 1\n").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let end = event(dir.path(), EventKind::TurnEnd);
+        let accepted = accept_ok(&mut store, &end);
+        let queued = the_one_job(&store, &accepted).id;
+
+        let left = accept(&mut store, &end, Uncommitted::LeftToTheirCommit, T0).unwrap();
+
+        assert_eq!((left.queued, left.cancelled), (Vec::new(), vec![queued]));
     }
 
     #[test]
@@ -804,7 +842,12 @@ mod tests {
         let rewrite = vec![(old.clone(), first), (old, missing.clone())];
 
         assert_rejected(
-            accept(&mut store, &event(dir.path(), EventKind::Rewrite(rewrite)), T0),
+            accept(
+                &mut store,
+                &event(dir.path(), EventKind::Rewrite(rewrite)),
+                Uncommitted::Reviewed,
+                T0,
+            ),
             missing.as_str(),
         );
         assert_eq!(queue::get(&store, old_job).unwrap().unwrap().state, JobState::Queued);

@@ -1271,7 +1271,7 @@ agent of one vendor writes the code, and a model of another looks for its bugs.
 
 **It sends your code to a hosted model,** through the `claude` or `codex` you are already signed
 in to, and counts as any other use of it. [Asking a hosted model](#asking-a-hosted-model) says
-how. It sends what `archer context` shows for the change: the diff, the code around it, the
+how. It sends what `archer context` shows for the change: the diff, what it touches, the
 commit message, your requests to the agent that made it, notes, past findings and analyzer
 warnings. **The model can also read any other file the reviewed commit holds.** Files left out of
 a review, such as those in `.archerignore`, are left out of this too, as are files over 1 MiB,
@@ -1290,6 +1290,24 @@ model itself calls `contrived` is dropped. The kinds, the screening and the veri
 because a small model needs narrow questions and the probability of its answers; a hosted one
 does not need the first and its program does not give the second. A call is planned for 100,000
 tokens, so almost any commit is one call.
+
+**It is made to use little of your plan.** Each step of a hosted model's search sends again all it
+has read, so what a review costs is mostly what goes in, times its steps:
+
+- **It is shown the change, not its surroundings:** 10 unchanged lines on each side of a change,
+  where the local model gets whole functions, and none of the callers, definitions and tests
+  Archer finds. Of the diffs it was sent before, 77% was unchanged lines.
+- **What it opens is capped** at 5,000 tokens a step with `codex` and a read with `claude`, and its
+  instructions ask it to search first, open only the lines it needs, and stop when no suspicion is
+  left.
+- **Each change is paid for once.** The end of a turn does not have uncommitted changes reviewed, as
+  it does with the local model: they are when they are committed, or when `archer review` asks. A
+  review that runs out of time fails at once, since every try would cost as much.
+
+On the same 12 commits, one review each, `codex` read 0.92 million tokens where it had read 1.18
+million, 22% less. 11 of 12 reviews of 8 commits that put back a bug found it, the one that missed
+it finding it in two more tries, and 4 ordinary commits got no finding. On 2 commits, `claude` cost
+32 cents where it had cost 51.
 
 **No other model is asked.** Refutation was measured only on a local model's findings, so it does
 not run. Neither do the rules of instruction files and the search for notes by meaning, which ask
@@ -1328,11 +1346,12 @@ same as commits without bugs.
 
 Commits that put back a bug are easier than ones where a bug hides among other work: some also take
 out the comment that explained the fix. A free ChatGPT plan ran out during these measurements,
-which is why there are not more ordinary commits.
+which is why there are not more ordinary commits. They were made before the savings
+[above](#the-hosted-review).
 
 **Time and cost.** A review with `codex` took 18 to 42 seconds, and with `claude` half a minute to
 three minutes. Reading files costs: the 6 commits above cost 21 cents to $1.12 with `claude`, 32
-cents at the median, where a typical commit was 6 cents before. `codex` does not say what it
+cents at the median, before the savings, and 6 cents before it read files. `codex` does not say what it
 costs, but each review reads tens of thousands of tokens, and **a free ChatGPT plan covers a
 limited number of reviews**. Once it is used up, nothing is reviewed until it renews.
 
@@ -1404,8 +1423,8 @@ later, on a thread of its own: no review waits for it. It is made of:
 
 - what you sent in the turn, whole;
 - the agent's last message before it, because "yes" or "fix both" means nothing without it;
-- the messages and the joint diff of the commits that lead to `HEAD` and were made during the
-  turn, with what a review leaves out, such as files `.archerignore` matches, left out;
+- the messages and the joint diff, with 3 unchanged lines on each side of a change, of the commits
+  that lead to `HEAD` and were made during the turn, with what a review leaves out, such as files `.archerignore` matches, left out;
 - the names, never the contents, of those files and of files with uncommitted changes, so that
   a gap they might close is not raised;
 - the agent's last message of the turn.

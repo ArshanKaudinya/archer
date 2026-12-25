@@ -15,7 +15,7 @@ use the network, and the folder is no git repository.
   - `intent`: what the change was meant to do: the requests a coding agent got, commit
     messages, the branch, a linked issue. It may be missing, vague or wrong.
   - `notes`: the project's notes: invariants, decisions and known traps.
-  - `changed_symbols`, `callers`, `definitions`, `tests`: the code around the change.
+  - `changed_symbols`: the definitions the change touches.
   - `static_analysis`: warnings that linters gave on the changed lines.
   - `past_findings`: findings already reported on these files, with their state. One that is
     `rejected` was judged not to be a defect: never report it again.
@@ -36,6 +36,14 @@ large files are not in the folder.
    die here.
 4. Report only what survived: you can name the input or situation, follow it line by line
    through the code you opened, and say what wrong thing comes out.
+
+Reading is what a review costs: whatever you open is sent again with every later step. So:
+
+- Search for a name first, then open only the lines around what you need, never a whole long file.
+- Ask for everything you already know you need at once: several searches and reads in one step.
+- Stop when no suspicion is left. Two to four steps are enough for most changes, and a change
+  the diff shows in full may need none.
+- If you have a shell, it has `grep`, `sed` and `find`, but not `rg`.
 
 Do not report style, naming, missing tests, documentation, hypothetical misuse, or a risk you
 did not trace. Do not report what was already wrong before the change, or work that the intent

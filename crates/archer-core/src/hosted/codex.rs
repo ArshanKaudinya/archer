@@ -36,7 +36,7 @@ const FEATURES_OFF: [&str; 11] = [
 
 /// Settings that keep the web, approvals, and what Codex tells the model of your computer and
 /// skills out of the question.
-const SETTINGS: [&str; 8] = [
+const SETTINGS: [&str; 9] = [
     "web_search=\"disabled\"",
     "approval_policy=\"never\"",
     "skills.include_instructions=false",
@@ -45,6 +45,8 @@ const SETTINGS: [&str; 8] = [
     "include_permissions_instructions=false",
     "include_apps_instructions=false",
     "project_doc_max_bytes=0",
+    // What a command prints is sent again with every later step.
+    "tool_output_token_limit=5000",
 ];
 
 /// What a command may touch: it reads the folder Codex runs in and the system's own programs,

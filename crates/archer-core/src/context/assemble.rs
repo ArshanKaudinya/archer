@@ -4,6 +4,7 @@
 //! A source that fails never fails the context: what it could not give is listed in
 //! [`Context::unavailable`]. Only the change itself, and the database, are needed.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -377,6 +378,14 @@ struct DiffLimits {
     rest: usize,
 }
 
+/// The unchanged lines a hosted model is shown on each side of a change. It opens the files for
+/// more, where the local model needs whole functions because it cannot.
+const HOSTED_CONTEXT_LINES: usize = 10;
+
+/// What a hosted model finds itself when it needs it. Sent with every step of its search, they
+/// cost more than they save, and it found as many defects without them.
+const FOUND_BY_SEARCHING: [Source; 3] = [Source::Callers, Source::Definitions, Source::Tests];
+
 /// The deciding files may take 1 MiB, the size past which git shows a file as binary: far
 /// more than they hold in any honest repository. The rest may take 8 times that, room for
 /// several of the largest files Archer reads, while no change can make a review read and
@@ -569,10 +578,12 @@ fn assemble_within(
     items.sort_by_key(Item::source);
     let triage = triage::assess(&files, &code.touched);
     let method = sources.method(&items, intent_states_purpose);
+    items.retain(|item| is_sent_to(&method, item));
     let fixed = method.instruction_bytes();
-    let plan = review::plan_calls(&files, &items, &code.items, &window, &code.top_level, fixed);
+    let shown = shown_to(&method, &files);
+    let plan = review::plan_calls(&shown, &items, &code.items, &window, &code.top_level, fixed);
     record_unplanned(&plan, &code.items, &mut missing);
-    let (numbered, mut calls) = numbered(&files, plan, &method, window.ratio);
+    let (numbered, mut calls) = numbered(&shown, plan, &method, window.ratio);
     score_risks(&mut calls, &files, &code.touched);
     context.items = numbered;
     context.calls = calls;
@@ -584,6 +595,18 @@ fn assemble_within(
     context.notes = loaded.notes;
     (context.unavailable, context.left_out) = missing.sorted();
     Ok(context)
+}
+
+fn is_sent_to(method: &Method, item: &Item) -> bool {
+    matches!(method, Method::ByKind(_)) || !FOUND_BY_SEARCHING.contains(&item.source())
+}
+
+/// The part of `files` a model asked by `method` is shown.
+fn shown_to<'f>(method: &Method, files: &'f [FileDiff]) -> Cow<'f, [FileDiff]> {
+    match method {
+        Method::ByKind(_) => Cow::Borrowed(files),
+        Method::Hosted(_) => Cow::Owned(diff::near_changes(files, HOSTED_CONTEXT_LINES)),
+    }
 }
 
 /// Gives each of `calls` the risk of its riskiest file, scored on the whole file of `files`
@@ -3421,6 +3444,8 @@ mod tests {
         assert!(!sources.contains(&Source::Rules), "{sources:?}");
         assert!(matches!(context.method, Method::Hosted(_)));
         let [call] = &context.calls[..] else { panic!("one call: {:?}", context.calls.len()) };
+        let near = diff::near_changes(&call.files, HOSTED_CONTEXT_LINES);
+        assert_eq!(call.files, near, "only lines near the change are sent");
         let stages: Vec<&str> =
             context.messages(call).tasks().iter().map(review::Task::stage).collect();
         assert_eq!(stages, ["hosted"]);

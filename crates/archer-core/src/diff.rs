@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use crate::context::code::enclosing::function_name;
 
@@ -294,6 +295,58 @@ pub(crate) fn render(files: &[FileDiff]) -> String {
         render_file(&mut out, file);
     }
     out
+}
+
+/// `files` with only the unchanged lines within `around` lines of a changed one. Git's hunks show
+/// whole functions, which a model that can open the files, or need not judge them, is not sent.
+pub(crate) fn near_changes(files: &[FileDiff], around: usize) -> Vec<FileDiff> {
+    let trimmed = |file: &FileDiff| FileDiff {
+        hunks: file.hunks.iter().flat_map(|hunk| hunk_near_changes(hunk, around)).collect(),
+        ..file.clone()
+    };
+    files.iter().map(trimmed).collect()
+}
+
+fn hunk_near_changes(hunk: &Hunk, around: usize) -> Vec<Hunk> {
+    let mut kept: Vec<Range<usize>> = Vec::new();
+    for (index, line) in hunk.lines.iter().enumerate() {
+        if line.kind == LineKind::Context {
+            continue;
+        }
+        let near = index.saturating_sub(around)..(index + around + 1).min(hunk.lines.len());
+        match kept.last_mut() {
+            Some(last) if near.start <= last.end => last.end = near.end,
+            _ => kept.push(near),
+        }
+    }
+    kept.into_iter()
+        .map(|range| {
+            let (before, lines) = (&hunk.lines[..range.start], &hunk.lines[range]);
+            let covered = |number: fn(&Line) -> Option<u32>, start: u32| {
+                let mut numbers = lines.iter().filter_map(number);
+                let first = numbers.next();
+                let len = first.map_or(0, |_| 1 + numbers.count());
+                (first.unwrap_or(start), u32::try_from(len).unwrap_or(u32::MAX))
+            };
+            let (old_start, old_len) = covered(|line| line.old_no, hunk.old_start);
+            let (new_start, new_len) = covered(|line| line.new_no, hunk.new_start);
+            let section = section_above(before, lines).unwrap_or(&hunk.section).to_owned();
+            Hunk { old_start, old_len, new_start, new_len, section, lines: lines.to_vec() }
+        })
+        .collect()
+}
+
+/// The last line of `before` that starts a definition around the first change of `lines`.
+fn section_above<'a>(before: &'a [Line], lines: &[Line]) -> Option<&'a str> {
+    let changed =
+        lines.iter().find(|line| line.kind != LineKind::Context && !line.text.trim().is_empty())?;
+    let depth = indentation(&changed.text);
+    let encloses = |line: &&Line| {
+        line.kind != LineKind::Removed
+            && indentation(&line.text) < depth
+            && (starts_definition(&line.text) || function_name(&line.text).is_some())
+    };
+    before.iter().rev().find(encloses).map(|line| line.text.trim_start())
 }
 
 /// The form a line of file content takes in the prompt.
@@ -1494,6 +1547,63 @@ mod tests {
     #[test]
     fn ordinary_files_are_reviewed() {
         assert_eq!(skip_reason(&plain_file("src/main.rs"), |_| false), None);
+    }
+
+    /// The file `a.rs` with one hunk of whole functions, as git prints it.
+    fn whole_functions() -> Vec<FileDiff> {
+        let kept = |range: Range<u32>| {
+            range.fold(String::new(), |lines, n| lines + &format!("     line{n};\n"))
+        };
+        let hunk = format!(
+            " fn first() {{\n{}+    added;\n{} }}\n fn second() {{\n{}-    removed;\n }}\n",
+            kept(2..10),
+            kept(10..20),
+            kept(22..30),
+        );
+        let header = "diff --git a/a.rs b/a.rs\nindex 1..2 100644\n--- a/a.rs\n+++ b/a.rs\n";
+        parse(&format!("{header}@@ -1,31 +1,31 @@\n{hunk}")).unwrap()
+    }
+
+    #[test]
+    fn near_changes_keeps_the_lines_around_each_change_and_names_its_function() {
+        let near = near_changes(&whole_functions(), 2);
+
+        assert_eq!(
+            render(&near),
+            "=== modified: a.rs\n\
+             @@ fn first() {\n\
+             \u{20}8  \t    line8;\n\
+             \u{20}9  \t    line9;\n\
+             10 +\t    added;\n\
+             11  \t    line10;\n\
+             12  \t    line11;\n\
+             @@ fn second() {\n\
+             29  \t    line28;\n\
+             30  \t    line29;\n\
+             \u{20}  -\t    removed;\n\
+             31  \t}\n"
+        );
+        let covered = |hunk: &Hunk| (hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len);
+        assert_eq!(
+            near[0].hunks.iter().map(covered).collect::<Vec<_>>(),
+            [(8, 4, 8, 5), (28, 4, 29, 3)]
+        );
+    }
+
+    #[test]
+    fn near_changes_joins_what_overlaps_and_leaves_a_new_file_whole() {
+        let files = whole_functions();
+        let added = parse(
+            "diff --git a/b.rs b/b.rs\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/b.rs\n\
+             @@ -0,0 +1,2 @@\n+a\n+b\n",
+        )
+        .unwrap();
+
+        let joined = near_changes(&files, 20);
+
+        assert_eq!(joined[0].hunks.len(), 1);
+        assert_eq!(joined[0].hunks[0].lines, files[0].hunks[0].lines);
+        assert_eq!(near_changes(&added, 0), added);
     }
 
     #[test]

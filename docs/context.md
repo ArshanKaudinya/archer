@@ -50,6 +50,9 @@ When a change is split over several
 [model calls](#fitting-it-into-the-context-window), each reads the `changed_symbols`,
 `callers` and `definitions` of its own piece of the diff only.
 
+A [hosted review](review.md#the-hosted-review) opens files itself, so it gets the `diff` with only 10
+unchanged lines on each side of a change, and no `callers`, `definitions` or `tests`.
+
 ## Leaving files out
 
 Of a merge commit, a review reads only what the merge changed itself, such as how a conflict

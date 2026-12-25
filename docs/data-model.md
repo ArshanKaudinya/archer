@@ -817,7 +817,8 @@ one listed by `git worktree list`, or the one its `core.worktree` names.
   merge.
 - Generated files are judged by the `.gitattributes` of the code under review: the commit,
   the range's head or the snapshot's tree, never the worktree.
-- A `tree` job reviews uncommitted changes. When the engine takes a `turn_end` event, it
+- A `tree` job reviews uncommitted changes. When the engine takes a `turn_end` event, and no
+  hosted model reviews, it
   snapshots the worktree into a git tree without touching the user's index: it copies the
   index to a temporary `GIT_INDEX_FILE`, runs `git add -A` against it, then runs
   `git write-tree`. It records `HEAD` before it starts, and the job reviews the tree

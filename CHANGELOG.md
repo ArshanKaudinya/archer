@@ -23,8 +23,9 @@ your shell prompt, desktop notifications and git notes.
   each bug before it reports it. Of 23 commits that put back a bug of this project, GPT had a
   finding on 22; on 55 ordinary ones, 4 of its 6 findings of medium severity or higher held up.
   It sends each change and its context to that model, which can read the commit's other files,
-  so only your global config turns it on. A commit costs about 20 cents to a dollar with Claude,
-  and a free ChatGPT plan covers a limited number. The engine says what a review cost when the
+  so only your global config turns it on. To spare your plan it is shown only the lines near each
+  change, what it opens is capped, and uncommitted changes wait for their commit. A commit costs
+  from about 15 cents with Claude, and a free ChatGPT plan covers a limited number. The engine says what a review cost when the
   program does, and `archer-evals --provider` measures it.
 - `archer reviewer` shows who reviews your commits, and `archer reviewer codex`, `claude` or
   `local` chooses, without editing the config by hand.

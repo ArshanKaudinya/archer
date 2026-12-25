@@ -25,7 +25,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::thread;
 use std::time::{Duration, Instant};
 
-use self::accept::{AcceptError, Accepted, accept, queue_request_check};
+use self::accept::{AcceptError, Accepted, Uncommitted, accept, queue_request_check};
 pub use self::activity::{Activity, ReviewStage};
 pub(crate) use self::job::{
     DECIDING_WHAT_IS_LEFT_OUT, ExclusionRules, decides_what_is_left_out, skip_reason,
@@ -36,7 +36,7 @@ pub use self::notification::{DesktopNotification, NotifyError, desktop_notifier}
 pub use self::repository::repository_of_job;
 use self::request_checks::RequestChecks;
 use self::worker::{Backoff, RECONNECT, Worker};
-use crate::config::ModelConfig;
+use crate::config::{Config, ModelConfig};
 use crate::event::{Event, EventKind, EventType};
 use crate::finding::{self, FindingError};
 use crate::ipc::{DrainError, Drained, EngineLock, IpcError, Listener, spool_drain};
@@ -361,8 +361,13 @@ impl Ingest<'_> {
                     return Ok(());
                 }
             };
-            let accepted = accept_and_wake(store, wake, &event).and_then(|accepted| {
-                let ends_a_turn = matches!(event.kind(), EventKind::TurnEnd);
+            let ends_a_turn = matches!(event.kind(), EventKind::TurnEnd);
+            let uncommitted = if ends_a_turn && has_hosted_reviewer(paths) {
+                Uncommitted::LeftToTheirCommit
+            } else {
+                Uncommitted::Reviewed
+            };
+            let accepted = accept_and_wake(store, wake, &event, uncommitted).and_then(|accepted| {
                 if ends_a_turn
                     && request_checks::chosen_provider(paths).is_some()
                     && queue_request_check(store, accepted.repo, &event)?
@@ -449,8 +454,9 @@ fn accept_and_wake(
     store: &mut Store,
     wake: &SyncSender<()>,
     event: &Event,
+    uncommitted: Uncommitted,
 ) -> Result<Accepted, AcceptError> {
-    let accepted = accept(store, event, Timestamp::now())?;
+    let accepted = accept(store, event, uncommitted, Timestamp::now())?;
     let may_be_due = |enqueued: &Enqueued| {
         matches!(enqueued, Enqueued::New(_) | Enqueued::Requeued(_) | Enqueued::Merged(_))
     };
@@ -459,6 +465,12 @@ fn accept_and_wake(
         let _ = wake.try_send(());
     }
     Ok(accepted)
+}
+
+/// Whether each review uses up your plan with a provider. Work in progress would then be paid for
+/// at the end of every turn, and again when it is committed.
+fn has_hosted_reviewer(paths: &Paths) -> bool {
+    Config::load(paths, None).is_ok_and(|loaded| loaded.config.model.provider.is_some())
 }
 
 /// Busy means another process held the database for the whole busy timeout, which passes.
@@ -825,6 +837,27 @@ mod tests {
         };
         assert_eq!(checked, dir.path());
         assert!(detail.starts_with("`claude` was not found"), "{detail}");
+    }
+
+    #[test]
+    fn a_turns_uncommitted_changes_are_left_to_their_commit_once_a_hosted_model_reviews() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let dir = repo_with_a_commit_of_the_turn();
+        fs::write(dir.path().join("calc.py"), "x = 3\n").unwrap();
+        let config = fs::read_to_string(paths.config_file()).unwrap();
+        fs::write(paths.config_file(), format!("{config}[model]\nprovider = \"codex\"\n")).unwrap();
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+
+        send_patiently(&paths, turn_end_event(home.path(), dir.path()));
+        engine.until(|activity| matches!(activity, Activity::EventAccepted { .. }));
+        engine.stop();
+
+        let store = Store::open(&paths.database()).unwrap();
+        let jobs = |conn: &rusqlite::Connection| {
+            Ok(conn.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))?)
+        };
+        assert_eq!(store.read(jobs).unwrap(), 0);
     }
 
     #[test]
@@ -1557,7 +1590,13 @@ mod tests {
         paths.create_data_dir().unwrap();
         let crashed = {
             let mut store = Store::open(&paths.database()).unwrap();
-            accept(&mut store, &commit_event(dir.path(), &commit), Timestamp::now()).unwrap();
+            accept(
+                &mut store,
+                &commit_event(dir.path(), &commit),
+                Uncommitted::Reviewed,
+                Timestamp::now(),
+            )
+            .unwrap();
             queue::claim_next(&mut store, Timestamp::now()).unwrap().unwrap().id
         };
 
@@ -1576,7 +1615,13 @@ mod tests {
         paths.create_data_dir().unwrap();
         let old = {
             let mut store = Store::open(&paths.database()).unwrap();
-            accept(&mut store, &commit_event(dir.path(), &commit), Timestamp::now()).unwrap();
+            accept(
+                &mut store,
+                &commit_event(dir.path(), &commit),
+                Uncommitted::Reviewed,
+                Timestamp::now(),
+            )
+            .unwrap();
             store
                 .write(|tx| {
                     Ok(tx.query_row(
@@ -2097,7 +2142,13 @@ mod tests {
         {
             let mut store = Store::open(&paths.database()).unwrap();
             for commit in [&first, &second] {
-                accept(&mut store, &commit_event(dir.path(), commit), Timestamp::now()).unwrap();
+                accept(
+                    &mut store,
+                    &commit_event(dir.path(), commit),
+                    Uncommitted::Reviewed,
+                    Timestamp::now(),
+                )
+                .unwrap();
             }
         }
         let range = Target::Range { base, head: second.clone() };

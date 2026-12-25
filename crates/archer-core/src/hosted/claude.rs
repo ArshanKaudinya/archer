@@ -12,6 +12,10 @@ use super::{Answer, NoAnswer, Provider, Question};
 /// The tools that read files. In `dontAsk` mode they are refused outside the folder it runs in.
 const READING: &str = "Read,Grep,Glob";
 
+/// The most tokens of a file one read may return; a longer read is refused, and asked again for
+/// fewer lines. What a tool returns is sent again with every later step.
+const FILE_READ_TOKENS: (&str, &str) = ("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "5000");
+
 /// Runs in the folder of the question's files with the tools that read them, or without files
 /// in `dir`, which stays empty, with no tools. It has no hooks, settings, MCP servers or saved
 /// session.
@@ -24,6 +28,7 @@ pub(super) fn command(program: &Path, dir: &Path, question: &Question<'_>) -> io
         .args(["--setting-sources", "", "--no-session-persistence"])
         .args(["--disable-slash-commands", "--no-chrome", "--system-prompt", question.system])
         .args(["--output-format", "json", "--json-schema", &question.schema.to_string()])
+        .env(FILE_READ_TOKENS.0, FILE_READ_TOKENS.1)
         .current_dir(question.files.unwrap_or(dir));
     Ok(command)
 }

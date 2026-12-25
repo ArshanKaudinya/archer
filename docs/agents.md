@@ -21,7 +21,8 @@ cannot know, and carry findings back:
   runs before commits you made yourself. Git's hook tags a commit made in a Claude Code
   command itself, from the environment Claude Code gives its commands, unless Codex made it
   there.
-- **When a turn ends.** The agent's uncommitted changes are reviewed too.
+- **When a turn ends.** The agent's uncommitted changes are reviewed too, but by a [hosted
+  model](review.md#the-hosted-review) only once they are committed.
 - **What the agent was asked.** Both reports carry the path of the session's transcript.
   The hook passes only the path and never reads the file. The review reads your latest
   requests to the agent from it as the change's intent (see
@@ -126,7 +127,7 @@ hand. Each runs `archer hook claude <event>`:
 | --- | --- |
 | `PostToolUse`, for `Bash` | After a command that runs `git commit`, tags the new commit as Claude's. If the engine is running, it waits in the background for the commit's review, at most `delivery.wait_secs`, then wakes Claude with what it found, unless the session has had its [rounds](#rounds) |
 | `PostToolUseFailure`, for `Bash` | The same, for a command that failed after its commit, such as `git commit -m x && cargo test` with a failing test |
-| `Stop` | Reports the end of the turn, so uncommitted changes are reviewed. If there are findings Claude has not seen, Claude keeps working on them instead of stopping, unless the session has had its rounds |
+| `Stop` | Reports the end of the turn, so uncommitted changes are reviewed, unless a hosted model reviews. If there are findings Claude has not seen, Claude keeps working on them instead of stopping, unless the session has had its rounds |
 | `UserPromptSubmit` | Starts the session's rounds over, and adds findings Claude has not seen to your prompt |
 | `SessionStart` | Adds findings Claude has not seen to the start of the session, unless it has had its rounds. As a new session starts, tells you if your commits are not being reviewed, because the engine is not running or its last review failed |
 

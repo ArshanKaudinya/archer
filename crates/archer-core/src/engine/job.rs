@@ -29,6 +29,7 @@ use crate::finding::{
 };
 use crate::git::{Attributes, Blob, BlobError, GitError, Repo};
 use crate::glob::GlobList;
+use crate::hosted::Provider;
 use crate::model::{AnsweredBy, Backend, Cached, ModelError, Probability, Timings};
 use crate::queue::{self, Job, JobId, QueueError, RepoId, Target};
 use crate::review::lookup::{self, Lookup};
@@ -482,7 +483,7 @@ fn review_and_store(
     }
     if review.calls.iter().any(is_cut_by_time) && !review.calls.iter().any(is_answered_by_model) {
         keep_failed_calls(store, reviewer, job.id, &review.calls, finished());
-        return Err(Failure::NoAnswerInTime);
+        return Err(Failure::out_of_time(&context.method));
     }
     let now = finished();
     let backend = reviewer.backend;
@@ -1510,10 +1511,27 @@ enum Failure {
     /// It was asked, and every call it was asked was cut.
     #[error("the model server answered no call before the job's time budget ran out")]
     NoAnswerInTime,
+    #[error(
+        "`{}` did not finish before the job's time budget ran out, and is not asked again on its \
+         own, because that would cost as much again; `archer review` asks once more, and \
+         review.time_budget_secs gives it longer",
+        .0.program()
+    )]
+    HostedOutOfTime(Provider),
     #[error(transparent)]
     Review(#[from] ReviewError),
     #[error(transparent)]
     Finding(#[from] FindingError),
+}
+
+impl Failure {
+    /// Every call of a review by `method` was cut when its time ran out.
+    fn out_of_time(method: &Method) -> Failure {
+        match method {
+            Method::ByKind(_) => Failure::NoAnswerInTime,
+            Method::Hosted(provider) => Failure::HostedOutOfTime(*provider),
+        }
+    }
 }
 
 impl From<ContextError> for Failure {
@@ -1599,6 +1617,8 @@ fn kind(failure: &Failure) -> Kind {
         | Failure::Review(
             ReviewError::Model(_) | ReviewError::NoLogprobs | ReviewError::NoScreening { .. },
         )
+        // Each try uses up the user's plan, and the same change takes as long again.
+        | Failure::HostedOutOfTime(_)
         | Failure::Finding(
             FindingError::InvalidFinding { .. }
             // A retry would read the same job and finding rows.
@@ -1680,7 +1700,6 @@ mod tests {
         Actor, Category, Filter, Finding, MinConfidence, NewFinding, Pass, Severity, Verdict,
     };
     use crate::git::CommitId;
-    use crate::hosted::Provider;
     use crate::hosted::fake::FakeProgram;
     use crate::model::{self, with_default_tag};
     use crate::model::{Replay, Timings, YesNoAnswer};
@@ -6065,6 +6084,15 @@ mod tests {
         assert!(error.starts_with("the model server did not answer within 60s"), "{error}");
         let row = job_row(&store, job.id);
         assert_eq!((row.state, row.error), (JobState::Failed, Some(error)));
+    }
+
+    #[test]
+    fn a_hosted_review_that_runs_out_of_time_is_not_paid_for_again() {
+        let hosted = Failure::out_of_time(&Method::Hosted(Provider::Codex));
+        let local = Failure::out_of_time(&Method::ByKind(Vec::new()));
+
+        assert_eq!((kind(&hosted), kind(&local)), (Kind::Permanent, Kind::Transient));
+        assert!(hosted.to_string().contains("`archer review` asks once more"), "{hosted}");
     }
 
     #[test]
