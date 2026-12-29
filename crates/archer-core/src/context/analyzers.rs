@@ -306,7 +306,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Report, BlobError> {
     let from_git = admitted.iter().filter(|(analyzer, ..)| !analyzer.needs_whole_project());
     let contents = read_contents(request, from_git.flat_map(|(.., files)| files.iter().copied()))?;
     let cache = repository_cache(request.cache_dir, request.repo.common_dir());
-    let path = std::env::join_paths(&search_folders).unwrap_or_default();
+    let path = process::path_of(&search_folders);
     let environment = environment(std::env::vars_os(), path);
     for (analyzer, checker, on_path, files) in admitted {
         let targets: Vec<Target<'_>> = files
@@ -756,8 +756,10 @@ enum ExtendBase {
     ConfigFolder,
 }
 
-/// What a configuration file, given by its path and its content, extends, if anything.
-type ExtendedFn = for<'t> fn(&str, &'t toml::Table) -> Option<&'t toml::Value>;
+/// What a configuration file, given by its path and its content, extends, if anything, or
+/// why that cannot be told.
+type ExtendedFn =
+    for<'t> fn(&str, &'t toml::Table) -> Result<Option<&'t toml::Value>, &'static str>;
 
 /// Checks that the configuration file at `config`, relative to `worktree`, and each file it
 /// extends in turn, is a regular file inside the worktree, so that the analyzer reading it
@@ -773,7 +775,9 @@ fn check_extends(
         let Some(table) = read_config(worktree, &current)? else {
             return Ok(());
         };
-        let Some(target) = extended(&current, &table) else {
+        let target = extended(&current, &table)
+            .map_err(|why| Reason::UnsafeConfig { detail: format!("`{current}` {why}") })?;
+        let Some(target) = target else {
             return Ok(());
         };
         let shown = target.as_str().map_or_else(|| target.to_string(), str::to_owned);
@@ -1366,6 +1370,45 @@ echo '[{"RuleID": "generic-api-key", "Description": "A key", "StartLine": 1, "En
                 format!("`.gitleaks.toml` extends `{path}`, which {why}")
             );
             assert_eq!(report.hints, []);
+        }
+    }
+
+    #[test]
+    fn every_spelling_gitleaks_reads_as_extend_path_is_checked() {
+        for config in [
+            "[Extend]\npath = \"/etc/x.toml\"\n",
+            "[extend]\nPATH = \"/etc/x.toml\"\n",
+            "\"extend.path\" = \"/etc/x.toml\"\n",
+            "\"Extend.Path\" = \"/etc/x.toml\"\n",
+        ] {
+            let (fixture, changed) = gitleaks_with_config(config);
+
+            let report = run(&fixture.request(&changed)).unwrap();
+
+            assert_eq!(
+                unsafe_config(&report, Analyzer::Gitleaks),
+                "`.gitleaks.toml` extends `/etc/x.toml`, which is not a plain path relative to it",
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn gitleaks_whose_configuration_spells_extend_path_twice_does_not_run() {
+        for config in [
+            "[extend]\npath = \"base.toml\"\nPath = \"/etc/x.toml\"\n",
+            "[extend]\npath = \"base.toml\"\n[Extend]\npath = \"/etc/x.toml\"\n",
+            "\"extend.path\" = \"/etc/x.toml\"\n[extend]\npath = \"base.toml\"\n",
+        ] {
+            let (fixture, changed) = gitleaks_with_config(config);
+
+            let report = run(&fixture.request(&changed)).unwrap();
+
+            assert_eq!(
+                unsafe_config(&report, Analyzer::Gitleaks),
+                "`.gitleaks.toml` names the file it extends more than once",
+                "{config}"
+            );
         }
     }
 
@@ -2077,11 +2120,11 @@ exit 101"#,
     }
 
     #[test]
-    fn tsc_checks_the_projects_a_solution_config_references_and_reports_each_error_once() {
+    fn tsc_checks_a_config_and_the_projects_it_references_and_reports_each_error_once() {
         let (fixture, changed) = Fixture::new(&[
             (
                 "tsconfig.json",
-                "{ \"files\": [], \"references\": [{ \"path\": \"./tsconfig.app.json\" }, { \"path\": \"./tsconfig.node.json\" },] }\n",
+                "{ \"include\": [\"src\"], \"references\": [{ \"path\": \"./tsconfig.app.json\" }, { \"path\": \"./tsconfig.node.json\" },] }\n",
             ),
             ("tsconfig.app.json", "{}\n"),
             ("tsconfig.node.json", "{}\n"),
@@ -2102,10 +2145,56 @@ exit 2"#,
         let worktree = fixture.repo.worktree().display();
         assert_eq!(
             projects,
-            format!("{worktree}/tsconfig.app.json\n{worktree}/tsconfig.node.json\n")
+            format!(
+                "{worktree}/tsconfig.app.json\n{worktree}/tsconfig.json\n\
+                 {worktree}/tsconfig.node.json\n"
+            )
         );
         let rules: Vec<_> = report.hints.iter().map(|h| h.rule.as_str()).collect();
         assert_eq!(rules, ["TS2322"]);
+    }
+
+    #[test]
+    fn errors_tsc_repeats_from_its_cache_with_status_1_are_warnings() {
+        let (fixture, changed) = Fixture::new(&[("tsconfig.json", "{}\n"), ("src/a.ts", "x\n")]);
+        fixture.install("tsc", "echo 'src/a.ts(1,1): error TS2322: Wrong type.'; exit 1");
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Tsc), None);
+        let rules: Vec<_> = report.hints.iter().map(|h| h.rule.as_str()).collect();
+        assert_eq!(rules, ["TS2322"]);
+    }
+
+    #[test]
+    fn a_config_error_that_kept_tsc_from_checking_the_code_is_a_failure() {
+        let (fixture, changed) = Fixture::new(&[("tsconfig.json", "{}\n"), ("src/a.ts", "x\n")]);
+        fixture.install(
+            "tsc",
+            "echo 'tsconfig.json(1,5): error TS6310: Referenced project may not disable emit.'; exit 1",
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        let Some(Reason::Failed { detail }) = reason(&report, Analyzer::Tsc) else {
+            panic!("{:?}", report.unavailable);
+        };
+        assert!(detail.contains("TS6310"), "{detail}");
+    }
+
+    #[test]
+    fn a_reference_that_was_never_built_is_not_an_error_in_the_file_that_imports_it() {
+        let (fixture, changed) = Fixture::new(&[("tsconfig.json", "{}\n"), ("src/a.ts", "x\n")]);
+        fixture.install(
+            "tsc",
+            r#"echo "src/a.ts(1,19): error TS6305: Output file '/r/out/b.d.ts' has not been built from source file '/r/b.ts'."
+exit 2"#,
+        );
+
+        let report = run(&fixture.trusted(&changed)).unwrap();
+
+        assert_eq!(reason(&report, Analyzer::Tsc), None);
+        assert_eq!(report.hints, []);
     }
 
     #[test]

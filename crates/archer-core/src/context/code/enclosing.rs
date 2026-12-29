@@ -271,7 +271,7 @@ fn considered(text: &str) -> &str {
 /// Either way nothing before the name may make it a call: a `.`, `=`, `(`, `,`, `->` or
 /// `=>`. A line led by a control word such as `if` or `go` declares nothing, nor does one
 /// that starts with the name, such as `it('pays', () => {`.
-fn function_name(text: &str) -> Option<&str> {
+pub(crate) fn function_name(text: &str) -> Option<&str> {
     let words: Vec<(usize, usize)> = words(text).collect();
     let &(first_start, first_end) = words.first()?;
     // A mark has no word characters, so it lies between two words or before the first.

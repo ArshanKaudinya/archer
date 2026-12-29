@@ -7,12 +7,14 @@
 mod files;
 mod grep;
 mod history;
+mod tips;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
@@ -25,8 +27,9 @@ pub(crate) use files::{Blob, BlobError, BlobId, BlobReader, TreeFile, TreeFiles}
 pub(crate) use grep::TreeLine;
 pub(crate) use grep::{WordMatches, WordSearch};
 pub(crate) use history::{LineHistoryError, PastCommit};
+pub(crate) use tips::{ChangedEntry, EntryKind};
 
-use crate::process::{self, Failure, Limits};
+use crate::process::{self, Failure, Limits, Sink};
 use crate::truncate::{self, CUT_MARK};
 
 const STDERR_LIMIT: usize = 2048;
@@ -47,7 +50,7 @@ pub(crate) const ARCHER_NOTES_REF: &str = "refs/notes/archer";
 
 /// Variables that point git at a repository other than its working directory. An engine
 /// started from inside a git hook would otherwise inherit them and act on the wrong repository.
-const REPOSITORY_ENV_VARS: &[&str] = &[
+pub(crate) const REPOSITORY_ENV_VARS: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_ATTR_SOURCE",
     "GIT_COMMON_DIR",
@@ -58,6 +61,15 @@ const REPOSITORY_ENV_VARS: &[&str] = &[
     "GIT_PREFIX",
     "GIT_WORK_TREE",
 ];
+
+/// Makes git refuse a folder that is itself a git directory, whose config may name commands,
+/// unless a `.git` leads there. A clone can commit such a folder but never a `.git`. Git
+/// before 2.38 ignores this, so [`discovery_git`] refuses one too.
+const REFUSE_UNNAMED_GIT_DIRECTORY: [&str; 2] = ["-c", "safe.bareRepository=explicit"];
+
+/// Keeps git from running hooks, as writing an index or a note otherwise does:
+/// `core.hooksPath` may name a folder the repository commits.
+const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 /// Variables that change how git reads pathspecs, which [`Repo::diff`] writes with magic.
 const PATHSPEC_ENV_VARS: &[&str] =
@@ -73,9 +85,19 @@ const DIFF_FLAGS: &[&str] = &[
     "--src-prefix=a/",
     "--dst-prefix=b/",
     "--submodule=short",
-    "-M",
     "--function-context",
+    // Code a small gap would hide may decide whether the change beside it is right.
+    "--inter-hunk-context=10",
 ];
+
+/// How many files, added and deleted, git compares the contents of to pair them as renames,
+/// whatever `diff.renameLimit` says: the time that takes grows with the square of the files.
+/// Files moved unchanged, or under a name of their own, are paired however many there are.
+const RENAME_LIMIT: &str = "-l400";
+
+/// How long git may take to list or print a change. Comparing [`RENAME_LIMIT`] files of 14 KB
+/// takes it 1 s, of 100 KB 6 s, and of 270 KB about a minute.
+const DIFF_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 /// Why a git operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -106,7 +128,7 @@ pub enum GitError {
         stderr: String,
     },
     /// Git ran past its time limit and was stopped.
-    #[error("`{command}` did not finish within {limit:?} and was stopped")]
+    #[error("git did not finish within {limit:?} and was stopped: `{command}`")]
     TimedOut {
         /// The command line that was run.
         command: String,
@@ -169,8 +191,9 @@ pub enum GitError {
 pub enum NotARepositoryReason {
     /// The path is not inside any git repository, or does not exist.
     Outside,
-    /// The path is inside a git directory, such as a bare repository, with no worktree.
-    NoWorktree,
+    /// The path is in a git directory rather than a worktree: a `.git`, a bare repository,
+    /// or a folder of a clone laid out as one.
+    InsideGitDirectory,
     /// The repository belongs to another user, so git refuses to use it.
     DubiousOwnership,
 }
@@ -179,8 +202,10 @@ impl NotARepositoryReason {
     fn from_stderr(stderr: &str) -> Option<Self> {
         if stderr.contains("not a git repository") {
             Some(Self::Outside)
-        } else if stderr.contains("must be run in a work tree") {
-            Some(Self::NoWorktree)
+        } else if stderr.contains("must be run in a work tree")
+            || stderr.contains("cannot use bare repository")
+        {
+            Some(Self::InsideGitDirectory)
         } else if stderr.contains("dubious ownership") {
             Some(Self::DubiousOwnership)
         } else {
@@ -193,9 +218,9 @@ impl fmt::Display for NotARepositoryReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Outside => "is not a directory inside a git worktree; run Archer from inside one",
-            Self::NoWorktree => {
-                "is inside a git directory with no worktree, such as a bare repository; run \
-                 Archer from inside a worktree"
+            Self::InsideGitDirectory => {
+                "is in a git directory, such as a bare repository or a folder laid out as one, \
+                 not in a worktree; run Archer from a worktree, outside that folder"
             }
             Self::DubiousOwnership => {
                 "is in a repository owned by another user, so git refuses to use it; if you \
@@ -212,7 +237,7 @@ pub struct InvalidObjectId {
     value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ObjectId(String);
 
 impl FromStr for ObjectId {
@@ -229,7 +254,7 @@ impl FromStr for ObjectId {
 }
 
 /// The full id of a commit: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitId(ObjectId);
 
 /// How many leading characters of a commit id name it on one line, as `git log --oneline`
@@ -265,7 +290,7 @@ impl fmt::Display for CommitId {
 }
 
 /// The full id of a tree: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TreeId(ObjectId);
 
 impl TreeId {
@@ -324,9 +349,34 @@ pub(crate) enum DiffSpec {
         /// The newer side.
         head: CommitId,
     },
+    /// A merge commit against one of its parents.
+    Merge {
+        /// The parent.
+        parent: CommitId,
+        /// The merge commit.
+        merge: CommitId,
+    },
     /// A snapshot's tree against the commit it was taken on, or against the empty tree
     /// if it was taken before the first commit.
     Snapshot(Snapshot),
+}
+
+/// How a file a change moves is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Renames {
+    /// As one file with two paths, which git finds by comparing the contents of files, at
+    /// most as many as [`RENAME_LIMIT`] says.
+    Paired,
+    /// As one file deleted and another added, which takes no comparing.
+    Apart,
+}
+
+/// What to list or print: a change, and how its renames are shown. A listing and a diff of
+/// the same one name the same files.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Diffed<'a> {
+    pub(crate) spec: &'a DiffSpec,
+    pub(crate) renames: Renames,
 }
 
 /// A file a change touches, as `git diff --name-status` lists it.
@@ -368,6 +418,7 @@ pub(crate) struct DiffText {
 
 /// A tree loaded into a temporary index, so that git reads the `.gitattributes` of that
 /// tree rather than the worktree's. The index is removed when this is dropped.
+#[derive(Debug)]
 pub(crate) struct Attributes {
     index: TemporaryIndex,
 }
@@ -409,6 +460,31 @@ impl Repo {
             return Err(unexpected(&command, "expected exactly two lines"));
         };
         Self::found(path, worktree, common_dir)
+    }
+
+    /// A worktree of the repository whose common git directory is `common_dir`: the main one,
+    /// or else the first linked one that is still there. `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be run or fails in the repository.
+    pub(crate) fn any_worktree_of(common_dir: &Path) -> Result<Option<Self>, GitError> {
+        if !common_dir.is_dir() {
+            return Ok(None);
+        }
+        let main = common_dir.parent().filter(|_| common_dir.ends_with(".git"));
+        let installed = InstalledGit::outside(&[main.unwrap_or(common_dir)])?;
+        let mut command = git(&installed, common_dir, &["worktree", "list", "--porcelain"]);
+        let mut worktrees = worktrees_in(&stdout(&mut command)?);
+        worktrees.extend(configured_worktree(&installed, common_dir)?);
+        for worktree in worktrees {
+            match Self::discover(&worktree) {
+                Ok(repo) if repo.common_dir == common_dir => return Ok(Some(repo)),
+                Ok(_) | Err(GitError::NotARepository { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     /// Like [`Repo::discover`], and also resolves `HEAD`, all with one git process: what a
@@ -467,6 +543,16 @@ impl Repo {
     #[must_use]
     pub fn common_dir(&self) -> &Path {
         &self.common_dir
+    }
+
+    /// The folders where this repository could plant a program Archer would run: its worktree,
+    /// its git directory, and its main worktree.
+    #[must_use]
+    pub fn own_folders(&self) -> Vec<&Path> {
+        let mut folders = vec![self.worktree(), self.common_dir()];
+        let main = self.common_dir.parent().filter(|_| self.common_dir.ends_with(".git"));
+        folders.extend(main);
+        folders
     }
 
     /// Resolves any revision git understands, such as `HEAD`, a branch or a short id, to
@@ -547,6 +633,8 @@ impl Repo {
             "--no-notes",
             "--no-mailmap",
             "--encoding=UTF-8",
+            // Even with `-s`, git would compare the contents of moved files.
+            "--no-renames",
             "--format=%P%x00%an%x00%at%x00%ct%x00%s%x00%b",
             id.as_str(),
         ])?;
@@ -679,8 +767,14 @@ impl Repo {
         time_limit: Duration,
     ) -> Result<(), GitError> {
         let notes_ref = format!("--ref={ARCHER_NOTES_REF}");
-        let mut command =
-            self.git(&["notes", &notes_ref, "add", "--force", "--file=-", commit.as_str()])?;
+        let mut command = self.git_writing(&[
+            "notes",
+            &notes_ref,
+            "add",
+            "--force",
+            "--file=-",
+            commit.as_str(),
+        ])?;
         let limits = Limits { time: time_limit, stdout_bytes: 0, stderr_bytes: STDERR_LIMIT };
         let finished = match process::run(&mut command, Some(text.as_bytes()), limits) {
             Ok(finished) => finished,
@@ -740,45 +834,48 @@ impl Repo {
         let base = self.try_resolve_commit("HEAD")?;
         let index = self.index_path()?;
         let (temporary, stat) = TemporaryIndex::copy_of(&index, set_mtime)?;
-        // A split index would leave a new sharedindex file in the git dir on every snapshot.
-        let no_split_index = ["-c", "core.splitIndex=false"];
-
         if stat == StatData::Untrusted {
             // An index without stat data makes `add -A` hash every file: slower, but right.
             let base_tree = match &base {
                 Some(base) => self.tree_of(base)?,
                 None => self.empty_tree()?,
             };
-            let read_tree =
-                [&no_split_index[..], &["read-tree", "--end-of-options", base_tree.as_str()]]
-                    .concat();
-            let mut read_tree = self.git(&read_tree)?;
+            let mut read_tree =
+                self.git_writing(&["read-tree", "--end-of-options", base_tree.as_str()])?;
             read_tree.env("GIT_INDEX_FILE", &temporary.path);
             stdout(&mut read_tree)?;
         }
 
-        let mut add = self.git(&[&no_split_index[..], &["add", "-A", "--sparse"]].concat())?;
+        let mut add = self.git_writing(&["add", "-A", "--sparse"])?;
         add.env("GIT_INDEX_FILE", &temporary.path);
         stdout(&mut add)?;
 
-        let mut write_tree = self.git(&[&no_split_index[..], &["write-tree"]].concat())?;
+        let mut write_tree = self.git_writing(&["write-tree"])?;
         write_tree.env("GIT_INDEX_FILE", &temporary.path);
         let stdout = stdout_text(&mut write_tree)?;
         let tree = parse_id(&write_tree, stdout.trim_end())?;
         Ok(Snapshot { base, tree })
     }
 
-    /// The files `spec` changes, as `git diff --name-status` lists them, finding renames as
-    /// [`Repo::diff`] does but reading no content.
+    /// The files `diffed` changes, as `git diff --name-status` lists them.
     ///
     /// # Errors
     ///
-    /// [`GitError::UnknownRevision`] when an object does not exist, or another [`GitError`].
-    pub(crate) fn diff_paths(&self, spec: &DiffSpec) -> Result<Vec<DiffPath>, GitError> {
-        let (args, objects) = self.diff_args(spec, &["--name-status", "-z", "-M"])?;
+    /// [`GitError::UnknownRevision`] when an object does not exist, [`GitError::TimedOut`]
+    /// when git runs past [`DIFF_TIME_LIMIT`], or another [`GitError`].
+    pub(crate) fn diff_paths(&self, diffed: Diffed<'_>) -> Result<Vec<DiffPath>, GitError> {
+        self.diff_paths_within(diffed, DIFF_TIME_LIMIT)
+    }
+
+    fn diff_paths_within(
+        &self,
+        diffed: Diffed<'_>,
+        time_limit: Duration,
+    ) -> Result<Vec<DiffPath>, GitError> {
+        let (args, objects) = self.diff_args(diffed, &["--name-status", "-z"])?;
         let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
         let mut command = self.git(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-        let stdout = stdout_naming(&mut command, &objects)?;
+        let (stdout, _) = stdout_within(&mut command, &objects, usize::MAX, time_limit)?;
         let text = String::from_utf8_lossy(&stdout);
         let mut fields = text.split('\0').filter(|field| !field.is_empty());
         let mut listed = Vec::new();
@@ -806,7 +903,7 @@ impl Repo {
         Ok(listed)
     }
 
-    /// Produces a unified diff of the files `spec` changes that `pathspecs` match, all of
+    /// Produces a unified diff of the files `diffed` changes that `pathspecs` match, all of
     /// them when there are none, with whole surrounding functions as context, and with `a/`
     /// and `b/` prefixes whatever the user's diff settings are. A file over 1 MiB is shown
     /// as binary, unless `.gitattributes` names a diff driver for it or `content` asks for
@@ -824,21 +921,34 @@ impl Repo {
     ///
     /// # Errors
     ///
-    /// [`GitError::UnknownRevision`] when an object does not exist, or another [`GitError`].
+    /// [`GitError::UnknownRevision`] when an object does not exist, [`GitError::TimedOut`]
+    /// when git runs past [`DIFF_TIME_LIMIT`], or another [`GitError`].
     pub(crate) fn diff(
         &self,
-        spec: &DiffSpec,
+        diffed: Diffed<'_>,
         attributes: &Attributes,
         pathspecs: &[String],
         content: Content,
         limit: usize,
+    ) -> Result<DiffText, GitError> {
+        self.diff_within(diffed, attributes, pathspecs, content, limit, DIFF_TIME_LIMIT)
+    }
+
+    fn diff_within(
+        &self,
+        diffed: Diffed<'_>,
+        attributes: &Attributes,
+        pathspecs: &[String],
+        content: Content,
+        limit: usize,
+        time_limit: Duration,
     ) -> Result<DiffText, GitError> {
         let mut flags = vec!["-p"];
         flags.extend(DIFF_FLAGS);
         if content == Content::Text {
             flags.push("--text");
         }
-        let (mut args, objects) = self.diff_args(spec, &flags)?;
+        let (mut args, objects) = self.diff_args(diffed, &flags)?;
         let mut config = [
             "-c",
             "core.quotePath=false",
@@ -858,9 +968,9 @@ impl Repo {
             args.extend(pathspecs.iter().cloned());
         }
         let worktree = EmptyFolder::beside(&attributes.index.path)?;
-        let program = git_program(&[&self.worktree, &self.common_dir])?;
+        let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
         let mut command =
-            git(program, &worktree.path, &args.iter().map(String::as_str).collect::<Vec<_>>());
+            git(&installed, &worktree.path, &args.iter().map(String::as_str).collect::<Vec<_>>());
         command
             .env("GIT_DIR", self.git_dir()?)
             .env("GIT_WORK_TREE", &worktree.path)
@@ -869,7 +979,7 @@ impl Repo {
             command.env_remove(variable);
         }
         let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
-        let (stdout, cut) = stdout_within(&mut command, &objects, limit)?;
+        let (stdout, cut) = stdout_within(&mut command, &objects, limit, time_limit)?;
         let whole = if cut { whole_files(&stdout) } else { &stdout[..] };
         let rest = &stdout[whole.len()..];
         let unfinished =
@@ -881,21 +991,24 @@ impl Repo {
         })
     }
 
-    /// The arguments of the git command that diffs `spec` with `flags`, and the objects it
-    /// names, which are its last arguments.
+    /// The arguments of the git command that lists or prints `diffed` with `flags`, and the
+    /// objects it names, which are its last arguments.
     fn diff_args(
         &self,
-        spec: &DiffSpec,
+        diffed: Diffed<'_>,
         flags: &[&str],
     ) -> Result<(Vec<String>, Vec<String>), GitError> {
-        let (command, objects): (&[&str], Vec<String>) = match spec {
+        let (command, objects): (&[&str], Vec<String>) = match diffed.spec {
             DiffSpec::Commit(id) => (
-                &["diff-tree", "-r", "--root", "-m", "--first-parent", "--no-commit-id"],
+                &["diff-tree", "-r", "--root", "--diff-merges=first-parent", "--no-commit-id"],
                 vec![id.as_str().to_owned()],
             ),
             DiffSpec::Range { base, head } => {
                 let merge_base = self.merge_base(base, head)?;
                 (&["diff"], vec![merge_base.as_str().to_owned(), head.as_str().to_owned()])
+            }
+            DiffSpec::Merge { parent, merge } => {
+                (&["diff"], vec![parent.as_str().to_owned(), merge.as_str().to_owned()])
             }
             DiffSpec::Snapshot(Snapshot { base, tree }) => {
                 let base = match base {
@@ -905,8 +1018,12 @@ impl Repo {
                 (&["diff"], vec![base, tree.as_str().to_owned()])
             }
         };
+        let renames: &[&str] = match diffed.renames {
+            Renames::Paired => &["-M", RENAME_LIMIT],
+            Renames::Apart => &["--no-renames"],
+        };
         let mut args: Vec<String> =
-            command.iter().chain(flags).map(|&arg| arg.to_owned()).collect();
+            command.iter().chain(flags).chain(renames).map(|&arg| arg.to_owned()).collect();
         args.extend(objects.iter().cloned());
         Ok((args, objects))
     }
@@ -924,9 +1041,7 @@ impl Repo {
     /// A temporary index holding `tree`, a commit or tree id, leaving the user's index alone.
     fn index_of(&self, tree: &str) -> Result<TemporaryIndex, GitError> {
         let index = TemporaryIndex::beside(&self.index_path()?)?;
-        // A split index would leave a new sharedindex file in the git dir on every call.
-        let mut read_tree =
-            self.git(&["-c", "core.splitIndex=false", "read-tree", "--end-of-options", tree])?;
+        let mut read_tree = self.git_writing(&["read-tree", "--end-of-options", tree])?;
         read_tree.env("GIT_INDEX_FILE", &index.path);
         stdout_naming(&mut read_tree, &[tree])?;
         Ok(index)
@@ -1083,21 +1198,12 @@ impl Repo {
     /// A [`GitError`] when git cannot be run.
     pub(crate) fn is_own_worktree(&self) -> Result<bool, GitError> {
         let mut command = self.git(&["worktree", "list", "--porcelain"])?;
-        let listing = stdout(&mut command)?;
-        let listed = String::from_utf8_lossy(&listing);
-        let mut worktrees = listed.lines().filter_map(|line| line.strip_prefix("worktree "));
-        if worktrees.any(|worktree| self.is_at(Path::new(worktree))) {
+        if worktrees_in(&stdout(&mut command)?).iter().any(|worktree| self.is_at(worktree)) {
             return Ok(true);
         }
-        // `worktree list` takes the main worktree to be the folder holding the git directory,
-        // so one that `core.worktree` puts elsewhere, as for a submodule, only git run in the
-        // git directory itself can name.
-        let program = git_program(&[&self.worktree, &self.common_dir])?;
-        let mut command = git(program, &self.common_dir, &["rev-parse", "--show-toplevel"]);
-        let configured = output(&mut command)?;
-        Ok(configured.status.success()
-            && utf8_path(configured.stdout)
-                .is_ok_and(|toplevel| self.is_at(Path::new(toplevel.trim_end_matches('\n')))))
+        let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
+        Ok(configured_worktree(&installed, &self.common_dir)?
+            .is_some_and(|worktree| self.is_at(&worktree)))
     }
 
     /// Whether the repository has a main worktree: it is not bare.
@@ -1106,8 +1212,8 @@ impl Repo {
     ///
     /// A [`GitError`] when git cannot be run.
     pub(crate) fn has_main_worktree(&self) -> Result<bool, GitError> {
-        let program = git_program(&[&self.worktree, &self.common_dir])?;
-        let mut command = git(program, &self.common_dir, &["config", "--bool", "core.bare"]);
+        let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
+        let mut command = git(&installed, &self.common_dir, &["config", "--bool", "core.bare"]);
         let configured = output(&mut command)?;
         Ok(!(configured.status.success() && configured.stdout.starts_with(b"true")))
     }
@@ -1182,8 +1288,16 @@ impl Repo {
         Ok(self.worktree.join(path))
     }
 
+    /// [`Repo::git`] for a command that writes a temporary index, objects or a note.
+    fn git_writing(&self, args: &[&str]) -> Result<Command, GitError> {
+        // A split index would leave a new sharedindex file in the git dir on every call.
+        let no_split_index = ["-c", "core.splitIndex=false"];
+        self.git(&[&NO_HOOKS[..], &no_split_index, args].concat())
+    }
+
     fn git(&self, args: &[&str]) -> Result<Command, GitError> {
-        Ok(git(git_program(&[&self.worktree, &self.common_dir])?, &self.worktree, args))
+        let installed = InstalledGit::outside(&[&self.worktree, &self.common_dir])?;
+        Ok(git_finding_repository(&installed, &self.worktree, args))
     }
 }
 
@@ -1201,6 +1315,7 @@ enum StatData {
 }
 
 /// A private copy of an index, deleted when dropped so that no exit path leaves it behind.
+#[derive(Debug)]
 struct TemporaryIndex {
     path: PathBuf,
 }
@@ -1319,6 +1434,30 @@ impl Drop for EmptyFolder {
     }
 }
 
+/// The worktrees that `listing`, printed by `git worktree list --porcelain`, names, the main
+/// one first. They may be gone.
+fn worktrees_in(listing: &[u8]) -> Vec<PathBuf> {
+    String::from_utf8_lossy(listing)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The main worktree that the `core.worktree` of the repository at `common_dir` puts
+/// elsewhere, as for a submodule. `git worktree list` takes the main worktree to be the folder
+/// holding the git directory, so only git run in the git directory itself can name this one.
+fn configured_worktree(
+    installed: &InstalledGit,
+    common_dir: &Path,
+) -> Result<Option<PathBuf>, GitError> {
+    let configured = output(&mut git(installed, common_dir, &["rev-parse", "--show-toplevel"]))?;
+    if !configured.status.success() {
+        return Ok(None);
+    }
+    Ok(utf8_path(configured.stdout).ok().map(|path| PathBuf::from(path.trim_end_matches('\n'))))
+}
+
 /// Runs `command`, a `rev-parse` that finds the repository around `path`, and reports git
 /// refusing to work there as [`GitError::NotARepository`]. Other failures are left to the
 /// caller, whose arguments decide what they mean.
@@ -1339,45 +1478,69 @@ fn discovery_output(path: &Path, command: &mut Command) -> Result<Output, GitErr
 
 /// git run from `path` to find out which repository holds it. Until git says, the
 /// repository is taken to be the nearest folder holding a `.git`, from `path` up, which is
-/// where git itself looks first.
+/// where git itself looks first. A git directory met on the way there is refused before git
+/// runs, because git would take it for the repository and follow its config.
 fn discovery_git(path: &Path, args: &[&str]) -> Result<Command, GitError> {
-    let repository = fs::canonicalize(path).ok().and_then(|path| {
-        path.ancestors()
-            .find(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())
-            .map(Path::to_owned)
-    });
-    Ok(git(git_program(repository.as_slice())?, path, args))
+    let mut repository = None;
+    if let Ok(canonical) = fs::canonicalize(path) {
+        for folder in canonical.ancestors() {
+            if fs::symlink_metadata(folder.join(".git")).is_ok() {
+                repository = Some(folder.to_owned());
+                break;
+            }
+            if is_git_directory(folder) {
+                let reason = NotARepositoryReason::InsideGitDirectory;
+                return Err(GitError::NotARepository { path: path.to_owned(), reason });
+            }
+        }
+    }
+    Ok(git_finding_repository(&InstalledGit::outside(repository.as_slice())?, path, args))
 }
 
-/// The first `git` on Archer's `PATH` that is outside all of `repository`, the canonical
-/// folders of the repository it is to work on.
-fn git_program(repository: &[impl AsRef<Path>]) -> Result<&'static Path, GitError> {
-    static INSTALLED: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    let installed = INSTALLED.get_or_init(|| {
-        let search_path = std::env::var_os("PATH").unwrap_or_default();
-        installed_gits(&search_path)
-    });
-    installed
-        .iter()
-        .find(|program| !repository.iter().any(|folder| program.starts_with(folder.as_ref())))
-        .map(PathBuf::as_path)
-        .ok_or(GitError::GitNotFound)
+/// Whether git could take `folder` for a git directory: it holds a `HEAD`, and either its
+/// objects and refs or a `commondir` file saying where they are.
+fn is_git_directory(folder: &Path) -> bool {
+    fs::symlink_metadata(folder.join("HEAD")).is_ok()
+        && (folder.join("commondir").exists()
+            || (folder.join("objects").exists() && folder.join("refs").exists()))
 }
 
-/// Every executable `git` in the folders of `search_path` a program may come from, in order.
-fn installed_gits(search_path: &OsStr) -> Vec<PathBuf> {
-    process::search_folders(search_path, &[])
-        .into_iter()
-        .map(|folder| folder.join("git"))
-        .filter(|program| process::is_executable_file(program))
-        .collect()
+/// The `git` Archer runs, and the `PATH` it runs with, on which git finds the programs the
+/// user's settings name, such as a `git-lfs` filter.
+struct InstalledGit {
+    program: PathBuf,
+    search_path: OsString,
 }
 
-fn git(program: &Path, cwd: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(program);
+impl InstalledGit {
+    /// The first `git` on Archer's `PATH` that is outside all of `repository`, the canonical
+    /// folders of the repository it is to work on, with the folders of `PATH` outside them.
+    fn outside(repository: &[impl AsRef<Path>]) -> Result<InstalledGit, GitError> {
+        static FOLDERS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+        let folders = FOLDERS.get_or_init(|| {
+            process::search_folders(&std::env::var_os("PATH").unwrap_or_default(), &[])
+        });
+        let folders: Vec<PathBuf> = folders
+            .iter()
+            .filter(|folder| !repository.iter().any(|inside| folder.starts_with(inside.as_ref())))
+            .cloned()
+            .collect();
+        let program = process::find_in("git", &folders).ok_or(GitError::GitNotFound)?;
+        Ok(InstalledGit { program, search_path: process::path_of(&folders) })
+    }
+}
+
+/// [`git`], looking for the repository from `cwd` up.
+fn git_finding_repository(installed: &InstalledGit, cwd: &Path, args: &[&str]) -> Command {
+    git(installed, cwd, &[&REFUSE_UNNAMED_GIT_DIRECTORY[..], args].concat())
+}
+
+fn git(installed: &InstalledGit, cwd: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(&installed.program);
     command
         .args(args)
         .current_dir(cwd)
+        .env("PATH", &installed.search_path)
         // In a partial clone git would otherwise download each missing object from the remote.
         .env("GIT_NO_LAZY_FETCH", "1")
         // A replace ref would let a repository rewrite a commit's parents, and so what
@@ -1455,54 +1618,92 @@ fn stdout_naming(command: &mut Command, objects: &[&str]) -> Result<Vec<u8>, Git
 /// `objects` git said is missing, or [`GitError::CommandFailed`].
 fn failed_naming(command: &Command, output: &Output, objects: &[&str]) -> GitError {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let missing = ["bad object", "unknown revision", "Not a valid", "failed to unpack tree object"]
-        .iter()
-        .any(|complaint| stderr.contains(complaint));
+    let missing = [
+        "bad object",
+        "no such commit",
+        "unknown revision",
+        "Not a valid",
+        "failed to unpack tree object",
+    ]
+    .iter()
+    .any(|complaint| stderr.contains(complaint));
     match objects.iter().find(|object| stderr.contains(**object)) {
         Some(object) if missing => GitError::UnknownRevision { rev: (*object).to_owned() },
         _ => command_failed(command, output),
     }
 }
 
-/// Like [`stdout_naming`], but keeps at most `limit` bytes of stdout, and kills git once it
-/// prints more. Returns what was kept and whether git was killed, its status then unread.
+/// Like [`stdout_naming`], but keeps at most `limit` bytes of stdout, and stops git once it
+/// prints more or has run for `time_limit`. Returns what was kept and whether git printed
+/// more, how it ended then being of no interest.
 fn stdout_within(
     command: &mut Command,
     objects: &[&str],
     limit: usize,
+    time_limit: Duration,
 ) -> Result<(Vec<u8>, bool), GitError> {
-    let cap = limit.saturating_add(1);
-    let time = time_limit();
-    let limits = Limits { time, stdout_bytes: cap, stderr_bytes: STDERR_LIMIT };
-    match process::run(command, None, limits) {
-        Ok(finished) => {
-            let mut stdout = finished.stdout.bytes;
-            if finished.stdout.cut || stdout.len() > limit {
-                stdout.truncate(limit);
-                return Ok((stdout, true));
-            }
-            if !finished.status.success() {
-                return Err(failed_naming(
-                    command,
-                    &Output {
-                        status: finished.status,
-                        stdout: Vec::new(),
-                        stderr: finished.stderr.bytes,
-                    },
-                    objects,
-                ));
-            }
-            Ok((stdout, false))
+    capture_within(command, None, objects, limit, time_limit)
+}
+
+/// All that git prints to stdout when fed `input`, stopping it once it has run for
+/// `time_limit`.
+fn stdout_fed_within(
+    command: &mut Command,
+    input: &[u8],
+    time_limit: Duration,
+) -> Result<Vec<u8>, GitError> {
+    capture_within(command, Some(input), &[], usize::MAX, time_limit).map(|(bytes, _)| bytes)
+}
+
+fn capture_within(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    objects: &[&str],
+    limit: usize,
+    time_limit: Duration,
+) -> Result<(Vec<u8>, bool), GitError> {
+    let sink = UpTo { limit, bytes: Vec::new() };
+    let timed_out =
+        |command: &Command| GitError::TimedOut { command: describe(command), limit: time_limit };
+    let streamed = match process::stream(command, input, time_limit, sink, STDERR_LIMIT) {
+        Ok(streamed) => streamed,
+        Err(Failure::Spawn(source)) => return Err(spawn_failed(command, source)),
+        Err(Failure::TimedOut) => return Err(timed_out(command)),
+        Err(Failure::Io(source)) => {
+            return Err(GitError::Io {
+                action: "read the output of git in",
+                path: command.get_current_dir().unwrap_or(Path::new(".")).to_owned(),
+                source,
+            });
         }
-        Err(Failure::Spawn(source)) => Err(spawn_failed(command, source)),
-        Err(Failure::TimedOut) => {
-            Err(GitError::TimedOut { command: describe(command), limit: time })
+    };
+    let mut bytes = streamed.stdout.bytes;
+    if bytes.len() > limit {
+        bytes.truncate(limit);
+        return Ok((bytes, true));
+    }
+    let Some(status) = streamed.status else { return Err(timed_out(command)) };
+    if !status.success() {
+        let output = Output { status, stdout: Vec::new(), stderr: streamed.stderr.bytes };
+        return Err(failed_naming(command, &output, objects));
+    }
+    Ok((bytes, false))
+}
+
+/// Takes output until it holds more than `limit` bytes.
+struct UpTo {
+    limit: usize,
+    bytes: Vec<u8>,
+}
+
+impl Sink for UpTo {
+    fn take(&mut self, bytes: &[u8]) -> ControlFlow<()> {
+        self.bytes.extend_from_slice(bytes);
+        if self.bytes.len() > self.limit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        Err(Failure::Io(source)) => Err(GitError::Io {
-            action: "read the output of git in",
-            path: command.get_current_dir().unwrap_or(Path::new(".")).to_owned(),
-            source,
-        }),
     }
 }
 
@@ -1665,10 +1866,14 @@ mod tests {
         (dir, repo, first, second)
     }
 
+    fn pairing(spec: &DiffSpec) -> Diffed<'_> {
+        Diffed { spec, renames: Renames::Paired }
+    }
+
     /// The whole diff of `spec`, shown as the `.gitattributes` of `attributes_from` say.
     fn diff_of(repo: &Repo, spec: &DiffSpec, attributes_from: &str) -> Result<String, GitError> {
         let attributes = repo.attributes_of(attributes_from)?;
-        let read = repo.diff(spec, &attributes, &[], Content::AsGitSays, usize::MAX)?;
+        let read = repo.diff(pairing(spec), &attributes, &[], Content::AsGitSays, usize::MAX)?;
         assert!(!read.cut);
         Ok(read.text)
     }
@@ -1804,9 +2009,140 @@ mod tests {
             assert!(
                 matches!(
                     error,
-                    GitError::NotARepository { reason: NotARepositoryReason::NoWorktree, .. }
+                    GitError::NotARepository {
+                        reason: NotARepositoryReason::InsideGitDirectory,
+                        ..
+                    }
                 ),
                 "{error:?}"
+            );
+        }
+    }
+
+    /// A folder of `dir`'s own files that is laid out as a git directory, whose config sets
+    /// `core.worktree` to `worktree` and names a command that creates the returned marker.
+    fn plant_git_directory(dir: &Path, worktree: &str) -> (PathBuf, PathBuf) {
+        let planted = dir.join("vendor/lib");
+        fs::create_dir_all(planted.join("src")).expect("mkdir");
+        for folder in ["objects", "refs"] {
+            fs::create_dir(planted.join(folder)).expect("mkdir");
+            write(&planted, &format!("{folder}/keep"), "");
+        }
+        let marker = dir.join("planted-command-ran");
+        write(&planted, "HEAD", "ref: refs/heads/main\n");
+        write(
+            &planted,
+            "config",
+            &format!(
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {worktree}\n\
+                 \tfsmonitor = \"touch '{}'; false\"\n",
+                marker.display()
+            ),
+        );
+        (fs::canonicalize(planted).expect("canonical"), marker)
+    }
+
+    #[test]
+    fn a_committed_folder_that_is_a_git_directory_is_never_used_as_a_repository() {
+        for worktree in [".", "../.."] {
+            let dir = new_repo();
+            let (planted, marker) = plant_git_directory(dir.path(), worktree);
+            commit_all(dir.path(), "Vendor a library");
+
+            for path in [planted.clone(), planted.join("src")] {
+                for found in
+                    [Repo::discover(&path), Repo::discover_with_head(&path).map(|(repo, _)| repo)]
+                {
+                    let read = found.and_then(|repo| repo.uncommitted_changes());
+
+                    assert!(!marker.exists(), "the planted command ran in {}", path.display());
+                    assert!(
+                        matches!(
+                            read,
+                            Err(GitError::NotARepository {
+                                reason: NotARepositoryReason::InsideGitDirectory,
+                                ..
+                            })
+                        ),
+                        "{read:?}"
+                    );
+                }
+            }
+            assert_eq!(Repo::discover(dir.path()).unwrap().uncommitted_changes().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_worktree_that_became_a_git_directory_after_it_was_found_is_refused_by_git() {
+        let dir = new_repo();
+        let (planted, marker) = plant_git_directory(dir.path(), ".");
+        let repo = Repo { worktree: planted.clone(), common_dir: planted };
+
+        let error = repo.uncommitted_changes().expect_err("refused");
+
+        assert!(!marker.exists(), "the planted command ran");
+        assert!(error.to_string().contains("cannot use bare repository"), "{error}");
+    }
+
+    #[test]
+    fn a_hook_the_repository_holds_never_runs_when_archer_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, repo, _, second) = repo_with_function_change();
+        let hooks = dir.path().join(".githooks");
+        fs::create_dir(&hooks).expect("mkdir");
+        let ran = hooks.join("ran");
+        for hook in ["post-index-change", "reference-transaction"] {
+            write(&hooks, hook, &format!("#!/bin/sh\necho {hook} >> '{}'\n", ran.display()));
+            fs::set_permissions(hooks.join(hook), fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        run_git(dir.path(), &["config", "user.name", "Ada Author"]);
+        run_git(dir.path(), &["config", "user.email", "ada@example.com"]);
+        run_git(dir.path(), &["config", "core.hooksPath", ".githooks"]);
+        run_git(dir.path(), &["update-index", "--force-write-index"]);
+        assert_eq!(fs::read_to_string(&ran).expect("the hook works"), "post-index-change\n");
+        fs::remove_file(&ran).expect("remove");
+
+        repo.attributes_of(second.as_str()).expect("attributes");
+        repo.uncommitted_changes().expect("snapshot");
+        repo.set_archer_note(&second, "note", Duration::from_secs(60)).expect("note");
+
+        assert_eq!(fs::read_to_string(&ran).unwrap_or_default(), "");
+        assert_eq!(repo.hooks_dir().expect("hooks"), repo.worktree().join(".githooks"));
+    }
+
+    #[test]
+    fn git_directories_elsewhere_still_serve_their_worktrees() {
+        let source = new_repo();
+        write(source.path(), "a.txt", "a\n");
+        commit_all(source.path(), "First");
+        let from = source.path().to_str().expect("utf-8 path");
+        let dir = TempDir::new().expect("temp dir");
+        run_git(dir.path(), &["clone", "-q", "--bare", from, "bare.git"]);
+        let bare = dir.path().join("bare.git");
+        run_git(&bare, &["worktree", "add", "-q", "../beside"]);
+        run_git(&bare, &["worktree", "add", "-q", "inside"]);
+        run_git(dir.path(), &["init", "-q", "outer"]);
+        let outer = dir.path().join("outer");
+        let allow_file = ["-c", "protocol.file.allow=always"];
+        run_git(&outer, &[&allow_file[..], &["submodule", "add", "-q", from, "sub"]].concat());
+
+        for (worktree, has_main) in [
+            (dir.path().join("beside"), false),
+            (bare.join("inside"), false),
+            (outer.join("sub"), true),
+        ] {
+            let (repo, _) = Repo::discover_with_head(&worktree).expect("discover");
+
+            assert_eq!(repo.worktree(), fs::canonicalize(&worktree).expect("canonical"));
+            assert!(repo.is_own_worktree().unwrap(), "{}", worktree.display());
+            assert_eq!(repo.has_main_worktree().unwrap(), has_main);
+            assert_eq!(repo.uncommitted_changes().unwrap(), None);
+            write(&worktree, "new.txt", "new\n");
+            let snapshot = repo.uncommitted_changes().unwrap().expect("a change");
+            assert_eq!(
+                repo.diff_paths(pairing(&DiffSpec::Snapshot(snapshot))).unwrap(),
+                [DiffPath { old_path: None, new_path: Some("new.txt".to_owned()) }]
             );
         }
     }
@@ -2164,6 +2500,28 @@ mod tests {
     }
 
     #[test]
+    fn diff_shows_the_code_between_two_changes_near_each_other() {
+        let source = |first: &str, last: &str| {
+            format!(
+                "fn first() -> u32 {{\n    {first}\n}}\n\nfn guard(user: u32) -> bool {{\n    \
+                 let owner = owner_of();\n    log(user);\n    log(owner);\n    user == owner\n}}\n\n\
+                 fn last() -> u32 {{\n    {last}\n}}\n"
+            )
+        };
+        let dir = new_repo();
+        write(dir.path(), "lib.rs", &source("1", "1"));
+        commit_all(dir.path(), "Add guard");
+        write(dir.path(), "lib.rs", &source("2", "2"));
+        let second = commit_all(dir.path(), "Change the functions around it");
+        let repo = Repo::discover(dir.path()).expect("discover");
+
+        let diff = diff_of(&repo, &DiffSpec::Commit(second), "HEAD").expect("diff");
+
+        assert!(diff.contains("\n     user == owner\n"), "{diff}");
+        assert_eq!(diff.matches("\n@@ ").count(), 1, "{diff}");
+    }
+
+    #[test]
     fn diff_of_a_root_commit_shows_added_files() {
         let (_dir, repo, first, _) = repo_with_function_change();
 
@@ -2181,6 +2539,8 @@ mod tests {
         write(dir.path(), "topic.txt", "topic\n");
         commit_all(dir.path(), "Topic");
         run_git(dir.path(), &["checkout", "-q", "main"]);
+        write(dir.path(), "main.txt", "main 2\n");
+        commit_all(dir.path(), "Main 2");
         run_git(dir.path(), &["merge", "-q", "--no-ff", "-m", "Merge topic", "topic"]);
         let repo = Repo::discover(dir.path()).expect("discover");
         let merge = repo.resolve_commit("HEAD").expect("merge");
@@ -2514,7 +2874,7 @@ mod tests {
         let commit = commit_all(dir.path(), "Change");
         let repo = Repo::discover(dir.path()).expect("discover");
 
-        let listed = repo.diff_paths(&DiffSpec::Commit(commit)).expect("paths");
+        let listed = repo.diff_paths(pairing(&DiffSpec::Commit(commit))).expect("paths");
 
         let path = |path: &str| Some(path.to_owned());
         assert_eq!(
@@ -2528,6 +2888,114 @@ mod tests {
         );
     }
 
+    /// A commit that moves `files` files, each changed a little on the way.
+    fn commit_moving_files(dir: &Path, files: usize) -> CommitId {
+        let body = |file: usize| {
+            (0..20).fold(String::new(), |text, line| text + &format!("file {file} line {line}\n"))
+        };
+        for folder in ["old", "new"] {
+            fs::create_dir(dir.join(folder)).expect("mkdir");
+        }
+        for file in 0..files {
+            write(dir, &format!("old/{file}.txt"), &body(file));
+        }
+        commit_all(dir, "Add files");
+        for file in 0..files {
+            fs::remove_file(dir.join(format!("old/{file}.txt"))).expect("remove");
+            write(dir, &format!("new/moved-{file}.txt"), &(body(file) + "one more\n"));
+        }
+        commit_all(dir, "Move files")
+    }
+
+    #[test]
+    fn renames_are_paired_up_to_a_fixed_number_of_files_whatever_the_settings_say() {
+        for (files, paired) in [(400, true), (401, false)] {
+            let dir = new_repo();
+            run_git(dir.path(), &["config", "diff.renameLimit", if paired { "1" } else { "0" }]);
+            let spec = DiffSpec::Commit(commit_moving_files(dir.path(), files));
+            let repo = Repo::discover(dir.path()).expect("discover");
+
+            let listed = repo.diff_paths(pairing(&spec)).expect("paths");
+            let text = diff_of(&repo, &spec, "HEAD").expect("diff");
+
+            let renamed =
+                listed.iter().filter(|file| file.old_path.is_some() && file.new_path.is_some());
+            assert_eq!(renamed.count(), if paired { files } else { 0 });
+            assert_eq!(listed.len(), if paired { files } else { 2 * files });
+            assert_eq!(text.contains("\nrename from "), paired);
+        }
+    }
+
+    #[test]
+    fn renames_shown_apart_are_a_deleted_and_an_added_file_in_the_listing_and_the_diff() {
+        let dir = new_repo();
+        let spec = DiffSpec::Commit(commit_moving_files(dir.path(), 2));
+        let repo = Repo::discover(dir.path()).expect("discover");
+        let attributes = repo.attributes_of("HEAD").expect("attributes");
+        let apart = Diffed { spec: &spec, renames: Renames::Apart };
+
+        let listed = repo.diff_paths(apart).expect("paths");
+        let read =
+            repo.diff(apart, &attributes, &[], Content::AsGitSays, usize::MAX).expect("diff");
+
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().all(|file| file.old_path.is_none() || file.new_path.is_none()));
+        assert_eq!(read.text.matches("\ndeleted file mode ").count(), 2);
+        assert_eq!(read.text.matches("\nnew file mode ").count(), 2);
+        assert!(!read.text.contains("\nrename from "));
+    }
+
+    #[test]
+    fn a_change_git_cannot_diff_in_time_is_given_up() {
+        let (_dir, repo, _, second) = repo_with_function_change();
+        let attributes = repo.attributes_of(second.as_str()).expect("attributes");
+        let spec = DiffSpec::Commit(second);
+
+        let listed = repo.diff_paths_within(pairing(&spec), Duration::ZERO).map(drop);
+        let diffed = repo
+            .diff_within(
+                pairing(&spec),
+                &attributes,
+                &[],
+                Content::AsGitSays,
+                1 << 20,
+                Duration::ZERO,
+            )
+            .map(drop);
+
+        for read in [listed, diffed] {
+            assert!(
+                matches!(read, Err(GitError::TimedOut { limit: Duration::ZERO, .. })),
+                "{read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_that_never_stops_printing_is_stopped_past_the_limit() {
+        let mut command = Command::new("yes");
+
+        let read = stdout_within(&mut command, &[], 3, Duration::from_secs(60)).expect("cut");
+
+        assert_eq!(read, (b"y\ny".to_vec(), true));
+    }
+
+    #[test]
+    fn commit_info_never_compares_the_contents_of_moved_files() {
+        let dir = new_repo();
+        let commit = commit_moving_files(dir.path(), 2);
+        let listing = run_git(dir.path(), &["ls-tree", "-r", "HEAD"]);
+        for blob in listing.lines().filter_map(|line| line.split_whitespace().nth(2)) {
+            let (folder, name) = blob.split_at(2);
+            fs::remove_file(dir.path().join(".git/objects").join(folder).join(name))
+                .expect("remove the blob");
+        }
+
+        let info = Repo::discover(dir.path()).unwrap().commit_info(&commit).expect("info");
+
+        assert_eq!(info.subject, "Move files");
+    }
+
     #[test]
     fn diff_stops_git_past_the_limit_and_keeps_the_whole_files_apart_from_the_next_ones_lines() {
         let dir = new_repo();
@@ -2539,12 +3007,14 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let attributes = repo.attributes_of(commit.as_str()).expect("attributes");
         let spec = DiffSpec::Commit(commit);
-        let whole =
-            repo.diff(&spec, &attributes, &[], Content::AsGitSays, usize::MAX).expect("diff");
+        let whole = repo
+            .diff(pairing(&spec), &attributes, &[], Content::AsGitSays, usize::MAX)
+            .expect("diff");
         let first_file = whole.text.find("diff --git a/b.rs").expect("second file");
 
-        let cut =
-            repo.diff(&spec, &attributes, &[], Content::AsGitSays, first_file + 30).expect("diff");
+        let cut = repo
+            .diff(pairing(&spec), &attributes, &[], Content::AsGitSays, first_file + 30)
+            .expect("diff");
 
         assert!(!whole.cut);
         assert_eq!(
@@ -2661,7 +3131,7 @@ mod tests {
         let repo = Repo::discover(dir.path()).expect("discover");
         let missing = "0123456789abcdef0123456789abcdef01234567";
 
-        let error = repo.attributes_of(missing).err().expect("missing tree");
+        let error = repo.attributes_of(missing).expect_err("missing tree");
 
         assert!(matches!(&error, GitError::UnknownRevision { rev } if rev == missing), "{error:?}");
         assert_eq!(temporary_index_leftovers(&repo), Vec::<String>::new());

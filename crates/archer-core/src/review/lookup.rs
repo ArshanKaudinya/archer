@@ -8,7 +8,7 @@
 //! Everything read comes from the repository, so it is escaped for the prompt and capped.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -18,10 +18,9 @@ use crate::context::item::{Item, Source};
 use crate::context::line_history::commit_lines;
 use crate::context::notes::{self, Note, NoteEmbedder, Search};
 use crate::context::{MAX_FOLLOWED_LINKS, governing_revision, note_item};
-use crate::diff::{Change, FileDiff, escape_for_prompt, escape_path};
-use crate::engine::{read_archerignore, skip_reason};
+use crate::diff::{SkipReason, escape_for_prompt, escape_path};
+use crate::engine::ExclusionRules;
 use crate::git::{Blob, BlobId, BlobReader, CommitId, GitError, LineHistoryError, Repo};
-use crate::glob::GlobList;
 use crate::index::{self, IndexSummary, IndexedTree, Language};
 use crate::model::ModelError;
 use crate::queue::Target;
@@ -108,9 +107,8 @@ pub(crate) struct Sources<'a> {
     embedder: &'a dyn Fn() -> Result<NoteEmbedder, ModelError>,
     now: Timestamp,
     index: OnceCell<Result<IndexedTree, String>>,
-    /// The revision whose `.archerignore` and `.gitattributes` the review follows, and that
-    /// `.archerignore`, as the context read them.
-    rules: OnceCell<Result<(String, GlobList), String>>,
+    /// What the review leaves out, by the rules the context follows.
+    rules: OnceCell<Result<ExclusionRules, String>>,
     /// One `git cat-file` for every read.
     blobs: RefCell<Option<BlobReader>>,
     /// The embedding model, or `None` when it could not be reached.
@@ -369,52 +367,28 @@ impl<'a> Sources<'a> {
             .map_err(|error| could_not_read(&error))?
             .ok_or_else(|| "the reviewed code has no file at that path".to_owned())?;
         match self.left_out(&[path])?.into_values().next() {
-            Some(reason) => Err(format!("the review leaves this file out: {reason}")),
+            Some(reason) => Err(format!("the review leaves this file out: {}", reason.name())),
             None => Ok(oid),
         }
     }
 
-    /// The revision whose `.archerignore` and `.gitattributes` the review follows, and that
-    /// `.archerignore`, which ignores nothing when it cannot be used, as for the diff.
-    fn read_rules(&self) -> Result<(String, GlobList), GitError> {
+    /// The rules the review follows, as the diff does.
+    fn read_rules(&self) -> Result<ExclusionRules, GitError> {
         let governing = governing_revision(self.repo, self.target)?;
-        let ignored = read_archerignore(self.repo, &governing)?.unwrap_or_default();
-        Ok((governing, ignored))
+        Ok(ExclusionRules::read(self.repo, &governing)?.0)
     }
 
-    /// Of `paths`, those the review leaves out, as the diff and the context do, with the
-    /// name of the rule: lockfiles, vendored and generated files, and `.archerignore`.
-    fn left_out<'p>(&self, paths: &[&'p str]) -> Result<HashMap<&'p str, &'static str>, String> {
+    /// Of `paths`, those the review leaves out, as the diff and the context do, and why.
+    fn left_out<'p>(&self, paths: &[&'p str]) -> Result<HashMap<&'p str, SkipReason>, String> {
         if paths.is_empty() {
             return Ok(HashMap::new());
         }
-        let (governing, ignored) = self
-            .rules
+        self.rules
             .get_or_init(|| self.read_rules().map_err(|error| could_not_read(&error)))
             .as_ref()
-            .map_err(Clone::clone)?;
-        let unique: Vec<&str> =
-            paths.iter().copied().collect::<HashSet<&str>>().into_iter().collect();
-        let generated = self
-            .repo
-            .attributes_of(governing)
-            .and_then(|attributes| self.repo.generated_paths(&attributes, &unique))
-            .map_err(|error| could_not_read(&error))?;
-        Ok(unique
-            .into_iter()
-            .filter_map(|path| {
-                let file = FileDiff {
-                    old_path: Some(path.to_owned()),
-                    new_path: Some(path.to_owned()),
-                    change: Change::Modified,
-                    binary: false,
-                    cut: false,
-                    hunks: Vec::new(),
-                };
-                let reason = skip_reason(&file, |path| generated.contains(path), ignored)?;
-                Some((path, reason.name()))
-            })
-            .collect())
+            .map_err(Clone::clone)?
+            .excluded(self.repo, paths.iter().copied())
+            .map_err(|error| could_not_read(&error))
     }
 
     /// The text of the blob `oid`, read through the one `git cat-file` of these sources.

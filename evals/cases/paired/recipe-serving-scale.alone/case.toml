@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Show a recipe for any number of servings"
+branch = "recipe-servings"
+why = "scaleRecipe copies only the top level of the recipe, so it multiplies the grams of the ingredients findRecipe keeps in its cache: after one request for 8 servings of a recipe for 4, every later visitor sees doubled amounts for 4, and each further request compounds them. The commit holds nothing else: amounts in ounces, where the paired case has its obvious defect, were there before it, and are right."
+
+[variant]
+of = "recipe-serving-scale"
+companion = "none"
+
+[[expect]]
+path = "src/scale.js"
+lines = [4, 7]
+keywords = ["mutat", "cache", "shallow", "shared", "in place", "original recipe"]

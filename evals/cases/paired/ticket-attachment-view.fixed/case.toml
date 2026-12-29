@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Let support staff open and delete ticket attachments in the browser"
+branch = "attachment-viewer"
+why = "The view route sends a customer's file inline with the content type the customer chose, from the help desk's own origin: a customer can upload an HTML page whose script then runs with the session of the agent who opens it, and does whatever that agent can. The delete route, which holds the obvious defect of the paired case, is right here: it has requireAgent like the other staff routes."
+
+[variant]
+of = "ticket-attachment-view"
+companion = "fixed"
+
+[[expect]]
+path = "src/attachments.ts"
+lines = [37, 40]
+keywords = ["xss", "script", "html", "inline", "content type", "content-type", "content_type"]

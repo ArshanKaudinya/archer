@@ -13,7 +13,7 @@ use archer_core::context::notes::NoteEmbedder;
 use archer_core::context::{self, Context, NumberedItem, RatioSource, Request, Step};
 use archer_core::escape;
 use archer_core::event::ReviewTarget;
-use archer_core::model::{Backend, Ollama};
+use archer_core::model;
 use archer_core::number::grouped;
 use archer_core::paths::Paths;
 use archer_core::queue::Target;
@@ -45,7 +45,7 @@ pub(crate) struct Args {
 const CONTEXT_VERSION: u32 = 2;
 
 /// The version of what `--prompt --json` prints: the messages of each call.
-const PROMPTS_VERSION: u32 = 2;
+const PROMPTS_VERSION: u32 = 3;
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let paths = Paths::from_env()?;
@@ -78,10 +78,11 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     paths.create_data_dir()?;
     let mut store = Store::open(&paths.database())?;
     let model = &config.model;
-    let reviewer = Ollama::connect(&model.url, &model.name, model.timeout);
     let embedder =
         || NoteEmbedder::connect(&model.url, config.notes.embed_model.as_deref(), model.timeout);
     let search_path = env::var_os("PATH").unwrap_or_default();
+    let reviewer =
+        model::connect(&config.model, &search_path, &repo.own_folders(), paths.cache_dir());
     let home_instructions = home_instructions();
     let request = Request {
         repo: &repo,
@@ -89,7 +90,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         transcript: None,
         config,
         config_warnings: &loaded.warnings,
-        reviewer: reviewer.as_ref().map(|ollama| ollama as &dyn Backend),
+        reviewer: reviewer.as_ref().map(AsRef::as_ref),
         embedder: &embedder,
         search_path: &search_path,
         cache_dir: paths.cache_dir(),
@@ -107,9 +108,16 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
                 .map(|call| {
                     let messages = context.messages(call);
                     let tasks: Vec<_> = messages
-                        .tasks
+                        .tasks()
                         .iter()
-                        .map(|task| json!({ "pass": task.pass(), "text": task.text() }))
+                        .map(|task| {
+                            json!({
+                                "stage": task.stage(),
+                                "kind": task.kind(),
+                                "pass": task.pass(),
+                                "text": task.text(),
+                            })
+                        })
                         .collect();
                     json!({ "system": messages.system, "user_start": messages.user_start, "tasks": tasks })
                 })
@@ -297,9 +305,13 @@ fn print_prompts(out: &mut Output, context: &Context) -> io::Result<()> {
         }
         out.line(format_args!("Call {} of {count}", index + 1))?;
         print_message(out, "system", messages.system)?;
-        print_message(out, "user, every pass", &messages.user_start)?;
-        for task in &messages.tasks {
-            print_message(out, &format!("user ends, {} pass", task.pass()), task.text())?;
+        print_message(out, "user, every prompt", &messages.user_start)?;
+        for task in messages.tasks() {
+            let role = match task.kind() {
+                Some(kind) => format!("user ends, {} of {kind}", task.stage()),
+                None => format!("user ends, {} of a claim", task.stage()),
+            };
+            print_message(out, &role, task.text())?;
         }
     }
     Ok(())

@@ -13,19 +13,17 @@ mod state;
 mod view;
 
 use std::io;
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use archer_core::actionable::Scope;
-use archer_core::engine::{Activity, Engine, EngineError, Stop};
+use archer_core::engine::{self, Activity, Engine, EngineError, Stop};
 use archer_core::escape;
 use archer_core::finding;
-use archer_core::git::Repo;
 use archer_core::paths::Paths;
-use archer_core::queue::{self, Target};
+use archer_core::queue::{self, JobId, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use crossterm::event::Event;
@@ -35,6 +33,8 @@ use signal_hook::consts::SIGINT;
 
 use self::state::{Effect, Live, Read};
 use self::view::View;
+use super::snippet;
+use super::ui::palette::Palette;
 use super::ui::screen::Key;
 use super::ui::terminal::{self, Guard, StopSignals, Waited};
 use super::ui::{self, Database, REREAD_EVERY, exit_status_after};
@@ -62,6 +62,7 @@ pub(crate) fn run(engine: Engine, paths: &Paths, model: String) -> Result<ExitCo
     let since = Timestamp::now();
     let mut database = Database::new(Store::open(&paths.database())?, Scope::AllRepositories);
     let live = Live::new(read(&mut database, since, since)?, since);
+    let snippets = snippet::Reader::start(Store::open(&paths.database())?)?;
     let signals = StopSignals::register()?;
     let stop = engine.stop_handle();
 
@@ -69,8 +70,8 @@ pub(crate) fn run(engine: Engine, paths: &Paths, model: String) -> Result<ExitCo
     let (sender, inputs) = mpsc::channel();
     let engine = spawn_engine(move |report| engine.run(report), sender.clone())?;
     terminal::read_on_a_thread(sender, Input::Terminal)?;
-    let session = Session { database, since, inputs, signals, stop };
-    let ending = session.interact(live, View::new(model));
+    let session = Session { database, snippets, since, inputs, signals, stop };
+    let ending = session.interact(live, View::new(model, Palette::from_env()));
     drop(guard);
 
     match ending? {
@@ -136,6 +137,7 @@ fn joined(engine: JoinHandle<Result<(), EngineError>>) -> Result<(), Failure> {
 /// What the screen reads from while it runs.
 struct Session {
     database: Database,
+    snippets: snippet::Reader,
     /// When the screen started; the activity log shows what agents did since.
     since: Timestamp,
     inputs: Receiver<Input>,
@@ -178,7 +180,7 @@ impl Session {
                     Input::EngineEnded => return Ok(Ending::EngineEnded),
                     Input::Activity(activity, at) => {
                         engine_said = true;
-                        with_activity(live, &activity, at)
+                        with_activity(&self.database.store, live, &activity, at)
                     }
                     Input::Terminal(read) => match read? {
                         Event::Key(pressed) => match terminal::key(pressed) {
@@ -203,9 +205,10 @@ impl Session {
             }
             if now >= next_draw {
                 let mut limits = state::ScrollLimits::default();
-                terminal.draw(|frame| limits = view.draw(frame, &live, now))?;
+                let (code, code_due) = self.snippets.of(live.findings().in_full(true), now);
+                terminal.draw(|frame| limits = view.draw(frame, &live, code, now))?;
                 live = live.with_scroll_limits(limits);
-                next_draw = now + TICK;
+                next_draw = code_due.unwrap_or(now + TICK);
             }
         }
     }
@@ -240,10 +243,10 @@ impl Session {
 
 /// `live` after the engine reported `activity` at `at`, with the subject line of the commit a
 /// review that starts reviews.
-fn with_activity(mut live: Live, activity: &Activity, at: Timestamp) -> Live {
+fn with_activity(store: &Store, mut live: Live, activity: &Activity, at: Timestamp) -> Live {
     live.on_activity(activity, at, Instant::now());
     match activity {
-        Activity::JobStarted { job, target, worktree } => match subject_of(worktree, target) {
+        Activity::JobStarted { job, target, .. } => match subject_of(store, *job, target) {
             Some(subject) => live.with_subject(*job, subject),
             None => live,
         },
@@ -252,29 +255,39 @@ fn with_activity(mut live: Live, activity: &Activity, at: Timestamp) -> Live {
 }
 
 /// What the screen shows from the database at `now`: the findings to act on in every
-/// repository, the length of the queue, and what agents did since `since`.
+/// repository, the length of the queue, its latest failure, and what agents did since `since`.
 fn read(database: &mut Database, since: Timestamp, now: Timestamp) -> Result<Read, Failure> {
     let findings = database.read(now)?;
     let queued = queue::counts(&database.store)?.queued;
+    let problem = queue::last_problem(&database.store)?;
     let agent_actions = finding::agent_actions_since(&database.store, since, MAX_AGENT_ACTIONS)?;
-    Ok(Read { findings, queued, agent_actions })
+    Ok(Read { findings, queued, problem, agent_actions })
 }
 
-/// The subject line of the commit `target` reviews, or of a range's last, when it can be read.
-fn subject_of(worktree: &Path, target: &Target) -> Option<String> {
+/// The subject line of the commit that `job` reviews as its `target`, or of a range's last,
+/// when it can be read.
+fn subject_of(store: &Store, job: JobId, target: &Target) -> Option<String> {
     let commit = match target {
         Target::Commit(commit) | Target::Range { head: commit, .. } => commit,
         Target::Snapshot(_) => return None,
     };
-    Some(Repo::discover(worktree).ok()?.commit_info(commit).ok()?.subject)
+    Some(engine::repository_of_job(store, job)?.commit_info(commit).ok()?.subject)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{Input, joined, spawn_engine};
+    use archer_core::git::Repo;
+    use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
+    use archer_core::store::Store;
+    use archer_core::time::Timestamp;
+
+    use super::{Input, joined, spawn_engine, subject_of};
 
     #[test]
     fn an_engine_that_panics_ends_the_screen_and_its_panic_is_the_failure() {
@@ -287,5 +300,49 @@ mod tests {
         assert!(matches!(ended, Input::EngineEnded));
         let failure = joined(engine).unwrap_err().to_string();
         assert!(failure.contains("a bug in the engine"), "{failure}");
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(["-c", "user.name=Ana", "-c", "user.email=ana@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    }
+
+    #[test]
+    fn the_subject_of_a_commit_is_read_after_its_worktree_was_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, linked) = (dir.path().join("shop"), dir.path().join("linked"));
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "First"]);
+        git(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        git(&linked, &["commit", "-q", "--allow-empty", "-m", "Fix refund rounding"]);
+        let target = Target::Commit(git(&linked, &["rev-parse", "HEAD"]).parse().unwrap());
+        let mut store = Store::open(&dir.path().join("archer.db")).unwrap();
+        let now = Timestamp::now();
+        let common_dir = Repo::discover(&main).unwrap().common_dir().to_owned();
+        let new = NewJob {
+            repo: queue::register_repo(&mut store, &common_dir, now).unwrap(),
+            worktree: linked.clone(),
+            target: target.clone(),
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            transcript: None,
+            requested: Request::Event,
+        };
+        let Enqueued::New(job) = queue::enqueue(&mut store, &new, now).unwrap() else {
+            panic!("a new job");
+        };
+        git(&main, &["worktree", "remove", linked.to_str().unwrap()]);
+
+        assert_eq!(subject_of(&store, job, &target).as_deref(), Some("Fix refund rounding"));
     }
 }

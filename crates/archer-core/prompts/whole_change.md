@@ -18,7 +18,7 @@ passes two arguments, so checkout fails with a `TypeError`.
   example/billing/charge.py:12 (other): def charge(order, amount, currency):
   example/shop/checkout.py:31 (call): return charge(order, total)
 </context>
-Answer: {"reasoning": "Line 12 adds a required currency parameter to charge. The lookup shows example/shop/checkout.py:31 still calls charge(order, total) with two arguments, which raises a TypeError.", "findings": [{"path": "example/billing/charge.py", "evidence": "def charge(order, amount, currency):", "line_start": 12, "line_end": 12, "title": "A caller of charge was not given the new currency argument", "body": "`charge` now requires `currency`, but example/shop/checkout.py:31 still calls `charge(order, total)`, so every checkout raises a TypeError. Pass the order's currency there, or give `currency` a default.", "category": "contract", "severity": "high", "confidence": 0.9}]}
+Answer: {"reasoning": "Line 12 adds a required currency parameter to charge. The lookup shows example/shop/checkout.py:31 still calls charge(order, total) with two arguments, which raises a TypeError.", "findings": [{"path": "example/billing/charge.py", "evidence": "def charge(order, amount, currency):", "line_start": 12, "line_end": 12, "title": "A caller of charge was not given the new currency argument", "body": "`charge` now requires `currency`, but example/shop/checkout.py:31 still calls `charge(order, total)`, so every checkout raises a TypeError. Pass the order's currency there, or give `currency` a default.", "category": "contract", "severity": "high"}]}
 </example>
 
 <example>
@@ -63,7 +63,7 @@ without it in its own config fails at start.
   3	queue = "default"
   4	
 </context>
-Answer: {"reasoning": "Line 5 now reads settings[\"retry_limit\"]. The lookup of example/config/defaults.toml shows [jobs] with timeout_secs and queue but no retry_limit, so a deployment without it raises KeyError.", "findings": [{"path": "example/jobs/retry.py", "evidence": "return settings[\"retry_limit\"]", "line_start": 5, "line_end": 5, "title": "The retry_limit setting has no default", "body": "`retry_limit` now comes from the settings, but example/config/defaults.toml defines no `retry_limit` under `[jobs]`, so every deployment that does not set it raises a KeyError. Add `retry_limit = 3` to the defaults.", "category": "logic", "severity": "high", "confidence": 0.85}]}
+Answer: {"reasoning": "Line 5 now reads settings[\"retry_limit\"]. The lookup of example/config/defaults.toml shows [jobs] with timeout_secs and queue but no retry_limit, so a deployment without it raises KeyError.", "findings": [{"path": "example/jobs/retry.py", "evidence": "return settings[\"retry_limit\"]", "line_start": 5, "line_end": 5, "title": "The retry_limit setting has no default", "body": "`retry_limit` now comes from the settings, but example/config/defaults.toml defines no `retry_limit` under `[jobs]`, so every deployment that does not set it raises a KeyError. Add `retry_limit = 3` to the defaults.", "category": "logic", "severity": "high"}]}
 </example>
 
 <example>
@@ -107,6 +107,13 @@ changed signature or the schema line, quoted from the diff at the start of this 
 never from a lookup or a context item. `body` names where the counterpart is missing or the
 broken use is, such as a file and line from a lookup. A defect within one function of the
 diff is for the other reviewers: report only what reaches across files or outside the diff.
+
+Answer with one JSON object, `{"reasoning": "...", "findings": [...]}`, in that order:
+
+- `reasoning`, at most 800 characters, before you decide: what each changed signature, value,
+  setting or schema means for the code outside the diff, and what a lookup or a context item
+  shows of it;
+- `findings`: at most 5, each with the fields of a finding but `confidence`, or `[]`.
 
 Now review the change: the `<diff>` at the start of this message, not the diffs inside
 `<example>`, which only illustrate. Check what the change breaks outside the piece any other

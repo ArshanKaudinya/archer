@@ -1,13 +1,16 @@
 //! Turning one event into changes to the job queue.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::ErrorCode;
 
+use super::repository;
+use crate::agent::Agent;
 use crate::escape;
 use crate::event::{Event, EventKind, ReviewTarget};
-use crate::git::{GitError, Repo};
+use crate::git::{CommitId, GitError, Repo};
 use crate::queue::{self, Enqueued, JobId, NewJob, Priority, QueueError, RepoId, Request, Target};
+use crate::request_check;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 
@@ -15,7 +18,7 @@ use crate::time::Timestamp;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Accepted {
     /// The repository the event came from.
-    repo: RepoId,
+    pub(super) repo: RepoId,
     /// The jobs the event added, or merged into the existing job for the same target.
     pub(crate) queued: Vec<(JobId, Enqueued)>,
     /// The queued jobs the event made pointless: those of rewritten commits, and the
@@ -50,8 +53,11 @@ pub(crate) enum AcceptError {
     },
 }
 
-/// Makes exactly the queue changes `event` calls for. The jobs record the canonical top
-/// level of the event's worktree, and commits are checked to exist before they are queued.
+/// Makes exactly the queue changes `event` calls for. A transcript it reports first goes to
+/// the session's other jobs, because the agent's hook reports only the last commit of a
+/// command. The jobs record the canonical top level of the event's worktree, and commits are
+/// checked to exist before they are queued. Commits of a worktree that is gone are queued for
+/// the one known repository that has them.
 ///
 /// # Errors
 ///
@@ -62,24 +68,69 @@ pub(crate) enum AcceptError {
 pub(crate) fn accept(
     store: &mut Store,
     event: &Event,
+    uncommitted: Uncommitted,
     now: Timestamp,
 ) -> Result<Accepted, AcceptError> {
-    apply(store, event, now).map_err(|failure| {
+    Ok(apply(store, event, uncommitted, now)?)
+}
+
+/// What happens to the changes a turn leaves uncommitted when it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Uncommitted {
+    Reviewed,
+    /// They are reviewed once, when they are committed, or when you ask.
+    LeftToTheirCommit,
+}
+
+/// Queues the request check of the turn whose end `event`, from `repo`, reports, and returns
+/// whether it did: only a turn of Claude Code's has one, since no other agent's transcript can
+/// be read, and only when its session and transcript are known.
+///
+/// # Errors
+///
+/// As [`accept`].
+pub(super) fn queue_request_check(
+    store: &mut Store,
+    repo: RepoId,
+    event: &Event,
+) -> Result<bool, AcceptError> {
+    let (EventKind::TurnEnd, Some(Agent::Claude), Some(session), Some(transcript)) =
+        (event.kind(), event.agent(), event.session(), event.transcript())
+    else {
+        return Ok(false);
+    };
+    request_check::enqueue(store, repo, event.worktree(), session, transcript, event.at())
+        .map_err(Failure::from)?;
+    Ok(true)
+}
+
+impl From<Failure> for AcceptError {
+    fn from(failure: Failure) -> AcceptError {
         let detail = escape::error_line(&failure);
         match class(&failure) {
             Class::Transient => AcceptError::Transient { detail },
             Class::Rejected => AcceptError::Rejected { detail },
             Class::Fatal => AcceptError::Fatal { detail },
         }
-    })
+    }
 }
 
-fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, Failure> {
-    let repo = Repo::discover(event.worktree())?;
+fn apply(
+    store: &mut Store,
+    event: &Event,
+    uncommitted: Uncommitted,
+    now: Timestamp,
+) -> Result<Accepted, Failure> {
+    let (repo, worktree) = repository_of(store, event)?;
     let repo_id = queue::register_repo(store, repo.common_dir(), now)?;
+    if let (Some(agent), Some(session), Some(transcript)) =
+        (event.agent(), event.session(), event.transcript())
+    {
+        queue::share_transcript(store, agent, session, transcript, now)?;
+    }
     let job = |target, priority, requested| NewJob {
         repo: repo_id,
-        worktree: repo.worktree().to_owned(),
+        worktree: worktree.clone(),
         target,
         priority,
         agent: event.agent(),
@@ -109,24 +160,19 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
             };
             job(target, Priority::UserCommit, Request::Review { force: *force })
         }
-        EventKind::TurnEnd => {
-            let Some(snapshot) = repo.uncommitted_changes()? else {
-                let cancelled =
-                    queue::cancel_queued_snapshots(store, repo_id, repo.worktree(), now)?;
+        EventKind::TurnEnd => match (repo.uncommitted_changes()?, uncommitted) {
+            (None, _) => {
+                let cancelled = queue::cancel_queued_snapshots(store, repo_id, &worktree, now)?;
                 return Ok(Accepted { cancelled, ..nothing });
-            };
-            job(Target::Snapshot(snapshot), Priority::Uncommitted, Request::Event)
-        }
+            }
+            (Some(_), Uncommitted::LeftToTheirCommit) => return Ok(nothing),
+            (Some(snapshot), Uncommitted::Reviewed) => {
+                job(Target::Snapshot(snapshot), Priority::Uncommitted, Request::Event)
+            }
+        },
         EventKind::Rewrite(rewrites) => {
-            let news: Vec<_> = rewrites.iter().map(|(_, new)| new.clone()).collect();
-            repo.check_commits_exist(&news)?;
-            let replaced = queue::replace_queued_commits(
-                store,
-                repo_id,
-                rewrites,
-                |new| job(Target::Commit(new), commit_priority, Request::Event),
-                now,
-            )?;
+            repo.check_commits_exist(&commits_named_by(event))?;
+            let replaced = queue::replace_queued_commits(store, repo_id, &worktree, rewrites, now)?;
             return Ok(Accepted {
                 queued: replaced.queued,
                 cancelled: replaced.cancelled,
@@ -142,6 +188,39 @@ fn apply(store: &mut Store, event: &Event, now: Timestamp) -> Result<Accepted, F
     | Enqueued::Unchanged(id)
     | Enqueued::AlreadyDone(id)) = enqueued;
     Ok(Accepted { queued: vec![(id, enqueued)], ..nothing })
+}
+
+/// The repository `event` came from, and the worktree its jobs record: the one the event
+/// names, even when it is gone, so that they still say where the work was done.
+fn repository_of(store: &Store, event: &Event) -> Result<(Repo, PathBuf), Failure> {
+    let gone = match Repo::discover(event.worktree()) {
+        Err(error) if repository::is_gone(&error) => error,
+        found => {
+            let repo = found?;
+            let worktree = repo.worktree().to_owned();
+            return Ok((repo, worktree));
+        }
+    };
+    let commits = commits_named_by(event);
+    if commits.is_empty() {
+        return Err(gone.into());
+    }
+    let repo = repository::holding(store, &commits).map_err(QueueError::Store)?.ok_or(gone)?;
+    Ok((repo, event.worktree().to_owned()))
+}
+
+/// The commits `event` asks to review, which its repository must have.
+fn commits_named_by(event: &Event) -> Vec<CommitId> {
+    match event.kind() {
+        EventKind::Commit(id) | EventKind::Review { target: ReviewTarget::Commit(id), .. } => {
+            vec![id.clone()]
+        }
+        EventKind::Review { target: ReviewTarget::Range { base, head }, .. } => {
+            vec![base.clone(), head.clone()]
+        }
+        EventKind::Rewrite(rewrites) => rewrites.iter().map(|(_, new)| new.clone()).collect(),
+        EventKind::TurnEnd | EventKind::Review { target: ReviewTarget::Worktree, .. } => Vec::new(),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -334,7 +413,7 @@ mod tests {
     }
 
     fn accept_ok(store: &mut Store, event: &Event) -> Accepted {
-        accept(store, event, T0).unwrap()
+        accept(store, event, Uncommitted::Reviewed, T0).unwrap()
     }
 
     fn the_one_job(store: &Store, accepted: &Accepted) -> Job {
@@ -421,13 +500,19 @@ mod tests {
         let range = ReviewTarget::Range { base: first, head: missing.clone() };
 
         assert_rejected(
-            accept(&mut store, &event(dir.path(), EventKind::Commit(missing.clone())), T0),
+            accept(
+                &mut store,
+                &event(dir.path(), EventKind::Commit(missing.clone())),
+                Uncommitted::Reviewed,
+                T0,
+            ),
             missing.as_str(),
         );
         assert_rejected(
             accept(
                 &mut store,
                 &event(dir.path(), EventKind::Review { target: range, force: false }),
+                Uncommitted::Reviewed,
                 T0,
             ),
             missing.as_str(),
@@ -442,7 +527,7 @@ mod tests {
 
         for path in [dir.path().to_owned(), dir.path().join("missing")] {
             assert_rejected(
-                accept(&mut store, &event(&path, EventKind::TurnEnd), T0),
+                accept(&mut store, &event(&path, EventKind::TurnEnd), Uncommitted::Reviewed, T0),
                 "not a directory inside a git worktree",
             );
         }
@@ -516,6 +601,25 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_end_with_the_transcript_ends_the_wait_of_the_sessions_commits() {
+        let (dir, _, head) = repo_with_two_commits();
+        let mut store = Store::open_in_memory().unwrap();
+        let from_session = |kind| {
+            event(dir.path(), kind).with_agent(Agent::Claude).with_session("s1".to_owned()).unwrap()
+        };
+        let accepted = accept_ok(&mut store, &from_session(EventKind::Commit(head)));
+        let waiting = the_one_job(&store, &accepted).id;
+        assert_eq!(queue::claim_next(&mut store, T0).unwrap(), None);
+
+        let transcript = PathBuf::from("/home/ana/.claude/s1.jsonl");
+        let turn_end = from_session(EventKind::TurnEnd).with_transcript(transcript.clone());
+        accept_ok(&mut store, &turn_end.unwrap());
+
+        let claimed = queue::claim_next(&mut store, T0).unwrap().unwrap();
+        assert_eq!((claimed.id, claimed.transcript), (waiting, Some(transcript)));
+    }
+
+    #[test]
     fn a_turn_end_after_the_changes_were_committed_cancels_their_queued_snapshot() {
         let (dir, _, _) = repo_with_two_commits();
         fs::write(dir.path().join("calc.py"), "total = 3\n").unwrap();
@@ -571,6 +675,29 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_end_whose_changes_are_left_to_their_commit_keeps_the_review_you_asked_for() {
+        let (dir, _, _) = repo_with_two_commits();
+        let new = dir.path().join("new.py");
+        fs::write(&new, "x = 1\n").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let mut accept_leaving = |kind| {
+            let event = event(dir.path(), kind);
+            accept(&mut store, &event, Uncommitted::LeftToTheirCommit, T0).unwrap()
+        };
+        let review = EventKind::Review { target: ReviewTarget::Worktree, force: false };
+        let [(asked_for, Enqueued::New(_))] = accept_leaving(review).queued[..] else {
+            panic!("the review was not queued")
+        };
+
+        let still_uncommitted = accept_leaving(EventKind::TurnEnd);
+        fs::remove_file(new).unwrap();
+        let nothing_left = accept_leaving(EventKind::TurnEnd);
+
+        assert_eq!((still_uncommitted.queued, still_uncommitted.cancelled), (vec![], vec![]));
+        assert_eq!((nothing_left.queued, nothing_left.cancelled), (vec![], vec![asked_for]));
+    }
+
+    #[test]
     fn a_turn_end_on_an_unborn_head_with_no_files_queues_nothing() {
         let dir = new_repo();
         let mut store = Store::open_in_memory().unwrap();
@@ -594,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrite_cancels_the_queued_old_commit_and_queues_the_new_one() {
+    fn a_rewrite_by_an_agent_queues_the_new_commit_as_whose_the_old_one_was() {
         let (dir, _, old) = repo_with_two_commits();
         let mut store = Store::open_in_memory().unwrap();
         let old_job = queue_commit(&mut store, dir.path(), &old);
@@ -610,8 +737,7 @@ mod tests {
         };
         let new_job = queue::get(&store, new_id).unwrap().unwrap();
         assert_eq!(new_job.target, Target::Commit(new));
-        assert_eq!(new_job.priority, Priority::AgentCommit);
-        assert_eq!(new_job.agent, Some(Agent::Claude));
+        assert_eq!((new_job.priority, new_job.agent), (Priority::UserCommit, None));
         assert_eq!(new_job.worktree, canonical(dir.path()));
         assert_eq!(queue::get(&store, old_job).unwrap().unwrap().state, JobState::Cancelled);
     }
@@ -724,7 +850,12 @@ mod tests {
         let rewrite = vec![(old.clone(), first), (old, missing.clone())];
 
         assert_rejected(
-            accept(&mut store, &event(dir.path(), EventKind::Rewrite(rewrite)), T0),
+            accept(
+                &mut store,
+                &event(dir.path(), EventKind::Rewrite(rewrite)),
+                Uncommitted::Reviewed,
+                T0,
+            ),
             missing.as_str(),
         );
         assert_eq!(queue::get(&store, old_job).unwrap().unwrap().state, JobState::Queued);

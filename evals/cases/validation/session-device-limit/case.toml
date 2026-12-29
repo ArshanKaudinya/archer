@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Limit how many devices a user can be signed in on"
+branch = "device-limit"
+why = "open holds the sessions guard while it calls count, which locks the same std Mutex again on the same thread, so with a limit set the first sign-in deadlocks and every other thread then hangs; the test uses a registry without a limit."
+
+[[expect]]
+path = "src/registry.rs"
+lines = [39, 41]
+keywords = ["deadlock", "already held", "already holds", "already locked", "reentrant", "re-entrant", " hang", "lock twice", "locks twice", "second lock", "lock again", "locks again", "same mutex", "blocks forever"]

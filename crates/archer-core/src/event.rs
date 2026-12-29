@@ -191,7 +191,6 @@ impl Event {
     }
 
     /// When it happened.
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn at(&self) -> Timestamp {
         self.at

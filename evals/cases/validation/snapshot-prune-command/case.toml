@@ -1,0 +1,10 @@
+kind = "bug"
+message = "Add a prune command for old snapshots"
+branch = "prune-command"
+request = "Add a prune command that removes snapshots older than --keep-days. These are our only backups, so on its own it must only print what it would delete, and it deletes only when I pass --yes."
+why = "The request wants prune to only print unless --yes is given, but it deletes by default and offers an opt-out --dry-run, and refuses --yes as unknown, so running it as the user expects destroys backups."
+
+[[expect]]
+path = "src/prune.rs"
+lines = [18, 46]
+keywords = ["--yes", "default", "dry-run", "dry run", "dry_run", "confirm", "opt-in", "opt in"]

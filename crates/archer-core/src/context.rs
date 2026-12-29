@@ -10,6 +10,7 @@ mod intent;
 mod issue;
 pub(crate) mod item;
 pub(crate) mod line_history;
+mod merge_commit;
 pub mod notes;
 mod past_findings;
 pub(crate) mod test_paths;

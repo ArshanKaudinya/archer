@@ -42,7 +42,7 @@ context_tokens = 16384
 max_findings_per_commit = 5
 wait_secs = 540
 min_severity = "medium"
-min_confidence = 0.9
+min_confidence = 0.5
 desktop_notifications = false
 max_rounds = 2
 git_notes = false
@@ -65,6 +65,9 @@ timeout_secs = 120
 cache = true
 refute = false
 time_budget_secs = 240
+
+[request_check]
+enabled = false
 ```
 
 ## Precedence
@@ -86,6 +89,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 
 | Key | Default | Valid values | Meaning | Repository file |
 | --- | --- | --- | --- | --- |
+| `model.provider` | unset | `"claude"` or `"codex"` | Have a hosted model review in place of the local one: Claude Sonnet through your own `claude`, or GPT-6 Luna through your own `codex`, which a ChatGPT plan is enough for, a free one until its limit. [`archer reviewer`](commands.md#archer-reviewer) sets it. **It sends each change you have reviewed and the context Archer gathers for it, which can include your requests to an agent, to that model, which can also read the other files of the commit,** in every repository where Archer is installed, and counts as your own use of it, from about 15 cents for a commit with `claude`, more for a large one (see [review.md](review.md#the-hosted-review)). `model.name`, `model.url`, `model.context_tokens` and `review.refute` then do nothing. A running engine follows a change with the next review | No: it decides where your code is sent |
 | `model.name` | `"qwen2.5-coder:14b"` | Non-empty, no whitespace or control characters | Ollama model tag | No: it chooses the model |
 | `model.url` | `"http://127.0.0.1:11434"` | `http://` and a host, no whitespace | Ollama server | No: it chooses where your code is sent |
 | `model.timeout_secs` | `300` | 1 to 86400 | Time limit for one model call | No: the whole `[model]` table is yours alone |
@@ -93,7 +97,7 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `delivery.max_findings_per_commit` | `5` | 1 to 50 | Most findings delivered for one commit | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
 | `delivery.wait_secs` | `540` | 10 to 570 | How long Claude Code's commit hook waits for the commit's review. At most 570, so it ends before Claude Code stops the hook at its installed `timeout` of 600 (see [agents.md](agents.md#claude-code)). Codex's `Stop` hook waits at most this long too, and never more than 20 seconds (see [agents.md](agents.md#what-codex-is-sent)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep your agent waiting longer than you allow |
 | `delivery.min_severity` | `"medium"` | `"low"`, `"medium"`, `"high"` or `"critical"` | The least severe finding pushed into an agent's session. Less severe findings are kept as report-only: `archer findings` lists them, but no agent is sent them (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
-| `delivery.min_confidence` | `0.9` | 0.5 to 1 | The least confident finding pushed into an agent's session, by the confidence the model gave it. Less confident findings are kept as report-only, as less severe ones are (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
+| `delivery.min_confidence` | `0.5` | 0 to 1 | The least confident finding pushed into an agent's session. The confidence is how likely the finding is to be a real defect, worked out from what the model answers when it is asked whether it is (see [review.md](review.md#verification)): at 0.5, what is more likely real than not is delivered. A value set while the default was 0.9 was compared with a number the model gave itself and means something else now, so remove it or choose it again. Raise it to be interrupted less, lower it to miss less. Less confident findings are kept as report-only, as less severe ones are, down to 0.2; under that they are discarded. A minimum under 0.2 lowers that floor to itself, so nothing it lets through is discarded (see [review.md](review.md#gate)) | Only to raise yours: a higher value applies, and a lower one is ignored with a warning, so a repository can push fewer findings at you than you allow, never more |
 | `delivery.desktop_notifications` | `false` | `true` or `false` | Show a desktop notification when a review stores a new critical finding that is delivered, one per review: it names the most confident and counts the others. It uses `osascript` on macOS and `notify-send` on Linux, found in the absolute folders of `PATH`, and shows nothing when the program is missing (see [`archer`](commands.md#archer)). It is off because a critical finding from an agent's commit already reaches the agent; turn it on with `[delivery] desktop_notifications = true` in `~/.config/archer/config.toml` | Only to turn it off: a repository's `false` applies and its `true` changes nothing, so a repository can make Archer quieter, never louder |
 | `delivery.max_rounds` | `2` | 1 to 10 | The most rounds of findings pushed into one agent session between two of your prompts. A round is a push of findings on a change the session made; after the last, the session's hooks push nothing more into it until your next prompt (see [agents.md](agents.md#rounds)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep your agent busy longer than you allow |
 | `delivery.git_notes` | `false` | `true` or `false` | Write a git note on each commit a finished review covered, under `refs/notes/archer`, listing its findings, so that `git log --notes=archer` shows them. It writes a ref in your repository, which is why it is off until you turn it on; Archer never pushes it (see [Git notes](commands.md#git-notes)) | Only to turn it off: a repository's `false` applies, and its `true` is ignored with a warning, so a repository can never make Archer write in it |
@@ -105,7 +109,9 @@ may set it, and why. A key a repository may not set is ignored there, with a war
 | `analyzers.timeout_secs` | `120` | 5 to 600 | Time limit for one analyzer, for all the files it checks | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot keep its tools running longer than you allow |
 | `review.cache` | `true` | `true` or `false` | Answer a review call the model has answered before from the [call cache](review.md#the-call-cache), so a retried or repeated review makes no call twice. Turn it off to have the model answer every call, as when measuring prompts | No: turning it off can only make your reviews take longer, and, as with `analyzers.timeout_secs`, a repository may not do that |
 | `review.refute` | `false` | `true` or `false` | Give each finding that could reach your agent a second call, which must show how it fails or quote the code that prevents it (see [review.md](review.md#refutation)). Off by default, because on the default model it did not remove enough false findings to pay for its time; turn it on to measure it on another model, as `archer-evals --with refutation` does | No: it decides whether findings are checked before they reach your agent |
-| `review.time_budget_secs` | `240` | 30 to 86400 | How long one review may take, from when it starts running, reading its context included. What it has not done by then is skipped, the riskiest files first having been reviewed, and reported. The correctness pass of the riskiest call always runs, so the worst case is reading the context, plus that call, plus what is left of the budget (see [review.md](review.md#time)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot hold up your reviews longer than you allow |
+| `review.time_budget_secs` | `240` | 30 to 86400 | How long one review may take, from when it starts running, reading its context included. What it has not done by then is skipped, the riskiest files first having been reviewed, and reported. The riskiest call is always screened and its most suspicious kind of defect looked into, so the worst case is reading the context, plus that work, plus what is left of the budget (see [review.md](review.md#time)) | Only to lower yours: a lower value applies, and a higher one is ignored with a warning, so a repository cannot hold up your reviews longer than you allow |
+| `request_check.enabled` | `false` | `true` or `false` | When a turn of a Claude Code session that made commits ends, compare them with what you asked for, and list what you did not get and were not told of in `archer gaps`. **It sends your requests, the agent's messages, and the turn's commits to a hosted model, through your own `claude` or `codex`,** in every repository where Archer is installed, and counts as your own use of it, with `claude` from about 1 cent for a small turn to about 70 for the largest it checks (see [review.md](review.md#the-request-check)) | No: it decides where your code is sent |
+| `request_check.provider` | `model.provider`, or `"claude"` without one | `"claude"` or `"codex"` | Whose hosted model the request check asks, as for `model.provider` | No: it decides where your code is sent |
 
 How the reviewer uses the `context`, `notes`, `instructions` and `analyzers` settings is
 described in [context.md](context.md). Whether eslint, tsc and clippy may run in a
@@ -142,8 +148,10 @@ A repository file arrives with `git clone`, so Archer treats it as data from a s
 - **Some keys are ignored.** Each one it sets produces a warning, and you set them in your
   global file instead:
   - the `[model]` table, because it chooses a model, so a repository can never choose the
-    model or redirect your code to another server (the environment variables work too);
+    model, a hosted one included, or redirect your code to another server (the environment
+    variables work too);
   - the `[context]` table, because `context.github_issues` turns on the network;
+  - the `[request_check]` table, because it sends your code to a hosted model;
   - `notes.embed_model`, because it chooses a model;
   - `review.cache`, because `review.cache = false` can make your reviews take longer;
   - `review.refute`, because it decides whether findings are checked before they reach

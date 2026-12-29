@@ -1,0 +1,10 @@
+kind = "bug"
+message = "Attach the statements to the monthly email"
+branch = "attach-statements"
+request = "Customers complain they have to sign in to get their statements. Attach the PDF of each account to the monthly email instead of telling them to download it."
+why = "forEach does not wait for its async callback, so the mail is sent before any statement is rendered, with an empty attachments list, and a rendering failure becomes an unhandled rejection instead of a failed customer."
+
+[[expect]]
+path = "src/statements.ts"
+lines = [16, 19]
+keywords = ["foreach", "await", "promise", "not wait", "without waiting", "asynchronous"]

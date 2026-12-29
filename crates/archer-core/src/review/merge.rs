@@ -9,8 +9,6 @@ use super::grounding::MIN_EVIDENCE_CHARS;
 use crate::context::analyzers::{Analyzer, Hint, RuleAuthor};
 use crate::finding::{Category, Gate, NewFinding, Pass, Threshold, normalize_evidence};
 
-/// How much a warning of the finding's own kind on its lines raises its confidence.
-const CORROBORATION: f64 = 0.1;
 /// The longest rule id a mention names.
 const MAX_NAMED_RULE_BYTES: usize = 64;
 
@@ -64,22 +62,18 @@ fn kind(hint: &Hint) -> Option<Category> {
 /// `warnings` on its lines that point at a kind of defect. The result does not depend on the
 /// order of `findings`.
 ///
-/// A warning of a finding's own kind on its own lines first raises that finding's confidence,
-/// not the merged one's. Two findings are about the same defect when they are in the same
+/// Two findings are about the same defect when they are in the same
 /// file, their lines overlap, and they have the same category or overlapping evidence; a
 /// finding joins every group it is about the same defect as. A merged finding takes the union
-/// of the lines, the category earliest in [`Category::PRECEDENCE`] and every report, and the
-/// severity, confidence, wording, pass and prompt version of one claim, so that it passes
-/// the gate at `threshold` only when one claim passes it alone: the first by [`rank`] of
-/// those that pass it, or of all of them when none does.
+/// of the lines, the category earliest in [`Category::PRECEDENCE`] and every report. It takes
+/// the severity, confidence, wording, pass and prompt version of one claim, so that it passes
+/// the gate only when a claim does alone: the first by [`rank`] of those that pass it at
+/// `threshold`, or the most confident when none does.
 pub(super) fn merge(
     mut findings: Vec<Found>,
     warnings: &[Hint],
     threshold: Threshold,
 ) -> Vec<Found> {
-    for found in &mut findings {
-        corroborate(&mut found.finding, warnings);
-    }
     findings.sort_by(|a, b| {
         a.finding.path.cmp(&b.finding.path).then_with(|| rank(&a.finding, &b.finding))
     });
@@ -103,9 +97,11 @@ pub(super) fn merge(
                 let finding = &found.finding;
                 Gate::decide(finding.severity, finding.confidence, threshold) == Gate::Deliver
             };
-            group.sort_by(|a, b| {
-                passes(b).cmp(&passes(a)).then_with(|| rank(&a.finding, &b.finding))
-            });
+            if group.iter().any(passes) {
+                group.sort_by_key(|found| !passes(found));
+            } else {
+                group.sort_by(|a, b| b.finding.confidence.total_cmp(&a.finding.confidence));
+            }
             let mut members = group.into_iter();
             let first = members.next()?;
             Some(members.fold(first, absorb))
@@ -193,16 +189,6 @@ fn absorb(mut merged: Found, other: Found) -> Found {
 fn on_lines<'a>(finding: &NewFinding, warnings: &'a [Hint]) -> impl Iterator<Item = &'a Hint> {
     let (path, lines) = (finding.path.clone(), finding.line_start..=finding.line_end);
     warnings.iter().filter(move |hint| hint.path == path && lines.contains(&hint.line))
-}
-
-/// Raises the confidence of `finding` once if a warning on its lines is of its kind, from a
-/// rule the analyzer wrote: the repository's own rules could have been written to vouch.
-fn corroborate(finding: &mut NewFinding, warnings: &[Hint]) {
-    if on_lines(finding, warnings)
-        .any(|hint| hint.author == RuleAuthor::Analyzer && kind(hint) == Some(finding.category))
-    {
-        finding.confidence = (finding.confidence + CORROBORATION).min(1.0);
-    }
 }
 
 /// Mentions at the end of the body each analyzer and rule that warned on the finding's lines
@@ -318,9 +304,10 @@ mod tests {
         }
     }
 
-    /// The threshold Archer ships with: `medium`, and a confidence of 0.9.
-    fn default_gate() -> Threshold {
-        Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT }
+    /// A gate that `medium` passes at a confidence of 0.9.
+    fn gate_at_0_9() -> Threshold {
+        let min_confidence = MinConfidence::try_from(0.9).unwrap();
+        Threshold { min_severity: Severity::Medium, min_confidence }
     }
 
     fn merged(reported: &[Reported]) -> Vec<Found> {
@@ -479,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_finding_none_of_whose_claims_passes_the_gate_alone_takes_the_strongest_claim() {
+    fn a_merged_finding_none_of_whose_claims_passes_the_gate_takes_the_most_confident() {
         let unsure =
             Reported { confidence: 0.85, ..correctness((43, 43), "amount <= order.total") };
         let minor = Reported {
@@ -489,11 +476,11 @@ mod tests {
             ..correctness((43, 44), "if amount <= order.total:")
         };
 
-        let merged = merged_at(&[unsure, minor], &[], default_gate());
+        let merged = merged_at(&[unsure, minor], &[], gate_at_0_9());
 
         let finding = &merged.finding;
-        assert_eq!((finding.severity, finding.confidence), (Severity::High, 0.85));
-        assert_eq!(finding.title, "Refund can exceed the captured amount");
+        assert_eq!((finding.severity, finding.confidence), (Severity::Low, 0.95));
+        assert_eq!(finding.title, "A minor wording");
         assert_eq!(merged.reports.len(), 2);
     }
 
@@ -509,7 +496,7 @@ mod tests {
             ..correctness((43, 44), "if amount <= order.total:")
         };
 
-        let merged = merged_at(&[unsure, sure], &[], default_gate());
+        let merged = merged_at(&[unsure, sure], &[], gate_at_0_9());
 
         let finding = &merged.finding;
         assert_eq!((finding.severity, finding.confidence), (Severity::Medium, 0.9));
@@ -519,25 +506,6 @@ mod tests {
         );
         assert_eq!((finding.line_start, finding.line_end), (43, 44));
         assert_eq!(merged.reports.len(), 2);
-    }
-
-    #[test]
-    fn a_warning_raises_only_the_claim_of_its_kind_which_then_may_lead() {
-        let logic =
-            Reported { confidence: 0.85, ..correctness((43, 43), "if amount <= order.total:") };
-        let vulnerability = security((43, 44), "if amount <= order.total:");
-        let warnings = [hint(Analyzer::Ruff, 43, "B018")];
-
-        let merged = merged_at(&[logic, vulnerability], &warnings, default_gate());
-
-        let finding = &merged.finding;
-        assert_eq!(finding.category, Category::Security);
-        assert_eq!(finding.severity, Severity::High);
-        assert!((finding.confidence - 0.95).abs() < 1e-9, "{}", finding.confidence);
-        assert_eq!(finding.title, "Refund can exceed the captured amount");
-        assert!(finding.body.ends_with("\n\nAlso flagged by ruff B018."), "{}", finding.body);
-        let raw: Vec<f64> = merged.reports.iter().map(|report| report.finding.confidence).collect();
-        assert_eq!(raw, [0.85, 0.75], "each report keeps its raw confidence");
     }
 
     #[test]
@@ -582,35 +550,6 @@ mod tests {
             assert_eq!(merge(forward, &[], every()), expected, "rotation {rotation}");
             assert_eq!(merge(backward, &[], every()), expected, "rotation {rotation}, reversed");
         }
-    }
-
-    #[test]
-    fn a_security_warning_on_a_security_findings_lines_is_mentioned_and_raises_its_confidence() {
-        let warnings = [hint(Analyzer::Gitleaks, 44, "generic-api-key")];
-
-        let finding = with_warnings(&security((43, 44), "if amount <= order.total:"), &warnings);
-
-        assert!(finding.body.ends_with("\n\nAlso flagged by gitleaks generic-api-key."));
-        assert!((finding.confidence - 0.85).abs() < 1e-9, "{}", finding.confidence);
-    }
-
-    #[test]
-    fn a_warning_from_rules_the_repository_wrote_is_mentioned_but_never_raises_the_confidence() {
-        let warnings = [
-            written_by_the_repository(hint(Analyzer::Semgrep, 43, "rules.sql-injection")),
-            written_by_the_repository(hint(Analyzer::Gitleaks, 44, "generic-api-key")),
-        ];
-        let sure_enough = Reported { confidence: 0.8, ..security((43, 44), "if amount <= order:") };
-
-        let merged = merged_at(&[sure_enough], &warnings, default_gate());
-
-        let finding = &merged.finding;
-        assert!((finding.confidence - 0.8).abs() < 1e-9, "{}", finding.confidence);
-        assert_eq!(
-            Gate::decide(finding.severity, finding.confidence, default_gate()),
-            Gate::Report
-        );
-        assert!(finding.body.contains("Also flagged by semgrep"), "{}", finding.body);
     }
 
     #[test]
@@ -670,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn a_warning_of_another_kind_is_mentioned_without_raising_the_confidence() {
+    fn a_warning_is_mentioned_without_raising_the_confidence() {
         let warnings = [hint(Analyzer::Ruff, 43, "B018")];
 
         let finding = with_warnings(&security((43, 43), "if amount <= order.total:"), &warnings);
@@ -680,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn several_warnings_of_the_findings_kind_raise_its_confidence_once_and_each_is_mentioned() {
+    fn each_warning_on_the_findings_lines_is_mentioned_once() {
         let warnings = [
             hint(Analyzer::Ruff, 43, "S608"),
             hint(Analyzer::Gitleaks, 43, "generic-api-key"),
@@ -696,11 +635,10 @@ mod tests {
             "{}",
             finding.body
         );
-        assert!((finding.confidence - 0.85).abs() < 1e-9, "{}", finding.confidence);
     }
 
     #[test]
-    fn a_style_warning_is_neither_mentioned_nor_raises_the_confidence() {
+    fn a_style_warning_is_not_mentioned() {
         let warnings = [
             hint(Analyzer::Ruff, 43, "E501"),
             hint(Analyzer::Ruff, 43, "BLE"),
@@ -713,7 +651,7 @@ mod tests {
 
         let finding = with_warnings(&reported, &warnings);
 
-        assert_eq!((finding.body, finding.confidence), (body, 0.8));
+        assert_eq!(finding.body, body);
     }
 
     #[test]
@@ -726,17 +664,6 @@ mod tests {
 
         assert!((finding.confidence - 0.75).abs() < 1e-9, "{}", finding.confidence);
         assert!(!finding.body.contains("Also flagged"), "{}", finding.body);
-    }
-
-    #[test]
-    fn corroboration_never_raises_the_confidence_past_1() {
-        let warnings = [hint(Analyzer::Gitleaks, 43, "generic-api-key")];
-        let reported = Reported { confidence: 0.95, ..security((43, 43), "if amount <= order:") };
-
-        let finding = with_warnings(&reported, &warnings);
-
-        assert!(finding.confidence <= 1.0, "{}", finding.confidence);
-        assert!((finding.confidence - 1.0).abs() < 1e-9, "{}", finding.confidence);
     }
 
     #[test]

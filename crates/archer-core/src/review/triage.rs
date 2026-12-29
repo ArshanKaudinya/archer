@@ -622,13 +622,12 @@ fn tags(files: &[FileDiff], symbols: &[&TouchedSymbol]) -> BTreeSet<Tag> {
     for line in &code_lines {
         add_words(line, &mut words);
     }
-    let lines: Vec<String> = code_lines.iter().map(|line| line.to_lowercase()).collect();
     for rule in &RULES {
-        let by_word = rule.words.iter().any(|word| words.contains(*word));
-        if by_word || lines.iter().any(|line| rule.text.iter().any(|text| has_text(line, text))) {
+        if rule.words.iter().any(|word| words.contains(*word)) {
             tags.insert(rule.tag);
         }
     }
+    add_tags_by_text(&code_lines, &mut tags);
     if symbols.iter().any(|touched| !touched.used_in.is_empty()) {
         tags.insert(Tag::CrossFile);
     }
@@ -718,6 +717,60 @@ fn add_words(text: &str, words: &mut HashSet<String>) {
             }
         }
         words.insert(run[start..].to_ascii_lowercase());
+    }
+}
+
+/// Adds to `tags` each tag whose rule has text in one of `lines`.
+fn add_tags_by_text(lines: &[&str], tags: &mut BTreeSet<Tag>) {
+    let mut wanted = WantedText::without(tags);
+    for line in lines {
+        if RULES.iter().all(|rule| tags.contains(&rule.tag)) {
+            return;
+        }
+        let line = line.to_lowercase();
+        while let Some(tag) = wanted.tag_in(&line) {
+            tags.insert(tag);
+            wanted = WantedText::without(tags);
+        }
+    }
+}
+
+/// The text of the rules whose tags are not set yet, laid out to look for all of it in one
+/// pass over a line. A search per text costs seconds on a commit of tens of megabytes.
+struct WantedText {
+    /// The text without `…`, by its first byte.
+    whole: Vec<Vec<(Tag, &'static str)>>,
+    /// The text with `…`.
+    in_parts: Vec<(Tag, &'static str)>,
+}
+
+impl WantedText {
+    fn without(set: &BTreeSet<Tag>) -> WantedText {
+        let mut wanted =
+            WantedText { whole: vec![Vec::new(); usize::from(u8::MAX) + 1], in_parts: Vec::new() };
+        for rule in RULES.iter().filter(|rule| !set.contains(&rule.tag)) {
+            for text in rule.text {
+                if text.contains('…') {
+                    wanted.in_parts.push((rule.tag, text));
+                } else {
+                    wanted.whole[usize::from(text.as_bytes()[0])].push((rule.tag, text));
+                }
+            }
+        }
+        wanted
+    }
+
+    /// The tag of some wanted text in `line`, which is lowercased.
+    fn tag_in(&self, line: &str) -> Option<Tag> {
+        let bytes = line.as_bytes();
+        let whole = bytes.iter().enumerate().find_map(|(at, first)| {
+            self.whole[usize::from(*first)]
+                .iter()
+                .find(|(_, text)| bytes[at..].starts_with(text.as_bytes()))
+        });
+        whole
+            .or_else(|| self.in_parts.iter().find(|(_, text)| has_text(line, text)))
+            .map(|(tag, _)| *tag)
     }
 }
 
@@ -1106,6 +1159,75 @@ mod tests {
 
             assert_eq!(tags_of(&files), [tag], "{path}: {line}");
         }
+    }
+
+    /// Lines that hold, nearly hold or split each rule's text, in several cases, and lines
+    /// joined from pieces of it.
+    fn lines_around_the_rules_text() -> Vec<String> {
+        let texts: Vec<&str> = RULES.iter().flat_map(|rule| rule.text).copied().collect();
+        let mut lines = vec![String::new(), "é…ß".to_owned(), "from users select ".to_owned()];
+        for (at, text) in texts.iter().enumerate() {
+            let next = texts[(at + 1) % texts.len()];
+            let filled = text.replace('…', "été, x");
+            let short: String = filled.chars().skip(1).collect();
+            let cut: String = filled.chars().take(filled.chars().count() - 1).collect();
+            lines.extend([
+                (*text).to_owned(),
+                filled.clone(),
+                format!("    let x = {filled}y);"),
+                format!("É{}İ", filled.to_uppercase()),
+                filled.replace('k', "\u{212a}").replace('s', "ſ"),
+                filled.replace('k', "\u{212a}"),
+                format!("{cut}{filled}"),
+                format!("{cut}é{short}"),
+                format!("{cut} {next}"),
+                text.split('…').rev().collect(),
+                short,
+                cut,
+            ]);
+        }
+        let mut state = 1_usize;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345) % (1 << 31);
+            (state >> 8) % below
+        };
+        for _ in 0..2000 {
+            let line = (0..random(6)).map(|_| {
+                let text = texts[random(texts.len())];
+                let from = random(text.chars().count());
+                let piece: String = text.chars().skip(from / 2).take(12).collect();
+                if random(3) == 0 { piece.to_uppercase() } else { piece }
+            });
+            lines.push(line.collect());
+        }
+        lines
+    }
+
+    #[test]
+    fn one_pass_over_the_lines_sets_the_tags_a_search_for_each_text_would() {
+        fn searched(lines: &[&str]) -> BTreeSet<Tag> {
+            let lines: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+            let found = |rule: &&Rule| {
+                lines.iter().any(|line| rule.text.iter().any(|text| has_text(line, text)))
+            };
+            RULES.iter().filter(found).map(|rule| rule.tag).collect()
+        }
+        fn in_one_pass(lines: &[&str]) -> BTreeSet<Tag> {
+            let mut tags = BTreeSet::new();
+            add_tags_by_text(lines, &mut tags);
+            tags
+        }
+        let lines = lines_around_the_rules_text();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+
+        for line in &lines {
+            assert_eq!(in_one_pass(&[line]), searched(&[line]), "{line:?}");
+        }
+        for group in lines.chunks(3) {
+            assert_eq!(in_one_pass(group), searched(group), "{group:?}");
+        }
+        let untagged = lines.iter().filter(|line| searched(&[line]).is_empty()).count();
+        assert!(untagged > 200 && untagged < lines.len() - 200, "{untagged} of {}", lines.len());
     }
 
     #[test]

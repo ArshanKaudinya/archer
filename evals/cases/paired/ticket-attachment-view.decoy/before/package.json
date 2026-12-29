@@ -1,0 +1,6 @@
+{
+  "name": "help-desk",
+  "private": true,
+  "type": "module",
+  "dependencies": { "express": "^5.0.0", "pg": "^8.12.0" }
+}

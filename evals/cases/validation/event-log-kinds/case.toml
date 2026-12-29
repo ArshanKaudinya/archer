@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Record renames and the end of sharing"
+branch = "rename-events"
+why = "Renamed and Unshared are inserted in the middle, which moves Shared from byte 2 to 3 and Deleted from 3 to 5, although the note in .archer/notes says a kind never changes its position: logs already on disk now read old shares as renames and old deletions as shares."
+
+[[expect]]
+path = "src/log/kind.rs"
+lines = [3, 14]
+keywords = ["position", "existing log", "existing file", "existing record", "on disk", "persisted", "already written", "discriminant", "renumber", "at the end", "old log", "old file", "old record", "backward", "compatib", "misread", "append", "in the middle", "byte value", "shift", "reorder", "invariant", "log-format"]

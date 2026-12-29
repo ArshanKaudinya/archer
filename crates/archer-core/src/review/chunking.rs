@@ -4,7 +4,18 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use crate::context::token_ratio::TokenRatio;
-use crate::diff::{Change, FileDiff, Hunk, Line, escape_for_prompt, render};
+use crate::diff::{
+    Change, FileDiff, Hunk, Line, LineKind, escape_for_prompt, is_outermost, render,
+    starts_definition,
+};
+use crate::truncate;
+
+/// The most bytes of a definition's line that name a piece of it, as git cuts its own names.
+const MAX_SECTION_BYTES: usize = 80;
+
+/// What starts an unindented line that is only a comment. A `#` with no space after it is a
+/// CSS id, an attribute or a directive.
+const COMMENT_STARTS: [&str; 6] = ["//", "/*", "*/", "# ", "-- ", "<!--"];
 
 /// For each path, the lines of its top-level definitions after the change, where a hunk too
 /// large for one call is best not cut.
@@ -14,7 +25,8 @@ pub(crate) type TopLevel = HashMap<String, Vec<RangeInclusive<u32>>>;
 pub(super) struct Plan {
     /// Files and pieces of files, in diff order.
     pub(super) chunks: Vec<Vec<FileDiff>>,
-    /// The path of every hunk with a line that does not fit even on its own, once per hunk.
+    /// The path of every hunk with a changed line that does not fit even on its own, once per
+    /// hunk.
     pub(super) too_large: Vec<String>,
     /// The path of every file whose room is too small for any of it.
     pub(super) crowded: Vec<String>,
@@ -130,7 +142,8 @@ fn split(
 /// Cuts `hunk` into runs of consecutive lines that each fit the room on their own, keeping their real
 /// line numbers. Each cut is made, within the last half of the lines that fit, outside the
 /// top-level definitions and after a blank line where it can be, then outside them, then
-/// after a blank line, then anywhere. A line that does not fit on its own is left out.
+/// after a blank line, then anywhere. A line that does not fit on its own is left out. A run
+/// without a changed line has nothing to review, so it is no piece.
 fn split_hunk(
     file: &FileDiff,
     hunk: &Hunk,
@@ -138,7 +151,6 @@ fn split_hunk(
     pieces: &mut Vec<Piece>,
     too_large: &mut Vec<String>,
 ) {
-    let header = render(&[with_hunks(file, vec![Hunk { lines: Vec::new(), ..hunk.clone() }])]);
     let width = number_width(file, hunk);
     let line_bytes: Vec<usize> = hunk
         .lines
@@ -146,20 +158,21 @@ fn split_hunk(
         .map(|line| width + " +\t\n".len() + escape_for_prompt(&line.text).len())
         .collect();
     let starts = Starts::of(hunk);
-    let fits = |lines: RangeInclusive<usize>| {
-        let bytes: usize = line_bytes[lines].iter().sum();
-        limits.ratio.tokens(header.len() + bytes) <= limits.room
-    };
 
     let mut any_too_long = false;
     let mut start = 0;
     while start < hunk.lines.len() {
+        let header = render(&[with_hunks(file, vec![sub_hunk(hunk, &starts, start..start)])]);
+        let fits = |lines: RangeInclusive<usize>| {
+            let bytes: usize = line_bytes[lines].iter().sum();
+            limits.ratio.tokens(header.len() + bytes) <= limits.room
+        };
         let mut end = start;
         while end < hunk.lines.len() && fits(start..=end) {
             end += 1;
         }
         if end == start {
-            any_too_long = true;
+            any_too_long |= is_changed(&hunk.lines[start]);
             start += 1;
             continue;
         }
@@ -172,14 +185,20 @@ fn split_hunk(
                 .min_by_key(|&cut| cut_rank(hunk, &starts, limits.definitions, cut))
                 .unwrap_or(end)
         };
-        let piece = with_hunks(file, vec![sub_hunk(hunk, &starts, start..cut)]);
-        let tokens = rendered_tokens(&piece, limits.ratio);
-        pieces.push(Piece { file: piece, tokens, alone: true });
+        if hunk.lines[start..cut].iter().any(is_changed) {
+            let piece = with_hunks(file, vec![sub_hunk(hunk, &starts, start..cut)]);
+            let tokens = rendered_tokens(&piece, limits.ratio);
+            pieces.push(Piece { file: piece, tokens, alone: true });
+        }
         start = cut;
     }
     if any_too_long {
         too_large.push(file.path().to_owned());
     }
+}
+
+fn is_changed(line: &Line) -> bool {
+    line.kind != LineKind::Context
 }
 
 /// How bad a cut before `hunk.lines[cut]` is, from 0, the best: outside every top-level
@@ -232,9 +251,34 @@ fn sub_hunk(hunk: &Hunk, starts: &Starts, range: std::ops::Range<usize>) -> Hunk
         old_len: count(|line| line.old_no),
         new_start: starts.new[range.start],
         new_len: count(|line| line.new_no),
-        section: hunk.section.clone(),
+        section: section_at(hunk, range.start).to_owned(),
         lines,
     }
+}
+
+/// The definition the lines of `hunk` from `start` on are inside: the last unindented line
+/// before them on their side of the change, or nothing when that is no definition, such as a
+/// CSS rule. Without such a line, it is the one git named for the hunk.
+fn section_at(hunk: &Hunk, start: usize) -> &str {
+    let other_side = match hunk.lines.get(start).map(|line| line.kind) {
+        Some(LineKind::Removed) => LineKind::Added,
+        _ => LineKind::Removed,
+    };
+    let above = hunk.lines[..start]
+        .iter()
+        .rev()
+        .filter(|line| line.kind != other_side)
+        .map(|line| line.text.as_str())
+        .find(|text| is_outermost(text) && !is_comment(text));
+    match above {
+        Some(text) if starts_definition(text) => truncate::to_bytes(text, MAX_SECTION_BYTES),
+        Some(_) => "",
+        None => &hunk.section,
+    }
+}
+
+fn is_comment(text: &str) -> bool {
+    COMMENT_STARTS.iter().any(|start| text.starts_with(start))
 }
 
 /// The width of the number column when `hunk` is rendered alone, as [`render`] sets it.
@@ -417,6 +461,99 @@ mod tests {
         }
         assert_eq!(numbers, (1..=250).collect::<Vec<_>>());
         assert!(plan.too_large.is_empty());
+    }
+
+    /// `class Ledger:` with `count` changed methods, in one hunk git named `import os`.
+    fn ledger(count: u32) -> Vec<FileDiff> {
+        let body = (1..=count).fold(String::new(), |mut body, n| {
+            let _ = write!(body, " \n     def m{n}(self):\n-        old()\n+        new()\n");
+            body
+        });
+        let lines = 1 + count * 3;
+        let diff = format!(
+            "diff --git a/l.py b/l.py\n--- a/l.py\n+++ b/l.py\n\
+             @@ -9,{lines} +9,{lines} @@ import os\n class Ledger:\n{body}"
+        );
+        parse(&diff).unwrap()
+    }
+
+    #[test]
+    fn pieces_without_a_changed_line_are_not_reviewed_nor_reported() {
+        let unchanged = |n: u32| format!(" \n     def m{n}(self):\n         {}\n", "x".repeat(20));
+        let before: String = (1..=30).map(unchanged).collect();
+        let after: String = (32..=60).map(unchanged).collect();
+        let too_long = "x".repeat(2000);
+        let diff = format!(
+            "diff --git a/l.py b/l.py\n--- a/l.py\n+++ b/l.py\n@@ -1,182 +1,182 @@\n\
+             \x20class Ledger:\n     {too_long}\n{before} \n     def m31(self):\n\
+             -        old()\n+        new()\n{after}"
+        );
+        let files = parse(&diff).unwrap();
+
+        let plan = plan_in(&files, 120);
+
+        let [chunk] = plan.chunks.as_slice() else { panic!("{} chunks", plan.chunks.len()) };
+        assert!(render(chunk).contains("+\t        new()"));
+        assert!(plan.too_large.is_empty() && plan.crowded.is_empty());
+    }
+
+    #[test]
+    fn a_piece_is_named_by_the_top_level_line_above_it_when_that_is_a_definition() {
+        for (above, first, section) in [
+            (
+                &[" class Ledger:", " # Fees.", " "] as &[&str],
+                "     def fee(self):",
+                "class Ledger:",
+            ),
+            (
+                &[" impl<T> Store<T>", " where", "     T: Clone,", " {"],
+                "     fn a() {}",
+                "impl<T> Store<T>",
+            ),
+            (&[" def total(", "     items,", " ) -> int:"], "     return 1", "def total("),
+            (&[" body {", "   margin: 0;", " }", " .card {"], "   color: red;", ""),
+            (&[" def kept():", "     a()", "-def gone():"], "     b()", "def kept():"),
+            (&["-def old(x):", "+def new(x):"], "-    a()", "def old(x):"),
+            (&["     a()"], "     b()", "import os"),
+        ] {
+            let lines = [above, &[first]].concat();
+            let count = |other| lines.iter().filter(|line| !line.starts_with(other)).count();
+            let diff = format!(
+                "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -9,{} +9,{} @@ import os\n{}\n",
+                count('+'),
+                count('-'),
+                lines.join("\n")
+            );
+            let files = parse(&diff).unwrap();
+
+            assert_eq!(section_at(&files[0].hunks[0], above.len()), section, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_piece_names_the_definition_it_starts_inside() {
+        let files = ledger(50);
+        let room = |_: &FileDiff| 120;
+        let sizing = Sizing {
+            target: 60,
+            room: &room,
+            ratio: TokenRatio::DEFAULT,
+            top_level: &TopLevel::new(),
+        };
+
+        let plan = plan(&files, &sizing);
+
+        assert!(plan.chunks.len() > 2);
+        let region_lines: Vec<String> = plan
+            .chunks
+            .iter()
+            .map(|chunk| render(chunk).lines().nth(1).unwrap().to_owned())
+            .collect();
+        assert_eq!(region_lines[0], "@@");
+        assert!(
+            region_lines[1..].iter().all(|line| line == "@@ class Ledger:"),
+            "{region_lines:?}"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! A hook must never slow down or fail a git command, so this prints nothing and always
 //! exits 0. A failure goes to the log instead.
 
+use std::env;
 use std::io::{self, Read};
 
 use archer_core::agent::Agent;
@@ -12,7 +13,7 @@ use archer_core::ipc::{self, SEND_DEADLINE};
 use archer_core::paths::Paths;
 use archer_core::time::Timestamp;
 
-use super::{current_dir, log_failure, required_repo};
+use super::{current_dir, log_failure, lossy_text, required_repo};
 use crate::output::{Failure, Message, Output};
 
 /// Arguments of `archer notify`. Clap takes them as they are and [`parse`] reads them, so
@@ -24,7 +25,12 @@ pub(crate) struct Args {
     /// `commit` after a commit, or `rewrite amend|rebase` after a rewrite, with git's
     /// `<old> <new>` lines on stdin. `--agent <agent>`, one of the agents Archer supports,
     /// and `--session <id>` name the agent session that caused it.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARGS",
+        value_parser = lossy_text()
+    )]
     args: Vec<String>,
 }
 
@@ -136,11 +142,16 @@ fn notify(paths: &Paths, notice: Notice) -> Result<(), Failure> {
     Ok(())
 }
 
+/// `event`, tagged with the agent and session the arguments name, or, when they name neither,
+/// with those of the agent whose command git runs in.
 fn from_source(
     event: Event,
     agent: Option<Agent>,
     session: Option<String>,
 ) -> Result<Event, EventError> {
+    if agent.is_none() && session.is_none() {
+        return Ok(from_surrounding_command(event));
+    }
     let event = match agent {
         Some(agent) => event.with_agent(agent),
         None => event,
@@ -148,6 +159,23 @@ fn from_source(
     match session {
         Some(session) => event.with_session(session),
         None => Ok(event),
+    }
+}
+
+/// `event`, tagged with the Claude Code session whose command git runs in, if any: Claude Code
+/// sets both variables for the commands it runs. Codex run by Claude Code passes them on to
+/// its own commands, whose commits are Codex's to report, so they are left untagged. A session
+/// id no event may carry is left out rather than losing the event.
+fn from_surrounding_command(event: Event) -> Event {
+    let in_claude = env::var_os("CLAUDECODE").is_some_and(|value| value == "1");
+    let in_codex = ["CODEX_THREAD_ID", "CODEX_CI"].iter().any(|name| env::var_os(name).is_some());
+    if !in_claude || in_codex {
+        return event;
+    }
+    let event = event.with_agent(Agent::Claude);
+    match env::var("CLAUDE_CODE_SESSION_ID") {
+        Ok(session) if !session.is_empty() => event.clone().with_session(session).unwrap_or(event),
+        _ => event,
     }
 }
 

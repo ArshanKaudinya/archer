@@ -29,7 +29,9 @@ pub(super) fn check(job: &Job<'_>, targets: &[Target<'_>]) -> Result<Vec<Warning
     let configs: BTreeSet<String> =
         targets.iter().flat_map(|target| configs_for(target.path)).collect();
     for config in &configs {
-        check_extends(job.worktree, config, ExtendBase::ConfigFolder, extended)?;
+        check_extends(job.worktree, config, ExtendBase::ConfigFolder, |path, config| {
+            Ok(extended(path, config))
+        })?;
     }
     let mut warnings = Vec::new();
     for target in targets {

@@ -1,0 +1,6 @@
+{
+  "name": "label-printer",
+  "version": "1.8.0",
+  "private": true,
+  "scripts": { "test": "vitest run" }
+}

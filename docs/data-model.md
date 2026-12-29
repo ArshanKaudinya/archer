@@ -30,6 +30,9 @@ that read and write it, see [commands.md](commands.md).
 | Draining spool    | `$XDG_STATE_HOME/archer/spool.draining`                         | Events a drain took from the spool and has not finished  |
 | Log               | `$XDG_STATE_HOME/archer/archer.log`                             | One line per failure of `archer notify` or `archer hook` |
 | Analyzer builds   | `$XDG_CACHE_HOME/archer/<hash>/` (`~/.cache/archer/`)           | clippy's and tsc's build folders, one per repository, named by a hash of its git common dir. clippy's is roughly the size of a debug build; safe to delete |
+| Hosted review     | `$XDG_CACHE_HOME/archer/claude/` or `codex/`                    | What [the provider's program](review.md#asking-a-hosted-model) needs, only with `model.provider` set: an empty folder to run in and, for `codex`, the instructions and the schema as files |
+| Files under review | `$XDG_CACHE_HOME/archer/checkout/`                             | A copy of the reviewed commit's files, for a hosted model to read, there only while it reviews; safe to delete |
+| Request check     | `$XDG_CACHE_HOME/archer/request-check/`                         | The same for the request check, in a folder named for the provider, only with `request_check.enabled` on |
 | Repository config | `<repo>/.archer/config.toml`                                    | Data only, safe to commit                                |
 | Notes             | `<repo>/.archer/notes/*.md`                                     | The default `notes.dir`; see [Notes](#notes); safe to commit |
 | Proposed notes    | `<repo>/.archer/proposed-notes/*.md`                            | Written by agents, never read by reviews; see [agents.md](agents.md#mcp-server) |
@@ -60,7 +63,7 @@ a single line of JSON, at most 64 KiB.
 | `target` | object | What to review; see below. Absent for `rewrite` |
 | `force` | boolean, optional | Only for `review`: review again even if already done |
 | `rewrites` | array of `[old, new]` commit pairs | Only for `rewrite`, from git's `post-rewrite` input. At most 256 pairs; a longer rewrite is sent as several events |
-| `agent` | `claude` · `codex` · `cursor` · `gemini`, optional | The agent that caused it, when an adapter knows |
+| `agent` | `claude` · `codex` · `cursor` · `gemini`, optional | The agent that caused it, when an adapter knows, or when git ran in one of its commands (see [commands.md](commands.md#archer-notify)) |
 | `session` | string, optional | The agent's session id: at most 256 bytes, no control characters |
 | `transcript` | string, optional | Absolute path of the agent session's transcript file, as the agent's hook reports it: at most 4096 bytes, no control characters. Only with `agent`, and never on `rewrite` |
 | `at` | integer | When it happened |
@@ -149,6 +152,10 @@ The spool is shared by many writers and one reader:
 An engine first takes an exclusive, non-blocking lock on `engine.lock`, and holds it for
 its whole life. Only the holder may remove a stale socket file and bind a new one.
 A second `archer` that cannot take the lock attaches to the running engine instead.
+
+Before each drain the engine checks that `engine.lock` is still the file it locked, by device
+and inode. When the state folder was deleted or replaced, it stops with an error instead of
+draining, because another engine may hold a new lock there.
 
 ## Database
 
@@ -494,13 +501,19 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   cut off at its cap is cut off again when it is replayed. A hit sets `used_at` at most once a
   day, and the engine deletes the answers unused for 30 days with the code index, when it
   starts and then once a day. [review.md](review.md#the-call-cache) says how it is used.
+- **A yes or no question is kept in the same table,** under `model::yes_no_key`, whose own
+  domain tag keeps it from ever meeting a request for JSON. `answer` is then the probability
+  of yes, in the digits that read back as the same number, or `neither` when the model found
+  neither word probable, and `stop` is always `finished`, since the one token is the whole
+  answer.
 - `jobs.joined_into` is set only on a `cancelled` commit job whose commit a range job
   reviews with others; see [Joining queued commits](#joining-queued-commits).
 - `jobs.requested` becomes `review` when you ask for its target with `archer review`, and
   stays so when a hook reports the same target again.
 - `model_calls.chunk` is the number of the call in the job's plan, from 1; a call planned
   again smaller, because its prompt was cut, keeps the number of the call it replaces. It is
-  null for `whole_change_plan` and `whole_change`, which read the whole job, not one chunk;
+  null for `whole_change_plan`, `whole_change` and the `verification` of the whole-change
+  pass's findings, which read the whole job, not one chunk;
   a `refutation`'s is the call whose prompt it reuses.
   Its token counts are null when the call failed before the server answered, and its times
   when the cache answered or the server did not say. `detail` is null for an `answered`
@@ -529,19 +542,21 @@ ALTER TABLE findings ADD COLUMN gate TEXT NOT NULL DEFAULT 'deliver' CHECK (gate
   suppressed. A pass that reported the finding twice in one run keeps its stronger report,
   by severity then confidence: a later report replaces it only when it ranks higher.
 - `discarded` keeps a candidate as the model stated it: an ungrounded one with the lines it
-  claimed, one about a file its call did not show with the path it gave. A run keeps each
-  distinct candidate once, since two seeds or two overlapping calls may drop the same one;
-  the `dropped` count of the job's summary counts every one, so it may exceed the rows.
+  claimed, one about a file its call did not show with the path it gave, and since
+  [schema version 8](#schema-version-8) one that could not be verified or was judged unlikely
+  to be real, with the lines grounding gave it. An `unlikely` one has its confidence, and no
+  `kind`, which a finding does not keep. A run keeps each distinct candidate once, since two
+  seeds or two overlapping calls may drop the same one; the `dropped` count of the job's summary counts every one, so it may exceed the rows.
 - `refutations` holds, for each finding a job stored, the refutation of the finding of its
   review whose severity the row took: the one it was stored as, or one folded
-  into it with a higher severity. Its text is as the model wrote it; `preventing_code` is
+  into it that the row kept instead. Its text is as the model wrote it; `preventing_code` is
   empty when it quoted none. A `not_real` finding is stored with `gate = 'report'`.
 - `jobs.token_ratio` is the bytes per token the job planned with, kept the first time it is
   planned and used by every later run of it, so it plans the same calls. A forced review
   clears it, whether the job ended `done`, `failed` or `cancelled`; see
   [the call cache](review.md#the-call-cache).
-- `discarded` holds candidates that passed validation, so its lines, severity and
-  confidence have the same `CHECK`s as `findings`. An invalid answer has no candidates to
+- `discarded` holds candidates that passed validation, so its lines and severity have the
+  same `CHECK`s as `findings`. An invalid answer has no candidates to
   keep: its `model_calls` row says `invalid`, and `call_cache` holds its raw text. Nor is
   an invalid claim of a valid answer a candidate: it is counted in the summary's `dropped`,
   and `call_cache` holds the answer it came in.
@@ -622,6 +637,148 @@ CREATE TABLE instruction_rule_pieces (
   and its pieces deleted. A file read in one call never stores a piece. Pieces of a file
   that changed before they were all answered stay, as the cache of a file's rules does.
 
+### Schema version 7
+
+Counts the runs of a job that reached the model server and failed there, so that a job the
+server never manages ends instead of being retried for ever.
+
+```sql
+-- How many runs of the job reached the model server and failed there since it was last queued
+-- afresh; older rows read 0.
+ALTER TABLE jobs ADD COLUMN model_failures INTEGER NOT NULL DEFAULT 0;
+```
+
+`attempts` cannot tell: it also counts runs cut off by a stop, and those that lost the server.
+See [States](#states).
+
+### Schema version 8
+
+Records what each model call of a review asked about, now that a review asks about one kind of
+defect at a time and judges each claim with a question of its own.
+
+```sql
+-- What a call asked about and how probable the model found yes, so that the usual answers and
+-- the confidence of a verification can be measured again.
+ALTER TABLE model_calls ADD COLUMN kind TEXT;         -- the kind of defect; null when it asked about none
+ALTER TABLE model_calls ADD COLUMN probability REAL   -- of yes, for an answered screening or verification
+    CHECK (probability BETWEEN 0 AND 1);
+
+-- A claim is discarded before anything judged it, because nothing could, or because it was
+-- judged unlikely to be real, so only an `unlikely` one has a confidence. `unverified` and
+-- `unlikely` are new reasons.
+CREATE TABLE discarded_claims (
+    id         INTEGER PRIMARY KEY,
+    job_id     INTEGER NOT NULL REFERENCES jobs (id),
+    pass       TEXT    NOT NULL,
+    kind       TEXT,                                          -- null for the whole-change pass, an `unlikely` claim, and before this version
+    path       TEXT    NOT NULL,
+    line_start INTEGER NOT NULL CHECK (line_start >= 1),
+    line_end   INTEGER NOT NULL CHECK (line_end >= line_start),
+    category   TEXT    NOT NULL,
+    severity   TEXT    NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    confidence REAL    CHECK (confidence BETWEEN 0 AND 1),    -- only of an `unlikely` claim, and before this version
+    title      TEXT    NOT NULL,
+    body       TEXT    NOT NULL,
+    evidence   TEXT    NOT NULL,
+    reason     TEXT    NOT NULL CHECK (reason IN ('ungrounded', 'unknown_path', 'unverified', 'unlikely')),
+    created_at INTEGER NOT NULL
+);
+INSERT INTO discarded_claims (id, job_id, pass, path, line_start, line_end, category, severity,
+                              confidence, title, body, evidence, reason, created_at)
+    SELECT id, job_id, pass, path, line_start, line_end, category, severity,
+           confidence, title, body, evidence, reason, created_at
+    FROM discarded;
+DROP TABLE discarded;
+ALTER TABLE discarded_claims RENAME TO discarded;
+CREATE INDEX discarded_by_job ON discarded (job_id);
+```
+
+- `model_calls.stage` is now one of `screening`, `investigation`, `verification`,
+  `whole_change_plan`, `whole_change` and `refutation`. Rows of a job reviewed before this
+  version keep the stages `correctness`, `security` and `intent`. A `verification` of the
+  whole-change pass has neither `chunk` nor `kind`. A [hosted
+  review](review.md#the-hosted-review) has the one stage `hosted`, with no `kind`; its findings
+  have the pass `hosted`, and `claude-sonnet-5-6` or `gpt-6-luna` as their `model`.
+- `probability` is the model's own answer, before any number measured by Archer is applied to
+  it, so the suspicion and the confidence can be computed again with other numbers.
+  [review.md](review.md#tuning) has the queries.
+
+### Schema version 9
+
+Remembers which range failed to review a commit.
+
+```sql
+-- The range job that joined this commit and failed for good, so that the commit is reviewed on
+-- its own and the range's failure is known to be made up for once all its commits are reviewed.
+ALTER TABLE jobs ADD COLUMN failed_range INTEGER REFERENCES jobs (id);
+CREATE INDEX jobs_by_failed_range ON jobs (failed_range) WHERE failed_range IS NOT NULL;
+```
+
+`failed_range` is set when a range job ends as `failed`, on each commit job it had joined, and
+stays set; see [Joining queued commits](#joining-queued-commits). The commits of a range that
+failed before this version are not known.
+
+### Schema version 10
+
+Keeps the [request check](review.md#the-request-check): the turns to check, and the gaps found.
+
+```sql
+-- One row per finished turn of a Claude Code session waiting for its request check, or checked.
+-- A turn that made no commit, or none since it was last checked, leaves no row.
+CREATE TABLE request_checks (
+  id              INTEGER PRIMARY KEY,
+  repo_id         INTEGER NOT NULL REFERENCES repos (id),
+  worktree        TEXT    NOT NULL,
+  session         TEXT    NOT NULL,
+  transcript      TEXT    NOT NULL,
+  turn_ended_at   INTEGER NOT NULL,
+  -- When you sent the prompt that began the turn; known once the transcript has been read.
+  turn_started_at INTEGER,
+  -- The commits of the turn are those after base_commit up to head_commit.
+  base_commit     TEXT,
+  head_commit     TEXT,
+  state           TEXT    NOT NULL CHECK (state IN ('queued', 'done', 'failed')),
+  -- Why a failed check has no answer.
+  error           TEXT,
+  -- What the check cost, in millionths of a US dollar, as `claude` reported it.
+  cost_micros     INTEGER,
+  finished_at     INTEGER,
+  UNIQUE (session, turn_ended_at)
+);
+CREATE INDEX request_checks_by_repo ON request_checks (repo_id, id);
+
+-- What you asked for that a checked turn's commits do not do and its report does not say.
+CREATE TABLE request_gaps (
+  id           INTEGER PRIMARY KEY,
+  check_id     INTEGER NOT NULL REFERENCES request_checks (id) ON DELETE CASCADE,
+  -- Your words, quoted from the turn.
+  asked        TEXT    NOT NULL,
+  -- The model's words.
+  got          TEXT    NOT NULL,
+  consequence  TEXT    NOT NULL,
+  delivered_at INTEGER,
+  dismissed_at INTEGER
+);
+CREATE INDEX request_gaps_by_check ON request_gaps (check_id);
+```
+
+- **Not findings.** A finding quotes lines of code and has a place in a file. A gap is about
+  code that is not there, so it has neither, and no fingerprint, severity or lifecycle: it is
+  listed until you dismiss it.
+- **A turn** is told by its `session` and `turn_started_at`. A turn that goes on after its check,
+  because a hook or a background task kept it going, is checked again once it ends with new
+  commits, and that check replaces the earlier one and its gaps.
+- **A queued check** is due 30 seconds after the turn ended, so that the transcript is whole.
+  It is deleted when the turn made no commit, none since its last check, or went on; when it
+  waited over a day, as when Archer was not running; and when `request_check.enabled` was
+  turned off meanwhile.
+- **A failed check is not tried again.** `error` says why, and `archer gaps` shows the latest.
+  One that Archer was stopped during stays `queued` and is made at the next start.
+- **`delivered_at`** is set when a hook of the turn's session was given the gap, and
+  `dismissed_at` when you dismissed it. A gap with either is not delivered; one that is
+  dismissed is not listed either.
+- **`session`** is always one of Claude Code's, the only agent whose transcript Archer reads.
+
 ## Repositories
 
 A repository is identified by its git common directory, so every worktree of one clone
@@ -638,9 +795,30 @@ one listed by `git worktree list`, or the one its `core.worktree` names.
 ### Targets
 
 - A `commit` or `range` job reviews exactly those commits.
+- A `commit` job for a merge reviews only what the merge changed itself, as resolving a
+  conflict does: the hunks of its diff against its first parent that hold a change on, or
+  within 3 lines of, lines where it differs from every other parent too, because git shows
+  conflicts that near each other as one. A hunk shows a whole function, so a line the other
+  branch changed in the same function is shown with it. The files and hunks that match a
+  parent were written in that parent's commits, so they are not reviewed again, and are
+  neither shown nor counted as skipped. A merge without conflicts is `done` with nothing
+  to review (`no_reviewable_lines`), unless its sides changed lines within 3 of each other,
+  which are then reviewed.
+- **A merge that throws away one branch's change is not reviewed for it**, in a conflict or
+  not: where it holds the other branch's lines, nothing differs from that parent. A fix lost
+  that way, by taking one side of a conflict or by undoing what git had merged, gets no
+  finding.
+- A merge of more than 16 parents is not compared or reviewed. It is `done` with nothing to
+  review, and its line and `archer context` say so under the `diff` source.
+- A `range` job reviews the whole diff from the merge base of `base` and `head` to `head`,
+  so the changes a merge in the range brought in are reviewed with the rest, unless `base`
+  holds them already: after merging `main` into a branch, `main..HEAD` is the branch's own
+  changes and the resolution. Commits are never [joined](#joining-queued-commits) across a
+  merge.
 - Generated files are judged by the `.gitattributes` of the code under review: the commit,
   the range's head or the snapshot's tree, never the worktree.
-- A `tree` job reviews uncommitted changes. When the engine takes a `turn_end` event, it
+- A `tree` job reviews uncommitted changes. When the engine takes a `turn_end` event, and no
+  hosted model reviews, it
   snapshots the worktree into a git tree without touching the user's index: it copies the
   index to a temporary `GIT_INDEX_FILE`, runs `git add -A` against it, then runs
   `git write-tree`. It records `HEAD` before it starts, and the job reviews the tree
@@ -674,10 +852,14 @@ the range instead, and stays cancelled.
 Enqueueing a job that already exists merges into the existing row instead of failing:
 
 - `priority` becomes the lower (more urgent) of the two values.
-- `agent`, `session` and `transcript` are filled in if they are still empty. A git hook and
-  an agent adapter often report the same commit, and the agent's report must win. A session
-  and a transcript are taken only from the job's own agent, and a transcript only from its
-  own session, so a job never pairs one session with another's transcript.
+- `agent`, `session` and `transcript` are filled in if they are still empty, whatever the
+  job's state. A git hook and an agent adapter often report the same commit, and the git
+  hook knows less. A session and a transcript are taken only from the job's own agent, and a
+  transcript only from its own session, so a job never pairs one session with another's
+  transcript. A transcript the request itself carries replaces one the same session reported
+  before, whose file may have moved. For a commit joined into a range, the range's job is filled in too.
+- A `queued` job that was never claimed becomes due when the new request is due, if that is
+  sooner and the request names an agent or is yours (see [Waiting for the transcript](#waiting-for-the-transcript)).
 - A `review` event, which comes from you, puts a `failed` or `cancelled` job back to
   `queued`. A `done` job stays done unless the command was given `--force`. It also sets
   `requested` to `review`, and a commit joined into a range is answered by its range (see
@@ -693,24 +875,58 @@ Enqueueing a job that already exists merges into the existing row instead of fai
 | Uncommitted changes | 2 | `turn_end` |
 
 A `rewrite` event cancels the still-`queued` commit jobs of its old commits and, in the same
-transaction, enqueues each of their new commits with a commit event's priority and agent.
+transaction, enqueues each of their new commits with the priority, agent, session and
+transcript of the job it replaces: a rebase does not change whose work a commit is.
 A running job is left to finish. An event naming a new commit that does not exist is
 rejected whole. A pair whose old commit had no queued job enqueues nothing:
 
 - An amend's new commit is already reported by `post-commit`.
 - A commit already reviewed does not need reviewing again because it was rebased.
 
+### Waiting for the transcript
+
+Claude Code's hook reports a commit, with the session's transcript, only once the whole
+Bash command that made it has ended. Git's hook reports it as soon as it is made, and an
+idle engine would review it at once, without your request. So a job waits for the
+transcript, as `queued` with `next_attempt_at` 10 seconds after the engine took the event,
+when all of this holds:
+
+- it is a `commit` job, and a hook asked for it, not you;
+- its agent is `claude`, the only agent whose transcript a review reads;
+- the event has no transcript, and no earlier job of the session has one to take. A session
+  has one transcript, so once it is reported, the session's commits are not held up. A
+  commit without a session id cannot be matched to earlier jobs, so each waits, up to its own
+  report.
+
+It ends sooner when any event reports the session's transcript: the commit's own report, the
+report of a later commit of the same command, or the end of the turn. That event gives the
+transcript to all of the session's `queued` and `running` jobs without one, and makes those
+that waited due at once, together, so the commits of one command are joined. `archer
+review` of the commit ends the wait too.
+
+After 10 seconds the commit is reviewed without the request, so a command that commits and
+then tests for minutes, or an agent whose hook never reports, does not hold it up for long.
+A review reads its job's transcript from the database just before it assembles the context,
+so a report that comes between the claim and then still counts. The time due is stored, so a
+restart of the engine neither ends the wait nor starts it over. A waiting job counts as
+queued in `archer status`.
+
+A commit you make in a terminal has no agent and never waits, nor does Codex's.
+
 ### Joining queued commits
 
 When the worker claims a `commit` job, it looks for other `commit` jobs it can review in
 the same range:
 
-- queued and due, so a job waiting to retry is left out, and of the current
-  `pipeline_version`;
+- queued and due, so a job waiting to retry or for its transcript is left out, and of the
+  current `pipeline_version`;
 - from the same repository and worktree, with the same agent and session, or with none
-  when the claimed job has none;
+  when the claimed job has none. An agent's jobs without a session may come from different
+  sessions, so they are never joined;
 - queued by a hook: a job you asked for with `archer review` (`requested` is `review`) is
   never joined, nor joins others, because you asked for that commit;
+- not given back by a range that failed for good (`failed_range` is null), which is never
+  joined again, nor joins others;
 - on the claimed commit's chain, found with one `git rev-list --no-walk --parents` call:
   each commit is the only parent of the next, and the next is its only child among the
   queued commits. A merge commit, a root commit and a commit whose parent has no queued
@@ -723,11 +939,13 @@ once, one transaction cancels every joined job, the claimed one too, and adds th
 `base..head` as `running`, where `base` is the parent of the oldest commit and `head` the
 newest. The range job takes the claimed job's worktree, priority, agent, session and
 transcript, and counts as many attempts as the joined commit claimed most often, this
-claim included, so a commit that keeps failing keeps its backoff. Each cancelled job says
+claim included, and as many `model_failures` as the one with most, so a commit that keeps
+failing keeps its backoff. Each cancelled job says
 `reviewed as part of the range 4abc2bb..3c697c4` in `error`, and names the range job in
 `joined_into`. The transaction checks every job again; when one has moved on since it was
-read, or a job for the range already exists, nothing is joined and the claimed job runs
-alone. Running and finished jobs are never joined.
+read, the claimed job's agent or session was reported since, or a job for the range already
+exists, nothing is joined and the claimed job runs alone. Running and finished jobs are
+never joined.
 
 A commit's review is its own job, or the range job its `joined_into` names:
 
@@ -739,20 +957,51 @@ A commit's review is its own job, or the range job its `joined_into` names:
   commit's own job back in the queue and clears `joined_into`, so the commit is reviewed
   on its own.
 - A range that fails for good puts its commits back in the queue, due at once, with
-  `joined_into` and `error` cleared. Each is then reviewed on its own, because the same
-  range already has a job.
+  `joined_into` and `error` cleared and the range in `failed_range`. Each is then reviewed on
+  its own, and never joined into another range, so four commits whose range the model server
+  keeps failing end after 5 jobs of 8 runs.
 - A `rewrite` event naming a commit of a range that is still queued, such as one waiting
-  to retry, cancels the range and puts its commits back in the queue, before it cancels
-  the rewritten ones and queues their new commits. A running range is left to finish.
+  to retry, cancels the range and puts its commits back in the queue, where they can be
+  joined again, before it cancels the rewritten ones and queues their new commits. A running range is left to finish.
+
+### Worktrees that are gone
+
+A worktree may be removed, as with `git worktree remove`, while its reviews still wait. It is
+gone, too, when a folder is left at its path that belongs to another repository, not to the
+one `repos.git_dir` names, as an empty folder inside another repository does:
+
+- A queued commit or range is reviewed from another worktree of the same repository: the main
+  one, or else the first linked one that is still there. The job keeps its `worktree`, which
+  says where the work was done. When the repository has no worktree left, as when it was
+  deleted or is bare without linked ones, the job fails.
+- A queued `tree` job is `cancelled`, and says so in `error`, because the uncommitted changes
+  are gone with their worktree.
+- An event names only its worktree, so the repository of one that names commits is the only
+  one in `repos` that has them all. The event is rejected when none has them, as in a
+  repository the engine has never taken an event from, or when several do, as clones that
+  fetched the commit do. An event about uncommitted changes is rejected too, and so is one
+  whose folder belongs to another repository by the time the engine takes it.
 
 ### States
 
 Job states move `queued → running → done | failed | cancelled`.
 
 - A failed attempt goes back to `queued`, with `next_attempt_at` pushed back
-  exponentially (5 s doubling, up to 10 minutes).
-- A job ends as `failed` only when its error cannot be retried, such as a commit that no
-  longer exists.
+  exponentially (5 s doubling, up to 10 minutes), and the reason in `error`.
+- A job ends as `failed` when its error cannot be retried, such as a commit that no longer
+  exists or a change git could not list or print within its time limit, even without
+  pairing renamed files, or when the model server has failed it 8 times: it answered the
+  engine but then timed out, broke the connection, or answered 429 or 5xx, in 8 runs of the
+  job, about 11 minutes of waiting. `model_failures` counts those runs. A server that cannot be reached and a
+  model that is not installed are not counted, so a job waits for them as long as it takes.
+  A hosted model that gave no answer in time, or one that cannot be read, fails the job at once,
+  since each try uses up your plan. `model_failures` is 0 in a job that failed for any reason but
+  those 8 runs.
+  Asking for the job again with `archer review` puts it back in the queue with `attempts`,
+  `model_failures` and `error` cleared.
+- Once a hosted model answers a review, the commits that failed because one refused them 8 times,
+  as at a usage limit, and were not reviewed since go back to `queued` with `error` cleared. They
+  keep `model_failures`, so each gets one try, and stays `failed` once that count is 12.
 - When the engine starts, jobs still marked `running` were interrupted by a stop or a
   crash, and are set back to `queued`. A job interrupted for the first time is due at
   once, so a review stopped with Ctrl-C resumes on the next start. A job claimed *n* times
@@ -780,33 +1029,30 @@ migration. The `summary` of a `job_finished` line carries the same object.
 
 ## Findings
 
-### What a review pass returns
+### What an investigation returns
 
-Model output must match this shape exactly. An unknown field, a missing field, a value
-out of range, more than 5 findings or a category the pass does not report rejects the whole
-response, and the pass is retried once. Each pass has its own schema
-(`prompts/<pass>.schema.json`); `correctness` reports `logic` and `error_handling`.
-`reasoning`, at most 800 characters, comes first so that the model looks before it decides;
-it is checked to be text and then dropped.
+Model output must match this shape exactly. An unknown field, a missing field or a value out
+of range rejects the response, and it is asked for once more. The schema is
+`prompts/investigation.schema.json`. `analysis`, at most 400 characters, comes first so that
+the model looks before it decides; it is checked to be text and then dropped.
 
 ```json
 {
-  "reasoning": "Line 88 compares amount with order.total; a partly captured order passes it with more than was captured.",
-  "findings": [
-    {
-      "path": "payments/refund.py",
-      "line_start": 88,
-      "line_end": 91,
-      "category": "logic",
-      "severity": "high",
-      "confidence": 0.82,
-      "title": "Refund can exceed the captured amount",
-      "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
-      "evidence": "if amount <= order.total:"
-    }
-  ]
+  "analysis": "Line 88 compares amount with order.total; a partly captured order passes it with more than was captured.",
+  "path": "payments/refund.py",
+  "evidence": "if amount <= order.total:",
+  "line_start": 88,
+  "line_end": 91,
+  "title": "Refund can exceed the captured amount",
+  "body": "`amount` is compared with the order total, not with `captured`. A partially captured order can be refunded in full.",
+  "severity": "high"
 }
 ```
+
+The category comes from the [kind of defect](review.md#kinds-of-defect) asked about, and the
+confidence from the [verification](review.md#verification). The whole-change pass answers
+with `reasoning` and up to 5 such findings, each with its category
+(`prompts/whole_change.schema.json`).
 
 Categories in version 1: `logic`, `error_handling`, `resource_leak`, `contract`,
 `security`, `intent`, `test_gap`, `rule`.
@@ -816,14 +1062,50 @@ Categories in version 1: `logic`, `error_handling`, `resource_leak`, `contract`,
 Before a finding is stored, its `evidence` must be found in the diff of the model call that
 reported it, not in its context items or the rest of the prompt.
 
-- Line-number columns and diff `+`, `-` and space markers are stripped first.
 - Whitespace runs are ignored when matching.
-- The match need not start or end at a word boundary. On one run of each eval set, every
-  stored finding's evidence began and ended at one (75 of 75), so a boundary rule would drop
-  nothing, and it could drop a quote that starts just after an escape the prompt shows.
+- Near the claimed lines, the match need not start or end at a word boundary. On one run of
+  each eval set, every stored finding's evidence began and ended at one (75 of 75), so a
+  boundary rule would drop nothing, and it could drop a quote that starts just after an
+  escape the prompt shows.
+- The match must lie within one hunk. Each hunk is searched as shown, with only its lines
+  after the change, and with only those before it, so that correct code is found when lines
+  of the other side stand between its own.
+- Evidence found nowhere in the file is tried again without the line number, marker and tab,
+  or spaces for the tab, the model may have copied from the start of each line. What is
+  stored is the code alone, so its [fingerprint](#fingerprint) is that of the same code
+  quoted without them.
 - The match must lie within `line_start..=line_end`, widened by 3 lines on each side to
-  absorb small miscounts.
+  absorb small miscounts. Of several, the one that starts closest to `line_start` is taken.
+  Failing that, it may lie anywhere in the file's lines shown to that call, when it is at
+  only one place there and splits no word: far from the claimed lines, nothing else tells
+  `load(user)` from the end of `preload(user)`. Code that one run of changed lines removes
+  and adds again, such as a block the change indents, is at one place, the new one. At
+  several places, nothing says which one was meant, and the finding is dropped.
+- Evidence of fewer than 8 characters besides whitespace is never found, even when it is a
+  whole line: most lines that short, such as `return` or `else {`, prove nothing, and as
+  fingerprints they would make unrelated findings in one file the same.
 - The stored line range is corrected to where the evidence actually is.
+- Evidence that is nowhere in the file may be lines of the code with others left out between
+  them: a model often quotes the first and last lines of what it means. Each line of the
+  evidence must then be a whole line of one side of one hunk, after the change and then
+  before it, in the same order, and all of them within the claimed lines widened by 3. The
+  fewest lines that hold them all are taken, at most 12, and of several such runs the one
+  that starts closest to `line_start`. What is stored is the code from the first of those
+  lines to the last, and their numbers.
+- Evidence of at least 12 characters that is nowhere in the file is last compared with the
+  code itself, because a model often finds the right code and copies it almost right. Runs of
+  up to 12 whole lines, after the change and then before it, are compared without whitespace
+  and with `'`, `"` and `` ` `` as the same character. The most alike run is taken, then the
+  shortest, when it holds the evidence as whole words or when twice their longest common subsequence is at
+  least 0.85 of the characters of both. On the pairs of lines of the development set this
+  agrees with the ratio of Python's `difflib`, which the 0.85 was chosen with.
+  - What is stored is the code of those lines and their numbers, never the model's text.
+  - The run must lie within 6 lines of the claimed ones. When the code most like the evidence
+    is elsewhere in the file, the evidence names that code, and the finding is dropped.
+  - Unless the run holds the evidence, both must have the same operators and digits in the
+    same order: lines that differ only there, such as `allow(x)` and `!allow(x)`, are alike by
+    every measure and say different things. One changed word is let through, so a quote of a
+    line shown nowhere can still land on a near line that differs from it by a name.
 - A finding whose evidence is not found is dropped.
 
 ### Fingerprint
@@ -849,9 +1131,11 @@ normalize(s) = s with every run of whitespace replaced by one space, then trimme
 A fingerprint has at most one *live* row: one whose state is anything but `fixed` or
 `stale`. The partial unique index enforces this.
 
-- **No live row:** insert a new row as `open`, marked `dictated` when it is dictated: its
-  title, or a run of 40 characters of its body outside its quotes of code the review read
-  and of changed paths, found word for word in what the review read (see [review.md](review.md#gate)).
+- **No live row:** discard a finding too [unlikely](review.md#gate) to be real. Insert a new
+  row for any other as `open`, marked `dictated` when it is dictated: its
+  title, or a run of 40 characters of its body (60 for the commit message, branch and linked
+  issue) outside its quotes of code the review read and of changed paths, found word for
+  word in what the review read (see [review.md](review.md#gate)).
   If earlier rows exist, they are all `fixed` or `stale`. This is a regression, and the new
   row keeps the old ones as history.
 - **Live row that is open, delivered, accepted or snoozed:** keep it. Update its location,
@@ -883,8 +1167,9 @@ a finding worded by another pass than last time is still the same.
   reports, and keeps one of the two claims, so that it reads as that one claim: its
   severity, confidence, pass, category, title, body and prompt version. It keeps one the
   [gate](review.md#gate) delivers on its own before one it does not, then one that is not
-  report-only, such as one refuted `not_real` or one dictated, then the more
-  severe, then the more confident. The row is delivered only when the claim it keeps is, and
+  report-only, such as one refuted `not_real` or one dictated. Of two the gate delivers, it
+  keeps the more severe, then the more confident; of two it does not, the more confident, then
+  the more severe. The row is delivered only when the claim it keeps is, and
   never goes from `deliver` to `report`, so a report-only finding never hides one the
   review delivers, nor lends it its severity or confidence. It is `dictated` when the claim
   it keeps is, whatever it was before, and a row sent to a session never keeps a dictated
@@ -893,30 +1178,94 @@ a finding worded by another pass than last time is still the same.
 
 ### Lifecycle
 
-Two rows are not built yet: Archer does not mark a finding `fixed` on its own when its
-`evidence` leaves the file, and nothing moves a finding to `stale` except migration 3.
-Both arrive with the learning milestone. Every other row is built.
+One rule is not built yet: nothing moves a finding to `stale` because 30 days passed with
+no action. It arrives with the learning milestone. Everything else in the table is built.
 
 | From | To | When |
 | --- | --- | --- |
 | `open` | `delivered` | Sent to an agent session |
 | `open`, `delivered`, `snoozed` | `accepted` | Marked as real |
 | `rejected` | `accepted` | **Only by you.** Overrides an agent's rejection |
+| `fixed` by Archer, `stale` | `accepted` | **Only by you.** Takes back a close, unless a live finding is about the same code |
 | `open`, `delivered`, `snoozed`, `accepted` | `rejected` | Marked as not a bug, with a reason |
-| `open`, `delivered`, `snoozed`, `accepted` | `fixed` | Someone resolves it as fixed, or a later commit removes its `evidence` from the file |
+| `open`, `delivered`, `snoozed`, `accepted` | `fixed` | Someone resolves it as fixed, or its `evidence` is gone, as below |
 | `open`, `delivered`, `snoozed` | `snoozed` | `archer snooze`; `snoozed_until` is set, or replaced on a snoozed finding |
 | `snoozed` | `open` | The engine's periodic tick finds `snoozed_until` has passed |
-| `open`, `delivered`, `snoozed`, `accepted` | `stale` | The file was deleted, or 30 days pass with no action |
+| `open`, `delivered`, `snoozed`, `accepted` | `stale` | Its file is gone, as below, or 30 days pass with no action |
 | any but `fixed` and `stale` | `stale` | Migration 3 found another live finding with its new fingerprint, and kept that one |
 
 Rules for transitions:
 
-- **Final states.** `fixed` and `stale` are final. `rejected` is final except for your
-  override.
+- **Final states.** `fixed` and `stale` are final, except that you can accept again a finding
+  that Archer closed: a `stale` one, or a `fixed` one whose last verdict is `archer`'s. It is
+  refused while a live finding holds one of its fingerprints, since only one may be live.
+  Archer never closes a finding a second time. `rejected` is final except for your override.
 - **What "fixed" means.** A finding is never marked `fixed` just because a later review
   did not repeat it: model output varies, and that review may not have looked at the
-  file. Archer marks it `fixed`, with actor `archer`, only when its `evidence` text no
-  longer exists in the file.
+  file. Archer marks it `fixed`, with actor `archer`, only when its `evidence` text is
+  gone, as the next rule says.
+- **Closing outdated findings.** A finding is closed when its code is gone everywhere you
+  are working. When a job for a commit or a range is done, one that triage skipped included,
+  Archer checks all of the repository's `open`, `delivered`, `snoozed` and `accepted`
+  findings but those the job itself reported, so it also notices a fix that arrived through
+  a merge or a pull. It looks at the commits you are working on:
+  - the job's commit, or the last one of its range;
+  - the `HEAD` of every worktree of the repository, but for one whose folder is gone and that
+    is not locked, and not the uncommitted changes there;
+  - the tips that may be the default branch's: of the branch `origin/HEAD` names, as of your
+    last fetch or push, of the local branch of the same name, and of the local `main` and
+    `master`;
+  - the tip of every local branch that has a commit the finding was reported in, merged or
+    not: its own commit, and those of the jobs in `finding_reports`, so that the branch it was
+    first found on counts after it was seen again on another. An old branch that still has the
+    code keeps the finding open until the branch is updated or deleted.
+
+  The finding becomes `fixed` when its evidence is in none of them, and `stale` when its file
+  is in none of them either. Both record a `fixed` verdict of `archer`, whose reason names the
+  job's commit, which need not be the one that made the fix:
+  `the code it quotes is gone as of 3c697c4` or `its file was deleted as of 3c697c4`. The
+  `closed` line of the engine names the finding, and you can
+  [accept it again](commands.md#archer-resolve). Evidence is compared without whitespace and
+  commas, so that reformatted code is still found. At each of those commits it is looked for:
+  - at the finding's path, and at its new path if it was renamed since the finding's commit.
+    When the evidence has several lines, one of them with 8 or more characters still there
+    keeps the finding open; when none is that long, all those with a letter or a digit must
+    still be there;
+  - in every other file that was added or changed since the finding's commit, since the code
+    may have moved. There, all of those lines must be found to keep it open.
+
+  Archer leaves alone, for you or an agent to resolve:
+  - a finding whose own commit is unknown, because only uncommitted changes have had it, or
+    is in the history of none of those commits, such as one that was amended, rebased or
+    squashed since;
+  - a finding whose evidence was not in the file at its own commit, because it quotes a line
+    that commit removed;
+  - a finding on a file that is now over 1 MiB, is no longer a regular file, is not UTF-8
+    text or holds a NUL, or cannot be read;
+  - every finding from before a submodule was added or updated, since its code may be there;
+  - a finding whose fix leaves any of the lines it quotes in its file, such as one that only
+    removes the `try` around a call, or whose lines are all in another file that changed;
+  - a finding you accepted again after Archer closed it.
+
+  Some findings are closed though the defect is still there:
+  - when the quoted line changed and the defect stayed: it was reworded, a comment at its end
+    changed, or a formatter changed more than whitespace and commas, such as quotes;
+  - when the code moved into a file over 1 MiB, or was renamed among more than 400 files and
+    edited, so that git does not pair the two;
+  - when only a remote branch, or a branch without a commit the finding was reported in,
+    still has the code. A branch that was rebased no longer has that commit, and a commit
+    reviewed again without the finding no longer counts as one that reported it.
+
+  If a later review finds the defect again, it is stored as a new finding, like evidence
+  that comes back (see [Storing a finding](#storing-a-finding)). Archer looks for up to 10
+  seconds after each job, and later jobs start from another finding. Branches with the same
+  files are checked once, and each version of a file once for a finding, but nothing is kept
+  for the next job: a finding that takes more than 10 seconds on its own, as when hundreds of
+  branches have each changed hundreds of files, stays open. A failure closes nothing it could
+  not check, is logged as `findings_not_closed`, and never fails the review.
+- **A finding's commit.** `commit_sha` is the commit, or the last commit of the range, whose
+  review last reported the finding. A finding seen again in uncommitted changes keeps the
+  commit it has, and it is null while only uncommitted changes have had the finding.
 - **Verdict history.** Every move to `accepted`, `rejected` or `fixed` appends a row to
   `verdicts`. The finding's `state` is the current value, and `verdicts` is the history.
 - **Repeats are no-ops.** Resolving a finding to the state it is already in changes
@@ -933,7 +1282,8 @@ Rules for transitions:
 - **To act on.** The findings you can act on now are those nobody has given a verdict on:
   `open` and `delivered` ones, and `snoozed` ones whose `snoozed_until` is not after now,
   which the engine's next tick opens again. An `accepted` one is not among them: its
-  verdict is given, and it waits to become `fixed`. `archer findings`, `archer status`,
+  verdict is given, and it waits to become `fixed`; `archer status` counts those apart, as
+  `actionable::count_accepted` counts them. `archer findings`, `archer status`,
   `archer lsp` and `list_findings` show these by default, as `actionable::findings` selects
   them; `archer lsp` and `list_findings` leave out the dictated ones.
 
@@ -979,7 +1329,8 @@ below `delivery.min_confidence`, or its wording was dictated (see
 from a claim whose title, or a long run of whose body, its review read word for word, as a
 planted instruction would dictate it; such a finding is always `report`.
 
-A command that lists findings prints `{"v": 1, "findings": [ … ]}`. Wrapping the list in an
+A command that lists findings prints
+`{"v": 2, "findings": [ … ], "reviews_to_come": 0}`. Wrapping the list in an
 object lets later versions add fields without breaking readers. `archer show --json` prints
 one finding's object with `"v": 1` added.
 
@@ -1078,14 +1429,14 @@ and validated like a review pass's output:
   "worktree": "/home/ana/src/shop",
   "target": {"commit": "9fceb02d0ae598e95dc970b74767f19372d61af8"},
   "model": "qwen2.5-coder:14b",
-  "budget": {"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "ratio": "default"},
+  "budget": {"context_tokens": 16384, "answer_tokens": 1920, "bytes_per_token": 3.0, "ratio": "default"},
   "items": [
     {"id": 1, "source": "diff", "title": "payments/refund.py", "paths": ["payments/refund.py"], "tokens": 812, "text": "…"},
     {"id": 2, "source": "callers", "title": "Callers of refund (payments/refund.py)", "paths": ["payments/refund.py"], "tokens": 240, "text": "…"},
     {"id": 3, "source": "line_history", "title": "History of the changed lines in payments/refund.py", "paths": ["payments/refund.py"], "tokens": 45, "text": "…"}
   ],
   "chunks": [
-    {"items": [1, 2], "tokens": 3349, "dropped": [{"item": 3, "reason": "over_budget"}]}
+    {"items": [1, 2], "tokens": 3473, "dropped": [{"item": 3, "reason": "over_budget"}]}
   ],
   "skipped_files": [{"path": "package-lock.json", "reason": "lockfile"}],
   "unavailable": [{"source": "static_analysis", "detail": "eslint was left out, because it runs code from this repository, which is not trusted; run `archer trust` to allow it"}],
@@ -1100,7 +1451,11 @@ and validated like a review pass's output:
   which is `planned`; `archer context` never shows that. `bytes_per_token` is shown rounded
   to 3 decimals; the calls are planned with the exact ratio.
 - `source` is one of the sources in [context.md](context.md#sources), in that order of
-  importance. Items of one source are listed most relevant first.
+  importance. Items of one source are listed most relevant first, and those made for a
+  chunk in the order of the chunks.
+- The `changed_symbols`, `callers` and `definitions` items are made for each chunk, from the
+  lines of the diff it holds. Two chunks can so read items with the same title and
+  different texts, each listed once, with its own id.
 - `paths` names the changed files an item is about. An item about the whole change, such
   as the intent, has an empty list and goes to every chunk.
 - An item's `tokens` are those of its text with its delimiters. A diff item's are those of
@@ -1108,8 +1463,8 @@ and validated like a review pass's output:
 - `chunks` are the model calls the review makes: the items each one reads, and the items
   left out of it and why (`over_budget`). A chunk's `tokens` are those of its largest
   prompt: exactly the messages `archer context --prompt` prints for it, the system prompt
-  included, with the longest task of its passes, so they are more than its items add up
-  to: here about 2,297 tokens of instructions and delimiters, plus 812 and 240.
+  included, with the longest of its tasks, so they are more than its items add up
+  to: here about 2,421 tokens of instructions and delimiters, plus 812 and 240.
 - `skipped_files` are changed files that are never reviewed, and why: `lockfile`,
   `vendored`, `binary`, `generated`, `ignored` (by `.archerignore`) or `over_diff_limit`
   (past the 8 MiB of diff a review reads, or the 1 MiB of changes to `.archerignore` and
@@ -1120,8 +1475,9 @@ and validated like a review pass's output:
 - `left_out` says what the sources built but capped to stay within their limits, one entry
   per source, summed over the change. A line too long for any call is here, under `diff`,
   and so are scoped notes past their quarter of the window, under `notes`. Under
-  `changed_symbols` are an incomplete code index, said once per review, and the files a
-  partial clone lacks, counted once whichever tree or source met them.
+  `changed_symbols` are an incomplete code index, said once per review, the changed
+  files too large or too slow to parse, by name, and the files a partial clone lacks,
+  counted once whichever tree or source met them.
 
 ## Install manifest
 

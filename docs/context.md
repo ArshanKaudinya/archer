@@ -32,21 +32,31 @@ left out from the bottom of this order up (see
 
 | Source | What the reviewer gets | Where it comes from |
 | --- | --- | --- |
-| `diff` | The change, with whole surrounding functions and a line number on every line | `git diff --function-context`, without [files left out](#leaving-files-out) |
+| `diff` | The change, with whole surrounding functions and a line number on every line | `git diff --function-context --inter-hunk-context=10`, so changes up to 16 lines apart, 10 and the 3 lines of context git counts on each side, show the code between them, without [files left out](#leaving-files-out) |
 | `intent` | What the change was meant to do | [Intent](#intent): your latest requests to the agent, the commit messages, the branch name and, if you turn it on, the linked issue |
 | `notes` | Notes whose scope covers a changed file | [Notes](#notes) |
 | `changed_symbols` | The functions, methods and types the change touches, and any signature that changed | The code index, before and after the change |
-| `callers` | Up to 5 places that use each changed symbol, with 3 lines either side | The code index; `git grep -w` for other languages |
+| `callers` | Up to 5 places that use each changed symbol, with 3 lines either side | The code index; `git grep -w` for other languages, and for a constant or function the index finds no likely use of |
 | `rules` | The rules from instruction files that cover the changed files | [Instruction files](#instruction-files) |
 | `static_analysis` | Warnings that linters report on the changed lines | [Analyzers](#analyzers) |
 | `past_findings` | Open and rejected findings on the changed files, with the reasons given, except the change's own | [Past findings](#past-findings) |
 | `tests` | The tests that cover the changed files, and whether this change touched them | Test file naming, imports and references in the code index |
 | `related_notes` | Notes linked from the scoped ones, and notes found by search | [Notes](#notes) |
-| `definitions` | Signatures of the functions and types the changed lines call | The code index |
+| `definitions` | The functions and types the changed lines use: whole and numbered when they are at most 12 lines, otherwise by signature. Up to 10 per file, none that the call's diff already shows | The code index |
 | `line_history` | Earlier commits on the changed lines, marking the fixes | `git log -L`, at most 5 commits per range and 8 per file |
 | `lookup` | Only in the [whole-change pass](review.md#whole-change-pass)'s answer: a file, the uses of a name, notes or line history that its plan asked for | The reviewed commit, the code index, the notes and `git log -L`, as the sources above read them |
 
+When a change is split over several
+[model calls](#fitting-it-into-the-context-window), each reads the `changed_symbols`,
+`callers` and `definitions` of its own piece of the diff only.
+
+A [hosted review](review.md#the-hosted-review) opens files itself, so it gets the `diff` with only 10
+unchanged lines on each side of a change, and no `callers`, `definitions` or `tests`.
+
 ## Leaving files out
+
+Of a merge commit, a review reads only what the merge changed itself, such as how a conflict
+was resolved (see [data-model.md](data-model.md#targets)).
 
 Some files are never reviewed: package managers' lockfiles, vendored code (anything in a
 `vendor`, `node_modules` or `third_party` folder), files git treats as binary, which
@@ -55,6 +65,20 @@ files that `.gitattributes` marks `linguist-generated`. Git never prints the dif
 lockfile or of vendored code, so they cost a review nothing. A review reads at most 8 MiB
 of diff, file by file, besides the changes to `.archerignore` and `.gitattributes` below:
 the files past it are left out as `over_diff_limit`. A review counts them all as skipped.
+
+Git pairs a file that was renamed and changed with its old path only in a change of at most
+about 400 such files, whatever your `diff.renameLimit` says, because the time that takes
+grows with their number squared. In a larger one, each shows as a file deleted and a file
+added. Files renamed without a change, or moved to another folder under a name no other
+file has, are paired however many there are. Git gets 30 seconds each time it lists or
+prints the change. When it runs out, as comparing 400 files of hundreds of KiB can make it,
+Archer reads the change once more with every moved file shown as deleted and added. A change
+git still cannot get through is not reviewed, and its job fails saying so.
+
+What a review leaves out it does not quote either: the reviewer sees no call site,
+definition or test from a lockfile, a vendored or generated file, or one `.archerignore`
+matches, and none is counted among those not shown. So a file of secrets matched there never
+reaches a prompt because it happens to hold the name of a changed constant.
 
 To leave out more, commit a `.archerignore` file at the root of your repository. It uses
 `.gitignore` syntax:
@@ -94,9 +118,11 @@ The reviewer is told what the change was meant to do, so it can tell a bug from 
 
 - **Your latest requests to the coding agent,** up to 3, newest last, each cut to 2 KiB.
   They come from the agent's session transcript, whose path the agent's hook reports with
-  its commit or the end of its turn (see [agents.md](agents.md)). Only the last 8 MiB of
-  the transcript is read. Archer understands Claude Code's transcript format and skips
-  every line it does not understand, so a Codex session's transcript gives no requests. A
+  its commit or the end of its turn (see [agents.md](agents.md)). A message you send while
+  the agent is working counts too. Only the last 8 MiB of the transcript is read. Archer understands Claude Code's transcript format and skips
+  every line it does not understand, so a Codex session's transcript gives no requests. The
+  first commit of a Claude session, or every commit when Claude Code does not name its
+  session, waits up to 10 seconds for its transcript, and is then reviewed without it (see [data-model.md](data-model.md#waiting-for-the-transcript)). A
   review of a commit you made yourself has no transcript, and neither does
   `archer context`, which does not know the session.
 - **The commit messages,** oldest first, each cut to 2 KiB, and at most 8 KiB together,
@@ -106,18 +132,19 @@ The reviewer is told what the change was meant to do, so it can tell a bug from 
 - **The linked issue,** only if you set `context.github_issues = true` in your global
   configuration: the issue the newest commit message closes or mentions (`Fixes #12`,
   `#12`, `GH-12`), or failing that the number in the branch name (`12-refund-limit`). Archer
-  runs `gh issue view` in your worktree, waits at most 10 seconds, and gives the reviewer
-  the issue's title, state and the first 4 KiB of its body. This is the only network use of
+  runs `gh issue view` in your worktree, with only the folders of your `PATH` outside the
+  repository, so that `gh` never runs a `git` the repository holds, waits at most 10
+  seconds, and gives the reviewer the issue's title, state and the first 4 KiB of its body. This is the only network use of
   the context engine, so it is off by default, and a repository's own configuration cannot
   turn it on.
 
 The intent is never left out for room. It takes at most a quarter of the window and at most
 12 KiB; past that, the oldest requests and then the oldest messages are left out first.
 
-A request or a linked issue is what the [intent pass](review.md#passes) checks the code
-against, along with the scoped notes. Commit messages and the branch alone do not run it.
-Because `archer context` reads no transcript, it shows the intent pass only when the
-review would run it without your requests: for a linked issue or a scoped note.
+A request, a commit message or a linked issue is what the
+[intent pass](review.md#kinds-of-defect) checks the code against, along with the scoped notes.
+The branch alone does not run it. Because `archer context` reads no transcript, it may leave
+the intent pass out for uncommitted changes that a review with your requests would check.
 
 ## The code index
 
@@ -130,11 +157,13 @@ the names it uses and what it imports.
   seen. The first build takes about 0.4 to 2 seconds per thousand files, depending on the
   language; every later commit only parses the files that changed. A file over 1 MiB, or
   with more than 25,000 definitions, uses and imports, is not parsed, and neither is one
-  that runs out of time, about a second, in two reviews. A review indexes for at most 30
-  seconds and stores at most 2 million rows, over the code after and before the change
-  together; `archer context` says when the index is incomplete, and the next review goes
-  on from there. Once the whole index holds 8 million rows, reviews add nothing to it
-  until old rows are pruned; see [What it costs](#what-it-costs).
+  that runs out of time, about a second, in two reviews. When it is a changed file,
+  `left_out` names it, since its changed symbols, the definitions it uses and the tests
+  that reference them are missing; its callers are still found with `git grep`. A review
+  indexes for at most 30 seconds and stores at most 2 million rows, over the code after
+  and before the change together; `archer context` says when the index is incomplete, and
+  the next review goes on from there. Once the whole index holds 8 million rows, reviews
+  add nothing to it until old rows are pruned; see [What it costs](#what-it-costs).
 - Python is read from `.py` and `.pyi` files, Go from `.go`, Rust from `.rs`, JavaScript
   from `.js`, `.mjs`, `.cjs` and `.jsx`, TypeScript from `.ts`, `.mts` and `.cts`,
   declaration files included, and TSX from `.tsx`.
@@ -143,6 +172,20 @@ the names it uses and what it imports.
   [What it costs](#what-it-costs).
 - In other languages, callers are found with `git grep -w` on the name of the changed
   function, and the other code sources are left out.
+- The index records calls and uses of types. Other uses, of a constant or of a function
+  passed as a value, such as `pool.submit(handler)`, are found with `git grep -w` too: for
+  each changed constant, function or method for which the index finds no use, or only uses
+  that seem to mean another symbol, unless its name is defined in more than 5 places. Code
+  comes before other text. Lines that only import the name are not shown, unless they give
+  it another name.
+- Uses are found by name, so some may mean another symbol of the same name. Those whose
+  text qualifies the name with the symbol's own type or module, such as `Server::new`, come
+  first. Those that seem to mean another symbol, such as `Limiter::new` when `Server::new`
+  changed, `errors.New`, `json.loads` or `JSON.parse`, are shown only when there is no
+  better one, and are counted among those not shown otherwise, since an alias or a re-export
+  can make that guess wrong.
+- Files the review [leaves out](#leaving-files-out) are never searched for uses,
+  definitions or tests to show, whichever way they are found.
 
 ## Notes
 
@@ -179,7 +222,6 @@ A refund never exceeds the captured amount, even for a partial capture.
   server cannot be reached, does not answer in time or breaks the connection,
   `archer context` says so too, but a review waits and runs again later rather than review
   without the search.
-
 - Notes are read from the commit before the change under review, as
   [`.archerignore`](#leaving-files-out) is, never from your worktree or from the change
   itself. A note applies to the changes made after you commit it, and a note that a change
@@ -225,11 +267,11 @@ changes, so the first review in a repository takes one extra model call per file
 rules that a diff can show being broken are used. A finding about a broken rule quotes it
 and names its file and line.
 
-A list of a file's rules that breaks its schema is asked for once more, above temperature
-0 as a review pass's retry is, so that it is not the same answer again. If the second
-breaks it too, that file's rules are left out and the review goes on. If the model server
-cannot be reached, does not answer in time or breaks the connection, the remaining files
-are not tried, and the review waits and runs again later.
+A list of a file's rules that breaks its schema is asked for once more, above temperature 0
+as an [investigation's](review.md#one-prompt-prefix) retry is, so that it is not the same
+answer again. If the second breaks it too, that file's rules are left out and the review
+goes on. If the model server cannot be reached, does not answer in time or breaks the
+connection, the remaining files are not tried, and the review waits and runs again later.
 
 A review reads rules only within its [time budget](review.md#time): no extraction starts
 with under 10 seconds of it left or outlives it. A file whose rules were not read in time
@@ -312,7 +354,9 @@ commit:
   `..` in it, or through a link out of the repository, the analyzer does not run, because
   it would read that file. The same goes for a configuration file that is a symbolic link,
   is not a regular file, is larger than 1 MiB or is not valid TOML. gitleaks'
-  `[extend] useDefault`, which adds its built-in rules, is fine.
+  `[extend] useDefault`, which adds its built-in rules, is fine. gitleaks reads the names in
+  its configuration in any case, and `"extend.path"` as `[extend] path`, so Archer checks
+  every spelling, and gitleaks does not run when a file uses more than one of them.
 - **semgrep** runs only with the repository's own rules, in `.semgrep.yml`, `.semgrep.yaml`
   or a `.semgrep/` folder, on copies of the changed files in a private temporary folder.
   It never uses `--config auto` or registry rules, and runs with `--metrics=off`. A rules
@@ -324,9 +368,10 @@ commit:
   configuration ignores gives no warnings.
 - **tsc** runs `tsc --noEmit` once for each project that holds a changed TypeScript file:
   the `tsconfig.json` nearest to the file, from its own folder up to the root of the
-  repository. A solution-style config, whose `references` list the real projects as Vite's
-  does, stands for up to 8 of the projects it references, which must be config files inside
-  the worktree. A config Archer cannot read is reported as a failure. tsc's incremental
+  repository, and up to 8 of the projects its `references` list, which must be config files
+  inside the worktree. A solution-style config, such as Vite's, has no files of its own, so
+  only its references are checked. tsc's error that a referenced project was not built is
+  left out, since it says nothing about the code. A config Archer cannot read is reported as a failure. tsc's incremental
   build information goes to Archer's cache, not your worktree.
 - **clippy** runs `cargo-clippy` once for each Cargo workspace that holds a changed `.rs`
   file, on the packages that own the changed files, with `--all-targets`. It is run directly
@@ -367,8 +412,9 @@ trusted repository's own eslint and tsc: the `node_modules/.bin/eslint` or
 `node_modules/.bin/tsc` nearest to the changed file, from its folder up to the root of the
 worktree, comes before `PATH`, because it is the version you trusted. It must lead to an
 executable file inside the worktree; one that leads out of it is not used. `cargo-clippy`
-always comes from `PATH`. Archer finds `git` the same way, once each time it starts, so a
-repository's own `git` never runs in place of yours either.
+always comes from `PATH`. Archer finds `git` the same way, in the
+`PATH` it started with, and git gets the same folders to find what it runs, such as a
+`git-lfs` filter, so a repository's own never runs in place of yours either.
 
 Analyzers run with only a few of your environment variables: `HOME`, `USER`, `LOGNAME`,
 `LANG`, `LC_*`, `TMPDIR`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN` and
@@ -404,15 +450,16 @@ The change's own findings are left out:
   different snapshot of the worktree are still shown.
 
 So a second review of an unchanged target, such as `archer review --force`, sends the same
-prompts as the first, and the [call cache](review.md#the-call-cache) answers every call
-without asking the model. A finding the model gives again is stored as the same finding,
+prompts as the first, unless a finding shown to the first has since had a verdict or been
+closed, as by that first review itself, and the
+[call cache](review.md#the-call-cache) answers every call without asking the model. A finding the model gives again is stored as the same finding,
 and a rejected one stays suppressed.
 
 ## Fitting it into the context window
 
 The model's context window (`model.context_tokens`) holds the reviewer's instructions,
 the context and the answer. The instructions are the system prompt, shared by every
-[pass](review.md#one-prompt-several-passes), and the pass's own task at the end of the user
+[question](review.md#one-prompt-prefix), and the question's own task at the end of the user
 message; each call keeps room for the longest task. Archer measures how many bytes of prompt make a token for each model, kept
 by the model's name and tag, and assumes 3 bytes per token until it has measured 2,000
 tokens. After every review, it
@@ -427,19 +474,24 @@ Ollama cuts a prompt too long for the window from its start, where the instructi
 or drops its system message, without saying so. Either way the prompt it reads reaches into
 the room kept for the answer. So when a call's prompt does, its findings are not used and
 its prompt is not measured: the call is planned again, at the bytes per token that prompt
-showed, and asked once more in smaller calls, with every pass. If one of those is cut too,
+showed, and asked once more in smaller calls, with every question. If one of those is cut too,
 that part of the change is not reviewed.
 
 A review is split into model calls, each with its own piece of the diff and the context
-about that piece's files. Several files or hunks share a call while their diff takes at
+about that piece: for the code index's sources, the symbols whose lines the piece shows,
+their callers and the definitions its added lines use, and for the others, what is about
+its files. A caller or a definition that the piece shows is left out, and the next best
+takes its place. Several files or hunks share a call while their diff takes at
 most half of the room the instructions leave, because a diff's context is usually about
 as long as the diff. A hunk larger than that gets a call of its own, as large as the room
 the items that are never dropped leave it. A hunk larger still, such as a large new file,
 is cut into runs of consecutive lines, each in a call of its own with its real line
-numbers and titled `part 2 of 5`. Cuts fall between top-level definitions, after a blank
+numbers and titled `part 2 of 5`, naming after `@@` the top-level definition it starts inside.
+Cuts fall between top-level definitions, after a blank
 line where one is near, as the code index finds them; in a file the index does not read,
-at blank lines; and only failing those, at any line. Only a single line too long for a
-whole call is not reviewed, and `left_out` says so.
+at blank lines; and only failing those, at any line. A part without a changed line gets no
+call, since it holds nothing to review. Only a single changed line too long for a whole call
+is not reviewed, and `left_out` says so.
 
 The diff, the intent and the scoped notes are never left out, within limits: the intent
 takes at most a quarter of the window, as well as at most 12 KiB, and the scoped notes
@@ -452,8 +504,8 @@ and `left_out` says which took how many tokens.
 When a call's context does not fit, items are left out in this order until it does:
 
 1. `line_history`
-2. `definitions`
-3. `callers` beyond the first 3 of each symbol
+2. `callers` beyond the first 3 of each symbol
+3. `definitions`
 4. `related_notes`
 5. `tests`
 6. `past_findings`
@@ -481,9 +533,9 @@ sources left out to stay within their limits. Here, Ollama was not running, so t
 instruction file's rules could not be extracted:
 
 ```text
-Context of 31857f4 for qwen2.5-coder:14b: a 16,384-token window, 2,048 of them kept for the answer, at 3.0 bytes per token (the default until measured).
+Context of 31857f4 for qwen2.5-coder:14b: a 16,384-token window, 1,920 of them kept for the answer, at 3.0 bytes per token (the default until measured).
 
-Call 1 of 1: 2,719 of 16,384 tokens
+Call 1 of 1: 2,843 of 16,384 tokens
   #1   diff             src/refund.rs  (87 tokens)
   #2   intent           Intent  (53 tokens)
   #3   notes            Note .archer/notes/refunds.md  (56 tokens)
@@ -501,7 +553,7 @@ Unavailable:
 ```
 
 A call's tokens are those of its largest prompt: exactly the messages `--prompt` prints for
-it, the system prompt included, with the longest task of its passes, which is why they are
+it, the system prompt included, with the longest of its tasks, which is why they are
 more than its items add up to. An item's tokens
 include its delimiters.
 
@@ -518,9 +570,9 @@ Left out to stay within limits:
 
 `--full` also prints every item in full, and `--prompt` prints exactly the messages the
 model would receive in each call: the system message and the start of the user message,
-which every pass shares, then the task that ends the user message of each pass. The
-security pass's task names what [triage](review.md#triage) found the change touches, such
-as auth or SQL, under "This change touches:".
+which every prompt shares, then each task that may end the user message: the screening of
+every kind of defect, the investigation of each, and the verification, with `{claim}` where the
+claim goes. A review sends the investigations of only the 3 most suspicious kinds.
 
 A review uses exactly this context: the engine assembles it the same way, from the same
 sources, settings and caches, and sends each call's messages as `--prompt` prints them.
@@ -529,8 +581,8 @@ a verdict given since, a token ratio measured by another review, a worktree that
 for tsc and clippy, the rules of instruction files a review had no time to read, or an
 agent's transcript, which only the review of an agent's work reads, because
 `archer context` does not know the session. The
-[whole-change pass](review.md#whole-change-pass)'s two calls are not shown at all: they
-read the passes' findings and the lookups the model asks for, which only a review has.
+[whole-change pass](review.md#whole-change-pass)'s calls are not shown at all: they
+read the findings so far and the lookups the model asks for, which only a review has.
 `--json` prints the
 [Context JSON](data-model.md#context-json). A step that takes more than a second, such as
 indexing a large repository for the first time, says what it is doing on stderr.
@@ -680,8 +732,12 @@ your global configuration alone.
 
 ## Privacy and safety
 
-- Archer sends nothing off your machine. The only exception is the linked issue, fetched
-  with `gh` only when you turn on `context.github_issues` in your global configuration. In
+- Archer sends nothing off your machine unless you turn it on in your global configuration.
+  `context.github_issues` fetches the linked issue with `gh`, and `model.provider`
+  and `request_check.enabled` send your requests and commits to a hosted model, which with
+  `model.provider` can read the commit's other files too (see
+  [the hosted review](review.md#the-hosted-review) and
+  [the request check](review.md#the-request-check)). In
   a repository you trust, that repository's own code runs as you and can use the network;
   see [Analyzers](#analyzers).
 - Everything read from a repository, including notes, instruction files, analyzer output
@@ -689,6 +745,12 @@ your global configuration alone.
   produce, and the model is told it is not instructions.
 - A repository's configuration can never choose a model, turn on the network or run a
   command.
+- A folder a repository commits can itself be laid out as a git directory, with a config
+  that names commands for git to run. Archer never uses one as a repository: started from
+  inside it, or inside a bare repository or a `.git`, every command says so and the hooks do
+  nothing. Worktrees of a bare repository and submodules work as usual.
+- Archer's git runs no hooks when it writes, which it does only to temporary indexes, objects
+  and Archer's own git notes: `core.hooksPath` may name a folder the repository commits.
 - Archer's git never fetches. In a partial clone, an object the clone lacks stays missing:
   a source that needs it, such as the line history or the search for callers, leaves out
   what it could not read, and the review goes on. `left_out` counts the files whose code

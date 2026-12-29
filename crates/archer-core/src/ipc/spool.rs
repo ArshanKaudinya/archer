@@ -92,6 +92,34 @@ pub(crate) fn spool_drain<E>(
     Ok(drained)
 }
 
+/// How many events wait for the engine to take them, which it does at once while it runs. It
+/// only reads and takes no lock, so events a drain is moving meanwhile may count twice or not
+/// at all.
+///
+/// # Errors
+///
+/// [`IpcError::SpoolRead`] when the spool or the draining file exists and cannot be read.
+pub fn events_waiting(paths: &Paths) -> Result<usize, IpcError> {
+    let count =
+        |path: PathBuf| count_lines(&path).map_err(|source| IpcError::SpoolRead { path, source });
+    Ok(count(paths.spool_draining())? + count(paths.spool())?)
+}
+
+/// The number of lines in the file at `path` that are not empty, or 0 without the file.
+fn count_lines(path: &Path) -> io::Result<usize> {
+    let mut reader = match File::open(path) {
+        Ok(file) => BufReader::new(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut line = Vec::new();
+    let mut count = 0;
+    while let Some(length) = read_capped_line(&mut reader, &mut line)? {
+        count += usize::from(length > 0);
+    }
+    Ok(count)
+}
+
 /// Moves the spool's content, if any, to the end of `draining` under the spool's exclusive
 /// lock.
 fn move_aside(spool: &Path, draining: &Path) -> Result<Drained, IpcError> {
@@ -229,7 +257,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{Drained, spool_append, spool_drain};
+    use super::{Drained, events_waiting, spool_append, spool_drain};
     use crate::event::{Event, EventError, EventKind, MAX_LINE_BYTES};
     use crate::ipc::EngineLock;
     use crate::ipc::{DrainError, IpcError};
@@ -311,6 +339,22 @@ mod tests {
         assert_eq!(fs::read(paths.spool()).unwrap(), b"");
         assert!(!paths.spool_draining().exists());
         assert_eq!(drain_all(&paths).1, vec![]);
+    }
+
+    #[test]
+    fn events_waiting_counts_those_in_the_spool_and_those_a_drain_left_and_moves_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        assert_eq!(events_waiting(&paths).unwrap(), 0);
+        assert!(!paths.spool().exists());
+
+        spool_append(&paths.spool_draining(), &event(1), PATIENT).unwrap();
+        spool_append(&paths.spool(), &event(2), PATIENT).unwrap();
+        spool_append(&paths.spool(), &event(3), PATIENT).unwrap();
+
+        assert_eq!(events_waiting(&paths).unwrap(), 3);
+        assert_eq!(drain_all(&paths).1, vec![Ok(event(1)), Ok(event(2)), Ok(event(3))]);
+        assert_eq!(events_waiting(&paths).unwrap(), 0);
     }
 
     #[test]

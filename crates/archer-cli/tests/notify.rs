@@ -2,8 +2,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use archer_core::agent::Agent;
 use archer_core::event::{Event, EventKind};
 
 /// A git repository, a home and a state directory of its own, removed when dropped.
@@ -77,14 +80,24 @@ impl Sandbox {
             .env("XDG_CACHE_HOME", self.root.join("k"))
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE");
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_CI");
         command
     }
 
     fn notify(&self, dir: &Path, args: &[&str], stdin: &str) -> Output {
+        self.notify_with(dir, args, stdin, &[])
+    }
+
+    /// [`Sandbox::notify`] with the variables `env` set too.
+    fn notify_with(&self, dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
         let mut child = self
             .notify_command(dir)
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -266,6 +279,62 @@ fn a_commit_is_spooled_before_a_running_engine_is_woken() {
 }
 
 #[test]
+fn a_commit_in_a_claude_code_command_is_tagged_with_its_session() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+    let long = "s".repeat(257);
+    for (args, env, agent, session) in [
+        (
+            &["commit"][..],
+            &[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "s1")][..],
+            Some(Agent::Claude),
+            Some("s1"),
+        ),
+        (&["commit"], &[("CLAUDECODE", "1")], Some(Agent::Claude), None),
+        (
+            &["commit"],
+            &[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "")],
+            Some(Agent::Claude),
+            None,
+        ),
+        (
+            &["commit"],
+            &[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "s\u{1b}[2J")],
+            Some(Agent::Claude),
+            None,
+        ),
+        (
+            &["commit"],
+            &[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", &long)],
+            Some(Agent::Claude),
+            None,
+        ),
+        (
+            &["commit"],
+            &[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "s1"), ("CODEX_THREAD_ID", "t1")],
+            None,
+            None,
+        ),
+        (&["commit"], &[("CLAUDECODE", "1"), ("CODEX_CI", "1")], None, None),
+        (&["commit"], &[("CLAUDECODE", "0"), ("CLAUDE_CODE_SESSION_ID", "s1")], None, None),
+        (
+            &["--agent", "codex", "commit"],
+            &[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "s1")],
+            Some(Agent::Codex),
+            None,
+        ),
+    ] {
+        sandbox.notify_with(&sandbox.repo(), args, "", env);
+
+        let events = sandbox.spooled();
+        let event = events.last().unwrap();
+        assert_eq!((event.agent(), event.session()), (agent, session), "{args:?} {env:?}");
+    }
+    assert_eq!(sandbox.spooled().len(), 9);
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
 fn an_unknown_agent_exits_0_records_nothing_and_logs_one_line() {
     let sandbox = Sandbox::new();
     sandbox.commit("First");
@@ -279,6 +348,22 @@ fn an_unknown_agent_exits_0_records_nothing_and_logs_one_line() {
         log.contains("archer notify --agent bogus commit: `bogus` is not a valid agent"),
         "{log}"
     );
+}
+
+#[test]
+fn an_argument_that_is_not_utf8_exits_0_and_loses_no_commit() {
+    let sandbox = Sandbox::new();
+    sandbox.commit("First");
+
+    let output = sandbox
+        .notify_command(&sandbox.repo())
+        .args([OsStr::new("commit"), OsStr::from_bytes(b"\xff")])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!((output.stdout, output.stderr), (Vec::new(), Vec::new()));
+    assert_eq!(sandbox.spooled().len(), 1);
 }
 
 #[test]

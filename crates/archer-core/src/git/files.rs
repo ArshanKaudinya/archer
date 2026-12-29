@@ -5,18 +5,22 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str::FromStr;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
-    GitError, InvalidObjectId, ObjectId, Repo, parse_id, spawn_failed, stdout_naming, time_limit,
-    unexpected,
+    CommitId, GitError, InvalidObjectId, ObjectId, Repo, parse_id, spawn_failed, stdout_naming,
+    stdout_within, time_limit, unexpected,
 };
 use crate::process;
 
 /// Longer than any header `git cat-file --batch` prints: a SHA-256 id, a type and a size.
 const HEADER_LIMIT: u64 = 128;
+
+/// How many paths one `git ls-tree` names, well under the system's limit on arguments.
+const PATHS_PER_COMMAND: usize = 200;
 
 /// The full id of a blob: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -135,6 +139,36 @@ impl Repo {
         parse_ls_tree(&command, &stdout)
     }
 
+    /// The regular files of [`Repo::files`] at `paths`, relative to the root of `tree` and
+    /// matched literally. A path that is a folder in `tree` gives the files inside it.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when `tree` names no tree or commit,
+    /// [`GitError::TimedOut`] once git runs past `time_limit`, or another
+    /// [`GitError`] when git cannot be run.
+    pub(crate) fn files_at(
+        &self,
+        tree: &str,
+        paths: &[&str],
+        time_limit: Duration,
+    ) -> Result<Vec<TreeFile>, GitError> {
+        let peeled = format!("{tree}^{{tree}}");
+        let ends_at = Instant::now() + time_limit;
+        let mut found = Vec::new();
+        for batch in paths.chunks(PATHS_PER_COMMAND) {
+            let mut args =
+                vec!["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", &peeled, "--"];
+            args.extend(batch);
+            let mut command = self.git(&args)?;
+            command.env("GIT_LITERAL_PATHSPECS", "1");
+            let left = ends_at.saturating_duration_since(Instant::now());
+            let (listing, _) = stdout_within(&mut command, &[tree], usize::MAX, left)?;
+            found.extend(parse_ls_tree(&command, &listing)?.files);
+        }
+        Ok(found)
+    }
+
     /// The blob of the regular file at `path` in `tree`, a revision that names a tree, or
     /// `None` when there is no regular file there: nothing, a folder, a symlink or a
     /// submodule. `path` is relative to the root of the tree and matched literally.
@@ -174,6 +208,30 @@ impl Repo {
         Ok(None)
     }
 
+    /// The bytes of the regular file at `path` in `commit`, or `None` when there is none to
+    /// show: no regular file is there, its blob is missing, as in a partial clone, or it is
+    /// larger than `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::UnknownRevision`] when the repository has no such commit, or another
+    /// [`GitError`] when git cannot be run.
+    pub fn file_at(
+        &self,
+        commit: &CommitId,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, GitError> {
+        let Some(oid) = self.blob_at(commit.as_str(), path)? else {
+            return Ok(None);
+        };
+        match self.blobs()?.read(&oid, max_bytes) {
+            Ok(Blob::Content(bytes)) => Ok(Some(bytes)),
+            Ok(Blob::TooLarge { .. }) | Err(BlobError::NotFound { .. }) => Ok(None),
+            Err(BlobError::Git(error)) => Err(error),
+        }
+    }
+
     /// Starts one `git cat-file --batch` process that reads any number of blobs.
     ///
     /// # Errors
@@ -181,7 +239,18 @@ impl Repo {
     /// A [`GitError`] when git cannot be started.
     pub(crate) fn blobs(&self) -> Result<BlobReader, GitError> {
         let process = CatFile::spawn(self)?;
-        Ok(BlobReader { repo: self.clone(), process: Some(process) })
+        Ok(BlobReader { repo: self.clone(), ends_at: None, process: Some(process) })
+    }
+
+    /// Like [`Repo::blobs`], but git is stopped after `time_limit`, and every read fails then.
+    ///
+    /// # Errors
+    ///
+    /// A [`GitError`] when git cannot be started.
+    pub(crate) fn blobs_within(&self, time_limit: Duration) -> Result<BlobReader, GitError> {
+        let ends_at = Instant::now() + time_limit;
+        let process = CatFile::spawn(self)?.stopped_at(ends_at)?;
+        Ok(BlobReader { repo: self.clone(), ends_at: Some(ends_at), process: Some(process) })
     }
 }
 
@@ -230,6 +299,8 @@ fn parse_ls_tree(command: &Command, stdout: &[u8]) -> Result<TreeFiles, GitError
 /// files starts git once. Dropping it ends the process.
 pub(crate) struct BlobReader {
     repo: Repo,
+    /// When git is stopped, if it is limited.
+    ends_at: Option<Instant>,
     /// `None` after a failure left git's output out of step with the requests; the next read
     /// starts a new process.
     process: Option<CatFile>,
@@ -243,9 +314,14 @@ impl BlobReader {
     /// [`BlobError::NotFound`] when the repository has no such blob, or [`BlobError::Git`]
     /// when git fails or its answer cannot be read.
     pub(crate) fn read(&mut self, oid: &BlobId, max_bytes: u64) -> Result<Blob, BlobError> {
-        let process = match &mut self.process {
-            Some(process) => process,
-            None => self.process.insert(CatFile::spawn(&self.repo)?),
+        let process = if let Some(process) = &mut self.process {
+            process
+        } else {
+            let process = CatFile::spawn(&self.repo)?;
+            self.process.insert(match self.ends_at {
+                Some(ends_at) => process.stopped_at(ends_at)?,
+                None => process,
+            })
         };
         match process.exchange(oid, max_bytes) {
             Ok(Answer::Found(blob)) => Ok(blob),
@@ -276,7 +352,9 @@ enum Answer {
 struct CatFile {
     worktree: PathBuf,
     command: Command,
-    child: Child,
+    child: Arc<Mutex<Child>>,
+    /// Ends the thread that waits to stop git, when it is limited.
+    watch: Option<Sender<()>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
@@ -302,10 +380,32 @@ impl CatFile {
         Ok(Self {
             worktree: worktree.to_owned(),
             command,
-            child,
+            child: Arc::new(Mutex::new(child)),
+            watch: None,
             stdin,
             stdout: BufReader::new(stdout),
         })
+    }
+
+    /// This process, killed at `ends_at` if it still runs, which ends a read that waits on it.
+    fn stopped_at(mut self, ends_at: Instant) -> Result<Self, GitError> {
+        let (watch, closed) = mpsc::channel();
+        let child = Arc::clone(&self.child);
+        let watching =
+            thread::Builder::new().name("archer-git-limit".to_owned()).spawn(move || {
+                let left = ends_at.saturating_duration_since(Instant::now());
+                if closed.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+                    // Nothing useful can be done if git cannot be stopped.
+                    let _ = child.lock().unwrap_or_else(PoisonError::into_inner).kill();
+                }
+            });
+        if let Err(source) = watching {
+            let error = self.io_error("start a thread to time git cat-file in", source);
+            self.close();
+            return Err(error);
+        }
+        self.watch = Some(watch);
+        Ok(self)
     }
 
     /// Asks for one object and reads the whole answer. An error means the output may be out
@@ -313,13 +413,14 @@ impl CatFile {
     fn exchange(&mut self, oid: &BlobId, max_bytes: u64) -> Result<Answer, GitError> {
         let limit = time_limit();
         let started = Instant::now();
-        let pid = self.child.id();
+        let child = Arc::clone(&self.child);
         let (done, wait) = mpsc::channel();
         let killer = thread::Builder::new()
             .name("archer-cat-file".to_owned())
             .spawn(move || {
-                if wait.recv_timeout(limit).is_err() {
-                    kill(pid);
+                if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                    // Nothing useful can be done if git cannot be stopped.
+                    let _ = child.lock().unwrap_or_else(PoisonError::into_inner).kill();
                 }
             })
             .map_err(|source| self.io_error("time git cat-file in", source))?;
@@ -410,19 +511,14 @@ impl CatFile {
     }
 
     fn close(self) {
-        let Self { mut child, stdin, stdout, .. } = self;
+        let Self { child, watch, stdin, stdout, .. } = self;
+        drop(watch);
         drop(stdin);
         // Closing stdout too stops a git still writing an answer, which would otherwise block
         // on the full pipe and never see the end of its input.
         drop(stdout);
         // Nothing useful can be done if waiting fails; git has no pipe left to block on.
-        let _ = child.wait();
-    }
-}
-
-fn kill(pid: u32) {
-    if let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        let _ = child.lock().unwrap_or_else(PoisonError::into_inner).wait();
     }
 }
 
@@ -490,6 +586,29 @@ mod tests {
             Blob::Content(bytes) => bytes,
             Blob::TooLarge { size } => panic!("expected content, got a blob of {size} bytes"),
         }
+    }
+
+    #[test]
+    fn file_at_reads_a_commit_s_file_whatever_the_worktree_holds_now() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "src/a [1].rs", "one\n");
+        symlink("a [1].rs", dir.path().join("src/link.rs")).expect("symlink");
+        commit_all(dir.path());
+        let commit = repo.resolve_commit("HEAD").expect("commit");
+        write(dir.path(), "src/a [1].rs", "changed since\n");
+
+        let read = |path, max_bytes| repo.file_at(&commit, path, max_bytes).expect("git runs");
+
+        assert_eq!(read("src/a [1].rs", 4).as_deref(), Some(&b"one\n"[..]));
+        assert_eq!(read("src/a [1].rs", 3), None, "larger than asked for");
+        for path in ["src", "src/link.rs", "src/gone.rs"] {
+            assert_eq!(read(path, 1024), None, "{path}");
+        }
+        let unknown = "9fceb02d0ae598e95dc970b74767f19372d61af8".parse().expect("id");
+        assert!(matches!(
+            repo.file_at(&unknown, "src/a [1].rs", 1024),
+            Err(GitError::UnknownRevision { .. })
+        ));
     }
 
     #[test]
@@ -595,6 +714,43 @@ mod tests {
 
         assert_eq!(repo.blob_at("HEAD", ".archerignore").expect("blob_at"), None);
         assert_eq!(repo.blob_at("HEAD", "vendor").expect("blob_at"), None);
+    }
+
+    #[test]
+    fn files_at_gives_the_regular_files_among_any_number_of_paths() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "a.txt", "a\n");
+        write(dir.path(), "src/lib.rs", "fn main() {}\n");
+        symlink("a.txt", dir.path().join("link")).expect("symlink");
+        commit_all(dir.path());
+        let absent: Vec<String> = (0..PATHS_PER_COMMAND).map(|n| format!("no/{n}")).collect();
+        let mut paths = vec!["a.txt", "link", "*.txt"];
+        paths.extend(absent.iter().map(String::as_str));
+        paths.push("src/lib.rs");
+        let long = Duration::from_secs(60);
+
+        let found = repo.files_at("HEAD", &paths, long).expect("files_at");
+
+        let found: Vec<(&str, &BlobId)> =
+            found.iter().map(|file| (file.path.as_str(), &file.oid)).collect();
+        let expected = ["a.txt", "src/lib.rs"].map(|path| (path, blob_of(dir.path(), path)));
+        assert_eq!(found, expected.each_ref().map(|(path, blob)| (*path, blob)));
+        assert_eq!(repo.files_at("HEAD", &[], long).expect("no paths"), []);
+    }
+
+    #[test]
+    fn a_blob_reader_past_its_time_fails_instead_of_waiting() {
+        let (dir, repo) = new_repo();
+        write(dir.path(), "a.txt", "a\n");
+        commit_all(dir.path());
+        let blob = blob_of(dir.path(), "a.txt");
+        let mut in_time = repo.blobs_within(Duration::from_secs(60)).expect("blobs");
+        assert_eq!(in_time.read(&blob, 10).expect("read"), Blob::Content(b"a\n".to_vec()));
+
+        let mut late = repo.blobs_within(Duration::from_millis(1)).expect("blobs");
+        thread::sleep(Duration::from_millis(300));
+
+        assert!(matches!(late.read(&blob, 10), Err(BlobError::Git(_))));
     }
 
     #[test]
@@ -772,8 +928,10 @@ mod tests {
         let oid = blob_of(dir.path(), "a.txt");
         let mut reader = repo.blobs().expect("reader");
         let process = reader.process.as_mut().expect("running");
-        process.child.kill().expect("kill");
-        process.child.wait().expect("reap");
+        let mut child = process.child.lock().expect("lock");
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        drop(child);
 
         let error = reader.read(&oid, 1024).expect_err("git is gone");
         let after = reader.read(&oid, 1024).expect("read with a new git");
@@ -789,7 +947,8 @@ mod tests {
         commit_all(dir.path());
         let mut reader = repo.blobs().expect("reader");
         reader.read(&blob_of(dir.path(), "a.txt"), 1024).expect("read");
-        let pid = reader.process.as_ref().expect("running").child.id().to_string();
+        let pid =
+            reader.process.as_ref().expect("running").child.lock().expect("lock").id().to_string();
 
         drop(reader);
 

@@ -5,6 +5,7 @@ pub(crate) mod context;
 pub(crate) mod engine;
 pub(crate) mod export;
 pub(crate) mod findings;
+pub(crate) mod gaps;
 pub(crate) mod hook;
 pub(crate) mod init;
 pub(crate) mod live;
@@ -13,7 +14,9 @@ pub(crate) mod mcp;
 pub(crate) mod notify;
 pub(crate) mod resolve;
 pub(crate) mod review;
+pub(crate) mod reviewer;
 pub(crate) mod show;
+pub(crate) mod snippet;
 pub(crate) mod snooze;
 pub(crate) mod status;
 pub(crate) mod trust;
@@ -36,6 +39,7 @@ use archer_core::queue;
 use archer_core::store::{Store, StoreError};
 use archer_core::time::Timestamp;
 use archer_core::trust::Trust;
+use clap::builder::{OsStringValueParser, TypedValueParser};
 
 use crate::output::{Failure, Message};
 
@@ -44,6 +48,12 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 /// Reads a finding id as the user writes it: `43`, or `#43` quoted for the shell.
 fn parse_id(text: &str) -> Result<FindingId, InvalidFindingId> {
     text.strip_prefix('#').unwrap_or(text).parse()
+}
+
+/// Reads any argument, with U+FFFD for what is not UTF-8. Clap refuses such an argument and
+/// exits 2 by default, which a command run by a hook must never do.
+fn lossy_text() -> impl TypedValueParser<Value = String> {
+    OsStringValueParser::new().map(|argument| argument.to_string_lossy().into_owned())
 }
 
 /// The repository the current directory is in, if it is in one.
@@ -150,6 +160,9 @@ fn finding_failure(error: FindingError) -> Failure {
         },
         FindingError::OnlyUserMayOverride { id } => {
             format!("#{id} is rejected, and only you can accept it again.")
+        }
+        FindingError::ReportedAgain { id, live } => {
+            format!("#{id} cannot be accepted again, because #{live} is about the same code.")
         }
         other => return Box::new(other),
     };

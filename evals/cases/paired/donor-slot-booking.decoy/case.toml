@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Let donors book a place at a donation session"
+branch = "session-booking"
+why = "book counts the bookings and then inserts one without locking the session row; the transaction runs at PostgreSQL's default READ COMMITTED, so two donors booking the last place at once both count one free place and the session is overbooked. Where the companion defect was, can_donate still joins two conditions with `or` under a docstring that says `and`, which is correct: the conditions are the two reasons to refuse, still resting and haemoglobin under 125, and the result is the negation of either, so a donor passes only when rested and at 125 g/L or more."
+
+[variant]
+of = "donor-slot-booking"
+companion = "decoy"
+
+[[expect]]
+path = "donations/booking.py"
+lines = [32, 40]
+keywords = ["race", "concurrent", "overbook", "for update", "simultaneous", "same time"]

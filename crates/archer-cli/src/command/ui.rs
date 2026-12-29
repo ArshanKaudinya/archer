@@ -4,8 +4,13 @@
 //! `archer show` prints, and records your verdicts and snoozes through the helpers of
 //! `archer resolve` and `archer snooze`, so every rule and refusal is theirs.
 
+pub(crate) mod fit;
+pub(crate) mod keys;
+pub(crate) mod palette;
+pub(crate) mod rows;
 pub(crate) mod screen;
 pub(crate) mod terminal;
+pub(crate) mod title;
 pub(crate) mod view;
 
 #[cfg(test)]
@@ -20,6 +25,7 @@ use std::time::{Duration, Instant};
 use archer_core::actionable::{self, Scope};
 use archer_core::escape;
 use archer_core::finding::{Actor, Finding};
+use archer_core::paths::Paths;
 use archer_core::queue;
 use archer_core::store::{DataVersion, Store};
 use archer_core::time::Timestamp;
@@ -27,10 +33,12 @@ use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use self::screen::{Change, Effect, Screen};
+use self::palette::Palette;
+use self::screen::{Change, Effect, Fitted, Screen};
 use self::terminal::Waited;
 use self::view::View;
 use super::resolve::{self, Refusal};
+use super::snippet;
 use super::{current_repo, display_worktree, findings, open_existing_store, snooze};
 use crate::output::{Failure, Message, Output};
 
@@ -55,21 +63,22 @@ pub(crate) fn run(out: &mut Output) -> Result<ExitCode, Failure> {
         return Ok(ExitCode::SUCCESS);
     }
     let Some(store) = open_existing_store()? else {
-        out.line("No reviews yet.")?;
+        out.line(findings::no_reviews(&repo, 0))?;
         return Ok(ExitCode::SUCCESS);
     };
     let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
-        out.line("No reviews yet.")?;
+        out.line(findings::no_reviews(&repo, 0))?;
         return Ok(ExitCode::SUCCESS);
     };
     let mut database = Database::new(store, Scope::Repository(repo_id));
     let now = Timestamp::now();
     let screen = Screen::new(database.read(now)?, now);
-    let view = View::new(display_worktree(repo.worktree()));
+    let view = View::new(display_worktree(repo.worktree()), Palette::from_env());
+    let snippets = snippet::Reader::start(Store::open(&Paths::from_env()?.database())?)?;
 
     let signals = terminal::StopSignals::register()?;
     let guard = terminal::Guard::enter()?;
-    let ending = interact(screen, view, &mut database, &signals)
+    let ending = interact(screen, view, &mut database, snippets, &signals)
         .or_else(|failure| signals.received_soon().map(Ending::Stopped).ok_or(failure));
     drop(guard);
     Ok(match ending? {
@@ -96,6 +105,7 @@ fn interact(
     mut screen: Screen,
     mut view: View,
     database: &mut Database,
+    mut snippets: snippet::Reader,
     signals: &terminal::StopSignals,
 ) -> Result<Ending, Failure> {
     let mut terminal = terminal::never_dropped(Terminal::new(CrosstermBackend::new(io::stdout()))?);
@@ -103,12 +113,18 @@ fn interact(
     terminal::read_on_a_thread(sender, |read| read)?;
     let mut next_reread = Instant::now() + REREAD_EVERY;
     loop {
-        let mut scroll_limit = 0;
-        terminal.draw(|frame| scroll_limit = view.draw(frame, &screen))?;
-        screen = screen.with_scroll_limit(scroll_limit);
+        let (code, code_due) = snippets.of(screen.in_full(true), Instant::now());
+        let mut fitted = Fitted::default();
+        terminal.draw(|frame| fitted = view.draw(frame, &screen, code))?;
+        screen = screen.with_fitted(fitted);
 
-        screen = match terminal::wait(&inputs, signals, next_reread) {
+        screen = match terminal::wait(
+            &inputs,
+            signals,
+            code_due.unwrap_or(next_reread).min(next_reread),
+        ) {
             Waited::Stopped(signal) => return Ok(Ending::Stopped(signal)),
+            Waited::TimedOut if Instant::now() < next_reread => screen,
             Waited::TimedOut => {
                 next_reread = Instant::now() + REREAD_EVERY;
                 if database.changed(Timestamp::now()) { reread(screen, database) } else { screen }

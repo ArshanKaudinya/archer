@@ -1,9 +1,10 @@
 //! Finding a program on `PATH` where a repository cannot plant one, and running it with a
 //! time limit, keeping at most a set amount of its output.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -52,7 +53,9 @@ pub(crate) enum Failure {
 
 /// Takes a program's output as it arrives.
 pub(crate) trait Sink: Send + 'static {
-    fn take(&mut self, bytes: &[u8]);
+    /// Takes `bytes`, or breaks to read no more: the pipe is then closed, which ends a
+    /// program that goes on printing.
+    fn take(&mut self, bytes: &[u8]) -> ControlFlow<()>;
 }
 
 /// What [`stream`] got from a program.
@@ -241,11 +244,12 @@ struct Capped {
 }
 
 impl Sink for Capped {
-    fn take(&mut self, bytes: &[u8]) {
+    fn take(&mut self, bytes: &[u8]) -> ControlFlow<()> {
         let room = self.limit.saturating_sub(self.captured.bytes.len());
         let kept = bytes.len().min(room);
         self.captured.bytes.extend_from_slice(&bytes[..kept]);
         self.captured.cut |= kept < bytes.len();
+        ControlFlow::Continue(())
     }
 }
 
@@ -336,7 +340,11 @@ fn drain<S: Sink>(pipe: Option<impl Read>, mut sink: S) -> io::Result<S> {
     loop {
         match pipe.read(&mut buffer) {
             Ok(0) => return Ok(sink),
-            Ok(read) => sink.take(&buffer[..read]),
+            Ok(read) => {
+                if sink.take(&buffer[..read]).is_break() {
+                    return Ok(sink);
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
@@ -352,7 +360,8 @@ pub(crate) fn find_program(name: &str, search_path: &OsStr, outside: &[&Path]) -
 /// A relative entry such as `.` names a folder of whatever repository a program runs in, and
 /// an activated `.venv/bin` or `node_modules/.bin`, or a direnv setting, can put a
 /// repository's own folders on `PATH`: a program there is the repository's code. A folder
-/// that cannot be resolved is skipped.
+/// that cannot be resolved is skipped, and so is one whose own name, once links are followed,
+/// holds the `:` that separates the entries, since [`path_of`] could not name it.
 pub(crate) fn search_folders(search_path: &OsStr, outside: &[&Path]) -> Vec<PathBuf> {
     let outside: Vec<PathBuf> = outside
         .iter()
@@ -362,7 +371,17 @@ pub(crate) fn search_folders(search_path: &OsStr, outside: &[&Path]) -> Vec<Path
         .filter(|folder| folder.is_absolute())
         .filter_map(|folder| fs::canonicalize(folder).ok())
         .filter(|folder| !outside.iter().any(|excluded| folder.starts_with(excluded)))
+        .filter(|folder| std::env::join_paths([folder]).is_ok())
         .collect()
+}
+
+/// `folders`, from [`search_folders`], as the `PATH` of a program. It is never empty, which a
+/// shell reads as the folder the program runs in.
+pub(crate) fn path_of(folders: &[PathBuf]) -> OsString {
+    std::env::join_paths(folders)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "/dev/null".into())
 }
 
 /// The first executable file named `name` in `folders`.
@@ -420,6 +439,26 @@ mod tests {
         let found = find_program("git", &search_path, &[repository.path()]);
 
         assert_eq!(found, Some(fs::canonicalize(program).unwrap()));
+    }
+
+    #[test]
+    fn a_folder_no_search_path_can_name_is_skipped() {
+        let bin = TempDir::new().unwrap();
+        let odd = TempDir::new().unwrap();
+        fs::create_dir(odd.path().join("a:b")).unwrap();
+        let link = odd.path().join("link");
+        std::os::unix::fs::symlink(odd.path().join("a:b"), &link).unwrap();
+        let search_path = std::env::join_paths([link.as_path(), bin.path()]).unwrap();
+
+        let folders = search_folders(&search_path, &[]);
+
+        assert_eq!(folders, [fs::canonicalize(bin.path()).unwrap()]);
+    }
+
+    #[test]
+    fn a_search_path_of_no_folders_is_not_the_current_folder() {
+        assert_eq!(path_of(&[]), "/dev/null");
+        assert_eq!(path_of(&["/bin".into(), "/usr/bin".into()]), "/bin:/usr/bin");
     }
 
     #[test]
@@ -519,8 +558,9 @@ mod tests {
     struct Collected(Vec<u8>);
 
     impl Sink for Collected {
-        fn take(&mut self, bytes: &[u8]) {
+        fn take(&mut self, bytes: &[u8]) -> ControlFlow<()> {
             self.0.extend_from_slice(bytes);
+            ControlFlow::Continue(())
         }
     }
 

@@ -11,7 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use archer_core::escape;
+use archer_core::finding::Threshold;
 use archer_core::git::CommitId;
+use archer_core::model::Provider;
 use archer_core::queue::{self, Job, JobId, JobState, QueueError, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -21,7 +23,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::case::{Case, Set};
-use crate::report::{Model, Report, seconds};
+use crate::record::{Plan, Record, RecordError};
+use crate::report::{CaseRef, Model, Report, Suite, seconds};
 use crate::score::{Finding, Outcome, RunResult};
 
 const CASE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -33,6 +36,9 @@ const JOB_LINE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(250);
 /// `sun_path` holds 104 bytes on macOS, the terminating NUL included.
 const SOCKET_PATH_MAX: usize = 103;
+/// The bytes a new work folder's socket path leaves free, so that a suite that starts can also
+/// be resumed, up to 99 times, in a folder inside it (see [`Record::unused_dir`]).
+const RESUMED_ROOM: usize = "/r99".len();
 /// Fixed commit dates, so every run of a case reviews the same commits.
 const BEFORE_DATE: &str = "2026-01-05T09:00:00Z";
 const AFTER_DATE: &str = "2026-01-05T09:30:00Z";
@@ -49,11 +55,19 @@ const HOOK_WAIT_SECS: i64 = 10;
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     pub(crate) runs: u32,
-    /// `None` for Archer's own default.
-    pub(crate) model: Option<String>,
+    pub(crate) model: ChosenModel,
     pub(crate) work: PathBuf,
     /// The stages of the review, off by default, turned on to measure what each adds.
     pub(crate) with: Vec<Stage>,
+}
+
+/// The model to review with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChosenModel {
+    /// Archer's own default.
+    Default,
+    Local(String),
+    Hosted(Provider),
 }
 
 archer_core::closed_set! {
@@ -102,6 +116,8 @@ pub(crate) enum RunError {
     EngineNotListening { log: PathBuf },
     #[error("could not read the review of {commit} from {}: {source}", shown(path))]
     Database { commit: CommitId, path: PathBuf, source: Box<QueueError> },
+    #[error(transparent)]
+    Record(#[from] RecordError),
 }
 
 fn shown(path: &Path) -> String {
@@ -113,36 +129,57 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> RunE
     move |source| RunError::Io { action, path, source }
 }
 
-/// Reviews every case `settings.runs` times, all cases once before any twice, so that no
-/// review follows one of the same commit and gains from the model server's prompt cache.
+/// Reviews every case `settings.runs` times in a new work folder, which keeps each result as
+/// soon as it has it.
 pub(crate) fn run(set: Set, cases: &[Case], settings: &Settings) -> Result<Report, RunError> {
-    let work = Work::create(&settings.work, archer_binary()?)?;
-    work.write_config(settings.model.as_deref(), &settings.with)?;
-    let model = work.model()?;
-    let mut engine = Engine::start(&work)?;
-    let mut results = Vec::new();
-    for run in 1..=settings.runs {
-        for case in cases {
-            let result = work.review(&mut engine, case, run)?;
-            eprintln!(
-                "archer-evals: {}/{} run {run}/{}: {}",
-                set.as_str(),
-                escape::for_display(&case.name),
-                settings.runs,
-                progress(&result)
-            );
-            results.push(result);
-        }
+    let work = Work::create(&settings.work, archer_binary()?, RESUMED_ROOM)?;
+    let plan = work.plan(set, &settings.model, settings.runs, &settings.with, cases)?;
+    let mut record = Record::create(&work.root, plan)?;
+    eprintln!(
+        "archer-evals: if this is interrupted, finish it with --resume {}",
+        shown(&work.root)
+    );
+    review_remaining(&work, cases, &mut record)?;
+    Ok(record.into_report())
+}
+
+/// Finishes the suite of `record`, whose cases are `cases`, with a home for Archer of its own.
+pub(crate) fn resume(mut record: Record, cases: &[Case]) -> Result<Report, RunError> {
+    let work = Work::create(&record.unused_dir(), archer_binary()?, 0)?;
+    let Suite { set, model, runs_per_case, with, .. } = record.suite();
+    let chosen =
+        model.provider.map_or_else(|| ChosenModel::Local(model.name.clone()), ChosenModel::Hosted);
+    let unchanged = work
+        .plan(*set, &chosen, *runs_per_case, with, cases)
+        .and_then(|now| Ok(record.check_unchanged(&now)?));
+    if let Err(error) = unchanged {
+        // This call made the folder, and nothing ran in it.
+        let _ = fs::remove_dir_all(&work.root);
+        return Err(error);
     }
-    drop(engine);
-    Ok(Report {
-        set,
-        model,
-        runs_per_case: settings.runs,
-        with: settings.with.clone(),
-        cases: cases.iter().map(|case| (case.name.clone(), case.kind)).collect(),
-        results,
-    })
+    eprintln!(
+        "archer-evals: resuming after {} of {} reviews",
+        record.done(),
+        record.done() + record.remaining(cases).len()
+    );
+    review_remaining(&work, cases, &mut record)?;
+    Ok(record.into_report())
+}
+
+fn review_remaining(work: &Work, cases: &[Case], record: &mut Record) -> Result<(), RunError> {
+    let mut engine = Engine::start(work)?;
+    for (case, run) in record.remaining(cases) {
+        let result = work.review(&mut engine, case, run)?;
+        eprintln!(
+            "archer-evals: {}/{} run {run}/{}: {}",
+            record.suite().set.as_str(),
+            escape::for_display(&case.name),
+            record.suite().runs_per_case,
+            progress(&result)
+        );
+        record.push(result)?;
+    }
+    Ok(())
 }
 
 fn progress(result: &RunResult) -> String {
@@ -169,7 +206,8 @@ fn archer_binary() -> Result<PathBuf, RunError> {
     if path.is_file() { Ok(path) } else { Err(RunError::NoArcher { path }) }
 }
 
-/// The work folder: a home and XDG directories for Archer, and the case repositories.
+/// A home and XDG directories for Archer, and the case repositories: the work folder, or for a
+/// resumed suite a folder in it.
 struct Work {
     root: PathBuf,
     archer: PathBuf,
@@ -183,7 +221,9 @@ enum JobEnd {
 }
 
 impl Work {
-    fn create(path: &Path, archer: PathBuf) -> Result<Self, RunError> {
+    /// Makes the folders in `path`, which must be new or empty and leave `spare` bytes of the
+    /// longest socket path the system allows.
+    fn create(path: &Path, archer: PathBuf, spare: usize) -> Result<Self, RunError> {
         match fs::read_dir(path) {
             Ok(mut entries) => {
                 if entries.next().is_some() {
@@ -200,7 +240,7 @@ impl Work {
             return Err(RunError::WorkNotUtf8 { path: root });
         }
         let work = Self { root, archer };
-        let length = work.socket().as_os_str().len();
+        let length = work.socket().as_os_str().len() + spare;
         if length > SOCKET_PATH_MAX {
             return Err(RunError::WorkTooDeep { length });
         }
@@ -251,16 +291,47 @@ impl Work {
             .stdin(Stdio::null())
     }
 
+    /// Writes Archer's config and says what the suite runs with it, failing when the model is
+    /// not ready.
+    fn plan(
+        &self,
+        set: Set,
+        model: &ChosenModel,
+        runs_per_case: u32,
+        with: &[Stage],
+        cases: &[Case],
+    ) -> Result<Plan, RunError> {
+        self.write_config(model, with)?;
+        let binary = fs::read(&self.archer).map_err(io_error("read", &self.archer))?;
+        let archer = self.git_hash(&binary)?;
+        let suite = Suite {
+            set,
+            model: self.model()?,
+            runs_per_case,
+            with: with.to_vec(),
+            // The config this wrote sets neither minimum.
+            gate: Some(Threshold::DEFAULT.into()),
+            cases: cases.iter().map(|case| self.case_ref(case)).collect::<Result<_, _>>()?,
+        };
+        Ok(Plan { archer, suite })
+    }
+
     /// Writes the global config: the model when one is named, the call cache off, so that
     /// every run asks the model rather than replaying the run before it, the stages `with`
     /// names turned on, the agent's commit hook waiting as little as it may, and desktop
     /// notifications pinned off, though it is the default, so that a critical finding never
     /// shows a real one if the default changes.
-    fn write_config(&self, model: Option<&str>, with: &[Stage]) -> Result<(), RunError> {
+    fn write_config(&self, model: &ChosenModel, with: &[Stage]) -> Result<(), RunError> {
         let mut config = toml::Table::new();
-        if let Some(model) = model {
-            let mut table = toml::Table::new();
-            table.insert("name".to_owned(), toml::Value::String(model.to_owned()));
+        let chosen = match model {
+            ChosenModel::Default => None,
+            ChosenModel::Local(name) => Some(("name", toml::Value::String(name.clone()))),
+            ChosenModel::Hosted(provider) => {
+                Some(("provider", toml::Value::String(provider.to_string())))
+            }
+        };
+        if let Some((key, value)) = chosen {
+            let table = toml::Table::from_iter([(key.to_owned(), value)]);
             config.insert("model".to_owned(), toml::Value::Table(table));
         }
         let mut review = toml::Table::new();
@@ -288,22 +359,47 @@ impl Work {
         checked(&format!("archer {}", args.join(" ")), output)
     }
 
-    /// Runs `archer` with `args` in `dir`, giving it `input` on stdin, and returns how it
+    /// Runs `program` with `args` in `dir`, giving it `input` on stdin, and returns how it
     /// ended, whatever its exit status.
-    fn archer_given(&self, args: &[&str], dir: &Path, input: &[u8]) -> Result<Output, RunError> {
+    fn run_given(
+        &self,
+        program: &Path,
+        args: &[&str],
+        dir: &Path,
+        input: &[u8],
+    ) -> Result<Output, RunError> {
         let mut child = self
-            .isolated(&mut Command::new(&self.archer))
+            .isolated(&mut Command::new(program))
             .args(args)
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(io_error("run", &self.archer))?;
+            .map_err(io_error("run", program))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input).map_err(io_error("write the input of", &self.archer))?;
+            stdin.write_all(input).map_err(io_error("write the input of", program))?;
         }
-        child.wait_with_output().map_err(io_error("run", &self.archer))
+        child.wait_with_output().map_err(io_error("run", program))
+    }
+
+    /// What `case` is in a report: its name, its kind and a hash of all of it.
+    fn case_ref(&self, case: &Case) -> Result<CaseRef, RunError> {
+        let id = self.git_hash(json!(case).to_string().as_bytes())?;
+        Ok(CaseRef {
+            name: case.name.clone(),
+            kind: case.kind,
+            id: Some(id),
+            variant: case.variant.clone(),
+        })
+    }
+
+    /// Git's hash of `bytes`.
+    fn git_hash(&self, bytes: &[u8]) -> Result<String, RunError> {
+        let args = ["hash-object", "--stdin"];
+        let output = self.run_given(Path::new("git"), &args, &self.home(), bytes)?;
+        let hash = checked("git hash-object --stdin", output)?;
+        Ok(String::from_utf8_lossy(&hash).trim().to_owned())
     }
 
     fn git(&self, args: &[&str], dir: &Path, date: Option<&str>) -> Result<String, RunError> {
@@ -327,25 +423,23 @@ impl Work {
         #[derive(Deserialize)]
         struct StatusModel {
             name: String,
-            url: String,
+            url: Option<String>,
+            provider: Option<Provider>,
             ready: bool,
             detail: Option<String>,
         }
         let command = "archer status --json";
         let status: Status = parse(command, &self.archer(&["status", "--json"], &self.home())?)?;
-        check_version(command, status.v)?;
-        if !status.model.ready {
-            let detail = status.model.detail.unwrap_or_default();
+        check_version(command, status.v, 2)?;
+        let StatusModel { name, url, provider, ready, detail } = status.model;
+        let model = Model { name, url, provider };
+        if !ready {
+            let detail = detail.unwrap_or_default();
             return Err(RunError::ModelNotReady {
-                detail: format!(
-                    "{} at {}: {}",
-                    escape::for_display(&status.model.name),
-                    escape::for_display(&status.model.url),
-                    escape::for_display(&detail)
-                ),
+                detail: format!("{model}: {}", escape::for_display(&detail)),
             });
         }
-        Ok(Model { name: status.model.name, url: status.model.url })
+        Ok(model)
     }
 
     /// Builds `case` as a fresh repository, has Archer review its commit, and scores the
@@ -410,7 +504,7 @@ impl Work {
         let command = "archer review --json";
         let requested: Requested =
             parse(command, &self.archer(&["review", "--json", commit.as_str()], repo)?)?;
-        check_version(command, requested.v)?;
+        check_version(command, requested.v, 1)?;
         if requested.already_reviewed {
             return Err(RunError::Unexpected {
                 command: command.to_owned(),
@@ -482,7 +576,7 @@ impl Work {
         });
         let command = "archer hook claude post-tool-use";
         let args = ["hook", "claude", "post-tool-use"];
-        let output = self.archer_given(&args, repo, input.to_string().as_bytes())?;
+        let output = self.run_given(&self.archer, &args, repo, input.to_string().as_bytes())?;
         // 2 is how the hook wakes Claude with findings.
         if !matches!(output.status.code(), Some(0 | 2)) {
             checked(command, output)?;
@@ -555,13 +649,20 @@ impl Work {
         let command = "archer findings --all --json";
         let listing: Listing =
             parse(command, &self.archer(&["findings", "--all", "--json"], repo)?)?;
-        check_version(command, listing.v)?;
-        Ok(listing
+        check_version(command, listing.v, 2)?;
+        let findings: Vec<Finding> = listing
             .findings
             .into_iter()
             .filter(|listed| listed.commit.as_deref() == Some(commit.as_str()))
             .map(|listed| listed.finding)
-            .collect())
+            .collect();
+        if findings.iter().any(|finding| finding.claim.is_none()) {
+            return Err(RunError::Unexpected {
+                command: command.to_owned(),
+                detail: "a finding without its severity, confidence or `dictated`".to_owned(),
+            });
+        }
+        Ok(findings)
     }
 }
 
@@ -653,13 +754,14 @@ fn parse<T: DeserializeOwned>(command: &str, stdout: &[u8]) -> Result<T, RunErro
     })
 }
 
-fn check_version(command: &str, version: u32) -> Result<(), RunError> {
-    if version == 1 {
+/// Refuses what `command` printed unless its `version` is the one read here, `known`.
+fn check_version(command: &str, version: u32, known: u32) -> Result<(), RunError> {
+    if version == known {
         Ok(())
     } else {
         Err(RunError::Unexpected {
             command: command.to_owned(),
-            detail: format!("version {version}, where archer-evals reads version 1"),
+            detail: format!("version {version}, where archer-evals reads version {known}"),
         })
     }
 }
@@ -799,13 +901,17 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Stage, Work, fs, reported_out_of_time, shell_quoted};
+    use super::{ChosenModel, Provider, Stage, Work, fs, reported_out_of_time, shell_quoted};
 
     fn written_config(with: &[Stage]) -> toml::Table {
-        let dir = TempDir::new().unwrap();
-        let work = Work::create(dir.path(), PathBuf::from("archer")).unwrap();
+        config_of(&ChosenModel::Default, with)
+    }
 
-        work.write_config(None, with).unwrap();
+    fn config_of(model: &ChosenModel, with: &[Stage]) -> toml::Table {
+        let dir = TempDir::new().unwrap();
+        let work = Work::create(dir.path(), PathBuf::from("archer"), 0).unwrap();
+
+        work.write_config(model, with).unwrap();
 
         let text = fs::read_to_string(work.root.join("config/archer/config.toml")).unwrap();
         text.parse().unwrap()
@@ -824,6 +930,21 @@ mod tests {
         assert_eq!(review(&written_config(&[Stage::Refutation])).get("refute"), Some(&true.into()));
         assert_eq!(review(&written_config(&[])).get("refute"), None);
         assert_eq!(review(&written_config(&[])).get("cache"), Some(&false.into()));
+    }
+
+    #[test]
+    fn the_model_chosen_is_the_one_archer_reviews_with() {
+        let chosen = |model: &ChosenModel| config_of(model, &[]).get("model").cloned();
+        let table = |key: &str, value: toml::Value| {
+            Some(toml::Value::Table(toml::Table::from_iter([(key.to_owned(), value)])))
+        };
+
+        assert_eq!(chosen(&ChosenModel::Default), None);
+        assert_eq!(chosen(&ChosenModel::Local("m:7b".to_owned())), table("name", "m:7b".into()));
+        assert_eq!(
+            chosen(&ChosenModel::Hosted(Provider::Codex)),
+            table("provider", "codex".into())
+        );
     }
 
     #[test]
@@ -851,9 +972,9 @@ mod tests {
     fn a_jobs_line_says_whether_its_time_budget_cut_anything() {
         let log = r#"{"v": 1, "kind": "listening", "socket": "/w/archer.sock", "at": 1}
 warning: a config warning, as text
-{"v": 1, "kind": "job_finished", "job": 3, "outcome": {"state": "retry", "retry_at": 9}, "summary": null, "at": 2}
-{"v": 1, "kind": "job_finished", "job": 3, "outcome": {"state": "done"}, "summary": {"calls": 2, "out_of_time": {"calls": 3, "whole_change": false}}, "at": 3}
-{"v": 1, "kind": "job_finished", "job": 4, "outcome": {"state": "done"}, "summary": {"calls": 6}, "at": 4}
+{"v": 2, "kind": "job_finished", "job": 3, "outcome": {"state": "retry", "retry_at": 9, "error": "timeout"}, "summary": null, "at": 2}
+{"v": 2, "kind": "job_finished", "job": 3, "outcome": {"state": "done"}, "summary": {"calls": 2, "out_of_time": {"calls": 3, "whole_change": false}}, "at": 3}
+{"v": 2, "kind": "job_finished", "job": 4, "outcome": {"state": "done"}, "summary": {"calls": 6}, "at": 4}
 "#;
 
         assert_eq!(reported_out_of_time(log, "3"), Some(true));

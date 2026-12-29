@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "archer-cli"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "archer-core",
  "clap",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "archer-core"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "blake3",
  "rusqlite",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "archer-evals"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "archer-core",
  "clap",

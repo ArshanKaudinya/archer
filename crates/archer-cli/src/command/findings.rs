@@ -3,12 +3,15 @@
 use archer_core::actionable::{self, Scope, is_snooze_running};
 use archer_core::escape;
 use archer_core::finding::{self, Filter, Finding, FindingError, Gate, Severity, State};
+use archer_core::git::Repo;
+use archer_core::install;
 use archer_core::queue::{self, RepoId};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use serde::Serialize;
 
+use super::ui::fit;
 use super::{current_repo, display_worktree, line_suffix, open_existing_store};
 use crate::output::{Envelope, Failure, Message, Output};
 
@@ -70,26 +73,31 @@ impl StateSelection {
 }
 
 /// The version of [`Listing`].
-const LISTING_VERSION: u32 = 1;
+const LISTING_VERSION: u32 = 2;
 
 /// What `--json` prints: an object, so later versions can add fields.
 #[derive(Serialize)]
 struct Listing<'a> {
     findings: &'a [Finding],
+    reviews_to_come: usize,
 }
 
 pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     let default_states = args.selection.is_default();
     let grouped = args.all_repos;
     let now = Timestamp::now();
-    let findings = load(args, now)?;
+    let Loaded { findings, reviews_to_come, unreviewed } = load(args, now)?;
 
     if out.is_json() {
-        return Ok(out.json(&Envelope::new(LISTING_VERSION, Listing { findings: &findings }))?);
+        let listing = Listing { findings: &findings, reviews_to_come };
+        return Ok(out.json(&Envelope::new(LISTING_VERSION, listing))?);
+    }
+    if let Some(repo) = unreviewed {
+        return Ok(out.line(no_reviews(&repo, reviews_to_come))?);
     }
     if findings.is_empty() {
-        let message = if default_states { "Nothing to act on." } else { "No findings." };
-        return Ok(out.line(message)?);
+        let message = if default_states { "Nothing to act on" } else { "No findings" };
+        return Ok(out.line(none_yet(message, reviews_to_come))?);
     }
     let rows = table(&findings, now);
     if !grouped {
@@ -110,7 +118,42 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
     Ok(())
 }
 
-fn load(args: Args, now: Timestamp) -> Result<Vec<Finding>, Failure> {
+/// `message`, which says that there are no findings, as a sentence that also says when reviews
+/// that may bring some are still to come.
+pub(super) fn none_yet(message: &str, reviews_to_come: usize) -> String {
+    match reviews_to_come {
+        0 => format!("{message}."),
+        1 => format!("{message} yet: 1 review is queued or running."),
+        more => format!("{message} yet: {more} reviews are queued or running."),
+    }
+}
+
+/// What is said instead of a list of findings where there are none because no review has
+/// finished, which must not read as a clean repository.
+pub(super) fn no_reviews(repo: &Repo, reviews_to_come: usize) -> String {
+    if reviews_to_come > 0 {
+        return none_yet("No review of this repository has finished", reviews_to_come);
+    }
+    match install::is_installed(repo) {
+        Ok(false) => {
+            "No reviews of this repository yet.\nRun `archer init` here so commits are reviewed."
+        }
+        // `archer status` says what is wrong with the installation.
+        Ok(true) | Err(_) => "No reviews of this repository yet.",
+    }
+    .to_owned()
+}
+
+/// What the arguments select.
+struct Loaded {
+    findings: Vec<Finding>,
+    /// How many reviews that may add to them are queued or running.
+    reviews_to_come: usize,
+    /// The one repository looked at, when no review of it has finished.
+    unreviewed: Option<Repo>,
+}
+
+fn load(args: Args, now: Timestamp) -> Result<Loaded, Failure> {
     let Args { selection, all_repos, limit } = args;
     let only_repo = if all_repos {
         None
@@ -123,19 +166,27 @@ fn load(args: Args, now: Timestamp) -> Result<Vec<Finding>, Failure> {
             )
         })?)
     };
+    let nothing = |unreviewed| Loaded { findings: Vec::new(), reviews_to_come: 0, unreviewed };
     let Some(store) = open_existing_store()? else {
-        return Ok(Vec::new());
+        return Ok(nothing(only_repo));
     };
-    let repo = match only_repo {
+    let id = match &only_repo {
+        Some(repo) => match queue::find_repo(&store, repo.common_dir())? {
+            Some(id) => Some(id),
+            None => return Ok(nothing(only_repo)),
+        },
         None => None,
-        Some(repo) => {
-            let Some(id) = queue::find_repo(&store, repo.common_dir())? else {
-                return Ok(Vec::new());
-            };
-            Some(id)
-        }
     };
-    Ok(select(&store, repo, selection, limit, now)?)
+    // Counted before the findings are read, so that a review that finishes in between is said
+    // to be still to come rather than missed.
+    let scope = id.map_or(Scope::AllRepositories, Scope::Repository);
+    let reviews_to_come = actionable::reviews_to_come(&store, scope)?;
+    let findings = select(&store, id, selection, limit, now)?;
+    let unreviewed = match id {
+        Some(id) if findings.is_empty() && !queue::has_reviewed(&store, id)? => only_repo,
+        _ => None,
+    };
+    Ok(Loaded { findings, reviews_to_come, unreviewed })
 }
 
 /// The findings of `repo`, or of every repository, in the states `selection` picks, at most
@@ -161,11 +212,11 @@ pub(super) fn select(
 }
 
 /// One line per finding, with the id, severity and location columns aligned.
-pub(super) fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
+fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
     let ids: Vec<String> = findings.iter().map(|finding| format!("#{}", finding.id)).collect();
     let locations: Vec<String> = findings.iter().map(short_location).collect();
-    let id_width = ids.iter().map(|id| id.chars().count()).max().unwrap_or(0);
-    let location_width = locations.iter().map(|loc| loc.chars().count()).max().unwrap_or(0);
+    let id_width = ids.iter().map(|id| fit::width(id)).max().unwrap_or(0);
+    let location_width = locations.iter().map(|loc| fit::width(loc)).max().unwrap_or(0);
 
     findings
         .iter()
@@ -186,7 +237,9 @@ pub(super) fn table(findings: &[Finding], now: Timestamp) -> Vec<String> {
             let marks: Vec<&str> = [state, gate].into_iter().flatten().collect();
             let marks =
                 if marks.is_empty() { String::new() } else { format!(" ({})", marks.join(", ")) };
-            format!("{id:<id_width$}  {severity:<4}  {location:<location_width$}  {title}{marks}")
+            let id = fit::padded(&id, id_width);
+            let location = fit::padded(&location, location_width);
+            format!("{id}  {severity:<4}  {location}  {title}{marks}")
         })
         .collect()
 }
@@ -203,7 +256,7 @@ fn by_repository(findings: &[Finding], rows: Vec<String>) -> Vec<(String, Vec<St
     groups.into_iter().map(|(_, header, rows)| (header, rows)).collect()
 }
 
-fn severity_label(severity: Severity) -> &'static str {
+pub(super) fn severity_label(severity: Severity) -> &'static str {
     match severity {
         Severity::Critical => "crit",
         Severity::High => "high",
@@ -241,7 +294,24 @@ fn state_parser() -> impl TypedValueParser<Value = State> {
 
 #[cfg(test)]
 mod tests {
-    use super::shorten_middle;
+    use archer_core::finding::Severity;
+    use archer_core::time::Timestamp;
+
+    use super::{shorten_middle, table};
+    use crate::command::ui::fixture::Fixture;
+
+    #[test]
+    fn a_wide_character_in_a_path_keeps_the_titles_in_line() {
+        let fixture = Fixture::with(&[
+            (Severity::High, "通知/a.py", "Off by one"),
+            (Severity::Low, "b.py", "Typo"),
+        ]);
+
+        assert_eq!(
+            table(&fixture.findings(), Timestamp::now()),
+            ["#1  high  通知/a.py:88  Off by one", "#2  low   b.py:88       Typo"]
+        );
+    }
 
     #[test]
     fn a_path_that_fits_is_unchanged() {

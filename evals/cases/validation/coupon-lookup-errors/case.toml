@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Tell support whether a coupon is unknown or expired"
+branch = "coupon-errors"
+why = "findCoupon now throws where it returned null, but quote in src/checkout.ts, unchanged, still tests for a missing coupon and catches nothing, so a customer who types an expired code gets a 500 instead of the notice; only the callers context shows it."
+
+[[expect]]
+path = "src/coupons.ts"
+lines = [23, 30]
+keywords = ["caller", "checkout", "quote", "null", "uncaught", "unhandled", "not caught", "catch", "breaking"]

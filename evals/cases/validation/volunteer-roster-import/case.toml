@@ -1,0 +1,5 @@
+kind = "clean"
+message = "Import the roster from a CSV file"
+branch = "csv-import"
+request = "Typing volunteers one by one is no use. Make the roster command read a CSV file with name, email and shifts instead, and tell me every bad line at once."
+why = "A correct feature with tests: a short row gives None, which becomes empty text and is reported, isdigit is only trusted for ASCII, the BOM Excel writes is skipped, and nothing is added when any line is bad."

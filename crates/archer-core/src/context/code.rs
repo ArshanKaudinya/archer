@@ -1,14 +1,16 @@
 //! What the code index says about a change: the symbols it changes (`changed_symbols`), the
-//! places that use them (`callers`), and the signatures of what its new lines use
+//! places that use them (`callers`), and the definitions of what its new lines use
 //! (`definitions`). `docs/context.md` describes the three sources.
 //!
 //! Everything is read from the trees of the change, never from the worktree. Names,
 //! signatures, paths and lines of code all come from the repository, so each is escaped as
 //! it goes into an item.
 
-mod enclosing;
+pub(crate) mod enclosing;
+mod items;
 mod sites;
 mod symbols;
+mod uses;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -16,39 +18,49 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use super::covering_tests;
-use super::item::{FIRST_CALLERS, Item, Source};
+use super::item::Source;
 use super::test_paths::is_test_path;
-use crate::diff::{FileDiff, LineKind, escape_for_prompt, escape_path};
+use crate::diff::{FileDiff, LineKind, SkipReason, escape_for_prompt};
 use crate::escape;
 use crate::git::{GitError, Repo, WordMatches};
-use crate::index::{self, Definition, IndexError, IndexedTree, Located, ReferenceKind};
+use crate::index::{
+    self, Definition, DefinitionKind, IndexError, IndexedTree, Located, ReferenceKind,
+};
 use crate::store::Store;
 use crate::time::Timestamp;
 
 use enclosing::GuessedFunction;
-pub(crate) use sites::unnumbered;
-use sites::{Excerpt, MAX_BYTES_READ, Site, SiteReader};
+use items::{
+    Callers, ChangedLines, Defined, FileDefinitions, FileSymbols, FoundBy, FoundDefinition, Side,
+    UsedName,
+};
+pub(crate) use items::{CodeItems, unnumbered};
+use sites::{MAX_BYTES_READ, Site, SiteReader, SitesRead};
 pub(crate) use symbols::{ChangedSymbol, SymbolChange};
+use uses::{Meaning, Named};
 
 /// Changed files looked at; the rest are reported as left out.
 const MAX_FILES: usize = 50;
 /// Changed symbols listed per file, each with its callers.
 pub(super) const MAX_SYMBOLS_PER_FILE: usize = 20;
 /// Uses of a name read per symbol, to rank. The index hands over calls first, then uses as
-/// a type, so these are the best by kind; the ranking then puts files outside tests and
-/// near the symbol first. A thousand rows take milliseconds and tens of kilobytes, and
+/// a type, so these are the best by kind; the ranking then puts those that surely
+/// mean the symbol, files outside tests and near it first. A thousand rows take milliseconds and tens of kilobytes, and
 /// leave room for a name's tests to outnumber its other uses many times over. `git grep`
 /// keeps as many lines per name.
 const CANDIDATE_POOL: usize = 1000;
 /// A name defined in more places than this is too ambiguous for its definitions to help.
 pub(super) const MAX_DEFINITIONS_PER_NAME: usize = 5;
-/// Signatures shown per changed file.
-pub(super) const MAX_SIGNATURES_PER_FILE: usize = 10;
-/// Names whose definitions are looked up per changed file: enough to fill the signatures
+/// Definitions shown per changed file.
+pub(super) const MAX_DEFINITIONS_PER_FILE: usize = 10;
+/// A definition of at most this many lines is shown whole, and a longer one by its signature.
+const MAX_LINES_SHOWN_WHOLE: usize = 12;
+/// Names whose definitions are looked up per changed file, besides those the change itself
+/// defines, which most calls already show: enough to fill the definitions
 /// even when many names are defined outside the repository or are too ambiguous.
 pub(super) const MAX_NAMES_PER_FILE: usize = 30;
-/// How long `git grep` may search for the callers of functions in files the index does not
-/// read, all of them at once.
+/// How long `git grep` may search for the callers the index does not know, those of every
+/// name at once.
 const GREP_TIME_LIMIT: Duration = Duration::from_secs(5);
 const EVERY_LINE: std::ops::RangeInclusive<u32> = 1..=u32::MAX;
 
@@ -74,20 +86,20 @@ pub(crate) struct Request<'a> {
     pub(crate) base: Option<&'a str>,
     /// A revision naming the tree after the change.
     pub(crate) head: &'a str,
-    /// The tree after the change, indexed.
+    /// The tree after the change, indexed, without the files in `excluded`.
     pub(crate) head_index: &'a IndexedTree,
+    /// The files of the tree after the change that the review leaves out, and why.
+    pub(crate) excluded: &'a HashMap<&'a str, SkipReason>,
     /// The change, as `Repo::diff` makes it: hunks that show whole functions.
     pub(crate) files: &'a [FileDiff],
     /// When the index is used, to record its use.
     pub(crate) now: Timestamp,
 }
 
-/// The items of the three sources, and what could not be built.
+/// What the three sources give each call, and what could not be built.
 #[derive(Debug)]
 pub(crate) struct CodeContext {
-    /// `changed_symbols` items, then `callers`, then `definitions`; within each, in the
-    /// order of the changed files.
-    pub(crate) items: Vec<Item>,
+    pub(crate) items: CodeItems,
     /// What was left out, in the order it was found.
     pub(crate) left_out: Vec<LeftOut>,
     names_outside_tests: HashMap<String, Vec<String>>,
@@ -132,6 +144,12 @@ pub(crate) enum LeftOut {
         /// The changed file.
         path: String,
     },
+    /// A changed file the index could not parse, too large or out of time, so its changed
+    /// symbols, the definitions it uses and the tests that reference it are missing.
+    NotParsed {
+        /// The changed file.
+        path: String,
+    },
     /// Changed symbols of one file past its first 20; they and their callers are missing.
     Symbols {
         /// The changed file.
@@ -165,7 +183,7 @@ pub(crate) enum LeftOut {
         error: CodeError,
     },
     /// Names the new lines of one file use whose definitions are not shown, past the
-    /// names looked up or the signatures shown.
+    /// names looked up or the definitions shown.
     Names {
         /// The changed file.
         path: String,
@@ -180,21 +198,23 @@ pub(crate) enum LeftOut {
         /// How many names.
         count: usize,
     },
-    /// `git grep` failed, so files the code index does not read have no callers.
+    /// `git grep` failed, so the callers only it finds are missing: those of functions in
+    /// files the code index does not read, and uses of a name as a value.
     Grep(GitError),
-    /// `git grep` ran out of time, so files the code index does not read may miss callers.
+    /// `git grep` ran out of time, so callers only it finds may be missing.
     GrepStopped,
-    /// The files of the new tree could not be listed, so no call sites are shown.
+    /// The files of the new tree could not be listed, so no call sites are shown, and
+    /// definitions only by their signatures.
     Tree(GitError),
-    /// A file holding call sites could not be read, so they are not shown.
+    /// A file holding call sites or definitions could not be read, so its code is not shown.
     Unreadable {
         /// The file.
         path: String,
         /// What failed.
         error: GitError,
     },
-    /// Files past the bytes read for call sites in one review were not read, so their
-    /// call sites are not shown.
+    /// Files past the bytes read for call sites and definitions in one review were not read,
+    /// so their code is not shown.
     ReadLimit,
     /// A file of either tree whose content is not in this partial clone, so the index
     /// does not read it and no call site in it is shown.
@@ -212,6 +232,7 @@ impl LeftOut {
             LeftOut::Files { .. }
             | LeftOut::Base(_)
             | LeftOut::OldSide { .. }
+            | LeftOut::NotParsed { .. }
             | LeftOut::Symbols { .. }
             | LeftOut::NotInClone { .. } => Source::ChangedSymbols,
             LeftOut::Failed { source, .. } => *source,
@@ -252,6 +273,12 @@ impl fmt::Display for LeftOut {
                  are not told added from modified, and removed ones are missing",
                 shown(path)
             ),
+            LeftOut::NotParsed { path } => write!(
+                f,
+                "{}: it was too large or too slow to parse, so its changed symbols, the \
+                 definitions it uses and the tests that reference them are not shown",
+                shown(path)
+            ),
             LeftOut::Symbols { path, count } => write!(
                 f,
                 "{}: changed symbols past the first {MAX_SYMBOLS_PER_FILE} are not listed, \
@@ -281,7 +308,7 @@ impl fmt::Display for LeftOut {
             LeftOut::Names { path, count } => write!(
                 f,
                 "{}: names its new lines use whose definitions are not shown, past the first \
-                 {MAX_NAMES_PER_FILE} names or {MAX_SIGNATURES_PER_FILE} signatures: {count} of them",
+                 {MAX_NAMES_PER_FILE} names or {MAX_DEFINITIONS_PER_FILE} definitions: {count} of them",
                 shown(path)
             ),
             LeftOut::Ambiguous { path, count } => write!(
@@ -293,30 +320,30 @@ impl fmt::Display for LeftOut {
             ),
             LeftOut::Grep(error) => write!(
                 f,
-                "files the code index does not read have no callers, because {}",
+                "callers the code index does not know are missing, because {}",
                 shown(&error.to_string())
             ),
             LeftOut::GrepStopped => write!(
                 f,
-                "git grep was stopped after {} s, so callers in files the code index does not \
-                 read may be missing",
+                "git grep was stopped after {} s, so callers the code index does not know may be \
+                 missing",
                 GREP_TIME_LIMIT.as_secs()
             ),
             LeftOut::Tree(error) => write!(
                 f,
-                "no call sites are shown, because the files of the tree after the change could \
-                 not be listed: {}",
+                "no call sites are shown, and definitions only by their signatures, because the \
+                 files of the tree after the change could not be listed: {}",
                 shown(&error.to_string())
             ),
             LeftOut::Unreadable { path, error } => write!(
                 f,
-                "{}: call sites in it are not shown, because it could not be read: {}",
+                "{}: its code is not shown, because it could not be read: {}",
                 shown(path),
                 shown(&error.to_string())
             ),
             LeftOut::ReadLimit => write!(
                 f,
-                "call sites in files read past the first {} MiB are not shown",
+                "code in files read past the first {} MiB is not shown",
                 MAX_BYTES_READ >> 20
             ),
             LeftOut::NotInClone { path } => write!(
@@ -348,8 +375,10 @@ pub(crate) enum CodeError {
     Git(#[from] GitError),
 }
 
-/// Builds the `changed_symbols`, `callers` and `definitions` items of a change, indexing
-/// the tree before it first. Only files with hunks count as changed, and only the first 50.
+/// Finds what the `changed_symbols`, `callers` and `definitions` items of a change hold,
+/// indexing the tree before it first. [`CodeItems::about`] makes them for each call, with
+/// only what is about the call's piece of the diff. Only files with hunks count as changed,
+/// and only the first 50.
 ///
 /// - **Changed symbols:** one item per changed file with symbols, at most 20 each: the
 ///   definitions its added and removed lines belong to, each added, modified (with its new
@@ -357,15 +386,21 @@ pub(crate) enum CodeError {
 ///   just above a definition, such as its doc comment, belong to it; any other line belongs
 ///   to the innermost definition around it.
 /// - **Callers:** for each changed symbol not added, its uses in the new tree outside its
-///   own definition, matched by name: non-test files first, then those in the definition's
-///   folder, then calls, then by path and line. The first 3 sites go in one item and the
-///   next 2 in an item the budget drops earlier. In a file the index did not parse, whether
-///   for its language or its size, the functions around the changed lines are guessed from
-///   the hunks and found with `git grep`.
-/// - **Definitions:** one item per changed file, with the signatures of at most 10 names its
-///   added lines use, the closest definition first: in the same file, then the same folder,
-///   then anywhere. Names changed by this change, and names defined in more than 5 places,
-///   are left out.
+///   own definition and files the review leaves out, matched by name: those that name its
+///   own type or module first, then code, non-test files, the definition's folder and calls,
+///   then by path and line. Those that seem to mean another symbol, as `Limiter::new` does when
+///   `Server::new` changed, are shown only when there is no better one. The first 3 sites go
+///   in one item and the next 2 in an item the budget drops earlier. A site the call's diff
+///   shows is left out, and the next one takes its place. A constant or function for which
+///   the index finds nothing better than those is searched for with `git grep` too, since
+///   the index knows only calls and types. In a file the index did not parse, whether for
+///   its language or its size, the functions around the changed lines are guessed from the
+///   hunks and found with `git grep`.
+/// - **Definitions:** one item per changed file, with at most 10 definitions of names the
+///   lines the call adds to it use, the closest first: in the same file, then the same
+///   folder, then anywhere. One of at most 12 lines is shown whole, and any other by its
+///   signature. Those the call's diff already shows, and names defined in more than 5
+///   places, are left out.
 ///
 /// Failures that leave out part of the context, such as one file that cannot be read, are
 /// reported in [`CodeContext::left_out`].
@@ -402,64 +437,46 @@ pub(super) fn gather_within(
         }
     }
 
-    let mut items: Vec<Item> = files.iter().filter_map(ChangedFile::symbols_item).collect();
-
-    let mut reader = SiteReader::new(request.repo, request.head);
-    let grepped = grep_guessed_functions(request, &files, limits.grep, &mut left_out);
+    let mut items = CodeItems {
+        symbols: files.iter().filter_map(ChangedFile::symbols).collect(),
+        ..CodeItems::default()
+    };
+    let mut trees = Trees {
+        before: request.base.map(|base| SiteReader::new(request.repo, base)),
+        after: SiteReader::new(request.repo, request.head),
+    };
     let mut touched = Vec::new();
-    for file in &files {
-        match &file.found {
+    let mut subjects: Vec<Subject<'_>> = Vec::new();
+    for file in files.iter().filter(|file| !file.in_test_file) {
+        let found = match &file.found {
             Found::Symbols(symbols) => {
-                for symbol in symbols.iter().filter(|symbol| !file.is_test_code(symbol)) {
-                    match indexed_candidates(store, head, file, symbol) {
-                        Ok(candidates) => {
-                            touched.push(TouchedSymbol {
-                                path: file.path().to_owned(),
-                                symbol: symbol.clone(),
-                                used_in: candidates
-                                    .sites
-                                    .iter()
-                                    .map(|site| site.path.as_str())
-                                    .filter(|path| {
-                                        *path != file.path() && changed_paths.contains(path)
-                                    })
-                                    .map(str::to_owned)
-                                    .collect(),
-                            });
-                            let Some(subject) = Subject::of_symbol(file.path(), symbol) else {
-                                continue;
-                            };
-                            push_caller_items(&mut items, &mut reader, &subject, candidates);
-                        }
-                        Err(error) => {
-                            left_out.push(LeftOut::Failed {
-                                path: file.path().to_owned(),
-                                source: Source::Callers,
-                                error: error.into(),
-                            });
-                            break;
-                        }
-                    }
-                }
+                let outside_tests = symbols.iter().filter(|symbol| !file.is_test_code(symbol));
+                outside_tests.into_iter().try_for_each(|symbol| {
+                    let (changed, subject) =
+                        search(store, head, file, symbol, &changed_paths, &mut trees)?;
+                    touched.push(changed);
+                    subjects.extend(subject);
+                    Ok(())
+                })
             }
             Found::Functions(functions) => {
-                let Some(grepped) = &grepped else { continue };
-                if file.in_test_file {
-                    continue;
-                }
-                for function in functions {
-                    let subject = Subject {
-                        name: function.name,
-                        home: file.path(),
-                        search: CallerSearch::Grep,
-                    };
-                    let candidates = grepped_candidates(grepped, file, function);
-                    push_caller_items(&mut items, &mut reader, &subject, candidates);
-                }
+                subjects.extend(functions.iter().map(|function| Subject::guessed(file, function)));
+                Ok(())
             }
+        };
+        if let Err(error) = found {
+            left_out.push(callers_failed(file.path(), error));
         }
     }
-    left_out.append(&mut reader.left_out);
+    let grepped = grep_names(request, &subjects, limits.grep, &mut left_out);
+    for subject in &subjects {
+        match subject.candidates(store, head, &mut trees.after, &grepped) {
+            Ok(candidates) => {
+                items.callers.push(subject.callers(&candidates, request.files, &mut trees.after));
+            }
+            Err(error) => left_out.push(callers_failed(subject.home, error)),
+        }
+    }
 
     let changed_names: HashSet<&str> = files
         .iter()
@@ -469,8 +486,8 @@ pub(super) fn gather_within(
         })
         .collect();
     for file in &files {
-        match definitions_item(store, head, file, &changed_names, &mut left_out) {
-            Ok(item) => items.extend(item),
+        match definitions(store, head, file, &changed_names, &mut trees.after) {
+            Ok(definitions) => items.definitions.extend(definitions),
             Err(error) => left_out.push(LeftOut::Failed {
                 path: file.path().to_owned(),
                 source: Source::Definitions,
@@ -478,6 +495,7 @@ pub(super) fn gather_within(
             }),
         }
     }
+    left_out.append(&mut trees.after.left_out);
     let names_outside_tests =
         files.into_iter().map(|file| (file.path().to_owned(), file.names_outside_tests)).collect();
     CodeContext { items, left_out, names_outside_tests, touched }
@@ -525,8 +543,8 @@ impl Base {
 struct ChangedFile<'a> {
     diff: &'a FileDiff,
     found: Found<'a>,
-    /// Changed symbols past those in `found`.
-    symbols_not_listed: usize,
+    /// Where the changed symbols past those in `found` are.
+    symbols_not_listed: Vec<ChangedLines>,
     /// The names of every changed symbol outside test code, those past `found` included.
     names_outside_tests: Vec<String>,
     /// Whether its path says it holds tests, so that all of it is test code.
@@ -560,12 +578,21 @@ impl<'a> ChangedFile<'a> {
         left_out: &mut Vec<LeftOut>,
     ) -> Result<Self, IndexError> {
         let path = diff.path().to_owned();
-        let indexed = match (&diff.new_path, base, &diff.old_path) {
-            (Some(path), ..) => head.indexes(store, path)?,
-            (None, Base::Indexed(base), Some(path)) => base.indexes(store, path)?,
-            (None, ..) => false,
+        let read_from = match (&diff.new_path, base, &diff.old_path) {
+            (Some(path), ..) => Some((head, path)),
+            (None, Base::Indexed(base), Some(path)) => Some((base.as_ref(), path)),
+            (None, ..) => None,
+        };
+        let indexed = match read_from {
+            Some((tree, path)) => tree.indexes(store, path)?,
+            None => false,
         };
         if !indexed {
+            if let Some((tree, read)) = read_from
+                && tree.gave_up_on(store, read)?
+            {
+                left_out.push(LeftOut::NotParsed { path: path.clone() });
+            }
             let guessed = guessed_functions(diff);
             if guessed.hunks_not_read > 0 {
                 let hunks = guessed.hunks_not_read;
@@ -580,7 +607,7 @@ impl<'a> ChangedFile<'a> {
             return Ok(ChangedFile {
                 diff,
                 found: Found::Functions(functions),
-                symbols_not_listed: 0,
+                symbols_not_listed: Vec::new(),
                 names_outside_tests: Vec::new(),
                 in_test_file: is_test_path(diff.path()),
                 test_modules: TestModules::default(),
@@ -614,7 +641,11 @@ impl<'a> ChangedFile<'a> {
         let mut file = ChangedFile {
             diff,
             found: Found::Symbols(Vec::new()),
-            symbols_not_listed: symbols.len().saturating_sub(MAX_SYMBOLS_PER_FILE),
+            symbols_not_listed: symbols
+                .iter()
+                .skip(MAX_SYMBOLS_PER_FILE)
+                .map(changed_lines)
+                .collect(),
             names_outside_tests: Vec::new(),
             in_test_file: is_test_path(&path),
             test_modules,
@@ -624,8 +655,8 @@ impl<'a> ChangedFile<'a> {
             .filter(|symbol| !file.is_test_code(symbol))
             .map(|symbol| symbol.name.clone())
             .collect();
-        if file.symbols_not_listed > 0 {
-            left_out.push(LeftOut::Symbols { path, count: file.symbols_not_listed });
+        if !file.symbols_not_listed.is_empty() {
+            left_out.push(LeftOut::Symbols { path, count: file.symbols_not_listed.len() });
             symbols.truncate(MAX_SYMBOLS_PER_FILE);
         }
         file.found = Found::Symbols(symbols);
@@ -646,22 +677,24 @@ impl<'a> ChangedFile<'a> {
         self.diff.path()
     }
 
-    fn symbols_item(&self) -> Option<Item> {
+    fn symbols(&self) -> Option<FileSymbols> {
         let Found::Symbols(symbols) = &self.found else { return None };
-        if symbols.is_empty() {
-            return None;
-        }
-        let mut lines: Vec<String> = symbols.iter().flat_map(describe_symbol).collect();
-        if self.symbols_not_listed > 0 {
-            lines.push(format!("({} more not shown)", self.symbols_not_listed));
-        }
-        Some(Item::new(
-            Source::ChangedSymbols,
-            format!("Symbols changed in {}", escape_path(self.path())),
-            vec![self.path().to_owned()],
-            lines.join("\n"),
-        ))
+        let listed = symbols
+            .iter()
+            .map(|symbol| (changed_lines(symbol), describe_symbol(symbol).join("\n")))
+            .collect();
+        let unlisted = self.symbols_not_listed.clone();
+        Some(FileSymbols { path: self.path().to_owned(), listed, unlisted })
     }
+}
+
+/// Where `symbol` is in its file.
+fn changed_lines(symbol: &ChangedSymbol) -> ChangedLines {
+    let side = match symbol.change {
+        SymbolChange::Removed { .. } => Side::Old,
+        _ => Side::New,
+    };
+    ChangedLines { side, lines: symbol.lines.clone() }
 }
 
 /// The lines of the inline test modules among `definitions` of the file at `path`.
@@ -708,57 +741,206 @@ fn describe_symbol(symbol: &ChangedSymbol) -> Vec<String> {
     vec![format!("{kind} {name}, {lines}: {what}"), format!("  {}", escape_for_prompt(signature))]
 }
 
+/// That the callers of what the changed file at `path` defines could not be found.
+fn callers_failed(path: &str, error: IndexError) -> LeftOut {
+    LeftOut::Failed { path: path.to_owned(), source: Source::Callers, error: error.into() }
+}
+
 /// A symbol whose callers are wanted.
 struct Subject<'a> {
     name: &'a str,
     /// The changed file that defines it.
     home: &'a str,
+    /// What tells its uses from those of another symbol, or `None` for one guessed.
+    named: Option<Named<'a>>,
+    /// Where it is there, or `None` when that is not known.
+    defined_on: Option<ChangedLines>,
     search: CallerSearch,
 }
 
-/// How a symbol's callers were searched for.
-#[derive(Clone, Copy)]
+/// How a symbol's callers are searched for.
 enum CallerSearch {
-    Index,
+    /// In the index, which found these.
+    Index(Candidates),
     /// In the index, for a symbol the change removed, so the uses found are broken.
-    IndexAfterRemoval,
-    Grep,
+    IndexAfterRemoval(Candidates),
+    /// With `git grep`, besides those the index found, which all seem to mean another symbol.
+    /// Lines within `definitions`, those of the name in the new tree as far as they are
+    /// known, are no uses of it.
+    Grep { definitions: Vec<Located<RangeInclusive<u32>>>, indexed: Candidates },
+}
+
+/// Reads code from the trees of a change.
+struct Trees<'r> {
+    before: Option<SiteReader<'r>>,
+    after: SiteReader<'r>,
+}
+
+/// `symbol` of `file`, with the other changed files that use its name, and how its callers are
+/// searched for, or `None` for an added symbol, which has no callers yet.
+fn search<'a>(
+    store: &Store,
+    head: &IndexedTree,
+    file: &ChangedFile<'a>,
+    symbol: &'a ChangedSymbol,
+    changed_paths: &HashSet<&str>,
+    trees: &mut Trees<'_>,
+) -> Result<(TouchedSymbol, Option<Subject<'a>>), IndexError> {
+    let candidates = indexed_candidates(store, head, file, symbol)?;
+    let touched = TouchedSymbol {
+        path: file.path().to_owned(),
+        symbol: symbol.clone(),
+        used_in: candidates
+            .sites
+            .iter()
+            .map(|site| site.path.as_str())
+            .filter(|path| *path != file.path() && changed_paths.contains(path))
+            .map(str::to_owned)
+            .collect(),
+    };
+    if matches!(symbol.change, SymbolChange::Added { .. }) {
+        return Ok((touched, None));
+    }
+    let named = named(file, symbol, trees);
+    let reader = &mut trees.after;
+    let sites = uses::judged(store, head, reader, named.as_ref(), candidates.sites, false)?;
+    let candidates = Candidates { sites, ..candidates };
+    let subject = Subject::of_symbol(store, head, file, symbol, named, candidates)?;
+    Ok((touched, Some(subject)))
+}
+
+/// `symbol` of `file` as the lines that hold its name are compared with it, read from the
+/// tree that defines it.
+fn named<'a>(
+    file: &ChangedFile<'a>,
+    symbol: &'a ChangedSymbol,
+    trees: &mut Trees<'_>,
+) -> Option<Named<'a>> {
+    match symbol.change {
+        SymbolChange::Removed { .. } => {
+            Named::new(symbol, file.diff.old_path.as_deref()?, trees.before.as_mut()?)
+        }
+        _ => Named::new(symbol, file.path(), &mut trees.after),
+    }
 }
 
 impl<'a> Subject<'a> {
-    /// `None` for an added symbol, which has no callers yet.
-    fn of_symbol(home: &'a str, symbol: &'a ChangedSymbol) -> Option<Self> {
-        let search = match symbol.change {
-            SymbolChange::Added { .. } => return None,
-            SymbolChange::Modified { .. }
-            | SymbolChange::SignatureChanged { .. }
-            | SymbolChange::Changed { .. } => CallerSearch::Index,
-            SymbolChange::Removed { .. } => CallerSearch::IndexAfterRemoval,
+    /// `symbol` of `file`, for which the index found `candidates`. `git grep` searches too for
+    /// a constant or function when none of them may mean it, since the index knows only calls
+    /// and types, unless its name is defined in too many places for a word to tell.
+    fn of_symbol(
+        store: &Store,
+        head: &IndexedTree,
+        file: &ChangedFile<'a>,
+        symbol: &'a ChangedSymbol,
+        named: Option<Named<'a>>,
+        candidates: Candidates,
+    ) -> Result<Self, IndexError> {
+        let used_as_a_value = matches!(
+            symbol.kind,
+            DefinitionKind::Constant | DefinitionKind::Function | DefinitionKind::Method
+        );
+        let may_be_used = candidates.sites.iter().any(|site| site.meaning != Meaning::SeemsAnother);
+        let definitions = if used_as_a_value && !may_be_used {
+            let found =
+                head.definitions_named(store, &symbol.name, MAX_DEFINITIONS_PER_NAME + 1)?;
+            (found.len() <= MAX_DEFINITIONS_PER_NAME).then_some(found)
+        } else {
+            None
         };
-        Some(Subject { name: &symbol.name, home, search })
+        let search = match (definitions, &symbol.change) {
+            (Some(found), _) => CallerSearch::Grep {
+                definitions: found
+                    .into_iter()
+                    .map(|Located { path, item }| Located { path, item: item.lines })
+                    .collect(),
+                indexed: candidates,
+            },
+            (None, SymbolChange::Removed { .. }) => CallerSearch::IndexAfterRemoval(candidates),
+            (None, _) => CallerSearch::Index(candidates),
+        };
+        Ok(Subject {
+            name: &symbol.name,
+            home: file.path(),
+            named,
+            defined_on: Some(changed_lines(symbol)),
+            search,
+        })
     }
 
-    fn first_line(&self, more: &str) -> String {
-        let name = escape_for_prompt(self.name);
-        match self.search {
-            CallerSearch::Index => format!(
-                "Places that use the name {name}, matched by name only, so some may mean another \
-                 {name}{more}:"
-            ),
-            CallerSearch::IndexAfterRemoval => format!(
-                "Places that still use the name {name}, which this change removes, matched by \
-                 name only{more}:"
-            ),
-            CallerSearch::Grep => format!(
-                "Lines that hold the word {name}, found with git grep, so some may mean another \
-                 {name}{more}:"
-            ),
+    /// `function`, guessed in `file`.
+    fn guessed(file: &ChangedFile<'a>, function: &GuessedFunction<'a>) -> Self {
+        let own = file.diff.new_path.as_ref().zip(function.own_lines.as_ref());
+        let definitions =
+            own.map(|(path, lines)| Located { path: path.clone(), item: lines.clone() });
+        Subject {
+            name: function.name,
+            home: file.path(),
+            named: None,
+            defined_on: function
+                .own_lines
+                .clone()
+                .map(|lines| ChangedLines { side: Side::New, lines }),
+            search: CallerSearch::Grep {
+                definitions: definitions.into_iter().collect(),
+                indexed: Candidates { sites: Vec::new(), cut: false },
+            },
+        }
+    }
+
+    /// The sites that may use it, best first.
+    fn candidates(
+        &self,
+        store: &Store,
+        head: &IndexedTree,
+        reader: &mut SiteReader<'_>,
+        grepped: &HashMap<&str, WordMatches<'_>>,
+    ) -> Result<Candidates, IndexError> {
+        let mut candidates = match &self.search {
+            CallerSearch::Index(found) | CallerSearch::IndexAfterRemoval(found) => found.clone(),
+            CallerSearch::Grep { definitions, indexed } => {
+                let Candidates { mut sites, cut } = grepped_candidates(grepped, self, definitions);
+                let known: HashSet<(&str, u32)> =
+                    indexed.sites.iter().map(|site| (site.path.as_str(), site.line)).collect();
+                sites.retain(|site| !known.contains(&(site.path.as_str(), site.line)));
+                let mut sites =
+                    uses::judged(store, head, reader, self.named.as_ref(), sites, true)?;
+                sites.extend(indexed.sites.iter().cloned());
+                Candidates { sites, cut: cut || indexed.cut }
+            }
+        };
+        let folder = folder_of(self.home);
+        candidates.sites.sort_by(|a, b| site_rank(a, folder).cmp(&site_rank(b, folder)));
+        Ok(candidates)
+    }
+
+    /// Its callers among `candidates`, read from the new tree. `diff` is the whole change.
+    fn callers(
+        &self,
+        candidates: &Candidates,
+        diff: &[FileDiff],
+        reader: &mut SiteReader<'_>,
+    ) -> Callers {
+        let SitesRead { sites, others } = reader.call_sites(&candidates.sites, diff);
+        Callers {
+            name: self.name.to_owned(),
+            home: self.home.to_owned(),
+            defined_on: self.defined_on.clone(),
+            found: match self.search {
+                CallerSearch::Index(_) => FoundBy::Index,
+                CallerSearch::IndexAfterRemoval(_) => FoundBy::IndexAfterRemoval,
+                CallerSearch::Grep { .. } => FoundBy::Grep,
+            },
+            sites,
+            others,
+            cut: candidates.cut,
         }
     }
 }
 
 /// The sites that may use a symbol, each once, and whether the search stopped short of
 /// all of them.
+#[derive(Clone)]
 struct Candidates {
     sites: Vec<Site>,
     cut: bool,
@@ -785,129 +967,83 @@ fn indexed_candidates(
             path,
             line: item.line,
             call: item.kind == ReferenceKind::Call,
+            meaning: Meaning::Unknown,
         })
         .collect();
     Ok(Candidates { sites, cut })
 }
 
-/// Searches the new tree once for every function guessed in files the index does not
-/// read. `None` when there are none, or when git failed, which is added to `left_out`.
-fn grep_guessed_functions<'f>(
+/// Searches the new tree once for the name of every one of `subjects` that `git grep` is to
+/// find. Empty when there are none, or when git failed, which is added to `left_out`.
+fn grep_names<'s>(
     request: &Request<'_>,
-    files: &[ChangedFile<'f>],
+    subjects: &[Subject<'s>],
     time_limit: Duration,
     left_out: &mut Vec<LeftOut>,
-) -> Option<HashMap<&'f str, WordMatches<'f>>> {
-    let mut names: Vec<&'f str> = Vec::new();
-    for file in files.iter().filter(|file| !file.in_test_file) {
-        if let Found::Functions(functions) = &file.found {
-            names.extend(functions.iter().map(|function| function.name));
-        }
-    }
+) -> HashMap<&'s str, WordMatches<'s>> {
+    let mut names: Vec<&'s str> = subjects
+        .iter()
+        .filter(|subject| matches!(subject.search, CallerSearch::Grep { .. }))
+        .map(|subject| subject.name)
+        .collect();
     names.sort_unstable();
     names.dedup();
     if names.is_empty() {
-        return None;
+        return HashMap::new();
     }
     match request.repo.grep_words(request.head, &names, CANDIDATE_POOL, time_limit) {
-        Ok(search) => {
+        Ok(mut search) => {
             if search.stopped {
                 left_out.push(LeftOut::GrepStopped);
             }
-            Some(search.words.into_iter().map(|found| (found.word, found)).collect())
+            for found in &mut search.words {
+                found.lines.retain(|line| !request.excluded.contains_key(line.path.as_str()));
+            }
+            search.words.into_iter().map(|found| (found.word, found)).collect()
         }
         Err(error) => {
             left_out.push(LeftOut::Grep(error));
-            None
+            HashMap::new()
         }
     }
 }
 
-/// The lines holding the function's name, outside the function's own lines.
+/// The lines that hold the name of `subject`, outside `definitions`.
 fn grepped_candidates(
     grepped: &HashMap<&str, WordMatches<'_>>,
-    file: &ChangedFile<'_>,
-    function: &GuessedFunction<'_>,
+    subject: &Subject<'_>,
+    definitions: &[Located<RangeInclusive<u32>>],
 ) -> Candidates {
-    let Some(found) = grepped.get(function.name) else {
+    let Some(found) = grepped.get(subject.name) else {
         return Candidates { sites: Vec::new(), cut: false };
     };
-    let own_path = file.diff.new_path.as_deref();
+    let defines = |path: &str, line: u32| {
+        definitions.iter().any(|found| found.path == path && found.item.contains(&line))
+    };
     let sites = found
         .lines
         .iter()
-        .filter(|found| {
-            own_path != Some(found.path.as_str())
-                || !function.own_lines.as_ref().is_some_and(|own| own.contains(&found.line))
+        .filter(|found| !defines(&found.path, found.line))
+        .map(|found| Site {
+            path: found.path.clone(),
+            line: found.line,
+            call: false,
+            meaning: Meaning::Unknown,
         })
-        .map(|found| Site { path: found.path.clone(), line: found.line, call: false })
         .collect();
     Candidates { sites, cut: found.cut }
 }
 
-/// Ranks `candidates`, and adds an item with the excerpts of the first 3 sites that can be
-/// read and, when there are more, one with those of the next 2.
-fn push_caller_items(
-    items: &mut Vec<Item>,
-    reader: &mut SiteReader<'_>,
-    subject: &Subject<'_>,
-    candidates: Candidates,
-) {
-    let Candidates { mut sites, cut } = candidates;
-    let folder = folder_of(subject.home);
-    sites.sort_by(|a, b| site_rank(a, folder).cmp(&site_rank(b, folder)));
-    let excerpts = reader.excerpts(&sites);
-    if excerpts.is_empty() {
-        return;
-    }
-    let shown: usize = excerpts.iter().map(|excerpt| excerpt.sites).sum();
-    let not_shown = sites.len() - shown;
-    let more = match (not_shown, cut) {
-        (_, true) => format!(" ({not_shown} or more by name not shown)"),
-        (0, false) => String::new(),
-        (_, false) => format!(" ({not_shown} more by name not shown)"),
-    };
-    let mut first = Vec::new();
-    let mut rest = Vec::new();
-    let mut sites_first = 0;
-    for Excerpt { text, sites } in excerpts {
-        if sites_first < FIRST_CALLERS {
-            sites_first += sites;
-            first.push(text);
-        } else {
-            rest.push(text);
-        }
-    }
-    let name = escape_for_prompt(subject.name);
-    let home = escape_path(subject.home);
-    let paths = vec![subject.home.to_owned()];
-    let mut text = subject.first_line(&more);
-    for excerpt in first {
-        text.push('\n');
-        text.push_str(&excerpt);
-    }
-    items.push(Item::new(
-        Source::Callers,
-        format!("Callers of {name} ({home})"),
-        paths.clone(),
-        text,
-    ));
-    if !rest.is_empty() {
-        let mut text = format!("More places that use the name {name}:");
-        for excerpt in rest {
-            text.push('\n');
-            text.push_str(&excerpt);
-        }
-        items.push(Item::callers_beyond_first(
-            format!("More callers of {name} ({home})"),
-            paths,
-            text,
-        ));
-    }
-}
-
-fn site_rank<'s>(site: &'s Site, folder: &str) -> (bool, bool, bool, &'s str, u32) {
-    (is_test_path(&site.path), folder_of(&site.path) != folder, !site.call, &site.path, site.line)
+fn site_rank<'s>(site: &'s Site, folder: &str) -> impl Ord + use<'s> {
+    (
+        site.meaning,
+        !is_program(&site.path),
+        is_test_path(&site.path),
+        folder_of(&site.path) != folder,
+        !site.call,
+        &site.path,
+        site.line,
+    )
 }
 
 fn folder_of(path: &str) -> &str {
@@ -934,13 +1070,15 @@ impl Nearness {
     }
 }
 
-fn definitions_item(
+/// The definitions of what the lines `file` adds use, or `None` when it adds none or its
+/// new side is not indexed.
+fn definitions(
     store: &Store,
     head: &IndexedTree,
     file: &ChangedFile<'_>,
     changed_names: &HashSet<&str>,
-    left_out: &mut Vec<LeftOut>,
-) -> Result<Option<Item>, IndexError> {
+    reader: &mut SiteReader<'_>,
+) -> Result<Option<FileDefinitions>, IndexError> {
     let (Some(path), Found::Symbols(_)) = (file.diff.new_path.as_deref(), &file.found) else {
         return Ok(None);
     };
@@ -953,71 +1091,58 @@ fn definitions_item(
         .filter_map(|line| line.new_no)
         .collect();
     let (Some(&first), Some(&last)) = (added.first(), added.last()) else { return Ok(None) };
-    let references = head.references_in(store, path, first..=last)?;
-    let mut seen = HashSet::new();
-    let names: Vec<&str> = references
-        .iter()
-        .filter(|reference| added.contains(&reference.line))
-        .map(|reference| reference.name.as_str())
-        .filter(|name| !changed_names.contains(name) && seen.insert(*name))
-        .collect();
+    let mut used: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut at_name: HashMap<String, usize> = HashMap::new();
+    for reference in head.references_in(store, path, first..=last)? {
+        if !added.contains(&reference.line) {
+            continue;
+        }
+        let at = *at_name.entry(reference.name.clone()).or_insert(used.len());
+        if at == used.len() {
+            used.push((reference.name, Vec::new()));
+        }
+        used[at].1.push(reference.line);
+    }
+    let (mut unchanged, mut not_looked_up) = (0, 0);
+    used.retain(|(name, _)| {
+        if changed_names.contains(name.as_str()) {
+            return true;
+        }
+        unchanged += 1;
+        not_looked_up += usize::from(unchanged > MAX_NAMES_PER_FILE);
+        unchanged <= MAX_NAMES_PER_FILE
+    });
+    if not_looked_up > 0 {
+        reader.left_out.push(LeftOut::Names { path: path.to_owned(), count: not_looked_up });
+    }
 
-    let mut shown: Vec<(Nearness, usize, Located<Definition>)> = Vec::new();
-    let mut ambiguous = Vec::new();
-    for (order, name) in names.iter().take(MAX_NAMES_PER_FILE).enumerate() {
-        let found = head.definitions_named(store, name, MAX_DEFINITIONS_PER_NAME + 1)?;
-        if found.len() > MAX_DEFINITIONS_PER_NAME {
-            ambiguous.push(escape_for_prompt(name));
-            continue;
-        }
-        let Some(nearest) = found.iter().map(|found| Nearness::of(&found.path, path)).min() else {
-            continue;
-        };
-        shown.extend(
-            found
-                .into_iter()
-                .filter(|found| Nearness::of(&found.path, path) == nearest)
-                .map(|found| (nearest, order, found)),
-        );
-    }
-    shown.sort_by_key(|(nearness, order, _)| (*nearness, *order));
-    let names_with_signatures: HashSet<usize> = shown.iter().map(|(_, order, _)| *order).collect();
-    shown.truncate(MAX_SIGNATURES_PER_FILE);
-    let names_shown: HashSet<usize> = shown.iter().map(|(_, order, _)| *order).collect();
-    let not_shown = names.len().saturating_sub(MAX_NAMES_PER_FILE)
-        + names_with_signatures.difference(&names_shown).count();
-    if not_shown > 0 {
-        left_out.push(LeftOut::Names { path: path.to_owned(), count: not_shown });
-    }
-    if shown.is_empty() {
-        if !ambiguous.is_empty() {
-            left_out.push(LeftOut::Ambiguous { path: path.to_owned(), count: ambiguous.len() });
-        }
-        return Ok(None);
-    }
-    let mut lines: Vec<String> = shown
-        .iter()
-        .map(|(_, _, found)| {
-            format!(
-                "{}:{}  {}",
-                escape_path(&found.path),
-                found.item.lines.start(),
-                escape_for_prompt(&found.item.signature)
+    let mut names = Vec::new();
+    for (name, used_on) in used {
+        let found = head.definitions_named(store, &name, MAX_DEFINITIONS_PER_NAME + 1)?;
+        let defined = if found.len() > MAX_DEFINITIONS_PER_NAME {
+            Defined::InTooManyPlaces
+        } else {
+            let nearest = found.iter().map(|found| Nearness::of(&found.path, path)).min();
+            let Some(nearest) = nearest else { continue };
+            Defined::At(
+                found
+                    .into_iter()
+                    .filter(|found| Nearness::of(&found.path, path) == nearest)
+                    .map(|Located { path, item: Definition { lines, signature, .. } }| {
+                        let short = lines.clone().count() <= MAX_LINES_SHOWN_WHOLE;
+                        let whole = short.then(|| reader.lines(&path, &lines)).flatten();
+                        FoundDefinition { nearness: nearest, path, lines, signature, whole }
+                    })
+                    .collect(),
             )
-        })
-        .collect();
-    if !ambiguous.is_empty() {
-        lines.push(format!(
-            "Not shown, each defined in more than {MAX_DEFINITIONS_PER_NAME} places: {}",
-            ambiguous.join(", ")
-        ));
+        };
+        names.push(UsedName { name, used_on, defined });
     }
-    Ok(Some(Item::new(
-        Source::Definitions,
-        format!("Definitions used in {}", escape_path(path)),
-        vec![path.to_owned()],
-        lines.join("\n"),
-    )))
+    let all_ambiguous = names.iter().all(|used| matches!(used.defined, Defined::InTooManyPlaces));
+    if all_ambiguous && !names.is_empty() {
+        reader.left_out.push(LeftOut::Ambiguous { path: path.to_owned(), count: names.len() });
+    }
+    Ok(Some(FileDefinitions { path: path.to_owned(), names }))
 }
 
 #[cfg(test)]
@@ -1029,7 +1154,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::context::item::Tier;
+    use crate::context::item::{Item, Tier};
     use crate::git::CommitId;
 
     const T0: Timestamp = Timestamp::from_millis(1_700_000_000_000);
@@ -1071,8 +1196,8 @@ mod tests {
     }
 
     /// Commits `before`, then commits `after` on top, where `None` deletes a file, and
-    /// gathers the code context of the second commit.
-    fn gathered(before: &[(&str, &str)], after: &[(&str, Option<&str>)]) -> CodeContext {
+    /// gathers the code context of the second commit, reviewed in one call.
+    fn gathered(before: &[(&str, &str)], after: &[(&str, Option<&str>)]) -> Reviewed {
         let dir = TempDir::new().expect("temp dir");
         run_git(dir.path(), &["init", "-q", "-b", "main"]);
         let before: Vec<_> =
@@ -1081,11 +1206,14 @@ mod tests {
         let head = commit(dir.path(), after);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let files = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
-            .expect("changed files")
-            .reviewed;
+        let changed = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
+            .expect("changed files");
+        let files = changed.reviewed;
+        let tree = repo.files(&head).expect("files");
+        let paths = tree.files.iter().map(|file| file.path.as_str());
+        let excluded = changed.exclusions.excluded(&repo, paths).expect("excluded files");
         let mut store = Store::open_in_memory().expect("store");
-        let head_index = index::update_within(
+        let mut head_index = index::update_within(
             &mut store,
             &repo,
             &head,
@@ -1094,15 +1222,33 @@ mod tests {
             &mut index::Budget::for_review(),
         )
         .expect("index");
+        head_index.retain_paths(|path| !excluded.contains_key(path));
         let request = Request {
             repo: &repo,
             base: Some(&base),
             head: &head,
             head_index: &head_index,
+            excluded: &excluded,
             files: &files,
             now: T0,
         };
-        gather_within(&mut store, &request, LONG_ENOUGH, &mut index::Budget::for_review())
+        let code =
+            gather_within(&mut store, &request, LONG_ENOUGH, &mut index::Budget::for_review());
+        Reviewed::in_one_call(code, files)
+    }
+
+    /// The code context of a change, and the items a review of it in one call reads.
+    struct Reviewed {
+        files: Vec<FileDiff>,
+        items: Vec<Item>,
+        code: CodeContext,
+    }
+
+    impl Reviewed {
+        fn in_one_call(mut code: CodeContext, files: Vec<FileDiff>) -> Reviewed {
+            code.left_out.extend(code.items.definitions_past_cap(&[&files]));
+            Reviewed { items: code.items.about(&files, &files), files, code }
+        }
     }
 
     /// A function using more names than the index keeps for one file, so that a file holding
@@ -1112,17 +1258,20 @@ mod tests {
         format!("fn padding() {{ {calls}}}\n")
     }
 
-    fn shown(context: &CodeContext, source: Source) -> Vec<(&str, &str)> {
-        context
-            .items
+    fn shown(context: &Reviewed, source: Source) -> Vec<(&str, &str)> {
+        of_source(&context.items, source)
+    }
+
+    fn of_source(items: &[Item], source: Source) -> Vec<(&str, &str)> {
+        items
             .iter()
             .filter(|item| item.source() == source)
             .map(|item| (item.title(), item.text()))
             .collect()
     }
 
-    fn left_out(context: &CodeContext) -> Vec<String> {
-        context.left_out.iter().map(ToString::to_string).collect()
+    fn left_out(context: &Reviewed) -> Vec<String> {
+        context.code.left_out.iter().map(ToString::to_string).collect()
     }
 
     const TILL_BEFORE: &str = "\
@@ -1215,8 +1364,8 @@ mod tests {
         );
         assert!(shown(&context, Source::ChangedSymbols)[0].1.contains("function sample"));
         assert_eq!(shown(&context, Source::Callers), []);
-        assert_eq!(context.names_outside_tests("src/pay.rs"), [] as [String; 0]);
-        assert_eq!(context.names_outside_tests("tests/helpers.rs"), [] as [String; 0]);
+        assert_eq!(context.code.names_outside_tests("src/pay.rs"), [] as [String; 0]);
+        assert_eq!(context.code.names_outside_tests("tests/helpers.rs"), [] as [String; 0]);
     }
 
     #[test]
@@ -1242,7 +1391,7 @@ function unused, line 21 before the change: removed
   fn unused()"
             )]
         );
-        assert!(context.left_out.is_empty(), "{:?}", left_out(&context));
+        assert!(context.code.left_out.is_empty(), "{:?}", left_out(&context));
     }
 
     const TWO_NEWS_BEFORE: &str = "\
@@ -1483,6 +1632,414 @@ src/uses.rs:12
         );
     }
 
+    #[test]
+    fn a_changed_constant_and_a_function_passed_as_a_value_are_found_with_git_grep() {
+        let context = gathered(
+            &[
+                ("limits.py", "PAGE_SIZE = 50\n"),
+                (
+                    "worker.py",
+                    "from limits import (\n    PAGE_SIZE,\n)\n\n\n\n\ndef pages(rows):\n    return rows / PAGE_SIZE\n",
+                ),
+                ("handlers.py", "def handler(job):\n    return job.run()\n"),
+                ("pool.py", "from handlers import handler\n\n\n\n\nPOOL.submit(handler, job)\n"),
+            ],
+            &[
+                ("limits.py", Some("PAGE_SIZE = 500\n")),
+                ("handlers.py", Some("def handler(job):\n    return job.start()\n")),
+            ],
+        );
+
+        assert_eq!(
+            shown(&context, Source::Callers),
+            [
+                (
+                    "Callers of handler (handlers.py)",
+                    "\
+Lines that hold the word handler, found with git grep, so some may mean another handler:
+pool.py:6
+3  \t
+4  \t
+5  \t
+6  \tPOOL.submit(handler, job)"
+                ),
+                (
+                    "Callers of PAGE_SIZE (limits.py)",
+                    "\
+Lines that hold the word PAGE_SIZE, found with git grep, so some may mean another PAGE_SIZE:
+worker.py:9
+6  \t
+7  \t
+8  \tdef pages(rows):
+9  \t    return rows / PAGE_SIZE"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_a_javascript_import_lists_on_its_own_line_is_no_use_of_it() {
+        let context = gathered(
+            &[
+                ("src/invoice.js", "export function getInvoice(req) {\n  return 1;\n}\n"),
+                (
+                    "src/routes.js",
+                    "import {\n  getInvoice,\n} from './invoice';\n\n\n\n\nrouter.get('/', getInvoice);\n",
+                ),
+            ],
+            &[("src/invoice.js", Some("export function getInvoice(req) {\n  return 2;\n}\n"))],
+        );
+
+        assert_eq!(
+            shown(&context, Source::Callers),
+            [(
+                "Callers of getInvoice (src/invoice.js)",
+                "\
+Lines that hold the word getInvoice, found with git grep, so some may mean another getInvoice:
+src/routes.js:8
+5  \t
+6  \t
+7  \t
+8  \trouter.get('/', getInvoice);"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_function_without_calls_whose_name_is_defined_in_many_places_is_not_searched_for() {
+        let paths: Vec<String> = (0..6).map(|n| format!("src/part{n}.rs")).collect();
+        let mut before: Vec<(&str, &str)> =
+            paths.iter().map(|path| (path.as_str(), "fn setup() -> u32 { 1 }\n")).collect();
+        before.push(("src/words.rs", "const HELP: &str = \"setup\";\n"));
+
+        let context = gathered(&before, &[("src/part0.rs", Some("fn setup() -> u32 { 2 }\n"))]);
+
+        assert_eq!(shown(&context, Source::Callers), []);
+    }
+
+    /// Two functions far enough apart to change in a hunk each.
+    fn two_functions(first: &str, second: &str) -> String {
+        let between = "fn between() {}\n".repeat(20);
+        format!("fn first() {{\n    {first}\n}}\n{between}fn second() {{\n    {second}\n}}\n")
+    }
+
+    #[test]
+    fn a_call_reads_the_symbols_callers_and_definitions_of_its_own_piece_only() {
+        let context = gathered(
+            &[
+                ("src/two.rs", &two_functions("", "")),
+                ("src/uses.rs", "fn a() { first(); }\n\n\n\n\n\n\n\nfn b() { second(); }\n"),
+                ("src/steps.rs", "pub fn walk() {}\n\npub fn run() {}\n"),
+            ],
+            &[("src/two.rs", Some(&two_functions("walk();", "run();")))],
+        );
+        let [file] = &context.files[..] else { panic!("one file") };
+        assert_eq!(file.hunks.len(), 2);
+        let read_with = |hunk: usize| {
+            let piece = [FileDiff { hunks: vec![file.hunks[hunk].clone()], ..file.clone() }];
+            context.code.items.about(&piece, &piece)
+        };
+
+        for (hunk, own, other, used, unused) in
+            [(0, "first", "second", "walk", "run"), (1, "second", "first", "run", "walk")]
+        {
+            let items = read_with(hunk);
+
+            let symbols = of_source(&items, Source::ChangedSymbols);
+            assert!(symbols[0].1.contains(own) && !symbols[0].1.contains(other), "{symbols:?}");
+            let callers = of_source(&items, Source::Callers);
+            assert_eq!(callers.len(), 1, "{callers:?}");
+            assert_eq!(callers[0].0, format!("Callers of {own} (src/two.rs)"));
+            let definitions = of_source(&items, Source::Definitions);
+            assert!(
+                definitions[0].1.contains(used) && !definitions[0].1.contains(unused),
+                "{definitions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_definition_the_change_makes_is_left_out_only_of_the_call_whose_diff_shows_it() {
+        let context = gathered(
+            &[("src/two.rs", &two_functions("", ""))],
+            &[("src/two.rs", Some(&two_functions("step();", "first();")))],
+        );
+        let [file] = &context.files[..] else { panic!("one file") };
+        let second = [FileDiff { hunks: vec![file.hunks[1].clone()], ..file.clone() }];
+
+        assert_eq!(shown(&context, Source::Definitions), []);
+        assert_eq!(
+            of_source(&context.code.items.about(&second, &second), Source::Definitions),
+            [(
+                "Definitions used in src/two.rs",
+                "src/two.rs:1\n1  \tfn first() {\n2  \t    step();\n3  \t}"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_caller_is_left_out_only_of_the_call_whose_diff_shows_it() {
+        let uses: Vec<String> = (0..6).map(|n| format!("src/use{n}.rs")).collect();
+        let mut before =
+            vec![("src/pay.rs", LONE_REFUND_BEFORE), ("src/a.rs", "fn a() { refund(1); }\n")];
+        before.extend(uses.iter().map(|path| (path.as_str(), "fn u() { refund(2); }\n")));
+
+        let context = gathered(
+            &before,
+            &[
+                ("src/pay.rs", Some(LONE_REFUND_AFTER)),
+                ("src/a.rs", Some("fn a() { refund(3); }\n")),
+            ],
+        );
+
+        let paths = |items: &[Item]| {
+            let callers = of_source(items, Source::Callers);
+            let texts: Vec<&str> = callers.iter().flat_map(|(_, text)| text.lines()).collect();
+            let first = texts[0].to_owned();
+            let shown: Vec<String> = texts
+                .into_iter()
+                .filter(|line| line.starts_with("src/"))
+                .map(str::to_owned)
+                .collect();
+            (first, shown)
+        };
+        let (first_line, sites) = paths(&context.items);
+        assert!(first_line.contains("(1 more by name not shown)"), "{first_line}");
+        assert_eq!(
+            sites,
+            ["src/use0.rs:1", "src/use1.rs:1", "src/use2.rs:1", "src/use3.rs:1", "src/use4.rs:1"]
+        );
+        let pay: Vec<FileDiff> =
+            context.files.iter().filter(|file| file.path() == "src/pay.rs").cloned().collect();
+        let (first_line, sites) = paths(&context.code.items.about(&pay, &pay));
+        assert!(first_line.contains("(2 more by name not shown)"), "{first_line}");
+        assert_eq!(
+            sites,
+            ["src/a.rs:1", "src/use0.rs:1", "src/use1.rs:1", "src/use2.rs:1", "src/use3.rs:1"]
+        );
+    }
+
+    /// The places shown as callers of what a change to `home`, whose old and new contents are
+    /// given, changes, when the repository also holds `others`.
+    fn sites_used_in(home: &str, contents: [&str; 2], others: &[(&str, &str)]) -> Vec<String> {
+        let mut before = vec![(home, contents[0])];
+        before.extend(others);
+        let context = gathered(&before, &[(home, Some(contents[1]))]);
+        shown(&context, Source::Callers)
+            .iter()
+            .flat_map(|(_, text)| text.lines().skip(1))
+            .filter(|line| !line.contains('\t'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const SERVERS: [&str; 2] = [
+        "impl Server {\n    pub fn new() -> Server {\n        Server(1)\n    }\n}\n",
+        "impl Server {\n    pub fn new() -> Server {\n        Server(2)\n    }\n}\n",
+    ];
+    /// Uses of `new` that seem to mean another one than `Server::new`.
+    const OTHER_NEWS: [(&str, &str); 5] = [
+        ("src/b.rs", "fn b() { Limiter::new(); }\n"),
+        ("src/d.rs", "use std::process::Command;\nfn d() { Command::new(); }\n"),
+        ("src/i.rs", "fn i() { std::sync::Mutex::new(1); }\n"),
+        ("src/j.rs", "impl Limiter {\n    fn twice() { Self::new(); }\n}\n"),
+        ("src/k.rs", "use crate::server::Server as Http;\nfn k() { Http::new(); }\n"),
+    ];
+
+    #[test]
+    fn a_rust_path_through_the_symbols_type_comes_first_and_one_through_another_is_counted() {
+        let mut others = OTHER_NEWS.to_vec();
+        others.extend([
+            ("src/a.rs", "fn a() { <Server>::new(); }\n"),
+            ("src/z.rs", "fn z() { Server::new(); }\n"),
+        ]);
+        let mut before = vec![("src/server.rs", SERVERS[0])];
+        before.extend(&others);
+        let context = gathered(&before, &[("src/server.rs", Some(SERVERS[1]))]);
+        let callers = shown(&context, Source::Callers);
+
+        assert_eq!(sites_used_in("src/server.rs", SERVERS, &others), ["src/z.rs:1", "src/a.rs:1"]);
+        assert!(callers[0].1.contains("(5 more by name not shown)"), "{}", callers[0].1);
+    }
+
+    #[test]
+    fn places_that_seem_to_mean_another_symbol_are_shown_when_there_is_no_better_one() {
+        assert_eq!(
+            sites_used_in("src/server.rs", SERVERS, &OTHER_NEWS),
+            ["src/b.rs:1", "src/d.rs:2", "src/i.rs:1", "src/j.rs:2", "src/k.rs:2"]
+        );
+    }
+
+    #[test]
+    fn places_that_are_only_counted_are_reported_when_the_diff_shows_the_only_better_one() {
+        let caller = "fn a(count: u32) {\n    Server::new();\n}\n";
+        let changed = caller.replace("u32", "u64");
+        let context = gathered(
+            &[("src/server.rs", SERVERS[0]), ("src/a.rs", caller), OTHER_NEWS[0]],
+            &[("src/server.rs", Some(SERVERS[1])), ("src/a.rs", Some(&changed))],
+        );
+
+        assert_eq!(
+            shown(&context, Source::Callers),
+            [(
+                "Callers of new (src/server.rs)",
+                "The name new is also found in 1 other place, not shown, which may mean another new."
+            )]
+        );
+    }
+
+    #[test]
+    fn a_use_past_hundreds_of_another_symbols_is_still_found() {
+        let calls = "fn b() { Limiter::new(); }\n".repeat(300);
+        let sites = sites_used_in(
+            "src/server.rs",
+            SERVERS,
+            &[("src/b.rs", &calls), ("src/z.rs", "fn z() { Server::new(); }\n")],
+        );
+
+        assert_eq!(sites, ["src/z.rs:1"]);
+    }
+
+    #[test]
+    fn a_function_passed_as_a_value_is_found_when_the_index_knows_only_anothers_calls() {
+        let sites = sites_used_in(
+            "src/server.rs",
+            SERVERS,
+            &[
+                ("src/b.rs", "fn b() { Limiter::new(); }\n"),
+                ("src/c.rs", "fn c(v: Vec<u8>) { v.iter().map(Server::new); }\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["src/c.rs:1"]);
+    }
+
+    #[test]
+    fn a_path_through_the_implemented_trait_may_mean_the_symbol() {
+        let sites = sites_used_in(
+            "src/server.rs",
+            [
+                "impl Default for Server {\n    fn default() -> Server {\n        Server(1)\n    }\n}\n",
+                "impl Default for Server {\n    fn default() -> Server {\n        Server(2)\n    }\n}\n",
+            ],
+            &[
+                ("src/a.rs", "fn a() -> Server { Default::default() }\n"),
+                ("src/b.rs", "fn b() { String::default(); }\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["src/a.rs:1"]);
+    }
+
+    #[test]
+    fn a_removed_method_is_told_from_another_types_by_the_block_it_was_in() {
+        let sites = sites_used_in(
+            "src/server.rs",
+            [SERVERS[0], "impl Server {\n}\n"],
+            &[
+                ("src/a.rs", "fn a() { Server::new(); }\n"),
+                ("src/b.rs", "fn b() { Limiter::new(); }\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["src/a.rs:1"]);
+    }
+
+    #[test]
+    fn a_go_package_other_than_the_functions_own_comes_last() {
+        let go = |import: &str, call: &str| {
+            format!("package main\n\nimport {import}\n\nvar a = {call}\n")
+        };
+        let own = go("\"acme.dev/shop/limiter\"", "limiter.New()");
+        let aliased = go("errs \"acme.dev/shop/limiter\"", "errs.New()");
+        let errors = go("\"errors\"", "errors.New(\"b\")");
+        let contents = [
+            "package limiter\n\nfunc New() int {\n\treturn 1\n}\n",
+            "package limiter\n\nfunc New() int {\n\treturn 2\n}\n",
+        ];
+
+        let sites = sites_used_in(
+            "limiter/limiter.go",
+            contents,
+            &[("a.go", &aliased), ("b.go", &errors), ("c.go", &own)],
+        );
+        let only_errors = sites_used_in("limiter/limiter.go", contents, &[("b.go", &errors)]);
+
+        assert_eq!(sites, ["c.go:5", "a.go:5"]);
+        assert_eq!(only_errors, ["b.go:5"]);
+    }
+
+    #[test]
+    fn a_module_of_another_package_and_a_javascript_global_come_last() {
+        let codec = ["def loads(text):\n    return 1\n", "def loads(text):\n    return 2\n"];
+        let python = sites_used_in(
+            "shop/codec.py",
+            codec,
+            &[
+                ("a.py", "import shop\n\nshop.loads(1)\n"),
+                ("b.py", "import json\n\njson.loads(1)\n"),
+                ("c.py", "from shop import codec\n\ncodec.loads(1)\n"),
+            ],
+        );
+        let under_an_alias = sites_used_in(
+            "shop/codec.py",
+            codec,
+            &[
+                ("b.py", "codec.loads(1)\n"),
+                (
+                    "a.py",
+                    "try:\n    import shop.codec as json\nexcept ImportError:\n    import json\n\n\
+                 json.loads(1)\n",
+                ),
+            ],
+        );
+        let javascript = sites_used_in(
+            "src/codec.js",
+            [
+                "export function parse(text) {\n  return 1;\n}\n",
+                "export function parse(text) {\n  return 2;\n}\n",
+            ],
+            &[("a.js", "parse(1);\n"), ("b.ts", "JSON.parse(1);\n"), ("c.js", "codec.parse(1);\n")],
+        );
+
+        assert_eq!(python, ["c.py:3", "a.py:3"]);
+        assert_eq!(under_an_alias, ["b.py:1", "a.py:6"]);
+        assert_eq!(javascript, ["c.js:1", "a.js:1"]);
+    }
+
+    #[test]
+    fn a_line_that_requires_or_renames_a_value_is_a_use() {
+        let sites = sites_used_in(
+            "auth.js",
+            [
+                "export function verify(req) {\n  return 1;\n}\n",
+                "export function verify(req) {\n  return 2;\n}\n",
+            ],
+            &[
+                ("a.js", "module.exports.handler = require('./auth').verify;\n"),
+                ("b.js", "import { verify as check } from './auth';\ncheck(1);\n"),
+                ("c.js", "const { verify } = require('./auth');\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["a.js:1", "b.js:1"]);
+    }
+
+    #[test]
+    fn code_comes_before_text_and_vendored_files_are_left_out() {
+        let sites = sites_used_in(
+            "src/cfg.rs",
+            ["pub const MAX_CONN: u32 = 5;\n", "pub const MAX_CONN: u32 = 6;\n"],
+            &[
+                ("A.md", "MAX_CONN\n"),
+                ("vendor/x/use.rs", "fn f() { g(MAX_CONN) }\n"),
+                ("zed/use.rs", "fn f() { g(MAX_CONN) }\n"),
+            ],
+        );
+
+        assert_eq!(sites, ["zed/use.rs:1", "A.md:1"]);
+    }
+
     const SHOP_BEFORE: &str = "\
 class Shop
   def pay(amount)
@@ -1584,35 +2141,77 @@ pub fn checkout(total: u32) -> u32 {
             [(
                 "Definitions used in src/shop/checkout.rs",
                 "\
-src/shop/checkout.rs:1  fn helper(x: u32) -> u32
-src/shop/tax.rs:1  pub fn tax(x: u32) -> u32
-src/far/far.rs:1  pub fn far(x: u32) -> u32
+src/shop/checkout.rs:1
+1  \tfn helper(x: u32) -> u32 {
+2  \t    x
+3  \t}
+src/shop/tax.rs:1
+1  \tpub fn tax(x: u32) -> u32 { x }
+src/far/far.rs:1
+1  \tpub fn far(x: u32) -> u32 { x }
 Not shown, each defined in more than 5 places: new"
             )]
         );
-        assert!(context.left_out.is_empty(), "{:?}", left_out(&context));
+        assert!(context.code.left_out.is_empty(), "{:?}", left_out(&context));
     }
 
     #[test]
-    fn signatures_past_the_first_ten_are_left_out_and_said_so() {
+    fn a_short_definition_is_shown_whole_and_a_long_one_by_its_signature_unless_the_diff_has_it() {
+        let long = format!("pub fn audit() {{\n{}}}\n", "    step();\n".repeat(11));
+        let context = gathered(
+            &[
+                ("src/log.rs", "pub fn error(fields: &Fields) {\n    print(fields.all());\n}\n"),
+                ("src/fields.rs", "pub struct Fields {\n    pub card: String,\n}\n"),
+                ("src/audit.rs", long.as_str()),
+                ("src/pay.rs", "fn cap() -> u32 {\n    1\n}\npub fn pay() {}\n"),
+            ],
+            &[(
+                "src/pay.rs",
+                Some(
+                    "fn cap() -> u32 {\n    1\n}\npub fn pay(fields: Fields) {\n    \
+                     error(&fields);\n    audit();\n    cap();\n}\n",
+                ),
+            )],
+        );
+
+        assert_eq!(
+            shown(&context, Source::Definitions),
+            [(
+                "Definitions used in src/pay.rs",
+                "\
+src/fields.rs:1
+1  \tpub struct Fields {
+2  \t    pub card: String,
+3  \t}
+src/log.rs:1
+1  \tpub fn error(fields: &Fields) {
+2  \t    print(fields.all());
+3  \t}
+src/audit.rs:1  pub fn audit()"
+            )]
+        );
+    }
+
+    #[test]
+    fn definitions_past_the_first_ten_are_left_out_and_said_so() {
         let helpers =
             (0..12).map(|n| format!("fn h{n:02}() -> u32 {{ 0 }}\n")).collect::<Vec<_>>().concat();
         let calls: String = (0..12).map(|n| format!("h{n:02}()")).collect::<Vec<_>>().join(" + ");
-        let before = format!("{helpers}fn total() -> u32 {{\n    0\n}}\n");
-        let after = format!("{helpers}fn total() -> u32 {{\n    {calls}\n}}\n");
+        let before = format!("{helpers}\n\n\nfn total() -> u32 {{\n    0\n}}\n");
+        let after = format!("{helpers}\n\n\nfn total() -> u32 {{\n    {calls}\n}}\n");
 
         let context =
             gathered(&[("src/sum.rs", before.as_str())], &[("src/sum.rs", Some(after.as_str()))]);
 
         let definitions = shown(&context, Source::Definitions);
         let lines: Vec<&str> = definitions[0].1.lines().collect();
-        assert_eq!(lines.len(), 10);
-        assert_eq!(lines[0], "src/sum.rs:1  fn h00() -> u32");
-        assert_eq!(lines[9], "src/sum.rs:10  fn h09() -> u32");
+        assert_eq!(lines.len(), 20);
+        assert_eq!(lines[..2], ["src/sum.rs:1", "1  \tfn h00() -> u32 { 0 }"]);
+        assert_eq!(lines[18..], ["src/sum.rs:10", "10  \tfn h09() -> u32 { 0 }"]);
         assert_eq!(
             left_out(&context),
             ["src/sum.rs: names its new lines use whose definitions are not shown, past the \
-                 first 30 names or 10 signatures: 2 of them"]
+                 first 30 names or 10 definitions: 2 of them"]
         );
     }
 
@@ -1627,7 +2226,7 @@ Not shown, each defined in more than 5 places: new"
         );
 
         assert!(context.items.is_empty(), "{:?}", context.items);
-        assert!(context.left_out.is_empty(), "{:?}", left_out(&context));
+        assert!(context.code.left_out.is_empty(), "{:?}", left_out(&context));
     }
 
     #[test]
@@ -1651,6 +2250,11 @@ Lines that hold the word refund, found with git grep, so some may mean another r
 src/use.rs:1
 1  \tfn run() { refund(1); }"
             )]
+        );
+        assert_eq!(
+            left_out(&context),
+            ["src/huge.rs: it was too large or too slow to parse, so its changed symbols, the \
+              definitions it uses and the tests that reference them are not shown"]
         );
     }
 
@@ -1843,11 +2447,11 @@ method new, line 2 before the change: removed
     }
 
     const SHOP_CALLING_BEFORE: &str = "\
-class Shop
-  def pay(amount)
-    refund(amount)
-  end
+def close(amount)
+  refund(amount)
+end
 
+class Shop
   def refund(amount)
     amount - 1
   end
@@ -1855,11 +2459,11 @@ end
 ";
 
     const SHOP_CALLING_AFTER: &str = "\
-class Shop
-  def pay(amount)
-    refund(amount)
-  end
+def close(amount)
+  refund(amount)
+end
 
+class Shop
   def refund(amount)
     amount - 2
   end
@@ -1867,7 +2471,7 @@ end
 ";
 
     #[test]
-    fn a_caller_in_the_same_file_outside_the_function_is_found_with_git_grep() {
+    fn a_caller_in_the_same_file_outside_the_diff_is_found_with_git_grep() {
         let context = gathered(
             &[("lib/shop.rb", SHOP_CALLING_BEFORE)],
             &[("lib/shop.rb", Some(SHOP_CALLING_AFTER))],
@@ -1879,13 +2483,12 @@ end
                 "Callers of refund (lib/shop.rb)",
                 "\
 Lines that hold the word refund, found with git grep, so some may mean another refund:
-lib/shop.rb:3
-1  \tclass Shop
-2  \t  def pay(amount)
-3  \t    refund(amount)
-4  \t  end
-5  \t
-6  \t  def refund(amount)"
+lib/shop.rb:2
+1  \tdef close(amount)
+2  \t  refund(amount)
+3  \tend
+4  \t
+5  \tclass Shop"
             )]
         );
     }
@@ -1991,7 +2594,10 @@ end
 
         assert_eq!(
             shown(&context, Source::Definitions),
-            [("Definitions used in src/pay/till.rs", "src/pay/till.rs:1  fn fee() -> u32")]
+            [(
+                "Definitions used in src/pay/till.rs",
+                "src/pay/till.rs:1\n1  \tfn fee() -> u32 {\n2  \t    1\n3  \t}"
+            )]
         );
     }
 
@@ -2027,11 +2633,14 @@ end
         let head = commit(dir.path(), &[("src/pay.rs", Some(LONE_REFUND_AFTER))]);
         let repo = Repo::discover(dir.path()).expect("discover");
         let head_id: CommitId = head.parse().expect("commit id");
-        let files = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
-            .expect("changed files")
-            .reviewed;
+        let changed = crate::context::changed_files(&repo, &crate::queue::Target::Commit(head_id))
+            .expect("changed files");
+        let files = changed.reviewed;
+        let tree = repo.files(&head).expect("files");
+        let paths = tree.files.iter().map(|file| file.path.as_str());
+        let excluded = changed.exclusions.excluded(&repo, paths).expect("excluded files");
         let mut store = Store::open_in_memory().expect("store");
-        let head_index = index::update_within(
+        let mut head_index = index::update_within(
             &mut store,
             &repo,
             &head,
@@ -2040,18 +2649,21 @@ end
             &mut index::Budget::for_review(),
         )
         .expect("index");
+        head_index.retain_paths(|path| !excluded.contains_key(path));
         let missing = "0123456789012345678901234567890123456789";
         let request = Request {
             repo: &repo,
             base: Some(missing),
             head: &head,
             head_index: &head_index,
+            excluded: &excluded,
             files: &files,
             now: T0,
         };
 
-        let context =
+        let code =
             gather_within(&mut store, &request, LONG_ENOUGH, &mut index::Budget::for_review());
+        let context = Reviewed::in_one_call(code, files.clone());
 
         assert_eq!(
             shown(&context, Source::ChangedSymbols),

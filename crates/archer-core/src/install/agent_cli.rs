@@ -56,9 +56,7 @@ impl Program {
     pub(super) fn find(name: &str, cli: AgentCli<'_>, outside: &[&Path]) -> Option<Self> {
         let folders = process::search_folders(cli.search_path, outside);
         let path = process::find_in(name, &folders)?;
-        // Only a folder whose name holds the separator cannot be joined, and it cannot be
-        // on a `PATH` either.
-        let search_path = std::env::join_paths(&folders).unwrap_or_default();
+        let search_path = process::path_of(&folders);
         Some(Self { path, search_path, time_limit: cli.time_limit, env: Vec::new() })
     }
 

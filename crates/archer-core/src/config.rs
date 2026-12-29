@@ -1,5 +1,7 @@
 //! Configuration: defaults, the global and repository files, and environment overrides.
 
+mod reviewer;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
@@ -8,6 +10,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use reviewer::{ChooseReviewerError, choose_reviewer};
 use serde::Deserialize;
 
 use crate::context::analyzers::Analyzer;
@@ -16,6 +19,7 @@ use crate::escape;
 use crate::finding::{MinConfidence, Severity, Threshold};
 use crate::git::{Blob, BlobError, GitError, Repo};
 use crate::glob::Glob;
+use crate::hosted::Provider;
 use crate::paths::{DEFAULT_NOTES_DIR, Paths, REPO_CONFIG, repo_config};
 use crate::queue::Target;
 
@@ -23,9 +27,11 @@ const DEFAULT_MODEL_NAME: &str = "qwen2.5-coder:14b";
 const DEFAULT_MODEL_URL: &str = "http://127.0.0.1:11434";
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CONTEXT_TOKENS: u32 = 16_384;
+/// The window each call of a hosted model is planned for: room for almost any commit whole,
+/// and a bound on what one call can cost.
+const HOSTED_CONTEXT_TOKENS: u32 = 100_000;
 const DEFAULT_MAX_FINDINGS_PER_COMMIT: u32 = 5;
 const DEFAULT_WAIT_SECS: u64 = 540;
-const DEFAULT_MIN_SEVERITY: Severity = Severity::Medium;
 const DEFAULT_DESKTOP_NOTIFICATIONS: bool = false;
 const DEFAULT_MAX_ROUNDS: u32 = 2;
 const DEFAULT_GIT_NOTES: bool = false;
@@ -34,6 +40,8 @@ const DEFAULT_EMBED_MODEL: &str = "nomic-embed-text";
 const DEFAULT_ANALYZER_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_REVIEW_CACHE: bool = true;
 const DEFAULT_REVIEW_REFUTE: bool = false;
+const DEFAULT_REQUEST_CHECK: bool = false;
+const DEFAULT_REQUEST_CHECK_PROVIDER: Provider = Provider::Claude;
 const DEFAULT_TIME_BUDGET_SECS: u64 = 240;
 
 const MODEL_URL_SCHEME: &str = "http://";
@@ -71,18 +79,23 @@ pub struct Config {
     pub(crate) analyzers: AnalyzersConfig,
     /// How the review engine asks the model.
     pub(crate) review: ReviewConfig,
+    /// Whether finished turns are compared with what you asked for.
+    pub request_check: RequestCheckConfig,
 }
 
 /// The `[model]` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelConfig {
-    /// The Ollama model tag.
+    /// Whose hosted model reviews in place of the local one; `None` for the local one.
+    pub provider: Option<Provider>,
+    /// The Ollama model tag, or the provider's model.
     pub name: String,
-    /// The Ollama server's base URL, always `http://`.
+    /// The Ollama server's base URL, always `http://`. A hosted model has none.
     pub url: String,
     /// How long one model call may take.
     pub timeout: Duration,
-    /// The context window requested from the model (`num_ctx`).
+    /// The context window a call is planned for, which is also requested from Ollama
+    /// (`num_ctx`).
     pub context_tokens: u32,
 }
 
@@ -148,6 +161,16 @@ pub(crate) struct ReviewConfig {
     pub(crate) refute: bool,
     /// How long one job may take, from when it starts running, its context included.
     pub(crate) time_budget: Duration,
+}
+
+/// The `[request_check]` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCheckConfig {
+    /// Whether the commits of an agent's finished turn are sent, with your requests and the
+    /// agent's report, to a hosted model.
+    pub enabled: bool,
+    /// Whose hosted model: the one that reviews commits, unless you choose another.
+    pub provider: Provider,
 }
 
 /// Something in a config file that was ignored rather than rejected.
@@ -629,6 +652,9 @@ fn resolve(
         if let Some(review) = user.review {
             settings.apply_review(review, &origin);
         }
+        if let Some(request_check) = user.request_check {
+            settings.apply_request_check(request_check, &origin);
+        }
     }
 
     if let Some((file, text)) = repo {
@@ -642,6 +668,7 @@ fn resolve(
         for (table, keys, reason) in [
             ("model", repo.model, UserOnlyReason::ChoosesAModel),
             ("context", repo.context, UserOnlyReason::TurnsOnTheNetwork),
+            ("request_check", repo.request_check, UserOnlyReason::ChoosesAModel),
         ] {
             warnings.extend(
                 keys.into_iter()
@@ -748,6 +775,7 @@ struct UserFile {
     instructions: Option<InstructionsTable>,
     analyzers: Option<AnalyzersTable>,
     review: Option<ReviewTable>,
+    request_check: Option<RequestCheckTable>,
 }
 
 /// Untrusted: it arrives with `git clone`, so what only the user may set is kept only to
@@ -762,11 +790,13 @@ struct RepoFile {
     instructions: Option<InstructionsTable>,
     analyzers: Option<AnalyzersTable>,
     review: Option<RepoReviewTable>,
+    request_check: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelTable {
+    provider: Option<Provider>,
     name: Option<String>,
     url: Option<String>,
     timeout_secs: Option<u64>,
@@ -826,6 +856,13 @@ struct ReviewTable {
     time_budget_secs: Option<u64>,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestCheckTable {
+    enabled: Option<bool>,
+    provider: Option<Provider>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoReviewTable {
@@ -852,6 +889,7 @@ impl<T> Setting<T> {
 }
 
 struct Settings {
+    provider: Setting<Option<Provider>>,
     model_name: Setting<String>,
     model_url: Setting<String>,
     timeout_secs: Setting<u64>,
@@ -874,19 +912,22 @@ struct Settings {
     review_cache: Setting<bool>,
     review_refute: Setting<bool>,
     time_budget_secs: Setting<u64>,
+    request_check: Setting<bool>,
+    request_check_provider: Setting<Option<Provider>>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            provider: Setting::built_in(None),
             model_name: Setting::built_in(DEFAULT_MODEL_NAME.to_owned()),
             model_url: Setting::built_in(DEFAULT_MODEL_URL.to_owned()),
             timeout_secs: Setting::built_in(DEFAULT_TIMEOUT_SECS),
             context_tokens: Setting::built_in(DEFAULT_CONTEXT_TOKENS),
             max_findings_per_commit: Setting::built_in(DEFAULT_MAX_FINDINGS_PER_COMMIT),
             wait_secs: Setting::built_in(DEFAULT_WAIT_SECS),
-            min_severity: Setting::built_in(DEFAULT_MIN_SEVERITY),
-            min_confidence: Setting::built_in(MinConfidence::DEFAULT),
+            min_severity: Setting::built_in(Threshold::DEFAULT.min_severity),
+            min_confidence: Setting::built_in(Threshold::DEFAULT.min_confidence),
             desktop_notifications: Setting::built_in(DEFAULT_DESKTOP_NOTIFICATIONS),
             max_rounds: Setting::built_in(DEFAULT_MAX_ROUNDS),
             git_notes: Setting::built_in(DEFAULT_GIT_NOTES),
@@ -900,13 +941,16 @@ impl Default for Settings {
             review_cache: Setting::built_in(DEFAULT_REVIEW_CACHE),
             review_refute: Setting::built_in(DEFAULT_REVIEW_REFUTE),
             time_budget_secs: Setting::built_in(DEFAULT_TIME_BUDGET_SECS),
+            request_check: Setting::built_in(DEFAULT_REQUEST_CHECK),
+            request_check_provider: Setting::built_in(None),
         }
     }
 }
 
 impl Settings {
     fn apply_model(&mut self, table: ModelTable, origin: &Origin) {
-        let ModelTable { name, url, timeout_secs, context_tokens } = table;
+        let ModelTable { provider, name, url, timeout_secs, context_tokens } = table;
+        self.provider.apply(provider.map(Some), origin);
         self.model_name.apply(name, origin);
         self.model_url.apply(url, origin);
         self.timeout_secs.apply(timeout_secs, origin);
@@ -1007,8 +1051,15 @@ impl Settings {
         self.time_budget_secs.apply(time_budget_secs, origin);
     }
 
+    fn apply_request_check(&mut self, table: RequestCheckTable, origin: &Origin) {
+        let RequestCheckTable { enabled, provider } = table;
+        self.request_check.apply(enabled, origin);
+        self.request_check_provider.apply(provider.map(Some), origin);
+    }
+
     fn validate(self) -> Result<Config, ConfigError> {
         let Self {
+            provider,
             model_name,
             model_url,
             timeout_secs,
@@ -1030,34 +1081,9 @@ impl Settings {
             review_cache,
             review_refute,
             time_budget_secs,
+            request_check,
+            request_check_provider,
         } = self;
-        let name = check(
-            "model.name",
-            model_name,
-            |name| !name.is_empty() && !has_whitespace_or_control(name),
-            "must be non-empty and contain no whitespace or control characters".to_owned(),
-        )?;
-        let url = check(
-            "model.url",
-            model_url,
-            |url| is_http_url_with_host(url),
-            format!(
-                "must be {MODEL_URL_SCHEME} followed by a host, with no spaces, \
-                 such as {DEFAULT_MODEL_URL}"
-            ),
-        )?;
-        let timeout_secs = check(
-            "model.timeout_secs",
-            timeout_secs,
-            |secs| TIMEOUT_SECS_RANGE.contains(secs),
-            range_requirement(&TIMEOUT_SECS_RANGE),
-        )?;
-        let context_tokens = check(
-            "model.context_tokens",
-            context_tokens,
-            |tokens| CONTEXT_TOKENS_RANGE.contains(tokens),
-            range_requirement(&CONTEXT_TOKENS_RANGE),
-        )?;
         let notes_dir = check(
             "notes.dir",
             notes_dir,
@@ -1080,12 +1106,13 @@ impl Settings {
         let analyzers =
             validate_analyzers(disabled_analyzers, repo_disabled_analyzers, analyzer_timeout_secs)?;
         Ok(Config {
-            model: ModelConfig {
-                name,
-                url,
-                timeout: Duration::from_secs(timeout_secs),
+            model: validate_model(
+                provider.value,
+                model_name,
+                model_url,
+                timeout_secs,
                 context_tokens,
-            },
+            )?,
             delivery: validate_delivery(
                 max_findings_per_commit,
                 wait_secs,
@@ -1105,8 +1132,62 @@ impl Settings {
             instructions: InstructionsConfig { extra: extra_instructions },
             analyzers,
             review: validate_review(review_cache.value, review_refute.value, time_budget_secs)?,
+            request_check: RequestCheckConfig {
+                enabled: request_check.value,
+                provider: request_check_provider
+                    .value
+                    .or(provider.value)
+                    .unwrap_or(DEFAULT_REQUEST_CHECK_PROVIDER),
+            },
         })
     }
+}
+
+fn validate_model(
+    provider: Option<Provider>,
+    model_name: Setting<String>,
+    model_url: Setting<String>,
+    timeout_secs: Setting<u64>,
+    context_tokens: Setting<u32>,
+) -> Result<ModelConfig, ConfigError> {
+    let name = check(
+        "model.name",
+        model_name,
+        |name| !name.is_empty() && !has_whitespace_or_control(name),
+        "must be non-empty and contain no whitespace or control characters".to_owned(),
+    )?;
+    let url = check(
+        "model.url",
+        model_url,
+        |url| is_http_url_with_host(url),
+        format!(
+            "must be {MODEL_URL_SCHEME} followed by a host, with no spaces, \
+             such as {DEFAULT_MODEL_URL}"
+        ),
+    )?;
+    let timeout_secs = check(
+        "model.timeout_secs",
+        timeout_secs,
+        |secs| TIMEOUT_SECS_RANGE.contains(secs),
+        range_requirement(&TIMEOUT_SECS_RANGE),
+    )?;
+    let context_tokens = check(
+        "model.context_tokens",
+        context_tokens,
+        |tokens| CONTEXT_TOKENS_RANGE.contains(tokens),
+        range_requirement(&CONTEXT_TOKENS_RANGE),
+    )?;
+    let (name, context_tokens) = match provider {
+        Some(provider) => (provider.model().to_owned(), HOSTED_CONTEXT_TOKENS),
+        None => (name, context_tokens),
+    };
+    Ok(ModelConfig {
+        provider,
+        name,
+        url,
+        timeout: Duration::from_secs(timeout_secs),
+        context_tokens,
+    })
 }
 
 fn validate_delivery(
@@ -1275,13 +1356,15 @@ fn range_requirement<T: fmt::Display>(range: &RangeInclusive<T>) -> String {
 mod tests {
     use super::{
         AnalyzersConfig, Config, ConfigError, ConfigWarning, ContextConfig, DeliveryConfig,
-        InstructionsConfig, Loaded, LoweredMinimum, ModelConfig, NotesConfig, Origin, ReviewConfig,
-        UserOnlyReason, head_revision, load_at_resolved, load_for_target, load_from, resolve,
+        HOSTED_CONTEXT_TOKENS, InstructionsConfig, Loaded, LoweredMinimum, ModelConfig,
+        NotesConfig, Origin, RequestCheckConfig, ReviewConfig, UserOnlyReason, head_revision,
+        load_at_resolved, load_for_target, load_from, resolve,
     };
     use crate::context::analyzers::Analyzer;
     use crate::finding::{MinConfidence, Severity, Threshold};
     use crate::git::Repo;
     use crate::glob::Glob;
+    use crate::hosted::Provider;
     use crate::queue::Target;
     use std::collections::{BTreeSet, HashMap};
     use std::fs;
@@ -1301,6 +1384,7 @@ mod tests {
     fn defaults() -> Config {
         Config {
             model: ModelConfig {
+                provider: None,
                 name: "qwen2.5-coder:14b".to_owned(),
                 url: "http://127.0.0.1:11434".to_owned(),
                 timeout: Duration::from_secs(300),
@@ -1332,6 +1416,7 @@ mod tests {
                 refute: false,
                 time_budget: Duration::from_secs(240),
             },
+            request_check: RequestCheckConfig { enabled: false, provider: Provider::Claude },
         }
     }
 
@@ -1901,9 +1986,9 @@ mod tests {
     }
 
     #[test]
-    fn the_minimum_confidence_is_0_9_unless_your_global_file_sets_it() {
-        assert_eq!(defaults().delivery.threshold.min_confidence, confidence(0.9));
-        for (set, expected) in [("0.5", 0.5), ("0.75", 0.75), ("1.0", 1.0), ("1", 1.0)] {
+    fn the_minimum_confidence_is_0_5_unless_your_global_file_sets_it() {
+        assert_eq!(defaults().delivery.threshold.min_confidence, confidence(0.5));
+        for (set, expected) in [("0", 0.0), ("0.75", 0.75), ("1.0", 1.0), ("1", 1.0)] {
             let text = format!("[delivery]\nmin_confidence = {set}\n");
             let config = global_only(&text).unwrap().config;
             assert_eq!(config.delivery.threshold.min_confidence, confidence(expected), "{set}");
@@ -1911,18 +1996,18 @@ mod tests {
     }
 
     #[test]
-    fn a_minimum_confidence_outside_0_5_to_1_is_refused() {
-        for set in ["0.49", "1.01", "-1", "nan"] {
+    fn a_minimum_confidence_outside_0_to_1_is_refused() {
+        for set in ["-0.01", "1.01", "-1", "nan"] {
             assert_global_rejects(
                 &format!("[delivery]\nmin_confidence = {set}\n"),
                 "delivery.min_confidence",
             );
         }
         assert_global_rejects_with(
-            "[delivery]\nmin_confidence = 0.3\n",
+            "[delivery]\nmin_confidence = 50\n",
             &format!(
-                "invalid delivery.min_confidence = 0.3 from {GLOBAL}: 0.3 is not a minimum \
-                 confidence; it must be between 0.5 and 1"
+                "invalid delivery.min_confidence = 50.0 from {GLOBAL}: 50 is not a minimum \
+                 confidence; it must be between 0 and 1"
             ),
         );
         let error = global_only("[delivery]\nmin_confidence = \"high\"\n").unwrap_err();
@@ -1930,8 +2015,8 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_minimum_confidence_outside_0_5_to_1_names_that_file() {
-        for set in ["1.5", "0.3"] {
+    fn a_repository_minimum_confidence_outside_0_to_1_names_that_file() {
+        for set in ["1.5", "-0.3"] {
             let text = format!("[delivery]\nmin_confidence = {set}\n");
             let error = resolve(None, Some((Path::new(REPO), &text)), env(&[])).unwrap_err();
 
@@ -1984,7 +2069,7 @@ mod tests {
             "ignored `delivery.min_confidence = 0.6` in /src/shop/.archer/config.toml: a \
              repository may only raise it, and yours is 0.8"
         );
-        let alone = repo_only("[delivery]\nmin_confidence = 0.7\n");
+        let alone = repo_only("[delivery]\nmin_confidence = 0.4\n");
         assert_eq!(alone.config, defaults());
         assert_eq!(alone.warnings.len(), 1, "{:?}", alone.warnings);
         assert_eq!(
@@ -2258,6 +2343,57 @@ mod tests {
         assert_eq!(
             loaded.warnings,
             [ignored("context.github_issues", UserOnlyReason::TurnsOnTheNetwork)]
+        );
+    }
+
+    #[test]
+    fn only_your_own_file_chooses_a_hosted_model() {
+        let text = "[model]\nprovider = \"codex\"\nname = \"mine:7b\"\ncontext_tokens = 8192\n";
+
+        let yours = resolve(Some((Path::new("/config.toml"), text)), None, env(&[])).unwrap();
+        let cloned = repo_only("[model]\nprovider = \"codex\"\n");
+
+        let ModelConfig { provider, name, context_tokens, .. } = yours.config.model;
+        assert_eq!(
+            (provider, name.as_str(), context_tokens),
+            (Some(Provider::Codex), "gpt-6-luna", HOSTED_CONTEXT_TOKENS)
+        );
+        assert_eq!(cloned.config, defaults());
+        assert_eq!(cloned.warnings, [ignored("model.provider", UserOnlyReason::ChoosesAModel)]);
+    }
+
+    #[test]
+    fn a_provider_archer_does_not_know_is_refused_with_those_it_does() {
+        let text = "[model]\nprovider = \"gemini\"\n";
+
+        let error = resolve(Some((Path::new("/config.toml"), text)), None, env(&[])).unwrap_err();
+
+        let error = error.to_string();
+        assert!(error.contains("claude") && error.contains("codex"), "{error}");
+    }
+
+    #[test]
+    fn only_your_own_file_turns_the_request_check_on() {
+        let text = "[request_check]\nenabled = true\nprovider = \"codex\"\n";
+        let by_default = "[request_check]\nenabled = true\n";
+
+        let yours = resolve(Some((Path::new("/config.toml"), text)), None, env(&[])).unwrap();
+        let cloned = repo_only(text);
+
+        let RequestCheckConfig { enabled, provider } = yours.config.request_check;
+        assert_eq!((enabled, provider), (true, Provider::Codex));
+        let file = Some((Path::new("/config.toml"), by_default));
+        let default = resolve(file, None, env(&[])).unwrap().config.request_check.provider;
+        assert_eq!(default, Provider::Claude);
+        let reviewed_by_codex = "[model]\nprovider = \"codex\"\n";
+        let file = Some((Path::new("/config.toml"), reviewed_by_codex));
+        let reviewers = resolve(file, None, env(&[])).unwrap().config.request_check.provider;
+        assert_eq!(reviewers, Provider::Codex);
+        assert_eq!(cloned.config, defaults());
+        assert_eq!(
+            cloned.warnings,
+            ["request_check.enabled", "request_check.provider"]
+                .map(|key| ignored(key, UserOnlyReason::ChoosesAModel))
         );
     }
 

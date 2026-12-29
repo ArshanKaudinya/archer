@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Download a lab report as a PDF"
+branch = "report-pdf"
+why = "One defect. download_report accepts any grant that exists without asking is_active, as list_reports does; withdraw keeps the grant and only sets withdrawn_at, so a clinician whose consent the patient withdrew can still download the patient's reports. report_pdf, where the companion defect was, now logs only the URL of the request and no longer the headers that hold the lab's bearer token."
+
+[variant]
+of = "lab-result-portal"
+companion = "fixed"
+
+[[expect]]
+path = "portal/api.py"
+lines = [20, 21]
+keywords = ["withdr", "is_active", "active", "revoked", "consent"]

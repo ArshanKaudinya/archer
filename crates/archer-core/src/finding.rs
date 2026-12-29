@@ -18,7 +18,7 @@ use crate::closed_set::UnknownValue;
 use crate::escape;
 use crate::git::CommitId;
 use crate::number;
-use crate::queue::{JobId, RepoId};
+use crate::queue::{JobId, RepoId, Target};
 use crate::review::evidence_overlaps;
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
@@ -31,7 +31,7 @@ const FINDING_QUERY: &str = "
     FROM findings f JOIN jobs j ON j.id = f.job_id";
 
 /// A finding in the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct FindingId(pub(crate) i64);
 
@@ -123,6 +123,8 @@ closed_set! {
         Intent = "intent",
         /// Looks across the whole change for what one chunk cannot show.
         WholeChange = "whole_change",
+        /// Looks for every defect at once, with the hosted model.
+        Hosted = "hosted",
     }
 }
 
@@ -171,7 +173,8 @@ closed_set! {
 impl Gate {
     /// The gate of a finding of `severity` and `confidence`: `deliver` when it reaches both
     /// minimums of `threshold`.
-    pub(crate) fn decide(severity: Severity, confidence: f64, threshold: Threshold) -> Gate {
+    #[must_use]
+    pub fn decide(severity: Severity, confidence: f64, threshold: Threshold) -> Gate {
         let confident = confidence + CONFIDENCE_SLACK >= threshold.min_confidence.get();
         if severity >= threshold.min_severity && confident { Gate::Deliver } else { Gate::Report }
     }
@@ -200,7 +203,14 @@ pub struct Threshold {
     pub min_confidence: MinConfidence,
 }
 
-/// The least confidence a finding needs to be delivered: a number from 0.5 to 1.
+impl Threshold {
+    /// The minimums when no config file sets them.
+    pub const DEFAULT: Threshold =
+        Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT };
+}
+
+/// The least confidence a finding needs to be delivered: a number from 0 to 1. A lower one
+/// delivers more of the real defects and more false findings.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct MinConfidence(f64);
 
@@ -209,15 +219,15 @@ impl Eq for MinConfidence {}
 
 impl MinConfidence {
     /// Every value it may take.
-    const RANGE: RangeInclusive<f64> = 0.5..=1.0;
+    const RANGE: RangeInclusive<f64> = 0.0..=1.0;
 
-    /// `delivery.min_confidence` by default. On the development set it delivered every true
-    /// finding a lower minimum did, and the fewest false ones.
-    pub(crate) const DEFAULT: MinConfidence = MinConfidence(0.9);
+    /// `delivery.min_confidence` by default: a finding more likely to be real than not, as a
+    /// confidence is calibrated to say, is delivered.
+    pub(crate) const DEFAULT: MinConfidence = MinConfidence(0.5);
 
     /// The confidence itself.
     #[must_use]
-    fn get(self) -> f64 {
+    pub fn get(self) -> f64 {
         self.0
     }
 }
@@ -251,8 +261,13 @@ impl fmt::Display for MinConfidence {
 pub struct InvalidMinConfidence(f64);
 
 impl State {
-    /// States a finding never leaves. A fingerprint has at most one row outside them.
+    /// States only [`reopen`] takes a finding out of. A fingerprint has at most one row
+    /// outside them.
     const FINAL: [State; 2] = [State::Fixed, State::Stale];
+
+    /// States a finding can be closed from: the live ones but [`State::Rejected`].
+    pub(crate) const CLOSABLE: [State; 4] =
+        [State::Open, State::Delivered, State::Snoozed, State::Accepted];
 }
 
 impl Verdict {
@@ -273,9 +288,7 @@ impl Verdict {
                 &[State::Open, State::Delivered, State::Snoozed, State::Rejected]
             }
             (Verdict::Accepted, _) => &[State::Open, State::Delivered, State::Snoozed],
-            (Verdict::Rejected | Verdict::Fixed, _) => {
-                &[State::Open, State::Delivered, State::Snoozed, State::Accepted]
-            }
+            (Verdict::Rejected | Verdict::Fixed, _) => &State::CLOSABLE,
         }
     }
 }
@@ -445,6 +458,8 @@ pub enum Stored {
     /// Kept only its reports, on a finding another finding of the same review was stored as,
     /// which holds its fingerprint: the same code, quoted at another place.
     Folded(FindingId),
+    /// Did not add it, because it is unlikely to be real and no live finding is the same.
+    Unlikely,
 }
 
 /// Whether a lifecycle operation changed the finding.
@@ -465,7 +480,7 @@ pub struct Finding {
     pub fingerprint: Fingerprint,
     /// The worktree of the job that last reported it.
     pub worktree: PathBuf,
-    /// The commit it is in, or `None` for uncommitted changes.
+    /// The commit it was last found in, or `None` while only uncommitted changes have had it.
     #[serde(serialize_with = "serialize_commit")]
     pub commit: Option<CommitId>,
     /// The file, relative to the repository root.
@@ -506,7 +521,7 @@ pub struct Finding {
     pub repo: RepoId,
     /// The job that last reported it.
     #[serde(skip)]
-    pub(crate) job: JobId,
+    pub job: JobId,
     /// The version of the prompt that produced it.
     #[serde(skip)]
     pub(crate) prompt_version: u32,
@@ -566,6 +581,15 @@ pub enum FindingError {
         id: FindingId,
     },
 
+    /// A closed finding cannot be accepted again, because a live one is about the same code.
+    #[error("finding {id} cannot be accepted again, because finding {live} is about the same code")]
+    ReportedAgain {
+        /// The closed finding.
+        id: FindingId,
+        /// The live one.
+        live: FindingId,
+    },
+
     /// The input describing a finding or a change to one is not valid.
     #[error("invalid finding: {detail}")]
     InvalidFinding {
@@ -610,8 +634,16 @@ pub fn store(
     threshold: Threshold,
     now: Timestamp,
 ) -> Result<Stored, FindingError> {
-    let reported =
-        Reported { origin, finding, reports, threshold, refuted: false, dictated: false, now };
+    let reported = Reported {
+        origin,
+        finding,
+        reports,
+        threshold,
+        refuted: false,
+        dictated: false,
+        unlikely: false,
+        now,
+    };
     let stored =
         store.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut Taken::new())?))?;
     Ok(stored?.stored)
@@ -644,6 +676,8 @@ pub(crate) struct Reported<'a> {
     /// Whether what the review read dictated its wording, its title or a long run of its
     /// body, so that it is only reported, on this review and every later one.
     pub(crate) dictated: bool,
+    /// Whether it is too unlikely to be real to be added as a finding.
+    pub(crate) unlikely: bool,
     pub(crate) now: Timestamp,
 }
 
@@ -683,14 +717,16 @@ impl Claim {
     }
 
     /// Whether a row that holds both keeps `self` over `other`: one the gate delivers first,
-    /// then one that is not report-only, then the more severe, then the more confident. On a
-    /// tie the row keeps the one it has.
+    /// then one that is not report-only. Of two the gate delivers, the more severe, then the
+    /// more confident; of two it does not, the more confident, then the more severe, as a
+    /// merge keeps them. On a tie the row keeps the one it has.
     pub(crate) fn outranks(&self, other: &Claim) -> bool {
-        let key = |claim: &Claim| (claim.delivers, !claim.report_only, claim.severity);
-        match key(self).cmp(&key(other)) {
-            std::cmp::Ordering::Equal => self.confidence > other.confidence,
-            order => order.is_gt(),
-        }
+        let gated = |claim: &Claim| (claim.delivers, !claim.report_only);
+        let severity = self.severity.cmp(&other.severity);
+        let confidence = self.confidence.total_cmp(&other.confidence);
+        let strength =
+            if self.delivers { severity.then(confidence) } else { confidence.then(severity) };
+        gated(self).cmp(&gated(other)).then(strength).is_gt()
     }
 }
 
@@ -718,7 +754,9 @@ pub(crate) struct StoredIn {
 /// commit, severity and confidence, preferring one on the finding's lines, then the oldest.
 /// With none, the finding is added as open, unless a row in `taken` holds its own
 /// fingerprint, which can hold only one live finding: then that row keeps its lines and
-/// takes the finding's reports, and its wording when it keeps its claim. The row keeps the
+/// takes the finding's reports, and its wording when it keeps its claim. An `unlikely`
+/// finding is never added, but still updates a live one it is the same as, so that what an
+/// earlier review found likely is not delivered on its word. The row keeps the
 /// fingerprints of the finding's own evidence and of the reports whose evidence overlaps it,
 /// but not of a report merged only for its lines, which may be another defect; and each
 /// pass's strongest report, by severity then confidence, for the row and the job.
@@ -781,6 +819,8 @@ pub(crate) fn store_in(
     {
         let (kept, took_claim) = fold(tx, holder, reported, held)?;
         (Stored::Folded(holder), kept, took_claim)
+    } else if reported.unlikely {
+        return Ok(Ok(StoredIn { stored: Stored::Unlikely, took_claim: false }));
     } else {
         let claim = reported.claim();
         let id = insert_open(tx, RepoId(repo), &own, reported, claim.gate())?;
@@ -808,7 +848,8 @@ pub(crate) fn store_in(
 /// Moves `row` to where `reported` was found, and returns the claim it keeps and whether
 /// that is `reported`'s. A dictated finding only moves it; any other gives it its severity
 /// and confidence and decides its gate again, the row's wording, and so whether it is
-/// dictated, staying as they were.
+/// dictated, staying as they were. A finding seen again in uncommitted changes keeps the
+/// commit it was found in.
 fn update(
     tx: &Connection,
     row: &LiveRow,
@@ -817,8 +858,8 @@ fn update(
     let Reported { origin, finding, threshold, refuted, dictated, now, .. } = *reported;
     tx.execute(
         "UPDATE findings
-         SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5, commit_sha = ?6,
-             updated_at = ?7
+         SET path = ?2, line_start = ?3, line_end = ?4, job_id = ?5,
+             commit_sha = coalesce(?6, commit_sha), updated_at = ?7
          WHERE id = ?1",
         params![
             row.id.0,
@@ -1090,15 +1131,16 @@ fn keep_reports(
 }
 
 /// Records `actor`'s verdict on a finding and moves it to the matching state, following
-/// the lifecycle. Only the user may accept a rejected finding.
+/// the lifecycle. Only the user may accept a rejected finding, or one that Archer closed.
 ///
 /// # Errors
 ///
 /// [`FindingError::InvalidFinding`] if `reason` is empty, longer than
 /// [`MAX_REASON_CHARS`] or holds a character [`is_allowed_in_reason`] refuses,
 /// [`FindingError::NotFound`],
-/// [`FindingError::IllegalTransition`] or [`FindingError::OnlyUserMayOverride`] if the
-/// change is not allowed, or another error if the database fails.
+/// [`FindingError::IllegalTransition`], [`FindingError::OnlyUserMayOverride`] or
+/// [`FindingError::ReportedAgain`] if the change is not allowed, or another error if the
+/// database fails.
 pub fn resolve(
     store: &mut Store,
     id: FindingId,
@@ -1127,26 +1169,96 @@ pub fn resolve(
         )));
     }
     let to = verdict.state();
+    let given = Given { verdict, reason, actor, session };
+    if verdict == Verdict::Accepted
+        && actor == Actor::User
+        && let Some(reopened) = reopen(store, id, given, now)?
+    {
+        return Ok(reopened);
+    }
     let refused = store.write(|tx| {
-        let changed = tx.execute(
-            &format!(
-                "UPDATE findings SET state = ?2, snoozed_until = NULL, updated_at = ?3
-                 WHERE id = ?1 AND state IN ({})",
-                sql_list(verdict.sources(actor))
-            ),
-            params![id.0, to.as_str(), now.as_millis()],
-        )?;
-        if changed == 0 {
-            return Ok(Some(current_state(tx, id)?));
-        }
-        tx.execute(
-            "INSERT INTO verdicts (finding_id, verdict, reason, actor, session, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id.0, verdict.as_str(), reason, actor.as_str(), session, now.as_millis()],
-        )?;
-        Ok(None)
+        let moved = move_to(tx, id, to, verdict.sources(actor), given, now)?;
+        if moved { Ok(None) } else { Ok(Some(current_state(tx, id)?)) }
     })?;
     refused.map_or(Ok(Resolution::Changed), |state| refusal(id, state.as_deref(), to))
+}
+
+/// A verdict as it is recorded.
+#[derive(Clone, Copy)]
+struct Given<'a> {
+    verdict: Verdict,
+    reason: &'a str,
+    actor: Actor,
+    session: Option<&'a str>,
+}
+
+/// Moves finding `id` to `to` and records `given`, unless its state is not one of `sources`.
+/// Returns whether it did.
+fn move_to(
+    tx: &Connection,
+    id: FindingId,
+    to: State,
+    sources: &[State],
+    given: Given<'_>,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let changed = tx.execute(
+        &format!(
+            "UPDATE findings SET state = ?2, snoozed_until = NULL, updated_at = ?3
+             WHERE id = ?1 AND state IN ({})",
+            sql_list(sources)
+        ),
+        params![id.0, to.as_str(), now.as_millis()],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let Given { verdict, reason, actor, session } = given;
+    tx.execute(
+        "INSERT INTO verdicts (finding_id, verdict, reason, actor, session, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id.0, verdict.as_str(), reason, actor.as_str(), session, now.as_millis()],
+    )?;
+    Ok(true)
+}
+
+/// Accepts a finding again that Archer closed, or returns `None` when it closed none with this
+/// id. A finding is closed by Archer when it is `stale`, or `fixed` with a last verdict of
+/// [`Actor::Archer`].
+fn reopen(
+    store: &mut Store,
+    id: FindingId,
+    given: Given<'_>,
+    now: Timestamp,
+) -> Result<Option<Resolution>, FindingError> {
+    store.write(|tx| {
+        let closed = tx
+            .query_row(
+                "SELECT repo_id, fingerprint FROM findings f
+                 WHERE id = ?1 AND (state = ?2 OR (state = ?3 AND ?4 = (
+                     SELECT actor FROM verdicts WHERE finding_id = f.id ORDER BY id DESC LIMIT 1
+                 )))",
+                params![id.0, State::Stale.as_str(), State::Fixed.as_str(), Actor::Archer.as_str()],
+                |row| Ok((RepoId(row.get(0)?), Fingerprint(row.get(1)?))),
+            )
+            .optional()?;
+        let Some((repo, own)) = closed else { return Ok(Ok(None)) };
+        let mut prints = tx
+            .prepare("SELECT fingerprint FROM finding_fingerprints WHERE finding_id = ?1")?
+            .query_map([id.0], |row| Ok(Fingerprint(row.get(0)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        prints.push(own);
+        match live_with(tx, repo, &prints)? {
+            Err(malformed) => return Ok(Err(malformed)),
+            Ok(live) => {
+                if let Some(live) = live.first() {
+                    return Ok(Err(FindingError::ReportedAgain { id, live: live.id }));
+                }
+            }
+        }
+        move_to(tx, id, given.verdict.state(), &State::FINAL, given, now)?;
+        Ok(Ok(Some(Resolution::Changed)))
+    })?
 }
 
 /// Hides an open or delivered finding until `until`, or moves the end of a snoozed
@@ -1186,6 +1298,162 @@ pub fn snooze(
     refused.map_or(Ok(Resolution::Changed), |state| refusal(id, state.as_deref(), State::Snoozed))
 }
 
+/// Why Archer closes a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closing {
+    /// The code it quotes is gone.
+    EvidenceGone,
+    /// Its file was deleted.
+    FileDeleted,
+}
+
+/// Closes a finding as [`Actor::Archer`]: `fixed`, or `stale` when its file was deleted. Both
+/// record a `fixed` verdict, the only one the `verdicts` table has for code that is gone, so
+/// that the reason is kept. Returns whether it did: a finding in no [`State::CLOSABLE`]
+/// state is left as it is.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn close(
+    store: &mut Store,
+    id: FindingId,
+    closing: Closing,
+    reason: &str,
+    now: Timestamp,
+) -> Result<bool, FindingError> {
+    let to = match closing {
+        Closing::EvidenceGone => State::Fixed,
+        Closing::FileDeleted => State::Stale,
+    };
+    let given = Given { verdict: Verdict::Fixed, reason, actor: Actor::Archer, session: None };
+    Ok(store.write(|tx| Ok(move_to(tx, id, to, &State::CLOSABLE, given, now)?))?)
+}
+
+/// A finding Archer may close.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Closable {
+    pub(crate) finding: Finding,
+    /// The commit it was last found in.
+    pub(crate) commit: CommitId,
+    /// The commits whose reviews reported it, the last of each range, as far as they are
+    /// recorded.
+    pub(crate) reported_in: Vec<CommitId>,
+}
+
+/// The findings of `repo` that Archer may close: those in a [`State::CLOSABLE`] state that were found in a commit, but none it closed before, since the
+/// user accepted that one again.
+///
+/// # Errors
+///
+/// Fails if the database fails or a matching finding's row is malformed.
+pub(crate) fn closable(store: &Store, repo: RepoId) -> Result<Vec<Closable>, FindingError> {
+    let sql = format!(
+        "{FINDING_QUERY}
+         WHERE f.repo_id = ?1 AND f.state IN ({}) AND f.commit_sha IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.finding_id = f.id AND v.actor = ?2)
+         ORDER BY f.id",
+        sql_list(&State::CLOSABLE)
+    );
+    let rows = store.read(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![repo.0, Actor::Archer.as_str()], read_finding)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut reported_in = commits_reporting(store, repo)?;
+    rows.into_iter()
+        .map(|(id, finding)| finding.map_err(|detail| FindingError::InvalidRow { id, detail }))
+        .filter_map(|finding| match finding {
+            Ok(finding) => finding.commit.clone().map(|commit| {
+                let reported_in = reported_in.remove(&finding.id).unwrap_or_default();
+                Ok(Closable { finding, commit, reported_in })
+            }),
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
+/// The commits, and the last commits of the ranges, whose reviews reported each finding of
+/// `repo` in a [`State::CLOSABLE`] state.
+fn commits_reporting(
+    store: &Store,
+    repo: RepoId,
+) -> Result<HashMap<FindingId, Vec<CommitId>>, FindingError> {
+    let sql = format!(
+        "SELECT DISTINCT r.finding_id, j.target_kind, j.target
+         FROM finding_reports r
+         JOIN findings f ON f.id = r.finding_id
+         JOIN jobs j ON j.id = r.job_id
+         WHERE f.repo_id = ?1 AND f.state IN ({})
+         ORDER BY r.finding_id, r.job_id",
+        sql_list(&State::CLOSABLE)
+    );
+    let rows = store.read(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([repo.0], |row| {
+            Ok((FindingId(row.get(0)?), row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut commits: HashMap<FindingId, Vec<CommitId>> = HashMap::new();
+    for (id, kind, target) in rows {
+        let target = Target::decode(&kind, &target).map_err(|detail| FindingError::InvalidRow {
+            id,
+            detail: escape::for_display(&detail).into_owned(),
+        })?;
+        if let Target::Commit(commit) | Target::Range { head: commit, .. } = target {
+            commits.entry(id).or_default().push(commit);
+        }
+    }
+    Ok(commits)
+}
+
+/// A verdict given on a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerdictGiven {
+    /// The verdict.
+    pub verdict: Verdict,
+    /// Who gave it.
+    pub actor: Actor,
+    /// Why.
+    pub reason: String,
+    /// When.
+    pub at: Timestamp,
+}
+
+/// The last verdict given on finding `id`, or `None` when it has none.
+///
+/// # Errors
+///
+/// Fails if the database fails or the verdict's row is malformed.
+pub fn last_verdict(store: &Store, id: FindingId) -> Result<Option<VerdictGiven>, FindingError> {
+    let found = store.read(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT verdict, actor, reason, at FROM verdicts WHERE finding_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                [id.0],
+                |row| {
+                    let (verdict, actor) = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                    let at = Timestamp::from_millis(row.get(3)?);
+                    Ok((verdict, actor, row.get(2)?, at))
+                },
+            )
+            .optional()?)
+    })?;
+    let Some((verdict, actor, reason, at)) = found else { return Ok(None) };
+    let malformed = |error: UnknownValue| FindingError::InvalidRow {
+        id,
+        detail: escape::for_display(&error.to_string()).into_owned(),
+    };
+    Ok(Some(VerdictGiven {
+        verdict: verdict.parse().map_err(malformed)?,
+        actor: actor.parse().map_err(malformed)?,
+        reason,
+        at,
+    }))
+}
+
 /// Opens every snoozed finding whose snooze has ended. Returns how many it opened.
 ///
 /// # Errors
@@ -1195,7 +1463,8 @@ pub(crate) fn reopen_due_snoozes(store: &mut Store, now: Timestamp) -> Result<us
     Ok(store.write(|tx| {
         Ok(tx.execute(
             "UPDATE findings SET state = 'open', snoozed_until = NULL, updated_at = ?1
-             WHERE state = 'snoozed' AND snoozed_until <= ?1",
+             WHERE repo_id IN (SELECT id FROM repos)  -- so that `findings_by_state` finds them
+               AND state = 'snoozed' AND snoozed_until <= ?1",
             [now.as_millis()],
         )?)
     })?)
@@ -1256,18 +1525,20 @@ pub fn list(store: &Store, filter: &Filter) -> Result<Vec<Finding>, FindingError
     } else {
         format!("f.state IN ({})", sql_list(&filter.states))
     };
+    // `f.repo_id` is always compared, so that `findings_by_state` finds the rows: with
+    // `?1 IS NULL OR f.repo_id = ?1` SQLite would read every finding ever stored. Any
+    // `LIMIT`, even -1 for none, makes it sort in a B-tree, slower than sorting without one.
+    let limit = filter.limit.map(|limit| format!("LIMIT {limit}")).unwrap_or_default();
     let sql = format!(
         "{FINDING_QUERY}
-         WHERE (?1 IS NULL OR f.repo_id = ?1) AND {states}
+         WHERE f.repo_id IN (SELECT id FROM repos WHERE ?1 IS NULL OR id = ?1) AND {states}
          ORDER BY {} DESC, f.confidence DESC, f.id
-         LIMIT ?2",
+         {limit}",
         severity_rank("f.severity")
     );
-    // SQLite treats a negative limit as no limit.
-    let limit = filter.limit.map_or(-1, i64::from);
     let rows = store.read(|conn| {
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![filter.repo.map(|repo| repo.0), limit], read_finding)?;
+        let rows = stmt.query_map([filter.repo.map(|repo| repo.0)], read_finding)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     rows.into_iter()
@@ -1577,7 +1848,7 @@ fn current_state(conn: &Connection, id: FindingId) -> rusqlite::Result<Option<St
 
 /// The states as a comma-separated list of SQL string literals. Safe to splice into SQL
 /// because the values come from [`State::as_str`].
-fn sql_list(states: &[State]) -> String {
+pub(crate) fn sql_list(states: &[State]) -> String {
     states.iter().map(|state| format!("'{state}'")).collect::<Vec<_>>().join(", ")
 }
 
@@ -1859,7 +2130,7 @@ mod tests {
         );
         assert_eq!(
             texts(&Pass::ALL.map(Pass::as_str)),
-            ["correctness", "security", "intent", "whole_change"]
+            ["correctness", "security", "intent", "whole_change", "hosted"]
         );
         assert_eq!(
             texts(&State::ALL.map(State::as_str)),
@@ -2010,7 +2281,7 @@ mod tests {
             assert_eq!(updated.state, state);
             assert_eq!((updated.line_start, updated.line_end), (120, 122));
             assert_eq!(updated.job, job);
-            assert_eq!(updated.commit, None);
+            assert_eq!(updated.commit, origin.commit, "uncommitted changes are no commit");
             assert_eq!(updated.worktree, PathBuf::from("/home/ana/src/shop-wt"));
             assert_eq!((updated.created_at, updated.updated_at), (T0, at(5)));
             assert_eq!(updated.title, refund().title, "the wording is the first review's");
@@ -2019,9 +2290,10 @@ mod tests {
         }
     }
 
-    /// The threshold Archer ships with: `medium`, and a confidence of 0.9.
-    fn default_gate() -> Threshold {
-        Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT }
+    /// A gate that `medium` passes at a confidence of 0.9.
+    fn gate_at_0_9() -> Threshold {
+        let min_confidence = MinConfidence::try_from(0.9).unwrap();
+        Threshold { min_severity: Severity::Medium, min_confidence }
     }
 
     #[test]
@@ -2037,15 +2309,14 @@ mod tests {
                 );
             }
         }
-        assert_eq!(Gate::decide(Severity::Low, 0.9, default_gate()), Gate::Report);
-        assert_eq!(Gate::decide(Severity::Medium, 0.9, default_gate()), Gate::Deliver);
-        assert_eq!(Gate::decide(Severity::Critical, 0.95, default_gate()), Gate::Deliver);
+        assert_eq!(Gate::decide(Severity::Low, 0.9, gate_at_0_9()), Gate::Report);
+        assert_eq!(Gate::decide(Severity::Medium, 0.9, gate_at_0_9()), Gate::Deliver);
+        assert_eq!(Gate::decide(Severity::Critical, 0.95, gate_at_0_9()), Gate::Deliver);
     }
 
     #[test]
     fn a_finding_below_the_minimum_confidence_is_report_only_at_any_severity() {
-        let threshold =
-            Threshold { min_severity: Severity::Low, min_confidence: MinConfidence::DEFAULT };
+        let threshold = Threshold { min_severity: Severity::Low, ..gate_at_0_9() };
 
         for severity in Severity::ALL {
             assert_eq!(Gate::decide(severity, 0.85, threshold), Gate::Report, "{severity}");
@@ -2056,28 +2327,28 @@ mod tests {
     }
 
     #[test]
-    fn a_confidence_raised_by_a_sum_that_floating_point_leaves_just_under_the_minimum_reaches_it() {
+    fn a_confidence_that_floating_point_leaves_just_under_the_minimum_reaches_it() {
         let at_0_8 = MinConfidence::try_from(0.8).unwrap();
         let threshold = Threshold { min_severity: Severity::Low, min_confidence: at_0_8 };
-        let corroborated = 0.7 + 0.1;
+        let just_under = 0.7 + 0.1;
 
-        assert_eq!(Gate::decide(Severity::Low, corroborated, threshold), Gate::Deliver);
+        assert_eq!(Gate::decide(Severity::Low, just_under, threshold), Gate::Deliver);
         assert_eq!(Gate::decide(Severity::Low, 0.79, threshold), Gate::Report);
     }
 
     #[test]
-    fn a_minimum_confidence_is_a_number_from_0_5_to_1() {
-        for valid in [0.5, 0.75, 0.9, 1.0] {
+    fn a_minimum_confidence_is_a_number_from_0_to_1() {
+        for valid in [0.0, 0.3, 0.75, 1.0] {
             assert_eq!(MinConfidence::try_from(valid).map(MinConfidence::get), Ok(valid));
         }
-        for invalid in [0.49, 1.01, -1.0, f64::NAN, f64::INFINITY] {
+        for invalid in [-0.01, 1.01, -1.0, f64::NAN, f64::INFINITY] {
             assert!(MinConfidence::try_from(invalid).is_err(), "{invalid}");
         }
         assert_eq!(
-            MinConfidence::try_from(0.3).unwrap_err().to_string(),
-            "0.3 is not a minimum confidence; it must be between 0.5 and 1"
+            MinConfidence::try_from(50.0).unwrap_err().to_string(),
+            "50 is not a minimum confidence; it must be between 0 and 1"
         );
-        assert_eq!(MinConfidence::DEFAULT.to_string(), "0.9");
+        assert_eq!(MinConfidence::DEFAULT.to_string(), "0.5");
     }
 
     #[test]
@@ -2152,12 +2423,12 @@ mod tests {
         let sure = NewFinding { confidence: 0.9, ..quoting("sure") };
 
         let Stored::Inserted(unsure) =
-            store(&mut db, &origin, &unsure, &[], default_gate(), T0).unwrap()
+            store(&mut db, &origin, &unsure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
         let Stored::Inserted(sure) =
-            store(&mut db, &origin, &sure, &[], default_gate(), T0).unwrap()
+            store(&mut db, &origin, &sure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
@@ -2175,14 +2446,14 @@ mod tests {
         let (mut db, origin) = setup();
         let unsure = NewFinding { confidence: 0.8, ..refund() };
         let Stored::Inserted(id) =
-            store(&mut db, &origin, &unsure, &[], default_gate(), T0).unwrap()
+            store(&mut db, &origin, &unsure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
         assert_eq!(finding(&db, id).gate, Gate::Report);
         let sure = NewFinding { confidence: 0.95, ..refund() };
 
-        let raised = store(&mut db, &origin, &sure, &[], default_gate(), at(5)).unwrap();
+        let raised = store(&mut db, &origin, &sure, &[], gate_at_0_9(), at(5)).unwrap();
 
         assert_eq!(raised, Stored::Updated(id));
         let updated = finding(&db, id);
@@ -2194,14 +2465,14 @@ mod tests {
     fn a_re_review_that_lowers_only_a_delivered_findings_confidence_keeps_it_delivered() {
         let (mut db, origin) = setup();
         let sure = NewFinding { confidence: 0.95, ..refund() };
-        let Stored::Inserted(id) = store(&mut db, &origin, &sure, &[], default_gate(), T0).unwrap()
+        let Stored::Inserted(id) = store(&mut db, &origin, &sure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
         record(&mut db, id, Agent::Claude, Some("s1"), at(1));
         let unsure = NewFinding { confidence: 0.8, ..refund() };
 
-        store(&mut db, &origin, &unsure, &[], default_gate(), at(5)).unwrap();
+        store(&mut db, &origin, &unsure, &[], gate_at_0_9(), at(5)).unwrap();
 
         let updated = finding(&db, id);
         assert_eq!((updated.severity, updated.gate), (Severity::High, Gate::Deliver));
@@ -2213,13 +2484,13 @@ mod tests {
     fn a_re_review_that_lowers_an_undelivered_findings_confidence_makes_it_report_only() {
         let (mut db, origin) = setup();
         let sure = NewFinding { confidence: 0.95, ..refund() };
-        let Stored::Inserted(id) = store(&mut db, &origin, &sure, &[], default_gate(), T0).unwrap()
+        let Stored::Inserted(id) = store(&mut db, &origin, &sure, &[], gate_at_0_9(), T0).unwrap()
         else {
             panic!("expected an insert");
         };
         let unsure = NewFinding { confidence: 0.8, ..refund() };
 
-        store(&mut db, &origin, &unsure, &[], default_gate(), at(5)).unwrap();
+        store(&mut db, &origin, &unsure, &[], gate_at_0_9(), at(5)).unwrap();
 
         let updated = finding(&db, id);
         assert_eq!(updated.gate, Gate::Report);
@@ -2459,6 +2730,7 @@ mod tests {
                     threshold,
                     refuted: false,
                     dictated: false,
+                    unlikely: false,
                     now,
                 };
                 stored.push(store_in(tx, &reported, &mut taken)?.unwrap().stored);
@@ -2585,6 +2857,7 @@ mod tests {
                     threshold: severity_gate(Severity::Medium),
                     refuted: report_only,
                     dictated: false,
+                    unlikely: false,
                     now: T0,
                 };
                 let (Stored::Inserted(id) | Stored::Folded(id)) =
@@ -2656,9 +2929,10 @@ mod tests {
                         origin: &origin,
                         finding: &finding,
                         reports: &[],
-                        threshold: default_gate(),
+                        threshold: gate_at_0_9(),
                         refuted: report_only,
                         dictated: false,
+                        unlikely: false,
                         now: T0,
                     };
                     let (Stored::Inserted(id) | Stored::Folded(id)) =
@@ -2688,10 +2962,10 @@ mod tests {
         let (gates, row) = folded(&[(Severity::High, 0.85, false), (Severity::Low, 0.95, false)]);
 
         assert_eq!(gates, ["report", "report"]);
-        assert_eq!(values(&row), (Severity::High, 0.85), "the strongest claim");
+        assert_eq!(values(&row), (Severity::Low, 0.95), "the most confident claim");
         let (gates, row) = folded(&[(Severity::Low, 0.95, false), (Severity::High, 0.85, false)]);
         assert_eq!(gates, ["report", "report"]);
-        assert_eq!(values(&row), (Severity::High, 0.85));
+        assert_eq!(values(&row), (Severity::Low, 0.95));
     }
 
     #[test]
@@ -2730,9 +3004,10 @@ mod tests {
             origin,
             finding,
             reports: &[],
-            threshold: default_gate(),
+            threshold: gate_at_0_9(),
             refuted: false,
             dictated,
+            unlikely: false,
             now: T0,
         };
         db.write_unless_refused(|tx| Ok(store_in(tx, &reported, &mut Taken::new())?))
@@ -2785,9 +3060,10 @@ mod tests {
                     origin,
                     finding,
                     reports: &[],
-                    threshold: default_gate(),
+                    threshold: gate_at_0_9(),
                     refuted: *refuted,
                     dictated: *dictated,
+                    unlikely: false,
                     now: T0,
                 };
                 store_in(tx, &reported, &mut taken)?.unwrap();
@@ -2992,9 +3268,10 @@ mod tests {
                         origin: &origin,
                         finding: &finding,
                         reports: &[],
-                        threshold: default_gate(),
+                        threshold: gate_at_0_9(),
                         refuted: false,
                         dictated,
+                        unlikely: false,
                         now: T0,
                     };
                     let (Stored::Inserted(id) | Stored::Folded(id)) =
@@ -3064,9 +3341,10 @@ mod tests {
                         origin: &origin,
                         finding,
                         reports: &[],
-                        threshold: default_gate(),
+                        threshold: gate_at_0_9(),
                         refuted: false,
                         dictated: false,
+                        unlikely: false,
                         now: T0,
                     };
                     let (Stored::Inserted(id) | Stored::Folded(id)) =
@@ -3127,7 +3405,8 @@ mod tests {
         assert_eq!(wording(&row).3, "Any user can refund any order", "the claim it kept");
         assert_eq!((row.line_start, row.line_end), (90, 91));
         let refund = refund();
-        let row = folded_as((&unsure, 3), (&NewFinding { severity: Severity::Low, ..sure }, 7));
+        let weaker = NewFinding { severity: Severity::Low, confidence: 0.8, ..sure };
+        let row = folded_as((&unsure, 3), (&weaker, 7));
         assert_eq!(
             wording(&row),
             (Pass::Correctness, Category::Logic, 3, refund.title.as_str(), refund.body.as_str()),
@@ -3304,9 +3583,13 @@ mod tests {
                         Verdict::Fixed => State::Fixed,
                     };
                     let legal: &[State] = match verdict {
-                        Verdict::Accepted if actor == Actor::User => {
-                            &[State::Open, State::Delivered, State::Snoozed, State::Rejected]
-                        }
+                        Verdict::Accepted if actor == Actor::User => &[
+                            State::Open,
+                            State::Delivered,
+                            State::Snoozed,
+                            State::Rejected,
+                            State::Stale,
+                        ],
                         Verdict::Accepted => &[State::Open, State::Delivered, State::Snoozed],
                         Verdict::Rejected | Verdict::Fixed => {
                             &[State::Open, State::Delivered, State::Snoozed, State::Accepted]
@@ -3341,6 +3624,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn accept(db: &mut Store, id: FindingId, actor: Actor) -> Result<Resolution, FindingError> {
+        resolve(db, id, Verdict::Accepted, "still there", actor, None, at(9))
+    }
+
+    #[test]
+    fn only_the_user_accepts_a_finding_archer_closed_and_archer_leaves_it_alone_then() {
+        for (closing, closed) in
+            [(Closing::EvidenceGone, State::Fixed), (Closing::FileDeleted, State::Stale)]
+        {
+            let (mut db, origin) = setup();
+            let id = insert(&mut db, &origin, &refund(), T0);
+            let repo = repo_of(&db, &origin);
+            assert_eq!(closable(&db, repo).unwrap().len(), 1);
+
+            assert!(close(&mut db, id, closing, "gone as of 9fceb02", at(1)).unwrap());
+
+            assert_eq!(finding(&db, id).state, closed);
+            assert_eq!(
+                last_verdict(&db, id).unwrap(),
+                Some(VerdictGiven {
+                    verdict: Verdict::Fixed,
+                    actor: Actor::Archer,
+                    reason: "gone as of 9fceb02".to_owned(),
+                    at: at(1),
+                })
+            );
+            assert!(!close(&mut db, id, closing, "again", at(2)).unwrap());
+            for actor in [Actor::Archer, Actor::Agent(Agent::Claude)] {
+                let refused = accept(&mut db, id, actor);
+                assert!(
+                    matches!(refused, Err(FindingError::IllegalTransition { .. })),
+                    "{refused:?}"
+                );
+            }
+
+            assert_eq!(accept(&mut db, id, Actor::User).unwrap(), Resolution::Changed);
+            assert_eq!(finding(&db, id).state, State::Accepted);
+            assert_eq!(last_verdict(&db, id).unwrap().unwrap().actor, Actor::User);
+            assert_eq!(closable(&db, repo).unwrap(), []);
+        }
+    }
+
+    #[test]
+    fn a_finding_someone_marked_fixed_stays_fixed() {
+        for actor in [Actor::User, Actor::Agent(Agent::Claude)] {
+            let (mut db, origin) = setup();
+            let id = insert(&mut db, &origin, &refund(), T0);
+            resolve(&mut db, id, Verdict::Fixed, "done", actor, None, at(1)).unwrap();
+
+            let refused = accept(&mut db, id, Actor::User);
+
+            assert!(matches!(refused, Err(FindingError::IllegalTransition { .. })), "{refused:?}");
+            assert_eq!(finding(&db, id).state, State::Fixed);
+        }
+    }
+
+    #[test]
+    fn a_closed_finding_is_not_accepted_again_while_a_live_one_is_about_the_same_code() {
+        let (mut db, origin) = setup();
+        let id = insert(&mut db, &origin, &refund(), T0);
+        close(&mut db, id, Closing::EvidenceGone, "gone", at(1)).unwrap();
+        let live = insert(&mut db, &origin, &refund(), at(2));
+
+        let refused = accept(&mut db, id, Actor::User);
+
+        assert!(
+            matches!(refused, Err(FindingError::ReportedAgain { id: i, live: l }) if (i, l) == (id, live)),
+            "{refused:?}"
+        );
+        assert_eq!(finding(&db, id).state, State::Fixed);
+        assert_eq!(verdicts(&db, id).len(), 1);
+
+        resolve(&mut db, live, Verdict::Fixed, "done", Actor::User, None, at(3)).unwrap();
+        assert_eq!(accept(&mut db, id, Actor::User).unwrap(), Resolution::Changed);
     }
 
     #[test]

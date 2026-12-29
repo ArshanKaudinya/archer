@@ -4,7 +4,7 @@ use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use super::job::{OutOfTime, Outcome, ReviewSummary};
 use crate::closed_set;
@@ -12,13 +12,15 @@ use crate::context::Unavailable;
 use crate::escape::{for_display, for_display_truncated};
 use crate::event::EventType;
 use crate::finding::FindingId;
-use crate::finding::Pass;
+use crate::model::ModelError;
 use crate::number::grouped;
 use crate::queue::{JobId, Target};
 use crate::review::{NothingToReview, Stage};
 
 /// Error details can quote a whole git or model message; a line shows this much of one.
 const MAX_DETAIL_CHARS: usize = 300;
+/// More closed findings than this are only counted.
+const MAX_LISTED_FINDINGS: usize = 5;
 
 /// A finished review names the first source it could not build, in this much of a line.
 const MAX_UNAVAILABLE_CHARS: usize = 120;
@@ -31,16 +33,18 @@ closed_set! {
         Triage = "triage",
         /// Gathering what the review reads besides the diff.
         Context = "context",
-        /// A call of the correctness pass.
-        Correctness = "correctness",
-        /// A call of the security pass.
-        Security = "security",
-        /// A call of the intent pass.
-        Intent = "intent",
+        /// Asking whether a call has each kind of defect.
+        Screening = "screening",
+        /// Asking for the finding of a suspicious kind of defect.
+        Investigation = "investigation",
+        /// Asking whether a finding is real.
+        Verification = "verification",
         /// The whole-change pass asking which lookups to run.
         WholeChangePlan = "whole_change_plan",
         /// The whole-change pass answering with its findings.
         WholeChange = "whole_change",
+        /// Asking the hosted model for every defect at once.
+        Hosted = "hosted",
         /// A call refuting one finding.
         Refutation = "refutation",
     }
@@ -49,13 +53,14 @@ closed_set! {
 impl From<Stage> for ReviewStage {
     fn from(stage: Stage) -> ReviewStage {
         match stage {
-            Stage::Pass { pass: Pass::Correctness, .. } => ReviewStage::Correctness,
-            Stage::Pass { pass: Pass::Security, .. } => ReviewStage::Security,
-            Stage::Pass { pass: Pass::Intent, .. } => ReviewStage::Intent,
-            Stage::WholeChangePlan => ReviewStage::WholeChangePlan,
-            Stage::Pass { pass: Pass::WholeChange, .. } | Stage::WholeChange => {
-                ReviewStage::WholeChange
+            Stage::Screening { .. } => ReviewStage::Screening,
+            Stage::Investigation { .. } => ReviewStage::Investigation,
+            Stage::Verification { .. } | Stage::WholeChangeVerification => {
+                ReviewStage::Verification
             }
+            Stage::WholeChangePlan => ReviewStage::WholeChangePlan,
+            Stage::WholeChange => ReviewStage::WholeChange,
+            Stage::Hosted { .. } => ReviewStage::Hosted,
             Stage::Refutation { .. } => ReviewStage::Refutation,
         }
     }
@@ -79,8 +84,9 @@ pub enum Activity {
     /// The model server could not be used. Jobs wait, without spending attempts, until a
     /// retry succeeds. Reported once per outage.
     ModelUnavailable {
-        /// Why, as the model backend said.
-        detail: String,
+        /// Why. The JSON form carries its message as `detail`.
+        #[serde(rename = "detail", serialize_with = "as_message")]
+        error: ModelError,
     },
     /// The config of the next job cannot be read or is invalid. Jobs wait, without
     /// spending attempts, until it is fixed. Reported once per outage.
@@ -197,6 +203,24 @@ pub enum Activity {
         /// Why they could not be kept.
         detail: String,
     },
+    /// Archer closed earlier findings after a review, because their code is gone. Each names
+    /// itself, so that you can look at it and accept it again.
+    FindingsClosed {
+        /// The job.
+        job: JobId,
+        /// The findings marked `fixed`, whose code is gone.
+        fixed: Vec<FindingId>,
+        /// The findings marked `stale`, whose file was deleted.
+        stale: Vec<FindingId>,
+    },
+    /// Whether the code of some earlier findings is gone could not be told or recorded after a
+    /// finished review, and they stay as they are. The review is stored all the same.
+    FindingsNotClosed {
+        /// The job.
+        job: JobId,
+        /// Why, for the first of them.
+        detail: String,
+    },
     /// A finished review stored new critical findings, and one desktop notification showed
     /// the most confident of them.
     Notified {
@@ -231,6 +255,30 @@ pub enum Activity {
         /// Why.
         detail: String,
     },
+    /// The commits of an agent's finished turn were compared with what you asked for.
+    RequestChecked {
+        /// The worktree the turn worked in.
+        worktree: PathBuf,
+        /// The commits compared.
+        commits: usize,
+        /// The gaps found, which `archer gaps` lists.
+        gaps: usize,
+        /// What it cost, in millionths of a US dollar, when its program said.
+        cost_micros: Option<u32>,
+    },
+    /// A finished turn could not be compared with what you asked for. It is not tried again.
+    RequestNotChecked {
+        /// The worktree the turn worked in.
+        worktree: PathBuf,
+        /// Why.
+        detail: String,
+    },
+    /// The request checks stopped until Archer is started again, because the database failed.
+    /// Reviews go on.
+    RequestChecksStopped {
+        /// Why.
+        detail: String,
+    },
 }
 
 impl Activity {
@@ -242,14 +290,20 @@ impl Activity {
     }
 
     /// The version of this activity's JSON shape, for its `"v"`: 2 for
-    /// [`Activity::EventAccepted`], whose worktree version 1 called `repo`, and 1 for the rest.
+    /// [`Activity::EventAccepted`], whose worktree version 1 called `repo`, and for
+    /// [`Activity::JobFinished`], whose outcome lacked its `error` in version 1, and 1 for the
+    /// rest.
     #[must_use]
     pub fn json_version(&self) -> u32 {
         match self {
-            Activity::EventAccepted { .. } => 2,
+            Activity::EventAccepted { .. } | Activity::JobFinished { .. } => 2,
             _ => 1,
         }
     }
+}
+
+fn as_message<S: Serializer>(error: &ModelError, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(error)
 }
 
 impl EventType {
@@ -271,11 +325,11 @@ impl fmt::Display for Activity {
                 write!(f, "listen   on {}", for_display(&socket.to_string_lossy()))
             }
             Activity::ModelReady { model } => write!(f, "model    {} is ready", for_display(model)),
-            Activity::ModelUnavailable { detail } => {
+            Activity::ModelUnavailable { error } => {
                 write!(
                     f,
                     "model    unavailable, retrying: {}",
-                    for_display_truncated(detail, MAX_DETAIL_CHARS)
+                    for_display_truncated(&error.to_string(), MAX_DETAIL_CHARS)
                 )
             }
             Activity::ConfigInvalid { detail } => write!(
@@ -317,7 +371,7 @@ impl fmt::Display for Activity {
                 write!(f, "stage    {stage} of job {job}")
             }
             Activity::JobFinished { target, outcome, summary, .. } => {
-                finished(f, &target.short(), *outcome, summary.as_deref())
+                finished(f, &target.short(), outcome, summary.as_deref())
             }
             Activity::SnoozesReopened { count } => write!(
                 f,
@@ -345,6 +399,23 @@ impl fmt::Display for Activity {
                 "warning  could not keep the model calls of job {job}, whose review failed: {}",
                 for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
+            Activity::FindingsClosed { fixed, stale, .. } => {
+                let quote = plural(fixed.len(), "the code it quotes", "the code they quote");
+                let file = plural(stale.len(), "its file was", "their files were");
+                let parts: Vec<String> = [
+                    (!fixed.is_empty()).then(|| format!("{}: {quote} is gone", listed(fixed))),
+                    (!stale.is_empty()).then(|| format!("{}: {file} deleted", listed(stale))),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                write!(f, "closed   {}", parts.join("; "))
+            }
+            Activity::FindingsNotClosed { job, detail } => write!(
+                f,
+                "warning  could not check every earlier finding after job {job}: {}",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
             Activity::Notified { finding, more: 0, worktree, .. } => {
                 write!(f, "notify   critical finding #{finding} in {}", name(worktree))
             }
@@ -370,8 +441,47 @@ impl fmt::Display for Activity {
                 "warning  could not write the git note of job {job}: {}",
                 for_display_truncated(detail, MAX_DETAIL_CHARS)
             ),
+            Activity::RequestChecked { worktree, commits, gaps, cost_micros } => {
+                write!(
+                    f,
+                    "request  {commits} {} in {}: ",
+                    plural(*commits, "commit", "commits"),
+                    name(worktree)
+                )?;
+                match gaps {
+                    0 => f.write_str("no gap from what you asked")?,
+                    gaps => write!(
+                        f,
+                        "{gaps} {} from what you asked; `archer gaps` shows {}",
+                        plural(*gaps, "gap", "gaps"),
+                        plural(*gaps, "it", "them")
+                    )?,
+                }
+                match cost_micros {
+                    Some(micros) => write!(f, " (${})", dollars(*micros)),
+                    None => Ok(()),
+                }
+            }
+            Activity::RequestNotChecked { worktree, detail } => write!(
+                f,
+                "warning  could not check the last turn in {} against your request: {}",
+                name(worktree),
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
+            Activity::RequestChecksStopped { detail } => write!(
+                f,
+                "warning  request checks stopped until Archer is started again: {}",
+                for_display_truncated(detail, MAX_DETAIL_CHARS)
+            ),
         }
     }
+}
+
+/// `micros` millionths of a dollar as dollars and cents, rounded up so that a cost never reads
+/// as nothing.
+fn dollars(micros: u32) -> String {
+    let cents = micros.div_ceil(10_000);
+    format!("{}.{:02}", cents / 100, cents % 100)
 }
 
 /// What an accepted event did to the queue, as `1 queued, already reviewed`.
@@ -410,21 +520,32 @@ fn queue_changes(
 fn finished(
     f: &mut fmt::Formatter<'_>,
     target: &str,
-    outcome: Outcome,
+    outcome: &Outcome,
     summary: Option<&ReviewSummary>,
 ) -> fmt::Result {
     match outcome {
         Outcome::Done => found(f, target, summary.unwrap_or(&ReviewSummary::default())),
-        Outcome::RetryAt(_) => {
-            write!(f, "retry    {target}  failed for now; it will be tried again")
-        }
-        Outcome::Failed => {
-            write!(f, "failed   {target}  the review failed and will not be retried")
-        }
+        Outcome::Retry { retry_at, error } => write!(
+            f,
+            "retry    {target}  failed, next try at {}: {}",
+            retry_at.utc_clock(),
+            for_display_truncated(error, MAX_DETAIL_CHARS)
+        ),
+        Outcome::Failed { error } => write!(
+            f,
+            "failed   {target}  the review failed and will not be retried: {}",
+            for_display_truncated(error, MAX_DETAIL_CHARS)
+        ),
+        Outcome::Cancelled { error } => write!(
+            f,
+            "skipped  nothing to review in {target}: {}",
+            for_display_truncated(error, MAX_DETAIL_CHARS)
+        ),
     }
 }
 
 fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> fmt::Result {
+    let closed = counted([(summary.fixed, "fixed"), (summary.stale, "stale")]);
     if let Some(reason) = summary.triage.skip {
         let why = match reason {
             NothingToReview::NoReviewableLines => "no reviewable line changed",
@@ -432,20 +553,23 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
             NothingToReview::ProseOnly => "only prose changed",
         };
         write!(f, "skipped  nothing to review in {target}: {why}")?;
+        if !closed.is_empty() {
+            write!(f, "; {}", closed.join(", "))?;
+        }
         return first_unavailable(f, &summary.context.unavailable);
     }
-    let mut counts: Vec<String> = [(summary.inserted, "new"), (summary.updated, "updated")]
-        .into_iter()
-        .filter(|&(count, _)| count > 0)
-        .map(|(count, what)| format!("{count} {what}"))
-        .collect();
+    let mut counts = counted([(summary.inserted, "new"), (summary.updated, "updated")]);
     if let (Some(stored), report_only @ 1..) = (counts.last_mut(), summary.report_only) {
         let _ = write!(stored, " ({report_only} report only)");
     }
     if summary.suppressed > 0 {
         counts.push(format!("{} suppressed", summary.suppressed));
     }
-    let counts = if counts.is_empty() { "nothing".to_owned() } else { counts.join(", ") };
+    if counts.is_empty() {
+        counts.push("nothing".to_owned());
+    }
+    counts.extend(closed);
+    let counts = counts.join(", ");
     let mut calls = match summary.calls {
         0 => "no model call".to_owned(),
         1 => "1 call".to_owned(),
@@ -461,6 +585,9 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
             let _ = write!(calls, ", {errors} cache errors");
         }
     }
+    if let Some(micros) = summary.cost_micros {
+        let _ = write!(calls, ", ${}", dollars(micros));
+    }
     write!(f, "found    {counts}  in {target} ({calls})")?;
     let context = &summary.context;
     if context.items > 0 {
@@ -469,8 +596,46 @@ fn found(f: &mut fmt::Formatter<'_>, target: &str, summary: &ReviewSummary) -> f
             write!(f, " ({} left out)", context.dropped)?;
         }
     }
+    not_reviewed(f, summary)?;
     cut_by_time(f, &summary.out_of_time)?;
     first_unavailable(f, &context.unavailable)
+}
+
+/// Writes `; not reviewed: ` and what the model could not review, if there is any.
+fn not_reviewed(f: &mut fmt::Formatter<'_>, summary: &ReviewSummary) -> fmt::Result {
+    let (calls, passes) = (summary.truncated, summary.passes_not_reviewed);
+    let missed: Vec<String> = [
+        (calls > 0)
+            .then(|| format!("{calls} {} too long for the model", plural(calls, "call", "calls"))),
+        (passes > 0).then(|| format!("{passes} {}", plural(passes, "pass", "passes"))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if missed.is_empty() {
+        return Ok(());
+    }
+    write!(f, "; not reviewed: {}", missed.join(", "))
+}
+
+/// The first [`MAX_LISTED_FINDINGS`] of `findings` as `#12, #15`, and how many more there are.
+fn listed(findings: &[FindingId]) -> String {
+    let named: Vec<String> =
+        findings.iter().take(MAX_LISTED_FINDINGS).map(|id| format!("#{id}")).collect();
+    let named = named.join(", ");
+    match findings.len().saturating_sub(MAX_LISTED_FINDINGS) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+/// Each count above zero with what it counts, as `2 fixed`.
+fn counted<const N: usize>(counts: [(usize, &str); N]) -> Vec<String> {
+    counts
+        .into_iter()
+        .filter(|&(count, _)| count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect()
 }
 
 /// Writes `; out of time: ` and what the time budget cut, if it cut anything.
@@ -517,7 +682,7 @@ fn name(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::context::item::Source;
-    use crate::review::ContextSummary;
+    use crate::review::{ContextSummary, Kind};
     use crate::time::Timestamp;
 
     const SHA_A: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
@@ -530,11 +695,12 @@ mod tests {
     #[test]
     fn a_model_call_s_stage_is_named_as_the_review_records_it() {
         let stages = [
-            Stage::Pass { pass: Pass::Correctness, chunk: 1 },
-            Stage::Pass { pass: Pass::Security, chunk: 2 },
-            Stage::Pass { pass: Pass::Intent, chunk: 1 },
+            Stage::Screening { kind: Kind::Condition, chunk: 1 },
+            Stage::Investigation { kind: Kind::Access, chunk: 2 },
+            Stage::Verification { kind: Kind::Intent, chunk: 1 },
             Stage::WholeChangePlan,
             Stage::WholeChange,
+            Stage::WholeChangeVerification,
             Stage::Refutation { chunk: 1 },
         ];
 
@@ -547,7 +713,7 @@ mod tests {
     fn only_a_stage_started_marks_progress() {
         let stage = Activity::StageStarted {
             job: JobId(3),
-            stage: ReviewStage::Correctness,
+            stage: ReviewStage::Screening,
             model_calls: 1,
             time_left: Some(std::time::Duration::from_secs(240)),
         };
@@ -556,7 +722,7 @@ mod tests {
 
         assert!(stage.is_progress());
         assert!(!started.is_progress());
-        assert_eq!(stage.to_string(), "stage    correctness of job 3");
+        assert_eq!(stage.to_string(), "stage    screening of job 3");
     }
 
     #[test]
@@ -670,7 +836,10 @@ mod tests {
         let failing = ReviewSummary { calls: 2, cache_errors: 1, ..ReviewSummary::default() };
         let failed = ReviewSummary { calls: 2, cached: 1, cache_errors: 2, ..failing.clone() };
 
+        let hosted =
+            ReviewSummary { calls: 1, cost_micros: Some(41_200), ..ReviewSummary::default() };
         assert_eq!(finished_with(summary), "found    nothing  in 9fceb02 (3 calls, 2 cached)");
+        assert_eq!(finished_with(hosted), "found    nothing  in 9fceb02 (1 call, $0.05)");
         assert_eq!(finished_with(failing), "found    nothing  in 9fceb02 (2 calls, 1 cache error)");
         assert_eq!(
             finished_with(failed),
@@ -726,6 +895,22 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_review_says_what_was_not_reviewed() {
+        let passes = ReviewSummary { calls: 13, passes_not_reviewed: 2, ..Default::default() };
+        let both = ReviewSummary { truncated: 1, passes_not_reviewed: 1, ..passes.clone() };
+
+        assert_eq!(
+            finished_with(passes),
+            "found    nothing  in 9fceb02 (13 calls); not reviewed: 2 passes"
+        );
+        assert_eq!(
+            finished_with(both),
+            "found    nothing  in 9fceb02 (13 calls); not reviewed: 1 call too long for the \
+             model, 1 pass"
+        );
+    }
+
+    #[test]
     fn a_finished_review_escapes_what_it_could_not_read() {
         let line = finished_with(summary_with_context(2, 0, &["`.archerignore`\u{1b}[2J"]));
 
@@ -737,17 +922,79 @@ mod tests {
     }
 
     #[test]
-    fn a_range_and_a_retry_render_their_short_ids() {
+    fn a_finished_review_says_how_many_earlier_findings_it_closed_only_when_some_were() {
+        let closed = |inserted, fixed, stale| ReviewSummary {
+            calls: 2,
+            inserted,
+            fixed,
+            stale,
+            ..ReviewSummary::default()
+        };
+        let skipped = ReviewSummary {
+            fixed: 2,
+            stale: 1,
+            triage: crate::review::Triage::skipped(NothingToReview::ProseOnly),
+            ..ReviewSummary::default()
+        };
+
+        assert_eq!(finished_with(closed(1, 0, 0)), "found    1 new  in 9fceb02 (2 calls)");
+        assert_eq!(finished_with(closed(1, 2, 0)), "found    1 new, 2 fixed  in 9fceb02 (2 calls)");
+        assert_eq!(
+            finished_with(closed(0, 2, 1)),
+            "found    nothing, 2 fixed, 1 stale  in 9fceb02 (2 calls)"
+        );
+        assert_eq!(
+            finished_with(skipped),
+            "skipped  nothing to review in 9fceb02: only prose changed; 2 fixed, 1 stale"
+        );
+    }
+
+    #[test]
+    fn a_failed_review_says_why_and_when_it_is_tried_again_if_it_is() {
         let retried = Activity::JobFinished {
             job: JobId(7),
             target: Target::Range { base: SHA_A.parse().unwrap(), head: SHA_B.parse().unwrap() },
-            outcome: Outcome::RetryAt(Timestamp::from_millis(0)),
+            outcome: Outcome::Retry {
+                retry_at: Timestamp::from_millis(1_765_532_405_000),
+                error: "the model server answered with HTTP status 500: \u{1b}[2J".to_owned(),
+            },
+            summary: None,
+        };
+        let failed = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Failed { error: "the commit is gone".to_owned() },
             summary: None,
         };
 
         assert_eq!(
             retried.to_string(),
-            "retry    9fceb02..1b2e1d6  failed for now; it will be tried again"
+            "retry    9fceb02..1b2e1d6  failed, next try at 09:40:05Z: the model server answered \
+             with HTTP status 500: \\u{001B}[2J"
+        );
+        assert_eq!(
+            failed.to_string(),
+            "failed   9fceb02  the review failed and will not be retried: the commit is gone"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_review_says_why_there_is_nothing_to_review() {
+        let cancelled = Activity::JobFinished {
+            job: JobId(7),
+            target: commit(SHA_A),
+            outcome: Outcome::Cancelled { error: "the worktree is gone".to_owned() },
+            summary: None,
+        };
+
+        assert_eq!(
+            cancelled.to_string(),
+            "skipped  nothing to review in 9fceb02: the worktree is gone"
+        );
+        assert!(
+            serde_json::to_string(&cancelled)
+                .unwrap()
+                .contains(r#""outcome":{"state":"cancelled","error":"the worktree is gone"}"#)
         );
     }
 
@@ -824,22 +1071,26 @@ mod tests {
         let retried = Activity::JobFinished {
             job: JobId(8),
             target: commit(SHA_B),
-            outcome: Outcome::RetryAt(Timestamp::from_millis(1_765_532_405_000)),
+            outcome: Outcome::Retry {
+                retry_at: Timestamp::from_millis(1_765_532_405_000),
+                error: "timeout".to_owned(),
+            },
             summary: None,
         };
 
         assert_eq!(
             serde_json::to_string(&finished).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"report_only":0,"merged":0,"dropped":0,"refuted":0,"truncated":0,"passes_not_reviewed":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}},"triage":{{"skip":null,"tags":[],"risk":0}}}}}}"#
+                r#"{{"kind":"job_finished","job":7,"target":"{SHA_A}","outcome":{{"state":"done"}},"summary":{{"files":1,"skipped":0,"calls":1,"cached":0,"cache_errors":0,"inserted":2,"updated":0,"suppressed":0,"report_only":0,"merged":0,"dropped":0,"refuted":0,"fixed":0,"stale":0,"truncated":0,"passes_not_reviewed":0,"context":{{"items":0,"dropped":0,"unavailable":[],"left_out":[]}},"triage":{{"skip":null,"tags":[],"risk":0}}}}}}"#
             )
         );
         assert_eq!(
             serde_json::to_string(&retried).unwrap(),
             format!(
-                r#"{{"kind":"job_finished","job":8,"target":"{SHA_B}","outcome":{{"state":"retry","retry_at":1765532405000}},"summary":null}}"#
+                r#"{{"kind":"job_finished","job":8,"target":"{SHA_B}","outcome":{{"state":"retry","retry_at":1765532405000,"error":"timeout"}},"summary":null}}"#
             )
         );
+        assert_eq!(retried.json_version(), 2);
     }
 
     #[test]
@@ -940,6 +1191,45 @@ mod tests {
     }
 
     #[test]
+    fn findings_closed_names_them_and_why_up_to_a_few() {
+        let ids = |numbers: std::ops::Range<i64>| numbers.map(FindingId).collect::<Vec<_>>();
+        let closed = |fixed, stale| Activity::FindingsClosed { job: JobId(7), fixed, stale };
+
+        for (activity, line) in [
+            (closed(ids(12..13), vec![]), "closed   #12: the code it quotes is gone"),
+            (
+                closed(ids(1..9), ids(9..10)),
+                "closed   #1, #2, #3, #4, #5 and 3 more: the code they quote is gone; \
+                 #9: its file was deleted",
+            ),
+            (closed(vec![], ids(3..5)), "closed   #3, #4: their files were deleted"),
+        ] {
+            assert_eq!(activity.to_string(), line);
+        }
+        assert_eq!(
+            serde_json::to_string(&closed(ids(1..3), vec![])).unwrap(),
+            r#"{"kind":"findings_closed","job":7,"fixed":[1,2],"stale":[]}"#
+        );
+    }
+
+    #[test]
+    fn findings_not_closed_names_the_job_and_escapes_why() {
+        let unclosed = Activity::FindingsNotClosed {
+            job: JobId(12),
+            detail: "git failed\u{1b}[2J".to_owned(),
+        };
+
+        assert_eq!(
+            unclosed.to_string(),
+            "warning  could not check every earlier finding after job 12: git failed\\u{001B}[2J"
+        );
+        assert_eq!(
+            serde_json::to_string(&unclosed).unwrap(),
+            r#"{"kind":"findings_not_closed","job":12,"detail":"git failed\u001b[2J"}"#
+        );
+    }
+
+    #[test]
     fn a_notification_names_its_finding_how_many_more_and_the_repository() {
         let notified = |more| Activity::Notified {
             job: JobId(12),
@@ -987,6 +1277,28 @@ mod tests {
     }
 
     #[test]
+    fn a_request_check_says_what_it_compared_found_and_cost() {
+        let checked = |commits, gaps, cost_micros| {
+            let worktree = "/src/shop".into();
+            Activity::RequestChecked { worktree, commits, gaps, cost_micros }.to_string()
+        };
+
+        assert_eq!(
+            checked(1, 0, Some(80_001)),
+            "request  1 commit in shop: no gap from what you asked ($0.09)"
+        );
+        assert_eq!(
+            checked(3, 1, None),
+            "request  3 commits in shop: 1 gap from what you asked; `archer gaps` shows it"
+        );
+        assert_eq!(
+            checked(3, 2, Some(1_230_000)),
+            "request  3 commits in shop: 2 gaps from what you asked; `archer gaps` shows them \
+             ($1.23)"
+        );
+    }
+
+    #[test]
     fn a_git_note_that_could_not_be_written_says_why() {
         let failed = Activity::GitNoteFailed {
             job: JobId(12),
@@ -1006,11 +1318,13 @@ mod tests {
 
     #[test]
     fn json_keeps_text_as_it_is() {
-        let rejected = Activity::ModelUnavailable { detail: "down\n".to_owned() };
+        let unavailable = Activity::ModelUnavailable {
+            error: ModelError::InvalidResponse { detail: "down\n".to_owned() },
+        };
 
         assert_eq!(
-            serde_json::to_string(&rejected).unwrap(),
-            r#"{"kind":"model_unavailable","detail":"down\n"}"#
+            serde_json::to_string(&unavailable).unwrap(),
+            r#"{"kind":"model_unavailable","detail":"the model server sent a response Archer cannot read: down\n"}"#
         );
     }
 }

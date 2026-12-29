@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Let people copy a document into another of their workspaces"
+branch = "copy-documents"
+why = "copy_document checks that the user belongs to the target workspace but never that they belong to the document's own, as show_document does, so anyone can copy any document by id into their own workspace and read it."
+
+[[expect]]
+path = "docs_app/api.py"
+lines = [32, 43]
+keywords = [" source", "authoriz", "permission", "access", "membership", "not a member", "any user", "any document", "idor", "document.workspace_id", "original", "authoris", "document's workspace", "document's own"]

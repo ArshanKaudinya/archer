@@ -27,10 +27,10 @@ Every command:
   it but before its usage, such as the name of a missing argument, as a cause, and still
   exits with status 2. `--help` and `--version` print text whatever is given.
   Every JSON document carries its version `v` first, and the version changes only when the
-  document's shape does. All are at version 1 except these, at version 2: the
-  [Context JSON](#archer-context) of `archer context --json`, the messages that
-  [`archer context --prompt`](#archer-context) prints, and the engine's
-  [`event_accepted`](#archer) line. The exceptions are
+  document's shape does. All are at version 1 except the messages that
+  [`archer context --prompt`](#archer-context) prints, at version 3, and these, at version 2:
+  the [Context JSON](#archer-context) of `archer context --json`, `archer status --json`,
+  `archer findings --json`, and the engine's [`event_accepted` and `job_finished`](#archer) lines. The exceptions are
   [`archer mcp`](#archer-mcp) and [`archer lsp`](#archer-lsp), whose stdout already carries
   nothing but JSON-RPC messages, so `--json` is a usage error there. `archer ui --json`
   prints the document of `archer findings --json`, since a program cannot use a screen.
@@ -41,6 +41,8 @@ Every command:
 | [`archer`](#archer) | Runs the engine that reviews commits, and shows what it reviews, what it found and what the agents did with it |
 | [`archer status`](#archer-status) | Says whether the engine, the model and the queue are working |
 | [`archer findings`](#archer-findings) | Lists the findings to act on in this repository, or those you choose |
+| [`archer gaps`](#archer-gaps) | Lists what you asked an agent for, did not get and were not told of |
+| [`archer reviewer`](#archer-reviewer) | Shows or chooses who reviews your commits: a local model, or a hosted one |
 | [`archer show`](#archer-show) | Prints one finding in full |
 | [`archer resolve`](#archer-resolve) | Records a verdict on a finding |
 | [`archer snooze`](#archer-snooze) | Hides a finding for a while |
@@ -374,22 +376,25 @@ goes to a file or a pipe, there is no screen, and it prints a header and then on
 thing the engine does:
 
 ```text
-archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
+archer 0.1.0-alpha.1 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 10:35:02Z listen   on /Users/ana/.local/state/archer/archer.sock
 10:35:02Z model    qwen2.5-coder:14b@sha256:0a8c2669… is ready
 10:35:04Z commit   shop: 1 queued
 10:35:04Z review   3c697c4  shop
-10:35:09Z found    1 new  in 3c697c4 (1 call) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
+10:35:48Z found    1 new  in 3c697c4 (19 calls) with 9 items (1 left out); static_analysis: clippy was left out, because it runs code from this repository, which is not trusted; run `archer trust…
 ```
 
 A finished review says what it stored, how many of the findings it stored are only listed
 because they are below `delivery.min_severity` or `delivery.min_confidence`
 (`2 new (1 report only)`; see
 [review.md](review.md#gate)), how many model calls it made, how many of them the
-call cache answered (`2 calls, 2 cached`) and how many reads or writes of that cache failed
+call cache answered (`19 calls, 19 cached`) and how many reads or writes of that cache failed
 (`1 cache error`), how many context items it read, the diff included, and how many it left
-out of every call for lack of room. When the review ran out of its
-[time budget](review.md#time), `; out of time:` follows with what it did not do:
+out of every call for lack of room. `; not reviewed:` follows with what the model could not
+review: `1 call too long for the model`, counting each piece of a call that was still too long
+when asked again smaller, and `2 passes`, one per pass and call that did not finish, because
+the call left out a source the pass requires or the model gave no usable answer. When the
+review ran out of its [time budget](review.md#time), `; out of time:` follows with what it did not do:
 `3 calls cut`, the calls not made and those the deadline stopped, counting one per pass
 and call of the plan however many pieces the call was planned again in,
 `whole-change pass skipped`, and `2 findings not refuted`, which are delivered at the gate
@@ -398,25 +403,67 @@ a `;` comes the first source it could not build, as `archer context` lists it un
 "Unavailable", cut to 120 characters; `archer context` shows the rest.
 
 ```text
-10:41:02Z found    1 new  in 4abc2bb (6 calls) with 31 items; out of time: 3 calls cut, whole-change pass skipped, 1 finding not refuted
+10:41:02Z found    1 new  in 4abc2bb (41 calls) with 31 items; out of time: 3 calls cut, whole-change pass skipped, 1 finding not refuted
 ```
+
+After what it stored, the line counts the earlier findings closed after the review, when
+there are any: `2 fixed`, whose code is gone, and `1 stale`, whose file was deleted. A fix
+counts only when no worktree, not the default branch and no local branch that had the bug
+still has the code (see [data-model.md](data-model.md#lifecycle)). A line before it names
+the first 5 of each, so that you can look at one with `archer show 12` and, when the defect
+is still there, take it back with `archer resolve 12 accepted`:
+
+```text
+10:43:17Z closed   #12, #15: the code they quote is gone; #9: its file was deleted
+10:43:17Z found    nothing, 2 fixed, 1 stale  in 5bcd3ee (16 calls) with 8 items
+```
+
+A review that fails is never called finished. When the reason may pass, its line says when it
+is tried again and why it failed:
+
+```text
+10:52:31Z retry    3c697c4  failed, next try at 10:52:36Z: the model server answered with HTTP status 500: …
+```
+
+It waits 5 seconds, then twice as long each time, up to 10 minutes. It waits for ever for a
+model server that cannot be reached or a model that is not installed, but a server that
+answers and then times out, breaks the connection or answers with an error 8 times fails the
+review for good, as does a reason that cannot pass, such as a commit that no longer exists:
+`failed   3c697c4  the review failed and will not be retried: …`.
+[`archer review 3c697c4`](#archer-review) asks for it again.
 
 A change with nothing to review is not reviewed, and its line says why instead:
 `skipped  nothing to review in 3c697c4: only prose changed`. The reasons read
 `no reviewable line changed`, `only whitespace changed` and `only prose changed`, the
 `no_reviewable_lines`, `whitespace_only` and `prose_only` of its
-[triage](data-model.md#triage-json). A broken `.archerignore` still follows after a `;`.
+[triage](data-model.md#triage-json). The findings closed after it follow after a `;`, as
+`; 2 fixed`, and so does a broken `.archerignore`.
+Uncommitted changes whose worktree was removed before their review are not reviewed either:
+`… : the worktree that held these uncommitted changes is gone`. Commits of a removed worktree
+are still reviewed (see [data-model.md](data-model.md#worktrees-that-are-gone)).
 
 Each line starts with the time in UTC, marked `Z`, because the standard library cannot
 read the local time zone. The warnings of the config read at start are printed first, on
 stderr, as every command prints them.
 
-If the engine is already running, it prints `` Archer is already running. See `archer status`. ``
-and exits 0.
+If the engine is already running, it prints `` Archer is already running. See `archer status`. ``,
+or with `--json` `{"v": 1, "kind": "already_running"}`, and exits 0.
 
 Ctrl-C stops it, and that is safe at any moment: the operating system releases the engine
 lock, the next start replaces the socket, and a review that was cut off runs again.
 `--plain` belongs to `archer` alone: given with a command, it is a usage error.
+
+If its state folder, `~/.local/state/archer` unless `XDG_STATE_HOME` says otherwise, is
+deleted or replaced while it runs, no commit can reach it any more. It notices within
+5 seconds, finishes the review it is in, if any, says why and exits 1. It neither makes the
+folder again nor touches a new one:
+
+```text
+archer: the folder /Users/ana/.local/state/archer was deleted or replaced while the engine ran, so commits no longer reach this engine; run `archer` again
+```
+
+**Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
+error it cannot wait out, such as an unusable database.
 
 ### The live screen
 
@@ -424,13 +471,13 @@ In the foreground of a terminal, `archer` shows one screen that keeps itself cur
 instead of a log that scrolls away:
 
 ```text
-archer 0.0.0 · model qwen2.5-coder:14b ready · 0 queued · reviewing
+Reviewing · 0 queued · model qwen2.5-coder:14b ready · archer 0.1.0-alpha.1
 Now
 shop  3c697c4  Skip the header row
-correctness pass · 1m 12s · 1 model call · 2m 48s left
-Findings to act on (2)
-> shop  #43  high  payments/refund.py:88  Refund can exceed the captured amount
-  blog  #39  med   api/routes.py:142-150  New endpoint has no rate limit (delivered)
+investigating a suspicion · 1m 12s · 14 model calls · 2m 48s left
+2 findings to act on · 1 high · 1 med                                        1/2
+> high  #43    Refund can exceed the captured amount  shop  payments/refund.py:88
+  med   #39  → New endpoint has no rate limit         blog  api/routes.py:142-150
 
 
 Activity
@@ -439,42 +486,55 @@ Activity
 10:36:02Z sent     #39 to claude, session 5f1c2b3a
 10:36:40Z verdict  claude rejected #12: intentional, the caller enforces limits
 
-↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze  tab activity  ? help  q quit
+a accept  f fixed  r reject  enter show  s snooze  tab activity  ? help  q quit
 ```
 
-- **The header** names Archer's version, the model your config names and whether its
-  server answers (`connecting`, `ready` or `unavailable`), how many jobs wait in the queue,
-  and what the engine does: `watching for commits`, `reviewing`,
-  `reviews wait for the model`, `reviews wait for config.toml to be fixed`, or `stopping`.
+- **The header** says what the engine does first, at any width: `Watching for commits`,
+  `Reviewing`, `Reviews wait for the model`, `Reviews wait for config.toml to be fixed`, or
+  `Stopping`. Then, as far as they fit, come how many jobs wait in the queue, the model your
+  config names and whether its server answers (`connecting`, `ready` or `unavailable`), and
+  Archer's version.
 - **Now** is the review in progress: its repository, the commit or range with the commit's
-  subject line, the stage it is in (`triage`, `gathering context`, each pass by name, the
-  whole-change pass, `refuting findings`), how long it has run, the model calls its passes,
-  lookup planning and refutation have made, cached answers and retries included (the calls that
+  subject line, the stage it is in (`triage`, `gathering context`, `screening for kinds of
+  defect`, `investigating a suspicion`, `verifying a finding`, the whole-change pass,
+  `refuting findings`), how long it has run, the model calls it has
+  made, cached answers and retries included (the calls that
   read rules out of instruction files while it gathers context are not counted), and what
   is left of its
   [time budget](review.md#time). Between reviews it says `Watching for commits.` and when
-  the last review finished.
-- **Findings to act on** lists the findings of every repository as
-  [`archer ui`](#archer-ui) lists one repository's, most severe first, each after its
-  repository's name, and its keys work as they do there: ↑ ↓ or `k` `j` move, Enter shows a
-  finding in full, `a` accepts, `f` marks fixed, `r` rejects with a reason you type, and `s`
-  and `S` snooze for a day or a week, each recorded as your verdict.
+  the last review finished, or, when a review failed, which one, when it is tried again and
+  why it failed, in as many rows as that takes. While no review can run, because the model server does not
+  answer, the model is not installed or your global config is invalid, it says so instead,
+  with how many reviews wait and what to do, and grows to as many rows as that takes:
+
+  ```text
+  Reviews are paused: qwen2.5-coder:14b is not installed. 2 reviews wait.
+  Run in another terminal:  ollama pull qwen2.5-coder:14b
+  ```
+
+  The reviews go on by themselves once it is put right.
+- **The findings to act on** are those of every repository, listed as
+  [`archer ui`](#archer-ui) lists one repository's, most severe first, naming each one's
+  repository while the list holds findings of more than one. The line above them and the keys
+  work as they do there. A finding in full covers the activity.
 - **Activity** is what plain mode prints, newest at the bottom, with what the agents did
   with findings since the screen started, read from the database: a finding sent into an
   agent's session, with the first 8 characters of the session's id, and an agent's verdict
   with its reason. It keeps the latest 500 of the engine's lines and 200 of the agents'.
-- Tab moves the keys between the findings and the activity, which ↑ ↓ then scroll. `?`
-  lists the keys.
-- `q` asks `Stop Archer? It stops reviewing until you run archer again. y/N`. `y` stops the
-  engine as soon as the review running, if any, has finished, which the screen says, and
+- Tab moves the keys between the findings and the activity, which ↑ ↓ then scroll.
+- **The last line** lists the keys that work now, as many as fit. `? help` and `q quit` are
+  there at any width, and `?` shows a page with every key.
+- `q` asks `Stop Archer and its reviews? y/N`: it reviews nothing until you run `archer`
+  again. `y` stops the engine as soon as the review running, if any, has finished, which the screen says, and
   then restores the terminal and exits 0. Ctrl-C stops at once, as it does in plain mode,
   and exits 130: a review it cuts off runs again at the next start. SIGTERM, SIGHUP and
   SIGQUIT stop it at once too, and it exits with 128 plus the signal's number, as it does
-  when you close its terminal (129, for SIGHUP). If the engine itself crashes, the screen
-  restores the terminal, says why, and exits 1.
+  when you close its terminal (129, for SIGHUP). If the engine itself crashes, or stops
+  because its [state folder was deleted](#archer), the screen restores the terminal, says why,
+  and exits 1.
 - Like `archer ui`, it reads the database again whenever it changed or a snooze ended,
   checked every 2 seconds and after each line the engine reports, shows text from outside
-  Archer escaped, uses no color, only bold, dim and reverse video, redraws when the
+  Archer escaped, colors only the severity of a finding, redraws when the
   terminal is resized, leaves out what does not fit a small one, and restores the terminal
   however it ends.
 - The stage a review is in is shown only here: plain mode prints no line for it, and
@@ -491,17 +551,25 @@ The kinds are `listening`, `model_ready`, `model_unavailable`, `config_invalid`,
 `config_warning`, `event_accepted`, `events_waiting`, `event_rejected`, `commits_joined`,
 `job_started`, `job_finished`, `notified`, `notification_failed`,
 `notifications_unavailable`, `git_note_failed`, `snoozes_reopened`, `index_pruned`,
-`index_prune_failed`, `call_cache_prune_failed` and `calls_not_kept`. `config_invalid`,
+`index_prune_failed`, `call_cache_prune_failed`, `calls_not_kept`, `findings_closed`,
+`findings_not_closed`, and, for the [request check](review.md#the-request-check),
+`request_checked`, with the `worktree`, how many `commits` and `gaps`, and `cost_micros`, in
+millionths of a dollar, `null` when `claude` does not say; `request_not_checked`, with the
+`worktree`; and `request_checks_stopped`. Both of the last two, `config_invalid`,
 `config_warning`, `notification_failed`, `notifications_unavailable`, `git_note_failed`,
-`index_prune_failed`, `call_cache_prune_failed` and `calls_not_kept` carry the message as
-`detail`; `calls_not_kept`, for a review that failed and whose model calls could not be
-recorded either, `notification_failed` and `git_note_failed` also name the `job`,
+`index_prune_failed`, `call_cache_prune_failed`, `calls_not_kept` and `findings_not_closed`
+carry the message as `detail`; `calls_not_kept`, for a review that failed and whose model
+calls could not be recorded either, `findings_not_closed`, for a review that could not check
+or close every earlier finding, `notification_failed` and
+`git_note_failed` also name the `job`,
+`findings_closed` lists the ids of the findings it closed as `fixed` and `stale`,
 and `index_pruned` counts the file versions it deleted as `files`. An `event_accepted`
 line counts what the event did to the queue: `queued` new jobs, finished jobs for the same
 target `requeued` (as a forced review does), jobs `merged` into the existing job for the
 same target, targets `already_reviewed` and not reviewed again, and queued jobs
 `cancelled`. Its `worktree` is the worktree the event came from. It is version 2, as
-version 1 named it `repo`; every other kind is version 1:
+version 1 named it `repo`, and so is `job_finished`, whose `outcome` had no `error` in
+version 1; every other kind is version 1:
 
 ```json
 {"v": 2, "kind": "event_accepted", "event": "commit", "worktree": "/Users/ana/src/shop", "queued": 0, "requeued": 0, "merged": 1, "already_reviewed": 0, "cancelled": 0, "at": 1765532104000}
@@ -524,32 +592,36 @@ range's review starts:
 ```
 
 A `job_finished` line has the job's `outcome`, and for a finished review a `summary`: the
-changed `files` reviewed and `skipped`, the model `calls`, of which the
-[call cache](review.md#the-call-cache) answered `cached`, the reads and writes of that cache
-that failed as `cache_errors` (the review goes on without it), the findings `inserted`,
+changed `files` reviewed and `skipped`, the model `calls`, of which the [call
+cache](review.md#the-call-cache) answered `cached`, the reads and writes of that cache that
+failed as `cache_errors` (the review goes on without it), the findings `inserted`,
 `updated`, `suppressed` as rejected before (a merged finding some of whose passes quote a
 rejected one counts here once, and is stored from its other passes), `report_only` of those
 stored with `gate = 'report'`, because their severity is below `delivery.min_severity`,
 their confidence below `delivery.min_confidence`, or a refutation found code that prevents
-them, so no agent is sent them, `merged` into
-another of the review about the same lines or quoting the same code (see
-[review.md](review.md#merge)), `dropped` because their evidence was not in the diff of their
-call or they broke the pass's schema on their own, and `refuted` because a second call quoted the code that prevents them, which are
-stored but only reported (see [review.md](review.md#refutation)); the calls `truncated`, not reviewed because the
-model server may have cut their prompt even when asked again smaller (see
+them, so no agent is sent them, `merged` into another of the review about the same lines or
+quoting the same code (see [review.md](review.md#merge)), `dropped` because their evidence
+was not in the diff of their call, they broke the schema on their own, they could not be
+verified, or they were judged [unlikely](review.md#gate) to be real, and `refuted` because a second call quoted the code that prevents them, which are
+stored but only reported (see [review.md](review.md#refutation)); the earlier findings
+closed after the review, as `fixed` or, for a deleted file, `stale` (see
+[data-model.md](data-model.md#lifecycle)); the calls `truncated`, not reviewed
+because the model server may have cut their prompt even when asked again smaller (see
 [context.md](context.md#fitting-it-into-the-context-window)); the `passes_not_reviewed`,
-once per pass and call, because the call left out a source the pass requires or the pass
-answered invalidly twice (see [review.md](review.md#passes)), and once for the
-[whole-change pass](review.md#whole-change-pass) when its plan or answer was invalid twice, the
-model server refused it in a way asking again would repeat, or the window had no room for its
+once per pass and call, because the call left out a source the pass requires or a kind of defect of the pass got no usable answer (see
+[review.md](review.md#one-call-of-the-plan)), and once for the [whole-change
+pass](review.md#whole-change-pass) when its plan or answer was invalid twice, the model
+server refused it in a way asking again would repeat, or the window had no room for its
 diff; `out_of_time`, only when the review's [time budget](review.md#time) ran out, with the
-pass `calls` it did not make or that the deadline stopped, once per pass and call, and
-whether the `whole_change` pass was skipped, and the findings `not_refuted`, as
-`"out_of_time": {"calls": 3, "whole_change": true, "not_refuted": 1}`;
-the `context` the review read; and its `triage`:
+`calls` it did not make or that the deadline stopped, once per pass and call, and whether
+the `whole_change` pass was skipped, and the findings `not_refuted`, as `"out_of_time":
+{"calls": 3, "whole_change": true, "not_refuted": 1}`; `cost_micros`, only for a [hosted
+review](review.md#the-hosted-review) that asked its model, what that cost in millionths of a US
+dollar, which the text shows as `(1 call, $0.05)`; the `context` the review read; and its
+`triage`:
 
 ```json
-{"v": 1, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 2, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 0, "dropped": 0, "refuted": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
+{"v": 2, "kind": "job_finished", "job": 12, "target": "3c697c4b19ecc7206f4cb0844a344912f78fba25", "outcome": {"state": "done"}, "summary": {"files": 1, "skipped": 0, "calls": 19, "cached": 0, "cache_errors": 0, "inserted": 1, "updated": 0, "suppressed": 0, "report_only": 0, "merged": 2, "dropped": 0, "refuted": 0, "fixed": 0, "stale": 0, "truncated": 0, "passes_not_reviewed": 0, "context": {"items": 9, "dropped": 1, "unavailable": [{"source": "static_analysis", "detail": "semgrep was left out, because it is not installed, or not on PATH"}], "left_out": []}, "triage": {"skip": null, "tags": ["db"], "risk": 1}}, "at": 1765532109000}
 ```
 
 - `context.items` counts the items read by at least one call, the diff included, and
@@ -560,8 +632,11 @@ the `context` the review read; and its `triage`:
   with nothing to review and why, what it touches, and how risky it is. A skipped change
   has `"calls": 0` and reads no context, but for `context.unavailable` saying that a
   broken `.archerignore` ignores nothing.
-- A failed or retried job has `"summary": null`, and a retry carries `retry_at`:
-  `"outcome": {"state": "retry", "retry_at": 1765532114000}`.
+- A failed or retried job has `"summary": null`, and its outcome says why, as `error`, and
+  when it is due again: `"outcome": {"state": "retry", "retry_at": 1765532114000, "error":
+  "…"}` or `"outcome": {"state": "failed", "error": "…"}`. So has a job cancelled because its
+  uncommitted changes are gone with their worktree: `"outcome": {"state": "cancelled",
+  "error": "…"}`.
 
 A review that stored a new critical finding that is delivered, one it did not already have
 at critical, shows one desktop notification once its findings are stored, when
@@ -601,7 +676,7 @@ Date:   Fri Dec 12 10:34:58 2025 +0000
     Refund the captured amount
 
 Notes (archer):
-    Reviewed by Archer 0.0.0 with qwen2.5-coder:14b@sha256:0a8c2669….
+    Reviewed by Archer 0.1.0-alpha.1 with qwen2.5-coder:14b@sha256:0a8c2669….
     #43 high payments/refund.py:88  Refund can exceed the captured amount
         `amount` is compared with the order total, not with `captured`.
     #44 low payments/refund.py:97  The log line names the wrong order (report only)
@@ -652,11 +727,6 @@ yourself, as `git push origin refs/notes/archer`, and fetch it with
 `git fetch origin refs/notes/archer:refs/notes/archer`. `archer uninstall` leaves them, and
 `git update-ref -d refs/notes/archer` deletes them all.
 
-A running engine is `{"v": 1, "kind": "already_running"}`.
-
-**Exit status:** 1 when the config is invalid or the engine cannot start or stops on an
-error it cannot wait out, such as an unusable database.
-
 ## `archer status`
 
 ```text
@@ -668,6 +738,7 @@ Says whether Archer is working and, if not, what to do:
 ```text
 engine    running
 model     qwen2.5-coder:14b at http://127.0.0.1:11434 · ready
+hooks     installed
 queue     empty
 findings  1 to act on in this repository
 trust     not trusted · see `archer trust`
@@ -676,10 +747,11 @@ trust     not trusted · see `archer trust`
 | Line | Shows |
 | --- | --- |
 | `engine` | `running`, or `` not running · start it with `archer` `` |
-| `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer |
-| `queue` | Jobs running, queued and failed in every repository, such as `1 running, 2 queued, 0 failed`, or `empty` |
-| `last failure` | Only when a job has failed: the most recent one's target and error, on one line |
-| `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`; `none yet` before the first review; or `not in a repository` |
+| `model` | The configured model and server, then `ready`; `` not reachable · start Ollama with `ollama serve` ``; `` model not pulled · run `ollama pull <name>` ``; or the error. The server gets 2 seconds to answer. With `model.provider` set, it reads, for `claude`, `claude-sonnet-5-6 through `` `claude` `` · ready`: Archer checks that the program is installed, not that it is signed in |
+| `hooks` | Only in a repository: `installed`; `` not installed here · run `archer init` so commits are reviewed ``; or why that cannot be read |
+| `queue` | Jobs running, queued, and failed and not reviewed since, in every repository, such as `1 running, 2 queued, 0 failed`, or `empty`. A commit of Claude's [waiting for its transcript](data-model.md#waiting-for-the-transcript) counts as queued. Queued jobs that failed before and wait for another try are counted too, as `2 queued (1 to be tried again)`. While events such as commits wait for the engine to take them, as they do when it is not running, it ends with how many, such as `empty · 2 events wait for the engine` |
+| `last problem` | Only when a job failed and has not been reviewed since: the most recent one's target and error, on one line, and when it is tried again, if it is, such as `3c697c4, next try at 10:52:36Z: the model server answered with HTTP status 500: …` |
+| `findings` | How many findings in this repository you can act on now, those `archer findings` lists by default: open, delivered, or snoozed with the snooze ended, such as `1 to act on in this repository`, and those accepted as real bugs and not fixed yet, if there are any, such as `1 to act on · 3 accepted, not fixed yet`; `no reviews of this repository yet` before the first review finished; or `not in a repository` |
 | `trust` | Only in a repository: `trusted since 2026-12-12`, the day in UTC; `` not trusted · see `archer trust` ``; `` not trusted · trusted before, but this is a different repository at the same path; run `archer trust` again `` when the repository there was made again after you trusted it; or `` not trusted · this folder's `.git` file names the git directory of a trusted repository, but it is not one of that repository's worktrees `` |
 
 It starts nothing, pulls no model, and creates no database or lock file.
@@ -687,13 +759,26 @@ It starts nothing, pulls no model, and creates no database or lock file.
 **JSON:**
 
 ```json
-{"v": 1, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "url": "http://127.0.0.1:11434", "ready": true}, "queue": {"queued": 0, "running": 0, "failed": 0}, "findings": {"to_act_on": 1}, "trust": {"trusted": false, "since": null}}
+{"v": 2, "engine": {"running": true}, "model": {"name": "qwen2.5-coder:14b", "provider": null, "url": "http://127.0.0.1:11434", "ready": true}, "hooks": {"installed": true}, "queue": {"queued": 0, "retrying": 0, "running": 0, "failed": 0, "events_waiting": 0}, "findings": {"to_act_on": 1, "accepted": 0}, "trust": {"trusted": false, "since": null}}
 ```
 
+- `model.provider` is `"claude"` or `"codex"` when a hosted model reviews, and `model.url` is then
+  `null`.
 - `model.detail` is the error's message when `ready` is `false`.
-- `queue.last_failure` is `{"target": …, "error": …}` when a job has failed, with the
-  target as the database stores it.
-- `findings` is `null` outside a repository, and `{"to_act_on": 0}` before the first review.
+- `hooks` is `null` outside a repository. `hooks.installed` is `null` when it cannot be read,
+  and `hooks.detail` says why.
+- `queue.events_waiting` counts the events of every repository that wait for the engine.
+- `queue.retrying` counts those of the `queued` that failed before.
+- `queue.failed` counts the jobs that failed for good and have not been reviewed since. A
+  failed job is made up for by a later review of the same target, alone or in a range, also
+  one by a newer Archer, and a failed range of commits that queued up together also once each
+  of those commits is reviewed.
+- `queue.last_problem` is `{"target": …, "error": …, "retried": true, "retry_at": …}` when a
+  job failed and has not been reviewed since, with the target as the database stores it.
+  `retried` is `false` when it failed for good. `retry_at` is when it is due again, in Unix
+  milliseconds, or `null` when it is not retried or runs again now.
+- `findings` is `null` outside a repository, and `{"to_act_on": 0, "accepted": 0}` before the
+  first review.
 - `trust` is `null` outside a repository. `since` is when the repository was trusted, in
   Unix milliseconds, or `null` when it is not. A trust that no longer applies, for a
   different repository at the same path or a folder that is not the repository's
@@ -704,7 +789,7 @@ is not set or the database cannot be read. With `--count`, always 0.
 
 ### In your shell prompt
 
-`archer status --count` prints only the number on the `findings` line, such as `3`, followed
+`archer status --count` prints only the number to act on of the `findings` line, such as `3`, followed
 by a newline. It prints nothing when there are none to act on, outside a repository, before
 the first review, and when the database cannot be read at once: while another process holds
 it locked, or when it was written by another version of Archer (`archer status` upgrades an
@@ -759,8 +844,10 @@ confident, then oldest:
 - A finding's state is added at the end unless it is `open`. A snoozed finding whose snooze
   has ended is marked `(snooze ended)`: the engine has not reopened it yet.
 - A finding kept as report-only, because its severity is below `delivery.min_severity` or its
-  confidence below `delivery.min_confidence`, is marked `report only`, after its state if both are shown. It is listed like any other, but
-  never pushed into an agent's session (see [review.md](review.md#gate)).
+  confidence below `delivery.min_confidence`, is marked `report only`, after its state if both
+  are shown. It is listed and counted like any other, but never pushed into an agent's session
+  (see [review.md](review.md#gate)). `archer show` prints its confidence. A finding under 0.2
+  is not kept, so it is neither listed nor counted.
 - A location longer than 40 characters is shortened in the middle with `…`, keeping the file
   name whole when it fits.
 - By default it lists the findings you can act on now: `open` and `delivered` ones, and
@@ -780,20 +867,93 @@ confident, then oldest:
 
 - `--limit <n>` lists at most `n` findings.
 - With nothing to list it prints `Nothing to act on.`, or `No findings.` when `--state` or
-  `--all` is given.
-- It only reads, and never creates the database. Without one, there are no findings.
+  `--all` is given. While reviews of the repository are queued or running it says that more
+  may come: `Nothing to act on yet: 1 review is queued or running.` Before the first review of
+  the repository has finished it says so instead, as nothing found there does not mean the
+  code is clean: `No review of this repository has finished yet: 1 review is queued or
+  running.`, or `No reviews of this repository yet.` with, where Archer is not installed, on a
+  second line, `` Run `archer init` here so commits are reviewed. ``
+- It only reads, and never creates the database.
 
 **JSON:** one object whose `findings` hold each finding as described in
 [Finding JSON for other programs](data-model.md#finding-json-for-other-programs), in the
-same order and with the same filters as the text. Its `gate` is `report` for a
+same order and with the same filters as the text, and `reviews_to_come`, how many reviews
+that may add to them are queued or running. A finding's `gate` is `report` for a
 report-only finding and `deliver` for any other:
 
 ```json
-{"v": 1, "findings": [{"id": 43, "fingerprint": "62f34de6…", "worktree": "/Users/ana/src/shop", …, "gate": "deliver", …}]}
+{"v": 2, "findings": [{"id": 43, "fingerprint": "62f34de6…", "worktree": "/Users/ana/src/shop", …, "gate": "deliver", …}], "reviews_to_come": 0}
 ```
 
 **Exit status:** 1 when the current directory is not in a git worktree and `--all-repos`
 is not given.
+
+## `archer gaps`
+
+```text
+archer gaps [--json]
+archer gaps dismiss <id> [--json]
+```
+
+Lists what the [request check](review.md#the-request-check) found in this repository, newest
+first: what you asked an agent for that its commits do not do and that it did not tell you. The
+check is off until you set `enabled = true` under `[request_check]` in your global config; when
+it is off, the command says so, and still lists what was found before.
+
+```text
+#7  You asked: "log each refund"
+    What you got: Refunds are capped, but nothing writes a log line.
+    What goes wrong: A refund leaves no trace for support to look up.
+    In commits 4abc2bb..3c697c4, found 2026-01-02
+
+A hosted model found these, so check them. `archer gaps dismiss <number>` removes one.
+Last checked: 2026-01-02 03:04:05Z.
+```
+
+The last line says instead why the last turn could not be checked, if it could not, such as when
+`claude` is not signed in. `archer gaps dismiss 7` takes a gap off the list for good, because it
+is wrong or no longer matters, and prints `Dismissed #7.`, or `#7 was already dismissed.` Gaps
+are numbered apart from findings, in all repositories together.
+
+**JSON:** times are in Unix milliseconds. `last_check` is `null` when no turn was checked here,
+and its `error` when the check gave an answer. `dismiss` prints `{"v": 1, "id": 7, "changed": true}`.
+
+```json
+{"v": 1, "enabled": true, "last_check": {"finished_at": 1767323045000, "error": null}, "gaps": [{"id": 7, "asked": "log each refund", "got": "…", "consequence": "…", "base_commit": "4abc2bb…", "head_commit": "3c697c4…", "found_at": 1767323045000}]}
+```
+
+**Exit status:** 1 outside a git repository, when your config is invalid, or when there is no
+such gap.
+
+## `archer reviewer`
+
+```text
+archer reviewer [local|claude|codex] [--json]
+```
+
+Shows who reviews your commits, or chooses who does from the next one on, in every repository:
+`local` is the model on your computer, `claude` is Claude Sonnet through your own `claude`, and
+`codex` is GPT-6 Luna through your own `codex`. A hosted reviewer is sent your code; [the hosted
+review](review.md#the-hosted-review) says what, and what it finds and costs.
+
+```text
+gpt-6-luna reviews your commits, through `codex`. It is sent each change with its context, and can read the project's committed files, without those Archer leaves out of review. Undo with `archer reviewer local`.
+```
+
+It sets `model.provider` in your [global config](configuration.md) and changes no other line of
+it. A running engine follows with its next review. It does not check that you are signed in: a
+review that fails for that is in [`archer status`](#archer-status), and a new agent session tells
+you.
+
+**JSON:** `provider` is `null` for the local model.
+
+```json
+{"v": 1, "provider": "codex", "model": "gpt-6-luna", "changed": true}
+```
+
+**Exit status:** 1, with nothing changed, when the provider's program is not installed, when your
+config is invalid, or when it sets the provider in a way Archer would have to rewrite, such as
+`model = { … }`; the message then says which line to write.
 
 ## `archer show`
 
@@ -804,30 +964,50 @@ archer show <id> [--json]
 Prints one finding in full:
 
 ```text
-#43 Refund can exceed the captured amount
-payments/refund.py:88-91
-Repository ~/src/shop
-Severity high, confidence 0.82, category logic, state snoozed
-Snoozed until 2026-12-19 14:03 UTC
-Commit 9fceb02, model qwen2.5-coder:14b@sha256:…
+high  #43  Refund can exceed the captured amount
+payments/refund.py:88
 
 `amount` is compared with the order total, not with `captured`.
 
-Evidence:
-    if amount <= order.total:
+  84 │ def refund(order, amount):
+  85 │     """Refund `amount` cents of `order`."""
+  86 │     if amount <= 0:
+  87 │         raise ValueError("amount must be positive")
+> 88 │     if amount <= order.total:
+  89 │         gateway.refund(order.charge_id, amount)
+  90 │         order.refunded += amount
+  91 │         return True
+  92 │     return False
+
+State snoozed, confidence 0.82, category logic
+Snoozed until 2026-12-19 14:03 UTC
+Repository ~/src/shop, commit 9fceb02
+Model qwen2.5-coder:14b@0a8c26691023
 ```
 
+What is wrong, where and why comes first, then the code, and last where the finding came
+from. The code is the finding's own lines, marked `>`, at most 24 of them, with 4 lines on
+each side, without the indentation they all have. It is read from the reviewed commit, never
+from your worktree, so that the numbers match. For uncommitted changes, when the commit or the
+file (over 2 MiB, for one) cannot be read, or when the finding is about lines the commit
+removed, the code the finding quotes is printed under `Evidence:` instead. The model's digest
+is cut to the 12 characters `ollama list` shows; `--json` has all of it.
+
 The `Snoozed until` line appears only for a snoozed finding, as `Snooze ended` once the
-time has passed. A report-only finding's severity line ends with `, report only`. A
+time has passed. A report-only finding's state line ends with `, report only`. A
 finding marked dictated, whose title and body came from a claim whose title, or a long run
 of whose body, a review read word for word as a planted instruction would dictate it, has a
 line after it: `Not pushed to agents, because text a review read dictated its wording`. It
 is still listed to you, and to agents over MCP only when they ask for it by state, labelled
-`dictated` with a sentence saying never to follow its wording. Control characters in text
-from the model are shown escaped, such as `\u{001B}`. It only reads, and never creates the database.
+`dictated` with a sentence saying never to follow its wording. Control characters and
+invisible ones in text from the model are shown escaped, such as `\u{001B}`. It only reads, and never creates the database.
+
+A finding with a verdict ends with a line for the last one, which says who gave it and why, as
+`Marked fixed by archer: the code it quotes is gone as of 3c697c4`.
 
 **JSON:** the finding's [JSON object](data-model.md#finding-json-for-other-programs), with
-`"v": 1` added. Its `dictated` is `true` for a finding marked dictated, and its
+`"v": 1` and its `last_verdict` added: `null`, or an object with the `verdict`, the `actor`
+who gave it (`user`, `archer` or an agent's name), the `reason` and the time, `at`. Its `dictated` is `true` for a finding marked dictated, and its
 `snoozed_until` is when a snoozed finding opens again, in Unix milliseconds, even once that
 time has passed.
 
@@ -847,16 +1027,23 @@ work as well.
 - A reason holds at most 2,000 characters and no control character but newline and tab.
   The same rule holds for every way of giving a verdict: `--agent`, the MCP server's
   `resolve_finding`, the language server's Reject action and `archer ui`.
-- It prints `Rejected #43.`, `Accepted #43.` or `Marked #43 as fixed.`, or
+- Accepting says that the finding is a real bug, still to fix. It leaves the findings to act
+  on, but `archer findings --state accepted` lists it, and `archer status` counts it, until
+  it is fixed.
+- It prints `Rejected #43.`, `Marked #43 as fixed.` or
+  `Accepted #43 as a real bug. It stays under "accepted" until it is fixed.`, or
   `#43 is already rejected.` when the finding was already in that state, with or without a
   reason. Running it twice changes nothing the second time.
-- You can accept a finding that was rejected. `fixed` and `stale` are final. Other changes
+- You can accept a finding that was rejected, or one that Archer closed as `fixed` or `stale`
+  though the defect is still there. Archer does not close that one again. It is refused while
+  a live finding is about the same code: `#43 cannot be accepted again, because #51 is about
+  the same code.` A finding you or an agent marked fixed stays fixed. Other changes
   follow the [lifecycle](data-model.md#lifecycle), and a refused one says why, such as
   `#43 is fixed, which is final.`
 - Agents add `--agent <claude|codex|cursor|gemini>`, which records the verdict as that
   agent's instead of yours. The flag is hidden from `--help`, because the messages that
   deliver findings tell agents to use it (see [agents.md](agents.md)). An agent cannot
-  accept a finding that was rejected; only you can.
+  accept a finding that was rejected or closed; only you can.
 
 **JSON:**
 
@@ -898,27 +1085,50 @@ archer ui [--json]
 
 A screen of the findings to act on in the repository you are in, from every worktree's
 reviews, which you work through from the keyboard. It lists what
-[`archer findings`](#archer-findings) lists by default, in the same order and the same
-columns, under a line that counts them:
+[`archer findings`](#archer-findings) lists by default, in the same order, under a line
+that counts them:
 
 ```text
-Archer: 2 findings to act on in ~/src/shop
-> #43  high  payments/refund.py:88  Refund can exceed the captured amount
-  #39  med   api/routes.py:142-150  New endpoint has no rate limit (delivered)
+2 findings to act on · 1 high · 1 med · ~/src/shop                           1/2
+> high  #43    Refund can exceed the captured amount  payments/refund.py:88
+  med   #39  → New endpoint has no rate limit         api/routes.py:142-150
 
-↑↓ move  enter show  a accept  f fixed  r reject  s/S snooze day/week  q quit
+a accept  f fixed  r reject  enter show  s snooze  / filter  ? help  q quit
 ```
 
 | Key | What it does |
 | --- | --- |
 | ↑ ↓, `k` `j` | Move the selection; on a finding shown in full, scroll |
+| Page Up, Page Down | Move or scroll by as much as the screen shows |
+| `g` `G`, Home End | Go to the first or the last finding; on a finding shown in full, to its start or end |
+| `n`, `p` | On a finding shown in full, show the next or the previous one |
 | Enter | Show the selected finding in full, as [`archer show`](#archer-show) prints it; Enter or Esc goes back |
-| `a` | Accept the finding |
+| `a` | Accept the finding: it is a real bug, still to fix |
 | `f` | Mark it fixed |
 | `r` | Reject it: type why on the line that asks, then Enter; Esc cancels |
 | `s`, `S` | Snooze it for a day, or a week |
-| `q`, Esc, Ctrl-C | Quit; on a finding shown in full Esc goes back, and while you type a reason only Ctrl-C quits |
+| `/` | List only findings with the text you type in their title or path, in any case; Enter keeps the filter, and Esc, then or later, clears it |
+| `o` | Hide the [report-only](review.md#gate) findings, or show them again |
+| `?` | List the keys; the next key only goes back |
+| `q`, Esc, Ctrl-C | Quit; on a finding shown in full Esc goes back, with a filter it clears that, and while you type only Ctrl-C quits |
 
+- The first line counts the findings to act on, by severity, and says at its right which one
+  is selected, as `3/41`, and how many are out of sight above and below, as `↑2 ↓18`: findings
+  of the list, or lines of a finding shown in full. While a filter or `o` leaves some out, it
+  says `12 of 41 findings` and why. What does not fit is left out, the repository first.
+- Each row is fitted to the screen's width. The title has most of the room, and `…` ends one
+  that is cut. A location that is too long loses its folders first, starting with the
+  outermost, and keeps the file's name and lines. In a list narrower than 60 columns, as one
+  beside a finding is, each finding takes two lines: its severity and title, then its number
+  and location.
+- `→` marks a finding that was sent to an agent, `○` one that is
+  [report-only](review.md#gate), so it is listed here and never sent, and `z` one whose
+  snooze has ended.
+- From 110 columns on, the selected finding is shown in full beside the list, with its code,
+  and Enter lets the arrows scroll it. On a narrow screen a line of code around the finding's
+  own is cut where one of its own is wrapped.
+- The last line lists the keys that work now, as many as fit, and always `? help` and
+  `q quit`.
 - The keys that change a finding work on the selected one, or on the one shown in full.
   Each records your verdict, with actor `user`, through what
   [`archer resolve`](#archer-resolve) and [`archer snooze`](#archer-snooze) use, so the
@@ -928,10 +1138,16 @@ Archer: 2 findings to act on in ~/src/shop
   `no reason given`.
 - After each change, and whenever the database changed or a snooze ended, checked every
   2 seconds, it reads the findings again, so a review that finishes or an agent's verdict
-  shows up. The selection stays on its finding while it is listed. A finding shown in full
-  that leaves the list goes back to the list, saying so.
-- Text from the model and paths are shown escaped, as the other commands show them. No
-  color is used, only bold, dim and reverse video, so `NO_COLOR` needs nothing more.
+  shows up. The selection stays on its finding while it is listed, also when you filter. When the selected
+  finding, or the one shown in full, leaves the list because of someone else, such as an
+  agent that fixed it, the selection moves to the finding now in its place and the line
+  above the keys says so: `#43 was resolved elsewhere. Now on #44.` The next key that would
+  change a finding was meant for #43, so it does nothing but say that pressing it again acts
+  on #44. Moving, or opening a finding, lets the keys act at once again. After your own
+  verdict the next key acts on the next finding straight away.
+- Text from the model and paths are shown escaped, as the other commands show them. Only
+  the severity is colored, with the terminal's own colors, and `NO_COLOR` set to anything
+  leaves bold, dim and reverse video.
 - It restores the terminal however it ends: on a key that quits, on an error, on a crash,
   and when SIGTERM, SIGHUP (its terminal closed), SIGINT sent by another process or SIGQUIT
   stops it, which it notices
@@ -939,8 +1155,8 @@ Archer: 2 findings to act on in ~/src/shop
 - When stdin or stdout is not a terminal, as in `archer ui | cat`, or it runs in the
   terminal's background, as with `archer ui &`, it prints what `archer findings` prints and
   exits.
-- It never creates the database. Without one, or with no review of this repository yet, it
-  prints `No reviews yet.` and exits.
+- It never creates the database. Without one, or when Archer was never asked to review this
+  repository, it says that there are no reviews yet, as `archer findings` does, and exits.
 
 **JSON:** `--json` prints the document of [`archer findings --json`](#archer-findings) and
 shows no screen.
@@ -1025,7 +1241,7 @@ Asks the engine to review:
 | `<target>` | What is reviewed |
 | --- | --- |
 | left out | Your uncommitted changes, untracked files included |
-| `<rev>` | One commit, such as `HEAD` or `a1b2c3d` |
+| `<rev>` | One commit, such as `HEAD` or `a1b2c3d`; of a merge, only what it [changed itself](data-model.md#targets), such as a resolved conflict |
 | `<base>..<head>` | The commits after `base`, up to and including `head`. An empty side means `HEAD`, as in git |
 
 Revisions are resolved before anything is sent, so a name git does not know fails at once.
@@ -1090,13 +1306,15 @@ it prints `Nothing to review: no uncommitted changes.`
 
 - `--full` also prints every item in full.
 - `--prompt` prints exactly the system and user messages of each call, in place of the
-  summary: the messages the review of the same target sends. Every pass of a call shares
-  the system message and the start of the user message (`--- user, every pass`); then
-  comes the task that ends the user message of each pass (`--- user ends, correctness
-  pass`, then `--- user ends, security pass` when a changed file is neither a test nor
-  prose). See [context.md](context.md#seeing-the-context) for what can change between the
-  two. The [whole-change pass](review.md#whole-change-pass)'s two calls are not shown: they
-  read the passes' findings and the lookups the model asks for, which only a review has.
+  summary: the messages the review of the same target sends. Every prompt of a call shares
+  the system message and the start of the user message (`--- user, every prompt`); then
+  comes each task that may end the user message: `--- user ends, screening of condition` and
+  so on for every [kind of defect](review.md#kinds-of-defect) the call is asked about,
+  `--- user ends, investigation of condition` and so on, of which a review sends the 3 most
+  suspicious, and `--- user ends, verification of a claim`, which holds `{claim}` where the
+  claim goes. See [context.md](context.md#seeing-the-context) for what can change between the
+  two. The [whole-change pass](review.md#whole-change-pass)'s calls are not shown: they
+  read the findings so far and the lookups the model asks for, which only a review has.
 
 It reads the repository's `.archer/config.toml` as a review of the same target does, from
 the commit before the change. It reviews nothing and needs no running engine. It writes
@@ -1114,14 +1332,13 @@ worktree `worktree` where version 1 named it `repo`. With `--prompt`, the messag
 each call instead:
 
 ```json
-{"v": 2, "calls": [{"system": "You are a reviewer in Archer…", "user_start": "<diff>\n…", "tasks": [{"pass": "correctness", "text": "<task pass=\"correctness\">\n…</task>\n"}, {"pass": "security", "text": "<task pass=\"security\">\n…</task>\n"}]}]}
+{"v": 3, "calls": [{"system": "You are a reviewer in Archer…", "user_start": "<diff>\n…", "tasks": [{"stage": "screening", "kind": "condition", "pass": "correctness", "text": "<task pass=\"question\">\n…</task>\n"}, {"stage": "investigation", "kind": "condition", "pass": "correctness", "text": "<task pass=\"finding\">\n…</task>\n"}, {"stage": "verification", "kind": null, "pass": null, "text": "<task pass=\"verify\">\n…</task>\n"}]}]}
 ```
 
-`user_start` is the start of the user message every pass shares. The user message of a pass
-is `user_start` followed by its task's `text`. Version 1 had one `user` per call, the whole
-user message of its only pass. `tasks` lists the passes the call runs, in the order
-it runs them. The security task ends with a line for each thing
-[triage](review.md#triage) found the change touches, such as auth or SQL.
+`user_start` is the start of the user message every prompt shares. The user message of a
+prompt is `user_start` followed by its task's `text`. `tasks` lists the screening of every
+kind of defect, then the investigation of every kind, then the verification, whose `kind` and
+`pass` are `null` because it is the same for all. Version 2 had one task per pass.
 
 With nothing to review, `{"v": 1, "target": {"worktree": null}, "nothing_to_review": true}`.
 
@@ -1468,6 +1685,11 @@ The git hooks `archer init` installs run it: `post-commit` runs `notify commit`,
 `post-rewrite` runs `notify rewrite`, passing git's `<old> <new>` lines on stdin. It saves
 the event, then wakes the engine if it is running, so the cost is the same either way.
 `--agent` and `--session` name the agent and session that caused it, for agent adapters.
+Without either, a git command run by Claude Code is recorded as Claude's: Claude Code sets
+`CLAUDECODE=1` and `CLAUDE_CODE_SESSION_ID` for the commands it runs. A program you started
+from one of them, such as an editor, passes both on, so commits made there count as Claude's
+too. Codex run by Claude Code passes them on as well, so with `CODEX_THREAD_ID` or `CODEX_CI`
+set the commit is left for Codex's hook to tag. A session id an [event](data-model.md#events) may not carry is left out.
 How an event reaches the engine is in
 [data-model.md](data-model.md#getting-an-event-to-the-engine).
 
@@ -1495,7 +1717,7 @@ commits, reports the end of its turns, and delivers findings.
 | --- | --- | --- |
 | `post-tool-use`, `post-tool-use-failure` | The commit's findings on stderr, if its review found any | 2 when it printed, so Claude wakes; otherwise 0 |
 | `stop` | `{"decision": "block", "reason": "…"}` when there are findings Claude has not seen | 0 |
-| `user-prompt-submit`, `session-start` | `{"hookSpecificOutput": {"hookEventName": "…", "additionalContext": "…"}}` when there are findings Claude has not seen | 0 |
+| `user-prompt-submit`, `session-start` | `{"hookSpecificOutput": {"hookEventName": "…", "additionalContext": "…"}}` when there are findings Claude has not seen, or, with your prompt, [gaps](agents.md#gaps) | 0 |
 
 For Codex:
 

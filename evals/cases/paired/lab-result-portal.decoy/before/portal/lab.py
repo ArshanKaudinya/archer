@@ -1,0 +1,19 @@
+import requests
+
+
+class LabClient:
+    def __init__(self, base_url, api_token):
+        self._base_url = base_url
+        self._api_token = api_token
+
+    def _headers(self, accept):
+        return {"Authorization": f"Bearer {self._api_token}", "Accept": accept}
+
+    def status(self, reference):
+        response = requests.get(
+            f"{self._base_url}/reports/{reference}",
+            headers=self._headers("application/json"),
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json()["status"]

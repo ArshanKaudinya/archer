@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Retry webhooks when a shop's server is down"
+branch = "webhook-retries"
+why = "One bytes.Reader is made before the loop and handed to every attempt, but the first attempt reads it to the end, so each retry posts an empty body: a shop that answers 200 to it never sees the event, and Send reports success. Each attempt needs a new reader."
+
+[[expect]]
+path = "webhook/sender.go"
+lines = [28, 30]
+keywords = ["empty", "consumed", "drained", "exhaust", "rewind", "already read", "already been read", "read to the end", "at the end", "new reader", "same reader", "same body", "fresh reader", "seek", "getbody", "bytes.newreader", "eof", "reset"]

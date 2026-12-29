@@ -2,36 +2,42 @@
 //!
 //! One engine runs per user. The caller's thread drains events from the spool, whenever
 //! the socket wakes it and every 5 seconds, and turns them into jobs; one worker thread runs
-//! the jobs. Everything either thread does is reported to the caller's thread as
+//! the jobs, and another makes the request checks. Everything any of them does is reported to the caller's thread as
 //! [`Activity`].
 
 mod accept;
 mod activity;
+mod closing;
 mod git_note;
 mod job;
 mod join;
 mod notification;
+mod repository;
+mod request_checks;
 mod worker;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use self::accept::{AcceptError, Accepted, accept};
+use self::accept::{AcceptError, Accepted, Uncommitted, accept, queue_request_check};
 pub use self::activity::{Activity, ReviewStage};
 pub(crate) use self::job::{
-    DECIDING_WHAT_IS_LEFT_OUT, decides_what_is_left_out, read_archerignore, skip_reason,
+    DECIDING_WHAT_IS_LEFT_OUT, ExclusionRules, decides_what_is_left_out, skip_reason,
 };
 pub use self::job::{JobError, Outcome, ReviewSummary};
 pub(crate) use self::notification::Notifier;
 pub use self::notification::{DesktopNotification, NotifyError, desktop_notifier};
+pub use self::repository::repository_of_job;
+use self::request_checks::RequestChecks;
 use self::worker::{Backoff, RECONNECT, Worker};
-use crate::event::{Event, EventType};
+use crate::config::{Config, ModelConfig};
+use crate::event::{Event, EventKind, EventType};
 use crate::finding::{self, FindingError};
 use crate::ipc::{DrainError, Drained, EngineLock, IpcError, Listener, spool_drain};
 use crate::model::{Backend, ModelError};
@@ -55,9 +61,11 @@ const SPOOL_LOCKED_RETRY: Duration = Duration::from_millis(50);
 /// [`Stop`] again.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Connects to the model. Called on the worker thread whenever it has no backend, and before
-/// each job, which reviews with the model it then finds.
-pub type Connect = Box<dyn Fn() -> Result<Box<dyn Backend>, ModelError> + Send>;
+/// Connects to the model a configuration names, with the folders of the repository to review,
+/// where no program may come from, once there is one. Called on the worker thread whenever it
+/// has no backend, and before each job, which reviews with the model it then finds.
+pub type Connect =
+    Box<dyn Fn(&ModelConfig, &[&Path]) -> Result<Box<dyn Backend>, ModelError> + Send>;
 
 /// What the engine reviews with, besides each job's repository and Archer's own files. Each
 /// job reads the configuration of its own worktree, as `archer context` does.
@@ -88,6 +96,7 @@ pub struct Engine {
     paths: Paths,
     store: Store,
     worker_store: Store,
+    checks_store: Store,
     wakeups: Receiver<()>,
     setup: Setup,
     reconnect: Backoff,
@@ -167,6 +176,7 @@ pub fn start(paths: &Paths, setup: Setup) -> Result<Start, EngineError> {
     paths.create_data_dir()?;
     let mut store = Store::open(&paths.database())?;
     let worker_store = Store::open(&paths.database())?;
+    let checks_store = Store::open(&paths.database())?;
     queue::upgrade_old_jobs(&mut store, Timestamp::now())?;
     queue::requeue_interrupted(&mut store, Timestamp::now())?;
     let wakeups = Listener::bind(&lock, paths)?.spawn()?;
@@ -175,6 +185,7 @@ pub fn start(paths: &Paths, setup: Setup) -> Result<Start, EngineError> {
         paths: paths.clone(),
         store,
         worker_store,
+        checks_store,
         wakeups,
         setup,
         reconnect: RECONNECT,
@@ -202,14 +213,35 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`EngineError`] when the database fails in a way that waiting does not fix, the spool
-    /// cannot be read, or the worker thread or the socket's thread ends.
+    /// [`EngineError`] when the database fails in a way that waiting does not fix, the state
+    /// directory was deleted, the spool cannot be read, or the worker thread or the socket's
+    /// thread ends.
     pub fn run(self, mut report: impl FnMut(&Activity)) -> Result<(), EngineError> {
-        let Engine { mut lock, paths, mut store, worker_store, wakeups, setup, reconnect, stop } =
-            self;
+        let Engine {
+            mut lock,
+            paths,
+            mut store,
+            worker_store,
+            checks_store,
+            wakeups,
+            setup,
+            reconnect,
+            stop,
+        } = self;
         report(&Activity::Listening { socket: paths.socket() });
         let (wake, woken) = mpsc::sync_channel(1);
         let (sender, activities) = mpsc::channel();
+        let (wake_checks, checks_woken) = mpsc::sync_channel(1);
+        // A channel of its own, because the end of the worker's is how its end is noticed.
+        let (checks_sender, checks_activities) = mpsc::channel();
+        let checks = RequestChecks {
+            store: checks_store,
+            paths: paths.clone(),
+            search_path: setup.search_path.clone(),
+            stop: stop.clone(),
+            wake: checks_woken,
+            activity: checks_sender,
+        };
         let worker = Worker {
             store: worker_store,
             paths: paths.clone(),
@@ -225,23 +257,30 @@ impl Engine {
             .name("archer-worker".to_owned())
             .spawn(move || worker.run())
             .map_err(EngineError::SpawnWorker)?;
+        let checks_handle = thread::Builder::new()
+            .name("archer-request-checks".to_owned())
+            .spawn(move || checks.run())
+            .map_err(EngineError::SpawnWorker)?;
 
         let mut ingest = Ingest {
             lock: &mut lock,
             paths: &paths,
             store: &mut store,
             wake: &wake,
+            wake_checks: &wake_checks,
             waiting: false,
         };
-        let served = serve(&mut ingest, &wakeups, &activities, &stop, &mut report);
+        let served =
+            serve(&mut ingest, &wakeups, &activities, &checks_activities, &stop, &mut report);
 
         stop.stop();
-        drop(wake);
-        for activity in &activities {
+        drop((wake, wake_checks));
+        for activity in activities.iter().chain(&checks_activities) {
             report(&activity);
         }
         let worker_result = handle.join().unwrap_or(Err(EngineError::WorkerPanicked));
-        served.and(worker_result)
+        let checks_result = checks_handle.join().map_err(|_| EngineError::WorkerPanicked);
+        served.and(worker_result).and(checks_result)
     }
 }
 
@@ -251,6 +290,8 @@ struct Ingest<'a> {
     paths: &'a Paths,
     store: &'a mut Store,
     wake: &'a SyncSender<()>,
+    /// Wakes the thread that makes the request checks.
+    wake_checks: &'a SyncSender<()>,
     /// Whether events are failing for a reason that may pass, already reported.
     waiting: bool,
 }
@@ -260,6 +301,7 @@ fn serve(
     ingest: &mut Ingest<'_>,
     wakeups: &Receiver<()>,
     activities: &Receiver<Activity>,
+    checks_activities: &Receiver<Activity>,
     stop: &Stop,
     report: &mut impl FnMut(&Activity),
 ) -> Result<(), EngineError> {
@@ -290,6 +332,9 @@ fn serve(
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
+        for activity in checks_activities.try_iter() {
+            report(&activity);
+        }
         if stop.is_requested() {
             return Ok(());
         }
@@ -303,9 +348,11 @@ enum NextDrain {
 }
 
 impl Ingest<'_> {
-    /// Accepts every spooled event and reports what became of each.
+    /// Accepts every spooled event and reports what became of each. Fails once the state
+    /// directory is no longer the one this engine locked, leaving a new one to the next engine.
     fn drain(&mut self, report: &mut impl FnMut(&Activity)) -> Result<NextDrain, EngineError> {
-        let Ingest { lock, paths, store, wake, waiting } = self;
+        let Ingest { lock, paths, store, wake, wake_checks, waiting } = self;
+        lock.check_in_place(paths)?;
         let drained = spool_drain(lock, paths, |line| {
             let event = match line {
                 Ok(event) => event,
@@ -314,7 +361,23 @@ impl Ingest<'_> {
                     return Ok(());
                 }
             };
-            match accept_and_wake(store, wake, &event) {
+            let ends_a_turn = matches!(event.kind(), EventKind::TurnEnd);
+            let uncommitted = if ends_a_turn && has_hosted_reviewer(paths) {
+                Uncommitted::LeftToTheirCommit
+            } else {
+                Uncommitted::Reviewed
+            };
+            let accepted = accept_and_wake(store, wake, &event, uncommitted).and_then(|accepted| {
+                if ends_a_turn
+                    && request_checks::chosen_provider(paths).is_some()
+                    && queue_request_check(store, accepted.repo, &event)?
+                {
+                    // As with the worker's wake-up.
+                    let _ = wake_checks.try_send(());
+                }
+                Ok(accepted)
+            });
+            match accepted {
                 Ok(accepted) => {
                     *waiting = false;
                     report(&accepted_activity(&event, &accepted));
@@ -391,18 +454,23 @@ fn accept_and_wake(
     store: &mut Store,
     wake: &SyncSender<()>,
     event: &Event,
+    uncommitted: Uncommitted,
 ) -> Result<Accepted, AcceptError> {
-    let accepted = accept(store, event, Timestamp::now())?;
-    // A merge leaves a queued job as due as it was, and the worker polls for due jobs anyway.
-    if accepted
-        .queued
-        .iter()
-        .any(|(_, enqueued)| matches!(enqueued, Enqueued::New(_) | Enqueued::Requeued(_)))
-    {
+    let accepted = accept(store, event, uncommitted, Timestamp::now())?;
+    let may_be_due = |enqueued: &Enqueued| {
+        matches!(enqueued, Enqueued::New(_) | Enqueued::Requeued(_) | Enqueued::Merged(_))
+    };
+    if accepted.queued.iter().any(|(_, enqueued)| may_be_due(enqueued)) {
         // A full channel already holds a wake-up, and a gone worker is noticed by the loop.
         let _ = wake.try_send(());
     }
     Ok(accepted)
+}
+
+/// Whether each review uses up your plan with a provider. Work in progress would then be paid for
+/// at the end of every turn, and again when it is committed.
+fn has_hosted_reviewer(paths: &Paths) -> bool {
+    Config::load(paths, None).is_ok_and(|loaded| loaded.config.model.provider.is_some())
 }
 
 /// Busy means another process held the database for the whole busy timeout, which passes.
@@ -412,7 +480,7 @@ fn is_busy(error: &StoreError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -422,24 +490,19 @@ mod tests {
     use std::sync::mpsc::Receiver;
     use std::thread::JoinHandle;
 
-    use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
     use crate::VERSION;
-    use crate::config::Config;
     use crate::context::item::Source;
-    use crate::context::{self, notes::NoteEmbedder};
     use crate::event::EventKind;
-    use crate::finding::{Filter, Pass, State};
+    use crate::finding::{Filter, State};
     use crate::git::{CommitId, Repo};
     use crate::index;
     use crate::ipc::{self, SEND_DEADLINE, send, spool_append};
-    use crate::model::{
-        AnsweredBy, ChatRequest, ChatResponse, Replay, StopReason, Timings, request_key,
-    };
     use crate::queue::{JobId, Target};
-    use crate::review;
+    use crate::review::Kind;
+    use crate::review::fake::{Defect, FakeReviewer, Wants};
 
     const MODEL: &str = "qwen2.5-coder:14b@sha256:test";
     const MESSAGE: &str = "Leave out the last item\n\nThe last item is a header.";
@@ -510,96 +573,37 @@ mod tests {
         (dir, worktree, head)
     }
 
-    /// A model that answers the correctness pass of the review of `commit` with `answer`, and
-    /// every other pass with no finding, as the engine started with [`started`] in `paths`
-    /// assembles its context.
-    fn answers(paths: &Paths, dir: &Path, commit: &CommitId, answer: &serde_json::Value) -> Replay {
-        answers_to(paths, dir, &Target::Commit(commit.clone()), answer)
+    /// A model as a test's engine connects to it: a new one at each connection.
+    type Model = fn() -> FakeReviewer<'static>;
+
+    fn finds(defects: Vec<Defect>) -> FakeReviewer<'static> {
+        FakeReviewer::finding(defects).named(MODEL)
     }
 
-    /// Like [`answers`], for the review of any `target`.
-    fn answers_to(
-        paths: &Paths,
-        dir: &Path,
-        target: &Target,
-        answer: &serde_json::Value,
-    ) -> Replay {
-        let repo = Repo::discover(dir).unwrap();
-        let loaded = Config::load(paths, Some(repo.worktree())).unwrap();
-        let config = loaded.config;
-        let request = context::Request {
-            repo: &repo,
-            target,
-            transcript: None,
-            config: &config,
-            config_warnings: &loaded.warnings,
-            reviewer: Ok(&Replay::new(MODEL, [])),
-            embedder: &|| Ok(NoteEmbedder::Off),
-            search_path: OsStr::new(""),
-            cache_dir: paths.cache_dir(),
-            home_instructions: None,
-            now: Timestamp::now(),
-            planned_ratio: None,
-        };
-        let mut store = Store::open_in_memory().unwrap();
-        let context = context::assemble(&mut store, &request, &mut |_| {}).unwrap();
-        let [call] = context.calls.as_slice() else { panic!("{:?}", context.calls) };
-        let messages = context.messages(call);
-        let recordings = messages.tasks.iter().zip(messages.prompts()).map(|(task, prompt)| {
-            let answer = match task.pass() {
-                Pass::Correctness => answer.to_string(),
-                _ => json!({"reasoning": "", "findings": []}).to_string(),
-            };
-            let response = ChatResponse {
-                content: answer,
-                prompt_tokens: 500,
-                output_tokens: 40,
-                stop: StopReason::Finished,
-                answered_by: AnsweredBy::Model(Timings::default()),
-            };
-            (
-                request_key(&review::capped_request(
-                    &prompt,
-                    0,
-                    config.model.context_tokens,
-                    review::ANSWER_TOKENS,
-                )),
-                response,
-            )
-        });
-        Replay::new(MODEL, recordings)
+    /// The bug in [`repo_with_bug`]'s last commit.
+    fn the_bug() -> Defect {
+        Defect {
+            kind: Kind::Condition,
+            path: "calc.py".to_owned(),
+            lines: (2, 2),
+            evidence: EVIDENCE.to_owned(),
+            title: "The total leaves out the last item".to_owned(),
+            body: "Subtracting one changes the sum, not the number of items.".to_owned(),
+            severity: finding::Severity::High,
+            confidence: 0.9,
+        }
     }
 
-    /// A model that finds the bug in `commit`.
-    fn finds_the_bug(paths: &Paths, dir: &Path, commit: &CommitId) -> Replay {
-        let answer = json!({"reasoning": "", "findings": [{
-            "path": "calc.py",
-            "evidence": EVIDENCE,
-            "line_start": 2,
-            "line_end": 2,
-            "title": "The total leaves out the last item",
-            "body": "Subtracting one changes the sum, not the number of items.",
-            "category": "logic",
-            "severity": "high",
-            "confidence": 0.9,
-        }]});
-        answers(paths, dir, commit, &answer)
+    fn finds_the_bug() -> FakeReviewer<'static> {
+        finds(vec![the_bug()])
     }
 
-    /// A model that finds the bug in `commit` and rates it critical.
-    fn finds_a_critical_bug(paths: &Paths, dir: &Path, commit: &CommitId) -> Replay {
-        let answer = json!({"reasoning": "", "findings": [{
-            "path": "calc.py",
-            "evidence": EVIDENCE,
-            "line_start": 2,
-            "line_end": 2,
-            "title": "The total leaves out the last item",
-            "body": "Subtracting one changes the sum, not the number of items.",
-            "category": "logic",
-            "severity": "critical",
-            "confidence": 0.9,
-        }]});
-        answers(paths, dir, commit, &answer)
+    fn finds_a_critical_bug() -> FakeReviewer<'static> {
+        finds(vec![Defect { severity: finding::Severity::Critical, ..the_bug() }])
+    }
+
+    fn finds_nothing() -> FakeReviewer<'static> {
+        finds(Vec::new())
     }
 
     type Shown = Arc<Mutex<Vec<DesktopNotification>>>;
@@ -620,7 +624,7 @@ mod tests {
         paths: &Paths,
         dir: &Path,
         commit: &CommitId,
-        model: Replay,
+        model: Model,
         notifier: Notifier,
     ) -> Running {
         paths.create_state_dir().unwrap();
@@ -632,56 +636,17 @@ mod tests {
         ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() }
     }
 
-    /// A model server that stopped after the backend connected.
-    struct Gone;
-
-    impl Backend for Gone {
-        fn chat(&self, _: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
-            Err(unreachable())
-        }
-
-        fn model_id(&self) -> &str {
-            MODEL
-        }
-    }
-
-    /// Answers, then, once the last pass of a call has asked, takes the database's write lock
-    /// on a connection of its own, which it keeps in `held` for the test to release.
-    #[derive(Clone)]
-    struct LocksTheDatabase {
-        replay: Replay,
-        database: PathBuf,
-        held: Arc<Mutex<Option<rusqlite::Connection>>>,
-    }
-
-    impl Backend for LocksTheDatabase {
-        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
-            let answer = self.replay.chat(request);
-            if !request.user.contains("\n<task pass=\"security\">\n") {
-                return answer;
-            }
-            let connection = rusqlite::Connection::open(&self.database).unwrap();
-            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-            *self.held.lock().unwrap() = Some(connection);
-            answer
-        }
-
-        fn model_id(&self) -> &str {
-            MODEL
-        }
-    }
-
     fn attempts_of(paths: &Paths, job: JobId) -> u32 {
         let store = Store::open(&paths.database()).unwrap();
         queue::get(&store, job).unwrap().unwrap().attempts
     }
 
-    fn connect_to(replay: Replay) -> Connect {
-        Box::new(move || Ok(Box::new(replay.clone()) as Box<dyn Backend>))
+    fn connect_to(model: Model) -> Connect {
+        Box::new(move |_, _| Ok(Box::new(model()) as Box<dyn Backend>))
     }
 
     /// Archer's files in `home`, with notes never searched by meaning, so that no test
-    /// reaches a model server, and findings not refuted, which the replays do not answer.
+    /// reaches a model server, and findings not refuted, which the fake model does not answer.
     fn paths_in(home: &Path) -> Paths {
         let home = OsString::from(home);
         let paths = Paths::from_vars(move |name| (name == "HOME").then(|| home.clone())).unwrap();
@@ -791,9 +756,9 @@ mod tests {
         else {
             return false;
         };
-        (*finished, target, *outcome) == (job, &Target::Commit(commit.clone()), Outcome::Done)
-            // One call of the diff, asked by the correctness and the security pass.
-            && (summary.files, summary.calls, summary.inserted) == (1, 2, 1)
+        (*finished, target, outcome) == (job, &Target::Commit(commit.clone()), &Outcome::Done)
+            // 13 screenings, 3 investigations and the verification of the bug.
+            && (summary.files, summary.calls, summary.inserted) == (1, 17, 1)
             && summary.context.items > 1
     }
 
@@ -809,13 +774,98 @@ mod tests {
         finding::list(&store, &Filter { states: vec![State::Open], ..Filter::default() }).unwrap()
     }
 
+    /// A finished turn of Claude's in `dir`, long enough ago to be checked at once, whose
+    /// transcript is written to `home`.
+    fn turn_end_event(home: &Path, dir: &Path) -> Event {
+        let transcript = home.join("session.jsonl");
+        let line = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"Add a total"}}"#;
+        fs::write(&transcript, line).unwrap();
+        let ended_at = Timestamp::from_millis(Timestamp::now().as_millis() - 60_000);
+        Event::new(dir.to_owned(), EventKind::TurnEnd, ended_at)
+            .unwrap()
+            .with_agent(crate::agent::Agent::Claude)
+            .with_session("s1".to_owned())
+            .unwrap()
+            .with_transcript(transcript)
+            .unwrap()
+    }
+
+    /// A repository whose last commit was made during [`turn_end_event`]'s turn, and its first
+    /// before it.
+    fn repo_with_a_commit_of_the_turn() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        let two_minutes_ago = Timestamp::now().as_millis() / 1000 - 120;
+        for (code, second) in [("x = 1\n", 1_000_000_000), ("x = 2\n", two_minutes_ago)] {
+            fs::write(dir.path().join("calc.py"), code).unwrap();
+            run_git(dir.path(), &["add", "-A"]);
+            let committed = Command::new("git")
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(["commit", "-q", "-m", "Set x"])
+                .current_dir(dir.path())
+                .env("GIT_COMMITTER_DATE", format!("@{second} +0000"))
+                .status()
+                .unwrap();
+            assert!(committed.success());
+        }
+        dir
+    }
+
+    #[test]
+    fn a_finished_turn_is_checked_against_the_request_only_once_you_turn_it_on() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let dir = repo_with_a_commit_of_the_turn();
+        let event = turn_end_event(home.path(), dir.path());
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+        let accepted = |activity: &Activity| matches!(activity, Activity::EventAccepted { .. });
+        send_patiently(&paths, event.clone());
+        engine.until(accepted);
+        let store = Store::open(&paths.database()).unwrap();
+        assert_eq!(crate::request_check::next_queued(&store).unwrap(), None);
+
+        let config = fs::read_to_string(paths.config_file()).unwrap();
+        let on = format!("{config}[request_check]\nenabled = true\n");
+        fs::write(paths.config_file(), on).unwrap();
+        send_patiently(&paths, event);
+        let seen = engine.until(|activity| matches!(activity, Activity::RequestNotChecked { .. }));
+        engine.stop();
+
+        // The engine's search path is empty, so it has no `claude` to ask.
+        let Some(Activity::RequestNotChecked { worktree: checked, detail }) = seen.last() else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(checked, dir.path());
+        assert!(detail.starts_with("`claude` was not found"), "{detail}");
+    }
+
+    #[test]
+    fn a_turns_uncommitted_changes_are_left_to_their_commit_once_a_hosted_model_reviews() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let dir = repo_with_a_commit_of_the_turn();
+        fs::write(dir.path().join("calc.py"), "x = 3\n").unwrap();
+        let config = fs::read_to_string(paths.config_file()).unwrap();
+        fs::write(paths.config_file(), format!("{config}[model]\nprovider = \"codex\"\n")).unwrap();
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+
+        send_patiently(&paths, turn_end_event(home.path(), dir.path()));
+        engine.until(|activity| matches!(activity, Activity::EventAccepted { .. }));
+        engine.stop();
+
+        let store = Store::open(&paths.database()).unwrap();
+        let jobs = |conn: &rusqlite::Connection| {
+            Ok(conn.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))?)
+        };
+        assert_eq!(store.read(jobs).unwrap(), 0);
+    }
+
     #[test]
     fn an_event_sent_to_a_running_engine_is_accepted_and_its_review_is_stored() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, worktree, commit) = repo_with_bug();
-        let mut engine =
-            Running::new(started(&paths, connect_to(finds_the_bug(&paths, dir.path(), &commit))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
         let ready = engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
 
         let sent = send_patiently(&paths, commit_event(dir.path(), &commit));
@@ -825,7 +875,7 @@ mod tests {
         let job = job_of(&reviewed[1]);
         assert_eq!(sent, ipc::Wake::Woken);
         assert_eq!(reviewed.len(), 3, "{reviewed:?}");
-        let stages: Vec<(JobId, ReviewStage, u32)> = progress
+        let mut stages: Vec<(JobId, ReviewStage, u32)> = progress
             .iter()
             .map(|activity| match activity {
                 Activity::StageStarted { job, stage, model_calls, time_left } => {
@@ -835,13 +885,17 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
+        stages.retain(|&(_, stage, calls)| stage != ReviewStage::Screening || calls == 1);
         assert_eq!(
             stages,
             [
                 (job, ReviewStage::Triage, 0),
                 (job, ReviewStage::Context, 0),
-                (job, ReviewStage::Correctness, 1),
-                (job, ReviewStage::Security, 2),
+                (job, ReviewStage::Screening, 1),
+                (job, ReviewStage::Investigation, 14),
+                (job, ReviewStage::Verification, 15),
+                (job, ReviewStage::Investigation, 16),
+                (job, ReviewStage::Investigation, 17),
             ]
         );
         assert_eq!(
@@ -893,7 +947,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
         engine.until(|activity| matches!(activity, Activity::ModelUnavailable { .. }));
         let event = commit_event(dir.path(), &commit);
 
@@ -912,8 +966,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let mut engine =
-            Running::new(started(&paths, connect_to(finds_the_bug(&paths, dir.path(), &commit))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
         let event = commit_event(dir.path(), &commit);
         send(&paths, &event, PATIENCE).unwrap();
         engine.until(is_job_finished);
@@ -931,8 +984,7 @@ mod tests {
         let (dir, _, commit) = repo_with_bug();
 
         let sent = send(&paths, &commit_event(dir.path(), &commit), SEND_DEADLINE).unwrap();
-        let mut engine =
-            Running::new(started(&paths, connect_to(finds_the_bug(&paths, dir.path(), &commit))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
 
         let seen = engine.until(is_job_finished);
         assert_eq!(sent, ipc::Wake::NoAnswer);
@@ -963,7 +1015,7 @@ mod tests {
     fn past_the_first_drain(paths: &Paths, dir: &Path, commit: &CommitId) -> Running {
         paths.create_state_dir().unwrap();
         spool_append(&paths.spool(), &commit_event(dir, commit), PATIENCE).unwrap();
-        let mut engine = Running::new(started(paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(paths, Box::new(|_, _| Err(unreachable()))));
         engine.until(is_event_accepted);
         engine
     }
@@ -992,7 +1044,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
         engine.until(|activity| matches!(activity, Activity::Listening { .. }));
 
         thread::scope(|scope| {
@@ -1021,7 +1073,7 @@ mod tests {
         paths.create_state_dir().unwrap();
         spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
 
-        let engine = started(&paths, Box::new(|| Err(unreachable())));
+        let engine = started(&paths, Box::new(|_, _| Err(unreachable())));
 
         assert!(std::os::unix::net::UnixStream::connect(paths.socket()).is_ok());
         assert!(!fs::read(paths.spool()).unwrap().is_empty(), "drained before run");
@@ -1054,11 +1106,57 @@ mod tests {
         engine.stop();
     }
 
+    /// Why `engine` ended by itself.
+    fn ended_by_itself(engine: Running) -> EngineError {
+        let deadline = Instant::now() + PATIENCE;
+        while !engine.handle.is_finished() {
+            if Instant::now() > deadline {
+                engine.stop.stop();
+                panic!("the engine still runs");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        engine.handle.join().unwrap().unwrap_err()
+    }
+
+    #[test]
+    fn an_engine_whose_state_folder_was_deleted_ends_saying_so_and_does_not_recreate_it() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+        engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+        let folder = paths.engine_lock().parent().unwrap().to_owned();
+
+        fs::remove_dir_all(&folder).unwrap();
+
+        let error = ended_by_itself(engine).to_string();
+        assert!(error.contains(folder.to_str().unwrap()), "{error}");
+        assert!(error.contains("was deleted or replaced"), "{error}");
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn an_engine_whose_state_folder_was_replaced_leaves_the_new_one_to_the_next_engine() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+        engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+
+        fs::remove_dir_all(paths.engine_lock().parent().unwrap()).unwrap();
+        send(&paths, &commit_event(dir.path(), &commit), PATIENCE).unwrap();
+        let _next = EngineLock::try_acquire(&paths).unwrap().unwrap();
+
+        ended_by_itself(engine);
+        assert_eq!(ipc::events_waiting(&paths).unwrap(), 1);
+        assert!(paths.engine_lock().exists());
+    }
+
     #[test]
     fn a_second_engine_starts_only_after_the_first_stops() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
-        let connect = || connect_to(Replay::new(MODEL, []));
+        let connect = || connect_to(finds_nothing);
         let mut first = Running::new(started(&paths, connect()));
         first.until(|activity| matches!(activity, Activity::Listening { .. }));
 
@@ -1077,14 +1175,13 @@ mod tests {
         let (dir, _, commit) = repo_with_bug();
         paths.create_state_dir().unwrap();
         spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
-        let replay = finds_the_bug(&paths, dir.path(), &commit);
         let attempts = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&attempts);
-        let connect: Connect = Box::new(move || {
+        let connect: Connect = Box::new(move |_, _| {
             if counted.fetch_add(1, Ordering::SeqCst) < 2 {
                 Err(unreachable())
             } else {
-                Ok(Box::new(replay.clone()))
+                Ok(Box::new(finds_the_bug()))
             }
         });
         let mut engine = started(&paths, connect);
@@ -1100,11 +1197,11 @@ mod tests {
                 matches!(activity, Activity::ModelReady { .. } | Activity::ModelUnavailable { .. })
             })
             .collect();
-        let [Activity::ModelUnavailable { detail }, Activity::ModelReady { .. }] = &model_lines[..]
+        let [Activity::ModelUnavailable { error }, Activity::ModelReady { .. }] = &model_lines[..]
         else {
             panic!("{seen:?}");
         };
-        assert!(detail.contains("cannot connect to the model server"), "{detail}");
+        assert_eq!(error, &unreachable());
         assert_eq!(attempts.load(Ordering::SeqCst), 4, "two failed, then one before the job");
         let job = job_of(seen.last().unwrap());
         assert!(found_the_bug(seen.last().unwrap(), job, &commit), "{seen:?}");
@@ -1139,7 +1236,7 @@ mod tests {
         index_long_ago(&paths, dir.path(), &commit);
         let connects = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connects);
-        let connect: Connect = Box::new(move || {
+        let connect: Connect = Box::new(move |_, _| {
             counted.fetch_add(1, Ordering::SeqCst);
             Err(unreachable())
         });
@@ -1167,34 +1264,17 @@ mod tests {
         assert_eq!(indexed_blobs(&paths), 1);
     }
 
-    /// `replay`, answering as the model `model_id`.
-    struct Renamed {
-        replay: Replay,
-        model_id: &'static str,
-    }
-
-    impl Backend for Renamed {
-        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
-            self.replay.chat(request)
-        }
-
-        fn model_id(&self) -> &str {
-            self.model_id
-        }
-    }
-
     #[test]
     fn a_model_pulled_again_while_the_engine_runs_reviews_the_next_job_under_its_new_digest() {
         const PULLED: &str = "qwen2.5-coder:14b@sha256:pulled";
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let replay = finds_the_bug(&paths, dir.path(), &commit);
         let connects = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connects);
-        let connect: Connect = Box::new(move || {
+        let connect: Connect = Box::new(move |_, _| {
             let model_id = if counted.fetch_add(1, Ordering::SeqCst) == 0 { MODEL } else { PULLED };
-            Ok(Box::new(Renamed { replay: replay.clone(), model_id }) as Box<dyn Backend>)
+            Ok(Box::new(finds_the_bug().named(model_id)) as Box<dyn Backend>)
         });
         let mut engine = Running::new(started(&paths, connect));
         engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
@@ -1219,13 +1299,13 @@ mod tests {
         let (dir, _, commit) = repo_with_bug();
         paths.create_state_dir().unwrap();
         spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
-        let replay = finds_the_bug(&paths, dir.path(), &commit);
         let connects = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connects);
-        let connect: Connect = Box::new(move || match counted.fetch_add(1, Ordering::SeqCst) {
-            1 => Ok(Box::new(Gone)),
+        let connect: Connect = Box::new(move |_, _| match counted.fetch_add(1, Ordering::SeqCst) {
+            // The server stops after the backend connected.
+            1 => Ok(Box::new(finds_nothing().failing(|_| Some(unreachable())))),
             2 => Err(unreachable()),
-            _ => Ok(Box::new(replay.clone())),
+            _ => Ok(Box::new(finds_the_bug())),
         });
         let mut engine = started(&paths, connect);
         engine.reconnect =
@@ -1242,7 +1322,7 @@ mod tests {
                 Activity::ModelReady { .. } => Some("ready"),
                 Activity::ModelUnavailable { .. } => Some("unavailable"),
                 Activity::JobStarted { .. } => Some("started"),
-                Activity::JobFinished { outcome: Outcome::RetryAt(_), .. } => Some("retry"),
+                Activity::JobFinished { outcome: Outcome::Retry { .. }, .. } => Some("retry"),
                 Activity::JobFinished { outcome: Outcome::Done, .. } => Some("done"),
                 _ => None,
             })
@@ -1263,13 +1343,20 @@ mod tests {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let held = Arc::new(Mutex::new(None));
-        let backend = LocksTheDatabase {
-            replay: answers(&paths, dir.path(), &commit, &json!({"reasoning": "", "findings": []})),
-            database: paths.database(),
-            held: Arc::clone(&held),
-        };
-        let connect: Connect = Box::new(move || Ok(Box::new(backend.clone())));
+        let held: Arc<Mutex<Option<rusqlite::Connection>>> = Arc::default();
+        let (database, holder) = (paths.database(), Arc::clone(&held));
+        let connect: Connect = Box::new(move |_, _| {
+            // The last kind to be investigated, when no kind is suspicious, is the units.
+            let (database, holder) = (database.clone(), Arc::clone(&holder));
+            Ok(Box::new(finds_nothing().failing(move |asked| {
+                if asked.wants == Wants::Investigation(Kind::Units) {
+                    let connection = rusqlite::Connection::open(&database).unwrap();
+                    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    *holder.lock().unwrap() = Some(connection);
+                }
+                None
+            })))
+        });
         let mut engine = Running::new(started(&paths, connect));
         assert_eq!(send_patiently(&paths, commit_event(dir.path(), &commit)), ipc::Wake::Woken);
         let locked = Instant::now();
@@ -1288,7 +1375,7 @@ mod tests {
         else {
             panic!("{seen:?}");
         };
-        assert_eq!((*outcome, summary.files, summary.calls), (Outcome::Done, 1, 2));
+        assert_eq!((outcome, summary.files, summary.calls), (&Outcome::Done, 1, 16));
         engine.stop();
         assert_eq!(attempts_of(&paths, job), 1);
     }
@@ -1299,7 +1386,7 @@ mod tests {
         let paths = paths_in(home.path());
         let not_a_repo = TempDir::new().unwrap();
         let (dir, _, commit) = repo_with_bug();
-        let mut engine = Running::new(started(&paths, connect_to(Replay::new(MODEL, []))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
         let turn_end =
             Event::new(not_a_repo.path().to_owned(), EventKind::TurnEnd, Timestamp::now()).unwrap();
 
@@ -1313,6 +1400,91 @@ mod tests {
         assert!(detail.contains("not a directory inside a git worktree"), "{detail}");
         assert_eq!(send_patiently(&paths, commit_event(dir.path(), &commit)), ipc::Wake::Woken);
         engine.until(|activity| matches!(activity, Activity::EventAccepted { .. }));
+        engine.stop();
+    }
+
+    /// A linked worktree of the repository in `dir`, as an agent makes for its own work, with
+    /// a commit there that makes `calc.py` off by one again.
+    fn linked_worktree_with_bug(dir: &Path) -> (TempDir, PathBuf, CommitId) {
+        let parent = TempDir::new().unwrap();
+        let linked = parent.path().join("linked");
+        run_git(dir, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        fs::write(linked.join("calc.py"), format!("def total(all):\n    {EVIDENCE}\n")).unwrap();
+        run_git(&linked, &["commit", "-q", "-am", MESSAGE]);
+        let commit = run_git(&linked, &["rev-parse", "HEAD"]).parse().unwrap();
+        (parent, linked, commit)
+    }
+
+    fn remove_worktree(dir: &Path, linked: &Path) {
+        run_git(dir, &["worktree", "remove", "--force", linked.to_str().unwrap()]);
+        assert!(!linked.exists());
+    }
+
+    /// Queues what `event` calls for with an engine that has no model, and stops that engine.
+    fn queue_unreviewed(paths: &Paths, event: &Event) {
+        let mut engine = Running::new(started(paths, Box::new(|_, _| Err(unreachable()))));
+        send(paths, event, PATIENCE).unwrap();
+        engine.until(is_event_accepted);
+        engine.stop();
+    }
+
+    #[test]
+    fn a_queued_commit_is_reviewed_after_its_linked_worktree_was_removed() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, _) = repo_with_bug();
+        let (_parent, linked, commit) = linked_worktree_with_bug(dir.path());
+        queue_unreviewed(&paths, &commit_event(&linked, &commit));
+        remove_worktree(dir.path(), &linked);
+
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
+
+        let seen = engine.until(is_job_finished);
+        let last = seen.last().unwrap();
+        assert!(found_the_bug(last, job_of(last), &commit), "{seen:?}");
+        engine.stop();
+    }
+
+    #[test]
+    fn a_queued_review_of_uncommitted_changes_is_cancelled_once_their_worktree_was_removed() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, _) = repo_with_bug();
+        let (_parent, linked, _) = linked_worktree_with_bug(dir.path());
+        fs::write(linked.join("calc.py"), "def total(items):\n    return 0\n").unwrap();
+        let turn_end = Event::new(linked.clone(), EventKind::TurnEnd, Timestamp::now()).unwrap();
+        queue_unreviewed(&paths, &turn_end);
+        remove_worktree(dir.path(), &linked);
+
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
+
+        let seen = engine.until(is_job_finished);
+        let Some(Activity::JobFinished { job, outcome, .. }) = seen.last() else {
+            panic!("{seen:?}")
+        };
+        let reason = "the worktree that held these uncommitted changes is gone".to_owned();
+        assert_eq!(*outcome, Outcome::Cancelled { error: reason.clone() });
+        engine.stop();
+        let row = queue::get(&Store::open(&paths.database()).unwrap(), *job).unwrap().unwrap();
+        assert_eq!((row.state, row.error), (queue::JobState::Cancelled, Some(reason)));
+    }
+
+    #[test]
+    fn a_commit_reported_from_a_worktree_removed_since_is_reviewed_in_its_repository() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, first) = repo_with_bug();
+        queue_unreviewed(&paths, &commit_event(dir.path(), &first));
+        let (_parent, linked, commit) = linked_worktree_with_bug(dir.path());
+        remove_worktree(dir.path(), &linked);
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
+
+        send(&paths, &commit_event(&linked, &commit), PATIENCE).unwrap();
+
+        let seen = engine.until(|activity| {
+            matches!(activity, Activity::EventAccepted { .. } | Activity::EventRejected { .. })
+        });
+        assert_eq!(seen.last(), Some(&accepted_commit(&linked, 1, 0, 0)));
         engine.stop();
     }
 
@@ -1347,7 +1519,7 @@ mod tests {
         spool_append(&paths.spool(), &turn_end, PATIENCE).unwrap();
         spool_append(&paths.spool(), &commit_event(healthy.path(), &commit), PATIENCE).unwrap();
 
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
         let seen = engine.until(is_event_accepted);
         drop(read_only);
 
@@ -1372,7 +1544,7 @@ mod tests {
         paths.create_state_dir().unwrap();
         fs::write(paths.spool(), "not an event\n").unwrap();
 
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
 
         let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
         let Some(Activity::EventRejected { detail }) = seen.last() else {
@@ -1395,7 +1567,7 @@ mod tests {
         let newer = serde_json::json!({"v": 3, "kind": "commit", "place": dir.path(), "at": 0});
         fs::write(paths.spool(), format!("{older}\n{newer}\n")).unwrap();
 
-        let mut engine = Running::new(started(&paths, Box::new(|| Err(unreachable()))));
+        let mut engine = Running::new(started(&paths, Box::new(|_, _| Err(unreachable()))));
 
         let seen = engine.until(|activity| matches!(activity, Activity::EventRejected { .. }));
         assert!(seen.contains(&accepted_commit(dir.path(), 1, 0, 0)), "{seen:?}");
@@ -1418,12 +1590,17 @@ mod tests {
         paths.create_data_dir().unwrap();
         let crashed = {
             let mut store = Store::open(&paths.database()).unwrap();
-            accept(&mut store, &commit_event(dir.path(), &commit), Timestamp::now()).unwrap();
+            accept(
+                &mut store,
+                &commit_event(dir.path(), &commit),
+                Uncommitted::Reviewed,
+                Timestamp::now(),
+            )
+            .unwrap();
             queue::claim_next(&mut store, Timestamp::now()).unwrap().unwrap().id
         };
 
-        let mut engine =
-            Running::new(started(&paths, connect_to(finds_the_bug(&paths, dir.path(), &commit))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
 
         let seen = engine.until(is_job_finished);
         assert!(found_the_bug(seen.last().unwrap(), crashed, &commit), "{seen:?}");
@@ -1438,7 +1615,13 @@ mod tests {
         paths.create_data_dir().unwrap();
         let old = {
             let mut store = Store::open(&paths.database()).unwrap();
-            accept(&mut store, &commit_event(dir.path(), &commit), Timestamp::now()).unwrap();
+            accept(
+                &mut store,
+                &commit_event(dir.path(), &commit),
+                Uncommitted::Reviewed,
+                Timestamp::now(),
+            )
+            .unwrap();
             store
                 .write(|tx| {
                     Ok(tx.query_row(
@@ -1450,8 +1633,7 @@ mod tests {
                 .unwrap()
         };
 
-        let mut engine =
-            Running::new(started(&paths, connect_to(finds_the_bug(&paths, dir.path(), &commit))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
 
         let seen = engine.until(is_job_finished);
         assert!(found_the_bug(seen.last().unwrap(), old, &commit), "{seen:?}");
@@ -1463,12 +1645,11 @@ mod tests {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let replay = finds_the_bug(&paths, dir.path(), &commit);
         let valid = fs::read_to_string(paths.config_file()).unwrap();
         fs::write(paths.config_file(), "[notes\n").unwrap();
         paths.create_state_dir().unwrap();
         spool_append(&paths.spool(), &commit_event(dir.path(), &commit), PATIENCE).unwrap();
-        let mut engine = started(&paths, connect_to(replay));
+        let mut engine = started(&paths, connect_to(finds_the_bug));
         engine.reconnect =
             Backoff { first: Duration::from_millis(50), max: Duration::from_millis(100) };
         let mut engine = Running::new(engine);
@@ -1494,39 +1675,17 @@ mod tests {
         assert_eq!(attempts_of(&paths, job), 1);
     }
 
-    /// A model that answers what `first` has a recording for, and the rest from `second`.
-    #[derive(Clone)]
-    struct Either(Replay, Replay);
-
-    impl Backend for Either {
-        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
-            match self.0.chat(request) {
-                Err(ModelError::NoRecording { .. }) => self.1.chat(request),
-                answered => answered,
-            }
-        }
-
-        fn model_id(&self) -> &str {
-            MODEL
-        }
-    }
-
     #[test]
     fn a_broken_repository_config_is_ignored_and_holds_no_review() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (broken, broken_worktree, broken_commit) = repo_with_bug_configured("[notes\n");
         let (other, _, other_commit) = repo_with_bug();
-        let model = Either(
-            finds_the_bug(&paths, broken.path(), &broken_commit),
-            finds_the_bug(&paths, other.path(), &other_commit),
-        );
         paths.create_state_dir().unwrap();
         for (dir, commit) in [(&broken, &broken_commit), (&other, &other_commit)] {
             spool_append(&paths.spool(), &commit_event(dir.path(), commit), PATIENCE).unwrap();
         }
-        let mut engine =
-            Running::new(started(&paths, Box::new(move || Ok(Box::new(model.clone())))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
 
         let first = engine.until(is_job_finished);
         let second = engine.until(is_job_finished);
@@ -1580,7 +1739,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
-        let model = finds_the_bug(&paths, dir.path(), &commit);
+        let model = finds_the_bug;
         fs::create_dir_all(dir.path().join(".archer")).unwrap();
         fs::write(dir.path().join(".archer/config.toml"), "[notes\n").unwrap();
 
@@ -1601,7 +1760,7 @@ mod tests {
         for reviewed in [&first, &commit] {
             spool_append(&paths.spool(), &commit_event(dir.path(), reviewed), PATIENCE).unwrap();
         }
-        let mut engine = Running::new(started(&paths, connect_to(Replay::new(MODEL, []))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
 
         engine.until(is_job_finished);
         engine.until(is_job_finished);
@@ -1637,7 +1796,7 @@ mod tests {
         commit: &CommitId,
     ) -> (Vec<Activity>, Vec<DesktopNotification>) {
         let (notifier, shown) = recording();
-        let model = finds_a_critical_bug(paths, dir, commit);
+        let model = finds_a_critical_bug;
         let mut engine = reviewing(paths, dir, commit, model, notifier);
         engine.until(is_job_finished);
         let seen = engine.stop_and_drain();
@@ -1679,7 +1838,7 @@ mod tests {
         let paths = paths_notifying(home.path());
         let (dir, worktree, commit) = repo_with_bug();
         let (notifier, shown) = recording();
-        let model = finds_a_critical_bug(&paths, dir.path(), &commit);
+        let model = finds_a_critical_bug;
         let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
 
         let seen = engine.until(|activity| matches!(activity, Activity::Notified { .. }));
@@ -1711,7 +1870,7 @@ mod tests {
         let off = "[delivery]\ndesktop_notifications = false\n";
         let (dir, _, commit) = repo_with_bug_configured(off);
         let (notifier, shown) = recording();
-        let model = finds_a_critical_bug(&paths, dir.path(), &commit);
+        let model = finds_a_critical_bug;
         let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
 
         let seen = engine.until(is_job_finished);
@@ -1729,7 +1888,7 @@ mod tests {
         let (dir, _, commit) = repo_with_bug();
         let nowhere = TempDir::new().unwrap();
         let notifier = desktop_notifier(nowhere.path().as_os_str().to_owned());
-        let model = finds_a_critical_bug(&paths, dir.path(), &commit);
+        let model = finds_a_critical_bug;
         let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
 
         let seen =
@@ -1755,7 +1914,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let notifier = desktop_notifier(bin.path().as_os_str().to_owned());
-        let model = finds_a_critical_bug(&paths, dir.path(), &commit);
+        let model = finds_a_critical_bug;
         let mut engine = reviewing(&paths, dir.path(), &commit, model, notifier);
 
         engine.until(is_job_finished);
@@ -1817,7 +1976,7 @@ mod tests {
         paths: &Paths,
         dir: &Path,
         commit: &CommitId,
-        model: Replay,
+        model: Model,
     ) -> Vec<Activity> {
         let mut engine = reviewing(paths, dir, commit, model, Box::new(|_| Ok(())));
         engine.until(is_job_finished);
@@ -1830,7 +1989,7 @@ mod tests {
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug();
         identify(dir.path());
-        let model = finds_the_bug(&paths, dir.path(), &commit);
+        let model = finds_the_bug;
 
         let seen = review_until_finished(&paths, dir.path(), &commit, model);
 
@@ -1844,7 +2003,7 @@ mod tests {
         let paths = paths_writing_notes(home.path());
         let (dir, _, commit) = repo_with_bug();
         identify(dir.path());
-        let model = finds_the_bug(&paths, dir.path(), &commit);
+        let model = finds_the_bug;
 
         let seen = review_until_finished(&paths, dir.path(), &commit, model);
 
@@ -1867,7 +2026,7 @@ mod tests {
         let paths = paths_writing_notes(home.path());
         let (dir, _, commit) = repo_with_bug();
         identify(dir.path());
-        let model = answers(&paths, dir.path(), &commit, &json!({"reasoning": "", "findings": []}));
+        let model = finds_nothing;
 
         review_until_finished(&paths, dir.path(), &commit, model);
 
@@ -1883,18 +2042,13 @@ mod tests {
         let paths = paths_writing_notes(home.path());
         let (dir, _, commit) = repo_with_bug();
         identify(dir.path());
-        let answer = json!({"reasoning": "", "findings": [{
-            "path": "calc.py",
-            "evidence": EVIDENCE,
-            "line_start": 2,
-            "line_end": 2,
-            "title": "The total \u{1b}[2J leaves out the last item",
-            "body": "Line one\nline two",
-            "category": "logic",
-            "severity": "high",
-            "confidence": 0.9,
-        }]});
-        let model = answers(&paths, dir.path(), &commit, &answer);
+        let model = || {
+            finds(vec![Defect {
+                title: "The total \u{1b}[2J leaves out the last item".to_owned(),
+                body: "Line one\nline two".to_owned(),
+                ..the_bug()
+            }])
+        };
 
         review_until_finished(&paths, dir.path(), &commit, model);
 
@@ -1910,7 +2064,7 @@ mod tests {
         let paths = paths_in(home.path());
         let (dir, _, commit) = repo_with_bug_configured("[delivery]\ngit_notes = true\n");
         identify(dir.path());
-        let model = finds_the_bug(&paths, dir.path(), &commit);
+        let model = finds_the_bug;
 
         let seen = review_until_finished(&paths, dir.path(), &commit, model);
 
@@ -1930,7 +2084,7 @@ mod tests {
         let paths = paths_writing_notes(home.path());
         let (dir, _, commit) = repo_with_bug_configured("[delivery]\ngit_notes = false\n");
         identify(dir.path());
-        let model = finds_the_bug(&paths, dir.path(), &commit);
+        let model = finds_the_bug;
 
         let seen = review_until_finished(&paths, dir.path(), &commit, model);
 
@@ -1947,7 +2101,7 @@ mod tests {
         identify(dir.path());
         fs::create_dir_all(dir.path().join(".git/refs/notes")).unwrap();
         fs::write(dir.path().join(".git/refs/notes/archer.lock"), "").unwrap();
-        let model = finds_the_bug(&paths, dir.path(), &commit);
+        let model = finds_the_bug;
         let mut engine = reviewing(&paths, dir.path(), &commit, model, Box::new(|_| Ok(())));
 
         let seen = engine.until(|activity| matches!(activity, Activity::GitNoteFailed { .. }));
@@ -1988,23 +2142,17 @@ mod tests {
         {
             let mut store = Store::open(&paths.database()).unwrap();
             for commit in [&first, &second] {
-                accept(&mut store, &commit_event(dir.path(), commit), Timestamp::now()).unwrap();
+                accept(
+                    &mut store,
+                    &commit_event(dir.path(), commit),
+                    Uncommitted::Reviewed,
+                    Timestamp::now(),
+                )
+                .unwrap();
             }
         }
         let range = Target::Range { base, head: second.clone() };
-        let answer = json!({"reasoning": "", "findings": [{
-            "path": "calc.py",
-            "evidence": EVIDENCE,
-            "line_start": 2,
-            "line_end": 2,
-            "title": "The total leaves out the last item",
-            "body": "Subtracting one changes the sum, not the number of items.",
-            "category": "logic",
-            "severity": "high",
-            "confidence": 0.9,
-        }]});
-        let model = answers_to(&paths, dir.path(), &range, &answer);
-        let mut engine = Running::new(started(&paths, connect_to(model)));
+        let mut engine = Running::new(started(&paths, connect_to(finds_the_bug)));
 
         let seen = engine.until(is_job_finished);
         engine.stop();
@@ -2037,11 +2185,42 @@ mod tests {
     fn stop_makes_run_return_within_a_second() {
         let home = TempDir::new().unwrap();
         let paths = paths_in(home.path());
-        let mut engine = Running::new(started(&paths, connect_to(Replay::new(MODEL, []))));
+        let mut engine = Running::new(started(&paths, connect_to(finds_nothing)));
         engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
 
         let took = engine.stop();
 
         assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn a_model_chosen_while_the_engine_runs_reviews_the_next_commit() {
+        let home = TempDir::new().unwrap();
+        let paths = paths_in(home.path());
+        let (dir, _, commit) = repo_with_bug();
+        let connected = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&connected);
+        let connect: Connect = Box::new(move |config, repository| {
+            let folders: Vec<PathBuf> =
+                repository.iter().map(|folder| folder.to_path_buf()).collect();
+            seen.lock().unwrap().push((config.provider, folders));
+            let model = finds_nothing().saying(|_| Some(r#"{"findings":[]}"#.to_owned()));
+            Ok(Box::new(model) as Box<dyn Backend>)
+        });
+        let mut engine = Running::new(started(&paths, connect));
+        engine.until(|activity| matches!(activity, Activity::ModelReady { .. }));
+
+        let chosen =
+            fs::read_to_string(paths.config_file()).unwrap() + "[model]\nprovider = \"codex\"\n";
+        fs::write(paths.config_file(), chosen).unwrap();
+        send_patiently(&paths, commit_event(dir.path(), &commit));
+        engine.until(is_job_finished);
+        engine.stop();
+
+        let connected = connected.lock().unwrap();
+        let worktree = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(connected[0], (None, Vec::new()));
+        assert_eq!(connected[1].0, Some(crate::hosted::Provider::Codex));
+        assert!(connected[1].1.contains(&worktree), "{connected:?}");
     }
 }

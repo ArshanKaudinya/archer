@@ -43,6 +43,14 @@ impl Timestamp {
         format!("{year:04}-{month:02}-{day:02}")
     }
 
+    /// The time of day in UTC, as `HH:MM:SSZ`. The standard library cannot read the local
+    /// time zone, and the `Z` says so rather than pass UTC off as local time.
+    #[must_use]
+    pub fn utc_clock(self) -> String {
+        let seconds = self.0.div_euclid(1000).rem_euclid(MS_PER_DAY / 1000);
+        format!("{:02}:{:02}:{:02}Z", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+
     /// Parses an RFC 3339 timestamp such as `2026-01-02T03:04:05.678Z` or
     /// `2026-01-02T05:04:05+02:00`. Digits past milliseconds are dropped. `None` for anything
     /// else, including a leap second.
@@ -160,6 +168,13 @@ mod tests {
             Timestamp::from_millis(i64::MAX - 1).saturating_add(Duration::MAX).as_millis(),
             i64::MAX
         );
+    }
+
+    #[test]
+    fn utc_clock_is_the_time_of_day() {
+        assert_eq!(Timestamp::from_millis(0).utc_clock(), "00:00:00Z");
+        assert_eq!(Timestamp::from_millis(1_765_532_405_999).utc_clock(), "09:40:05Z");
+        assert_eq!(Timestamp::from_millis(-1).utc_clock(), "23:59:59Z");
     }
 
     #[test]
