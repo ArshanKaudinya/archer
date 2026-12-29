@@ -7,7 +7,7 @@ use std::io;
 
 use toml::{Table, Value};
 
-use super::super::file::read_capped;
+use super::super::file::read_capped_following;
 use super::CodexHome;
 use crate::agent::Agent;
 
@@ -76,7 +76,7 @@ pub(in crate::install) fn read(home: &CodexHome) -> Result<CodexConfig, Unreadab
         }
         Err(error) => return Err(Unreadable(error.to_string())),
     }
-    let content = read_capped(&path)
+    let content = read_capped_following(&path)
         .map_err(|error| Unreadable(error.to_string()))?
         .ok_or_else(|| Unreadable("it is over 1 MiB".to_owned()))?;
     let text = String::from_utf8(content).map_err(|_| Unreadable("it is not UTF-8".to_owned()))?;

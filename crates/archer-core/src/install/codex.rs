@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::agent_cli::AgentCli;
 use super::file::{
-    ATTEMPTS, TextFile, Written, create, kept_changing, read_capped, remove_dir_if_created,
-    remove_empty_dir, remove_unchanged, replace,
+    ATTEMPTS, TextFile, Written, create_following, kept_changing, read_capped_following,
+    remove_dir_if_created, remove_empty_dir, remove_unchanged_following, replace_following,
 };
 use super::hook_settings::{self, HookEvent, Schema, SettingsError};
 use super::manifest::{self, Manifest};
@@ -422,7 +422,7 @@ pub(super) fn install(
                 let change = UserChange::CodexHooks { codex_home, created, added_keys };
                 manifest.record_while(previous, change, || {
                     let (old, new) = (hooks.text.as_bytes(), edited.as_bytes());
-                    replace(staging, &path, old, new, hooks.mode)
+                    replace_following(staging, &path, old, new, hooks.mode)
                 })?
             }
             Found::Missing { has_dir } => {
@@ -496,10 +496,10 @@ pub(super) fn uninstall(
         };
         let delete = removed.empty && created != Created::Nothing;
         let written = if delete {
-            remove_unchanged(&path, hooks.text.as_bytes())?
+            remove_unchanged_following(&path, hooks.text.as_bytes())?
         } else {
             let (old, new) = (hooks.text.as_bytes(), removed.text.as_bytes());
-            replace(staging, &path, old, new, hooks.mode)?
+            replace_following(staging, &path, old, new, hooks.mode)?
         };
         if written == Written::Done {
             let deleted = if !delete {
@@ -565,7 +565,8 @@ fn read(home: &CodexHome) -> Result<Found, InstallError> {
     if !metadata.is_file() {
         return Ok(Found::NotAFile);
     }
-    let content = read_capped(&path)?.ok_or_else(|| bad_hooks(&path, &SettingsError::TooLarge))?;
+    let content =
+        read_capped_following(&path)?.ok_or_else(|| bad_hooks(&path, &SettingsError::TooLarge))?;
     let text = String::from_utf8(content).map_err(|_| bad_hooks(&path, &SettingsError::NotUtf8))?;
     Ok(Found::File(TextFile::new(text, &metadata)))
 }
@@ -592,7 +593,7 @@ fn create_hooks(
             }
         }
     }
-    let created = create(staging, &home.hooks_file(), content);
+    let created = create_following(staging, &home.hooks_file(), content);
     if !has_dir && !matches!(created, Ok(Written::Done)) {
         // Archer made the directory a moment ago and nothing of Archer's is in it.
         let _ = fs::remove_dir(home.path());

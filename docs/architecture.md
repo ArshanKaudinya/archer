@@ -155,7 +155,7 @@ More crates will be split out of `archer-core` when a boundary becomes clear, no
   do not need an async runtime. Leaving one out keeps the binary small and its start-up fast
   enough for the 50 ms hook budget.
 - **Git through the `git` command.** This respects the user's own git configuration and
-  needs no C library.
+  needs no C library. Each command stops after 60 seconds.
 - **One trait for model backends,** implemented by Ollama, and in tests by a replay backend
   that serves the responses a test records for it. Only `archer-core`'s test builds compile
   it. Its embedding counterpart, `ReplayEmbedder`, and the `ModelError::NoRecording` it

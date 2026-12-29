@@ -9,7 +9,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use super::file::{
-    ATTEMPTS, TextFile, Unfaithful, Written, kept_changing, read_capped, remove_unchanged, replace,
+    ATTEMPTS, TextFile, Unfaithful, Written, kept_changing, read_capped, read_capped_following,
+    remove_unchanged, remove_unchanged_following, replace, replace_following,
 };
 use super::metadata_if_exists;
 use super::{Created, Deleted, InstallError, Instructions, InstructionsProblem, Notice, Undo};
@@ -42,10 +43,23 @@ pub(super) enum Write {
 ///
 /// [`InstallError::Io`] when the file cannot be read.
 pub(super) fn plan(path: &Path, block: &str, tracked: bool) -> Result<Plan, InstallError> {
+    plan_in(path, block, tracked, false)
+}
+
+/// As [`plan`], following a link at `path`'s parent.
+pub(super) fn plan_following(
+    path: &Path,
+    block: &str,
+    tracked: bool,
+) -> Result<Plan, InstallError> {
+    plan_in(path, block, tracked, true)
+}
+
+fn plan_in(path: &Path, block: &str, tracked: bool, follow: bool) -> Result<Plan, InstallError> {
     if tracked {
         return Ok(Plan::LeftAlone(InstructionsProblem::Tracked));
     }
-    let file = match read(path)? {
+    let file = match read(path, follow)? {
         Found::Missing => return Ok(Plan::Write(Write::Create)),
         Found::Unusable(problem) => return Ok(Plan::LeftAlone(problem)),
         Found::File(file) => file,
@@ -105,9 +119,29 @@ pub(super) fn uninstall(
     created: Created,
     kept: fn(PathBuf, InstructionsProblem) -> Notice,
 ) -> Result<Undo<Deleted>, InstallError> {
+    uninstall_in(staging, path, created, kept, false)
+}
+
+/// As [`uninstall`], following a link at `path`'s parent.
+pub(super) fn uninstall_following(
+    staging: &Path,
+    path: &Path,
+    created: Created,
+    kept: fn(PathBuf, InstructionsProblem) -> Notice,
+) -> Result<Undo<Deleted>, InstallError> {
+    uninstall_in(staging, path, created, kept, true)
+}
+
+fn uninstall_in(
+    staging: &Path,
+    path: &Path,
+    created: Created,
+    kept: fn(PathBuf, InstructionsProblem) -> Notice,
+    follow: bool,
+) -> Result<Undo<Deleted>, InstallError> {
     let keep = |problem| Ok(Undo::Kept(kept(path.to_owned(), problem)));
     for _ in 0..ATTEMPTS {
-        let file = match read(path)? {
+        let file = match read(path, follow)? {
             Found::Missing => return Ok(Undo::Gone),
             Found::Unusable(problem) => return keep(problem),
             Found::File(file) => file,
@@ -123,7 +157,13 @@ pub(super) fn uninstall(
         let without = without_block(&file.text, range);
         let delete = without.trim().is_empty() && created != Created::Nothing;
         let written = if delete {
-            remove_unchanged(path, file.text.as_bytes())?
+            if follow {
+                remove_unchanged_following(path, file.text.as_bytes())?
+            } else {
+                remove_unchanged(path, file.text.as_bytes())?
+            }
+        } else if follow {
+            replace_following(staging, path, file.text.as_bytes(), without.as_bytes(), file.mode)?
         } else {
             replace(staging, path, file.text.as_bytes(), without.as_bytes(), file.mode)?
         };
@@ -151,14 +191,15 @@ impl From<Unfaithful> for InstructionsProblem {
 
 /// The file at `path`. Only a regular file is read, so that a link cannot point Archer at a
 /// file elsewhere, and only up to a size.
-fn read(path: &Path) -> Result<Found, InstallError> {
+fn read(path: &Path, follow: bool) -> Result<Found, InstallError> {
     let Some(metadata) = metadata_if_exists(path)? else {
         return Ok(Found::Missing);
     };
     if !metadata.is_file() {
         return Ok(Found::Unusable(InstructionsProblem::NotAFile));
     }
-    let Some(content) = read_capped(path)? else {
+    let content = if follow { read_capped_following(path)? } else { read_capped(path)? };
+    let Some(content) = content else {
         return Ok(Found::Unusable(InstructionsProblem::TooLarge));
     };
     let Ok(text) = String::from_utf8(content) else {
