@@ -7,9 +7,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-The first working version, built from source: the core loop, the context engine that
-gives the reviewer the code, rules and notes around each change, the review engine that
-turns them into findings worth an agent's time, and their delivery. It supports macOS, with
+## [0.1.0-alpha.1] - 2026-12-29
+
+The first alpha, as a build for Macs with Apple silicon or from source: the core loop, the
+context engine that gives the reviewer the code, rules and notes around each change, the
+review engine that turns them into findings for an agent, and their delivery. The README
+lists its known limits, with how often its findings are right. It supports macOS, with
 Linux best-effort. Findings reach Claude Code and Codex through their hooks and MCP, any
 other agent that speaks MCP, editors through LSP and SARIF, and you through `archer ui`,
 your shell prompt, desktop notifications and git notes.

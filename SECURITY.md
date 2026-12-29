@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Archer has not made a release yet. Until it does, only the `main` branch is supported.
+Archer is in alpha. Only the newest release and the `main` branch are supported.
 
 ## Reporting a vulnerability
 

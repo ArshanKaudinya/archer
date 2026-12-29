@@ -374,7 +374,7 @@ goes to a file or a pipe, there is no screen, and it prints a header and then on
 thing the engine does:
 
 ```text
-archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
+archer 0.1.0-alpha.1 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)
 10:35:02Z listen   on /Users/ana/.local/state/archer/archer.sock
 10:35:02Z model    qwen2.5-coder:14b@sha256:0a8c2669… is ready
 10:35:04Z commit   shop: 1 queued
@@ -424,7 +424,7 @@ In the foreground of a terminal, `archer` shows one screen that keeps itself cur
 instead of a log that scrolls away:
 
 ```text
-archer 0.0.0 · model qwen2.5-coder:14b ready · 0 queued · reviewing
+archer 0.1.0-alpha.1 · model qwen2.5-coder:14b ready · 0 queued · reviewing
 Now
 shop  3c697c4  Skip the header row
 correctness pass · 1m 12s · 1 model call · 2m 48s left
@@ -444,7 +444,7 @@ Activity
 
 - **The header** names Archer's version, the model your config names and whether its
   server answers (`connecting`, `ready` or `unavailable`), how many jobs wait in the queue,
-  and what the engine does: `watching for commits`, `reviewing`,
+  and what the engine does: `watching`, `reviewing`,
   `reviews wait for the model`, `reviews wait for config.toml to be fixed`, or `stopping`.
 - **Now** is the review in progress: its repository, the commit or range with the commit's
   subject line, the stage it is in (`triage`, `gathering context`, each pass by name, the
@@ -601,7 +601,7 @@ Date:   Fri Dec 12 10:34:58 2025 +0000
     Refund the captured amount
 
 Notes (archer):
-    Reviewed by Archer 0.0.0 with qwen2.5-coder:14b@sha256:0a8c2669….
+    Reviewed by Archer 0.1.0-alpha.1 with qwen2.5-coder:14b@sha256:0a8c2669….
     #43 high payments/refund.py:88  Refund can exceed the captured amount
         `amount` is compared with the order total, not with `captured`.
     #44 low payments/refund.py:97  The log line names the wrong order (report only)

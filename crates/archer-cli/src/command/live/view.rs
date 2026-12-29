@@ -135,7 +135,7 @@ impl View {
             ModelState::Unavailable => "unavailable",
         };
         let engine = match live.engine_state() {
-            EngineState::Watching => "watching for commits",
+            EngineState::Watching => "watching",
             EngineState::Reviewing => "reviewing",
             EngineState::ModelUnavailable => "reviews wait for the model",
             EngineState::ConfigInvalid => "reviews wait for config.toml to be fixed",
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(
             rows[0],
             format!(
-                "archer {} · model qwen2.5-coder:14b ready · 2 queued · watching for commits",
+                "archer {} · model qwen2.5-coder:14b ready · 2 queued · watching",
                 archer_core::VERSION
             )
         );

@@ -9,11 +9,10 @@ You run `archer` in a second terminal next to Claude Code or Codex. A model on y
 machine reviews every commit, and the findings go back to the agent so it can check them and
 fix the real ones. Your code never leaves your computer.
 
-> **Status: the first four milestones work from source.** Archer reviews each commit with
-> the code, rules and notes around it, through several narrow review passes, and delivers
-> what it finds to Claude Code, Codex, any MCP client, your editor and your terminal. There
-> are no releases or packages yet. Coming next: learning from your verdicts, then
-> `archer doctor` and packaging. See the [roadmap](#roadmap).
+> **Status: alpha.** The whole loop works, from a commit to a finding in front of your agent,
+> but Archer misses most bugs and about half of the findings it sends an agent are wrong.
+> Read the [known limits](#known-limits) before you rely on it. Commands, settings and output
+> may change between alphas. See the [roadmap](#roadmap) for what comes next.
 
 ## What it does
 
@@ -60,6 +59,30 @@ fix the real ones. Your code never leaves your computer.
   listing its findings, which `git log --notes=archer` shows; see
   [Git notes](docs/commands.md#git-notes).
 
+## Known limits
+
+- **It misses most bugs.** On 30 test changes that Archer was never tuned on, it caught 8 of
+  23 planted bugs (35%). A review that finds nothing does not mean the change is right, so
+  keep your tests and your own review.
+- **About half of what it sends an agent is wrong.** In the same test, 8 of the 15 findings it
+  would have sent were real (53%), and it raised 2 false ones on 7 changes with nothing to
+  find. That is why the agent is told to check each finding before changing anything.
+- **These numbers are small and synthetic.** They come from one run with `qwen2.5-coder:14b`
+  on small repositories, not from real projects. How often agents accept findings in real use
+  is not measured yet. [docs/review.md](docs/review.md#results) has every result.
+- **It needs a capable Mac.** The default model wants about 12 GB of free memory. On an M2 Max
+  half of the test reviews took about 45 seconds or more, and one in ten 68 or more.
+- **It is built for macOS first.** Linux gets automated tests but no release build, and Windows
+  is not supported.
+- **It knows five languages well:** Python, JavaScript, TypeScript, Go and Rust. In others it
+  still reviews the diff, but finds callers by searching for names.
+- **Release builds are not signed or notarized by Apple.** Install them as the quickstart
+  shows, or build from source.
+
+If a finding is wrong, `archer resolve <id> rejected --reason "<why>"` keeps it from coming
+back. If Archer itself goes wrong, please
+[open an issue](https://github.com/ArshanKaudinya/archer/issues).
+
 ## How it fits together
 
 ```text
@@ -91,8 +114,8 @@ built delivery: the MCP server, the Claude Code and Codex adapters, the language
 - **macOS.** Archer is built and tested on macOS first. Linux is best-effort: CI builds and
   tests it, but it gets no other testing. Windows is not supported yet.
 - **git 2.34 or newer.**
-- **Rust 1.89 or newer**, to build from source. [rustup](https://rustup.rs) is the easiest
-  way to get it.
+- **Rust 1.89 or newer**, only to build from source, which an Intel Mac or Linux needs.
+  [rustup](https://rustup.rs) is the easiest way to get it.
 - **[Ollama](https://ollama.com)** and the default model, `qwen2.5-coder:14b`. The model is
   about a 9 GB download and needs roughly 12 GB of free memory with Archer's default
   context window, so plan on a Mac with at least 16 GB of memory.
@@ -122,9 +145,21 @@ If your machine has less memory, choose a smaller model such as `qwen2.5-coder:7
 it as `model.name` in `~/.config/archer/config.toml` (see
 [docs/configuration.md](docs/configuration.md)). Reviews will be weaker.
 
-**2. Install Archer from source.** Skip the parts you already have.
+**2. Install Archer.** On a Mac with Apple silicon, download the release, check it and unpack
+it into `~/.local/bin`:
 
-Install Rust with [rustup](https://rustup.rs), if `cargo --version` doesn't print a version.
+```sh
+curl -fLO https://github.com/ArshanKaudinya/archer/releases/download/v0.1.0-alpha.1/archer-v0.1.0-alpha.1-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/ArshanKaudinya/archer/releases/download/v0.1.0-alpha.1/archer-v0.1.0-alpha.1-aarch64-apple-darwin.tar.gz.sha256
+shasum -a 256 -c archer-v0.1.0-alpha.1-aarch64-apple-darwin.tar.gz.sha256
+mkdir -p ~/.local/bin
+tar -xzf archer-v0.1.0-alpha.1-aarch64-apple-darwin.tar.gz -C ~/.local/bin archer
+```
+
+Download it with `curl`, as here: macOS blocks an unsigned program that a browser downloaded.
+
+**Or build it from source**, on any Mac or on Linux. Skip the parts you already have. Install
+Rust with [rustup](https://rustup.rs), if `cargo --version` doesn't print a version.
 Accept the default installation when it asks:
 
 ```sh
@@ -139,24 +174,27 @@ cd archer
 cargo install --locked --path crates/archer-cli
 ```
 
-`cargo install` puts `archer` in `~/.cargo/bin`. That directory must be on your `PATH`,
-because the hooks Archer installs, and your agent, run `archer` by name. Check:
+`cargo install` puts `archer` in `~/.cargo/bin`.
+
+**Check your `PATH`.** The directory `archer` is in must be on it, because the hooks Archer
+installs, and your agent, run `archer` by name:
 
 ```sh
 which archer
 ```
 
-If that prints a path such as `/Users/ana/.cargo/bin/archer`, you're done. If it prints
-nothing, add the directory to your `PATH` (zsh is the default shell on macOS):
+If that prints a path such as `/Users/ana/.local/bin/archer`, you're done. If it prints
+nothing, add the directory to your `PATH` (zsh is the default shell on macOS). For a build
+from source, write `.cargo/bin` in place of `.local/bin`:
 
 ```sh
-echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 source ~/.zshrc
 archer --version
 ```
 
 ```text
-archer 0.0.0
+archer 0.1.0-alpha.1
 ```
 
 Terminals that were already open, and anything started from them, keep the old `PATH`.
@@ -209,7 +247,7 @@ archer
 ```
 
 ```text
-archer 0.0.0 · model qwen2.5-coder:14b ready · 0 queued · watching for commits
+archer 0.1.0-alpha.1 · model qwen2.5-coder:14b ready · 0 queued · watching
 Now
 Watching for commits.
 
@@ -227,7 +265,7 @@ Activity
 
 `q` stops Archer once you confirm, and Ctrl-C stops it at once. With `archer --plain`, or
 when its output goes to a pipe or a file, it prints the activity as lines instead, starting
-with `archer 0.0.0 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)`.
+with `archer 0.1.0-alpha.1 · model qwen2.5-coder:14b · watching for commits (Ctrl-C to stop)`.
 [docs/commands.md](docs/commands.md#the-live-screen) describes the screen and its keys.
 
 **5. Work with your agent as usual.** Start a new Claude Code session in the repository,
@@ -456,7 +494,7 @@ Findings, the queue and logs stay in local files that only you can read;
 | M3 · Review engine | Triage, specialist passes, refutation, caching | Built; being measured |
 | M4 · Delivery | MCP server, Claude Code and Codex adapters, LSP, live terminal, SARIF, notes | Built |
 | M5 · Learning | Finding lifecycle, suppressions, stats, self-tuning, bug memory | Next |
-| M6 · v0.1 | `archer doctor`, packaging, docs | Planned |
+| M6 · v0.1 | `archer doctor`, packaging, docs | Alpha builds; the rest planned |
 
 M3 is measured on the [eval suite](evals/README.md) ([results](docs/review.md#results));
 its goal, that agents accept at least 40% of the findings delivered to them, needs real
