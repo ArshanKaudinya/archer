@@ -2096,6 +2096,8 @@ mod tests {
             write(&hooks, hook, &format!("#!/bin/sh\necho {hook} >> '{}'\n", ran.display()));
             fs::set_permissions(hooks.join(hook), fs::Permissions::from_mode(0o755)).expect("mode");
         }
+        run_git(dir.path(), &["config", "user.name", "Ada Author"]);
+        run_git(dir.path(), &["config", "user.email", "ada@example.com"]);
         run_git(dir.path(), &["config", "core.hooksPath", ".githooks"]);
         run_git(dir.path(), &["update-index", "--force-write-index"]);
         assert_eq!(fs::read_to_string(&ran).expect("the hook works"), "post-index-change\n");
