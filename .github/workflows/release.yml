@@ -1,0 +1,95 @@
+name: Release
+
+# A version tag builds that version into a draft release, which a person publishes.
+# Run by hand on a branch, it builds the same files and releases nothing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build (aarch64-apple-darwin)
+    needs: ci
+    runs-on: macos-latest
+    env:
+      TARGET: aarch64-apple-darwin
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version, and check that the tag names it
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "archer-cli") | .version')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p archer-cli --target "$TARGET"
+      - name: Collect the licenses of the crates in the program
+        run: |
+          mkdir dist
+          cargo tree --locked -p archer-cli -e normal --target "$TARGET" --prefix none --no-dedupe |
+            sed -E 's/ v([^ ]+).*/ \1/' | sort -u > linked.txt
+          cargo metadata --locked --format-version 1 |
+            jq -r '.packages[] | select(.source) | [
+              "\(.name) \(.version)", .license // "see its files", (.authors | join(", ")),
+              (.manifest_path | rtrimstr("/Cargo.toml"))] | join("|")' |
+            while IFS='|' read -r crate license authors folder; do
+              grep -qxF "$crate" linked.txt || continue
+              printf '\n==== %s (%s) %s\n' "$crate" "$license" "$authors"
+              find "$folder" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'copying*' \
+                -o -iname 'notice*' -o -iname 'unlicense*' \) -exec cat {} +
+            done > dist/THIRD-PARTY-LICENSES
+          test "$(grep -c '^==== ' dist/THIRD-PARTY-LICENSES)" = \
+            "$(grep -vcE '^archer-' linked.txt)"
+      - name: Package
+        run: |
+          archive="archer-v$VERSION-$TARGET.tar.gz"
+          cp "target/$TARGET/release/archer" LICENSE-APACHE LICENSE-MIT dist/
+          tar -czf "$archive" -C dist archer LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES
+          shasum -a 256 "$archive" > "$archive.sha256"
+      - name: Check the packaged program
+        run: |
+          archive="archer-v$VERSION-$TARGET.tar.gz"
+          mkdir unpacked
+          shasum -a 256 -c "$archive.sha256"
+          tar -xzf "$archive" -C unpacked archer
+          test "$(HOME="$RUNNER_TEMP" unpacked/archer --version)" = "archer $VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: archer-v*.tar.gz*
+          if-no-files-found: error
+
+  draft:
+    name: Draft the release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+      - name: Create a draft pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tree="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME"
+          printf '%s\n' \
+            "An alpha: read the [known limits]($tree/README.md#known-limits) before you rely on it." \
+            "" \
+            "[Install it]($tree/README.md#quickstart) · [What changed]($tree/CHANGELOG.md)" > notes.md
+          gh release create "$GITHUB_REF_NAME" archer-v*.tar.gz* --draft --prerelease \
+            --verify-tag --title "Archer $GITHUB_REF_NAME" --notes-file notes.md

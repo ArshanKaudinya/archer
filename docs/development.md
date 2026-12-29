@@ -254,3 +254,23 @@ all.
 - `README.md` covers basic setup and how to run Archer. Everything detailed goes in `docs/`.
 - One logical change per commit. The summary line is imperative and under about 70
   characters; add a body when the reason is not obvious from the diff.
+
+## Releasing
+
+[`release.yml`](../.github/workflows/release.yml) builds a release from a version tag. It
+runs CI on the tagged commit, checks that the tag names the version in `Cargo.toml`, builds
+`archer` for Macs with Apple silicon, and drafts a GitHub pre-release with the archive and its
+checksum. Nobody but maintainers sees the draft until one publishes it.
+
+1. In one pull request, set `version` in the root `Cargo.toml`, run `cargo check` so that
+   `Cargo.lock` follows, set the version in the README's download commands, and move what is
+   under Unreleased in `CHANGELOG.md` to a heading with the version and the release date.
+2. If the review engine changed, run the [eval suite](../evals/README.md) and update the
+   README's known limits with what it measured.
+3. Merge it, then tag the merge commit `v<version>` and push the tag.
+4. Try the draft's archive on a Mac with the README's steps, then publish the draft. The
+   README's download commands work only from then on.
+
+To try the build without releasing, run the workflow by hand on a branch: it stops before the
+draft. The builds are signed ad hoc, as Apple silicon requires, and not notarized, which needs
+a paid Apple developer account.
