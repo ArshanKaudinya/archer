@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::super::file::{ATTEMPTS, create, kept_changing, replace};
+use super::super::file::{ATTEMPTS, create_following, kept_changing, replace_following};
 use super::super::instructions::{self, Decision, Plan, Write};
 use super::super::manifest::Manifest;
 use super::super::{
@@ -53,7 +53,10 @@ pub(in crate::install) fn would_write(home: &CodexHome) -> Result<bool, InstallE
     if overridden(home).is_some() {
         return Ok(false);
     }
-    Ok(matches!(instructions::plan(&home.instructions_file(), BLOCK, false)?, Plan::Write(_)))
+    Ok(matches!(
+        instructions::plan_following(&home.instructions_file(), BLOCK, false)?,
+        Plan::Write(_)
+    ))
 }
 
 /// Codex's `AGENTS.override.md` in `home`, if there is one, in which case Codex never
@@ -88,7 +91,7 @@ pub(in crate::install) fn install(
     for _ in 0..ATTEMPTS {
         let previous =
             manifest.find(|change| matches!(change, UserChange::CodexInstructions { .. }));
-        let plan = instructions::plan(&path, BLOCK, false)?;
+        let plan = instructions::plan_following(&path, BLOCK, false)?;
         let write = match instructions::decide(plan, instructions, previous.is_some()) {
             Decision::Nothing => return Ok(()),
             Decision::Installed => {
@@ -113,8 +116,9 @@ pub(in crate::install) fn install(
             Write::Create => {
                 let codex_home = home.path().to_owned();
                 let change = UserChange::CodexInstructions { codex_home, created: Created::File };
-                manifest
-                    .record_while(previous, change, || create(staging, &path, BLOCK.as_bytes()))?
+                manifest.record_while(previous, change, || {
+                    create_following(staging, &path, BLOCK.as_bytes())
+                })?
             }
             Write::Replace { file, edited } => {
                 let created = match &previous {
@@ -124,7 +128,13 @@ pub(in crate::install) fn install(
                 let codex_home = home.path().to_owned();
                 let change = UserChange::CodexInstructions { codex_home, created };
                 manifest.record_while(previous, change, || {
-                    replace(staging, &path, file.text.as_bytes(), edited.as_bytes(), file.mode)
+                    replace_following(
+                        staging,
+                        &path,
+                        file.text.as_bytes(),
+                        edited.as_bytes(),
+                        file.mode,
+                    )
                 })?
             }
         };
@@ -149,9 +159,12 @@ pub(in crate::install) fn uninstall(
     home: &CodexHome,
     created: Created,
 ) -> Result<Undo<Deleted>, InstallError> {
-    instructions::uninstall(staging, &home.instructions_file(), created, |path, problem| {
-        Notice::CodexInstructionsKept { path, problem }
-    })
+    instructions::uninstall_following(
+        staging,
+        &home.instructions_file(),
+        created,
+        |path, problem| Notice::CodexInstructionsKept { path, problem },
+    )
 }
 
 #[cfg(test)]

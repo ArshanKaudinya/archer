@@ -14,7 +14,6 @@
 
 use std::error::Error;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -370,7 +369,7 @@ fn made_during(committed_ms: i64, now: Timestamp, duration: Duration) -> bool {
 }
 
 /// Whether an engine runs, after `wake` tried to wake it. A busy engine can miss the
-/// wake-up's few milliseconds, so no answer is checked again without a time limit.
+/// wake-up's few milliseconds, so no answer is checked again within [`SEND_DEADLINE`].
 fn engine_runs(wake: Wake, socket: &Path) -> bool {
     wake == Wake::Woken || engine_listening(socket)
 }
@@ -379,7 +378,7 @@ fn engine_runs(wake: Wake, socket: &Path) -> bool {
 /// wake-up, which costs it one look at an empty spool. Unlike probing the engine lock, it
 /// never makes an engine that is starting believe another one runs.
 fn engine_listening(socket: &Path) -> bool {
-    UnixStream::connect(socket).is_ok()
+    ipc::listening(socket, SEND_DEADLINE)
 }
 
 /// Polls, without writing, until the review of `head` has finished or is a range another

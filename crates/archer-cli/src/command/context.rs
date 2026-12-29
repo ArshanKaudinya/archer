@@ -72,7 +72,7 @@ pub(crate) fn run(args: Args, out: &mut Output) -> Result<(), Failure> {
         }
     };
 
-    let loaded = Config::load(&paths, Some(repo.worktree()))?;
+    let loaded = Config::load_for_change(&paths, &repo, &target)?;
     out.config_warnings(&loaded.warnings);
     let config = &loaded.config;
     paths.create_data_dir()?;

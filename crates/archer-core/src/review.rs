@@ -527,6 +527,7 @@ pub(crate) fn review(
     let mut review = Review { context: ContextSummary::of(context), ..Review::default() };
     let budget = Budget { context_tokens: context.budget.context_tokens };
     let mut ratio = context.budget.ratio;
+    let mut cut = false;
     let mut by_call: Vec<Review> = vec![Review::default(); context.calls.len()];
     for (asked, index) in by_value(&context.calls).into_iter().enumerate() {
         let asking = Asking {
@@ -545,7 +546,10 @@ pub(crate) fn review(
         };
         let reviewed = review_call(&asking, &planned, &context.tasks, &mut by_call[index]);
         match reviewed {
-            Ok(measured) => ratio = measured.map_or(ratio, |measured| ratio.stricter(measured)),
+            Ok(measured) => {
+                cut |= measured.is_some();
+                ratio = measured.map_or(ratio, |measured| ratio.stricter(measured));
+            }
             Err(error) => {
                 for part in by_call {
                     append(&mut review, part);
@@ -560,7 +564,7 @@ pub(crate) fn review(
         append(&mut review, part);
     }
     if whole_change::runs(&context.triage) {
-        let change = whole_change::Change::of(context, window(&budget, ratio));
+        let change = whole_change::Change::of(context, window(&budget, ratio), cut);
         let asked = whole_change::review_change(model, deadline, &change, lookups, &mut review);
         if let Err(error) = asked {
             return Err(Unfinished { error, calls: review.calls });

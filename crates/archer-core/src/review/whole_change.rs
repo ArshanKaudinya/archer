@@ -80,8 +80,9 @@ pub(super) struct Change {
 }
 
 impl Change {
-    /// The change `context` holds, read in calls of `window`.
-    pub(super) fn of(context: &Context, window: Window) -> Change {
+    /// The change `context` holds, read in calls of `window`. `cut` is whether a prompt of
+    /// those calls was cut, so that one planned call did not actually read the whole diff.
+    pub(super) fn of(context: &Context, window: Window, cut: bool) -> Change {
         let read = [Source::Notes, Source::ChangedSymbols, Source::Callers, Source::Rules];
         Change {
             files: context.calls.iter().flat_map(|call| call.files().iter().cloned()).collect(),
@@ -93,7 +94,7 @@ impl Change {
                 .cloned()
                 .collect(),
             window,
-            read_whole_by_one_call: context.calls.len() == 1,
+            read_whole_by_one_call: context.calls.len() == 1 && !cut,
         }
     }
 }

@@ -342,6 +342,15 @@ your shell prompt, desktop notifications and git notes.
 
 ### Fixed
 
+- Git commands stop after 60 seconds, so a hung git cannot hold a review or a commit.
+- A whole-change plan with no lookup still asks for findings when the one planned call
+  was cut, because that call did not read the whole diff.
+- An agent's hook checks whether the engine is listening within the same time limit as
+  waking it.
+- `archer init` and `archer uninstall` do not write through a folder swapped for a
+  symbolic link, and replace a settings file only while it is still the file they read.
+- `archer context` reads the repository's `.archer/config.toml` as a review of the same
+  target does, from the commit before the change.
 - `archer uninstall` now says when it deleted a file or folder that `archer init` created.
 - Files whose names git quotes, such as `say "hi".rs`, are reviewed instead of failing the
   review.

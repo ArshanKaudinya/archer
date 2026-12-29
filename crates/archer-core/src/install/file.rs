@@ -2,13 +2,18 @@
 //! permission bits, and only while it still holds what Archer read, so that a write by
 //! another program at the same moment is never lost.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::io::Errno;
+
 use super::manifest::STAGED_PREFIX;
-use super::{Created, Deleted, InstallError, hook};
+use super::{Created, Deleted, InstallError};
 
 /// Far larger than any file of the user's that Archer edits, so that reading or writing one
 /// never costs much.
@@ -59,12 +64,46 @@ impl TextFile {
     }
 }
 
+/// Opens `path`'s parent and gives the parent and the file name. A link is followed only
+/// when `follow` is true, as Codex's folder may be a link to a folder of dotfiles.
+fn open_parent(path: &Path, follow: bool) -> Result<(OwnedFd, &OsStr), InstallError> {
+    let io_error = |source| InstallError::Io { action: "open", path: path.to_owned(), source };
+    let parent =
+        path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name =
+        path.file_name().ok_or_else(|| io_error(io::Error::from(io::ErrorKind::InvalidInput)))?;
+    let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    if !follow {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let fd =
+        rustix::fs::open(parent, flags, Mode::empty()).map_err(|errno| io_error(errno.into()))?;
+    Ok((fd, name))
+}
+
+/// The regular file `name` in `parent`, never a link.
+fn open_file(parent: &OwnedFd, name: &OsStr) -> Result<File, Errno> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rustix::fs::openat(parent, name, flags, Mode::empty()).map(File::from)
+}
+
 /// The content of the file at `path`, or `None` when it is over [`MAX_BYTES`].
 pub(super) fn read_capped(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
+    read_capped_in(path, false)
+}
+
+/// As [`read_capped`], following a link at `path`'s parent, as Codex's folder may be one.
+pub(super) fn read_capped_following(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
+    read_capped_in(path, true)
+}
+
+fn read_capped_in(path: &Path, follow: bool) -> Result<Option<Vec<u8>>, InstallError> {
+    let io_error = |source| InstallError::Io { action: "read", path: path.to_owned(), source };
+    let (parent, name) = open_parent(path, follow)?;
     let mut content = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut content))
-        .map_err(|source| InstallError::Io { action: "read", path: path.to_owned(), source })?;
+    open_file(&parent, name).map_err(|errno| io_error(errno.into())).and_then(|file| {
+        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut content).map_err(io_error)
+    })?;
     Ok((content.len() <= MAX_BYTES).then_some(content))
 }
 
@@ -86,14 +125,43 @@ pub(super) fn replace(
     content: &[u8],
     mode: u32,
 ) -> Result<Written, InstallError> {
+    replace_in(staging, path, expected, content, mode, false)
+}
+
+/// As [`replace`], following a link at `path`'s parent.
+pub(super) fn replace_following(
+    staging: &Path,
+    path: &Path,
+    expected: &[u8],
+    content: &[u8],
+    mode: u32,
+) -> Result<Written, InstallError> {
+    replace_in(staging, path, expected, content, mode, true)
+}
+
+fn replace_in(
+    staging: &Path,
+    path: &Path,
+    expected: &[u8],
+    content: &[u8],
+    mode: u32,
+    follow: bool,
+) -> Result<Written, InstallError> {
     let io_error = |source| InstallError::Io { action: "write", path: path.to_owned(), source };
-    let temporary = write_temporary(staging, path, content, Some(mode)).map_err(io_error)?;
-    let unchanged = holds(path, expected);
+    let (parent, name) = open_parent(path, follow)?;
+    let unchanged = holds_in(&parent, name, path, expected);
     if !matches!(unchanged, Ok(true)) {
-        let _ = fs::remove_file(&temporary);
         return unchanged.map(|_| Written::Raced);
     }
-    fs::rename(&temporary, path).map_err(|source| {
+    let identity = identity_in(&parent, name, path)?;
+    let temporary = write_temporary(staging, path, content, Some(mode)).map_err(io_error)?;
+    let still = holds_in(&parent, name, path, expected)
+        .and_then(|held| Ok(held && identity_in(&parent, name, path)? == identity));
+    if !matches!(still, Ok(true)) {
+        let _ = fs::remove_file(&temporary);
+        return still.map(|_| Written::Raced);
+    }
+    rename_into(&temporary, &parent, name).map_err(|source| {
         // The new file is Archer's own and useless now; one left behind is inert.
         let _ = fs::remove_file(&temporary);
         io_error(source)
@@ -101,11 +169,49 @@ pub(super) fn replace(
     Ok(Written::Done)
 }
 
+/// Device and inode of `name` in `parent`.
+fn identity_in(parent: &OwnedFd, name: &OsStr, path: &Path) -> Result<(i128, u128), InstallError> {
+    let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|errno| {
+        InstallError::Io { action: "inspect", path: path.to_owned(), source: errno.into() }
+    })?;
+    Ok((i128::from(stat.st_dev), u128::from(stat.st_ino)))
+}
+
+/// Renames `temporary` over `name` in `parent`, so a parent swapped for a link is not followed.
+fn rename_into(temporary: &Path, parent: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    let from_dir =
+        temporary.parent().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let from_name =
+        temporary.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let from = rustix::fs::open(from_dir, flags, Mode::empty())?;
+    rustix::fs::renameat(&from, from_name, parent, name).map_err(Into::into)
+}
+
 /// Creates the file at `path` holding `content`, never replacing one that appeared.
 pub(super) fn create(staging: &Path, path: &Path, content: &[u8]) -> Result<Written, InstallError> {
+    create_in(staging, path, content, false)
+}
+
+/// As [`create`], following a link at `path`'s parent.
+pub(super) fn create_following(
+    staging: &Path,
+    path: &Path,
+    content: &[u8],
+) -> Result<Written, InstallError> {
+    create_in(staging, path, content, true)
+}
+
+fn create_in(
+    staging: &Path,
+    path: &Path,
+    content: &[u8],
+    follow: bool,
+) -> Result<Written, InstallError> {
     let io_error = |source| InstallError::Io { action: "create", path: path.to_owned(), source };
+    let (parent, name) = open_parent(path, follow)?;
     let temporary = write_temporary(staging, path, content, None).map_err(io_error)?;
-    let moved = hook::move_without_replacing(&temporary, path);
+    let moved = link_into(&temporary, &parent, name);
     if moved.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -116,23 +222,63 @@ pub(super) fn create(staging: &Path, path: &Path, content: &[u8]) -> Result<Writ
     }
 }
 
+/// Hard-links `temporary` to `name` in `parent` without replacing, then removes `temporary`.
+fn link_into(temporary: &Path, parent: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    let from_dir =
+        temporary.parent().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let from_name =
+        temporary.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let from = rustix::fs::open(from_dir, flags, Mode::empty())?;
+    rustix::fs::linkat(&from, from_name, parent, name, AtFlags::empty())?;
+    rustix::fs::unlinkat(&from, from_name, AtFlags::empty()).map_err(Into::into)
+}
+
 /// Removes the file at `path` if it still holds `expected`.
 pub(super) fn remove_unchanged(path: &Path, expected: &[u8]) -> Result<Written, InstallError> {
-    if !holds(path, expected)? {
+    remove_unchanged_in(path, expected, false)
+}
+
+/// As [`remove_unchanged`], following a link at `path`'s parent.
+pub(super) fn remove_unchanged_following(
+    path: &Path,
+    expected: &[u8],
+) -> Result<Written, InstallError> {
+    remove_unchanged_in(path, expected, true)
+}
+
+fn remove_unchanged_in(
+    path: &Path,
+    expected: &[u8],
+    follow: bool,
+) -> Result<Written, InstallError> {
+    let (parent, name) = match open_parent(path, follow) {
+        Ok(opened) => opened,
+        Err(InstallError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(Written::Raced);
+        }
+        Err(error) => return Err(error),
+    };
+    if !holds_in(&parent, name, path, expected)? {
         return Ok(Written::Raced);
     }
-    fs::remove_file(path).map_err(|source| InstallError::Io {
+    rustix::fs::unlinkat(&parent, name, AtFlags::empty()).map_err(|errno| InstallError::Io {
         action: "remove",
         path: path.to_owned(),
-        source,
+        source: errno.into(),
     })?;
     Ok(Written::Done)
 }
 
-/// Whether the file at `path` exists and holds exactly `expected`.
-fn holds(path: &Path, expected: &[u8]) -> Result<bool, InstallError> {
+fn holds_in(
+    parent: &OwnedFd,
+    name: &OsStr,
+    path: &Path,
+    expected: &[u8],
+) -> Result<bool, InstallError> {
     let mut current = Vec::new();
-    let read = File::open(path)
+    let read = open_file(parent, name)
+        .map_err(io::Error::from)
         .and_then(|file| file.take(expected.len() as u64 + 1).read_to_end(&mut current));
     match read {
         Ok(_) => Ok(current == expected),
@@ -240,6 +386,23 @@ mod tests {
 
     use super::{Written, replace};
     use crate::install::manifest::STAGED_PREFIX;
+
+    #[test]
+    fn a_parent_folder_swapped_for_a_link_is_not_written_through() {
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let path = real.join("settings.local.json");
+        fs::write(&path, "{}").unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let through_link = linked.join("settings.local.json");
+
+        let written = replace(dir.path(), &through_link, b"{}", b"{\"hooks\": {}}", 0o644);
+
+        assert!(written.is_err(), "{written:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    }
 
     #[test]
     fn a_file_another_program_changed_meanwhile_is_not_replaced() {

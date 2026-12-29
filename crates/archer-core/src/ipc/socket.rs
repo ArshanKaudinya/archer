@@ -140,6 +140,12 @@ pub(crate) fn send_all_within(
     })
 }
 
+/// Whether an engine accepts connections on `socket` within `timeout`.
+#[must_use]
+pub fn listening(socket: &Path, timeout: Duration) -> bool {
+    connect(socket, timeout).is_ok()
+}
+
 /// On Linux, `connect` sleeps with no timeout while the engine's backlog is full, so it
 /// runs on a thread of its own that the caller stops waiting for after `timeout`.
 fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
@@ -190,7 +196,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{Listener, SEND_DEADLINE, Wake, send, send_all_within};
+    use super::{Listener, SEND_DEADLINE, Wake, listening, send, send_all_within};
     use crate::event::{Event, EventKind};
     use crate::ipc::{EngineLock, IpcError, spool_drain};
     use crate::paths::Paths;
@@ -314,6 +320,18 @@ mod tests {
 
         assert!(matches!(result, Err(IpcError::SpoolBusy { .. })));
         assert!(elapsed < Duration::from_millis(500), "send took {elapsed:?}");
+    }
+
+    #[test]
+    fn listening_is_false_when_nothing_is_bound_and_true_when_the_engine_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_state_dir().unwrap();
+
+        assert!(!listening(&paths.socket(), Duration::from_millis(50)));
+
+        let (_lock, _wakeups) = engine(&paths);
+        assert!(listening(&paths.socket(), Duration::from_millis(50)));
     }
 
     #[test]

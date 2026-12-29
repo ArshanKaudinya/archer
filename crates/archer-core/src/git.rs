@@ -12,13 +12,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
 use std::time::Duration;
 
 pub(crate) use files::{Blob, BlobError, BlobId, BlobReader, TreeFile, TreeFiles};
@@ -31,6 +30,14 @@ use crate::process::{self, Failure, Limits};
 use crate::truncate::{self, CUT_MARK};
 
 const STDERR_LIMIT: usize = 2048;
+
+/// How long one git command may run.
+const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+pub(crate) fn time_limit() -> Duration {
+    TIME_LIMIT
+}
+
 const TEMPORARY_INDEX_PREFIX: &str = "archer-temporary-index";
 const EMPTY_WORKTREE_PREFIX: &str = "archer-empty-worktree";
 const GENERATED_ATTRIBUTE: &str = "linguist-generated";
@@ -1387,44 +1394,35 @@ fn git(program: &Path, cwd: &Path, args: &[&str]) -> Command {
 }
 
 fn output(command: &mut Command) -> Result<Output, GitError> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = process::spawn(command).map_err(|source| spawn_failed(command, source))?;
-    child.wait_with_output().map_err(|source| GitError::Io {
-        action: "read the output of git in",
-        path: command.get_current_dir().unwrap_or(Path::new(".")).to_owned(),
-        source,
-    })
+    output_within(command, None, time_limit())
 }
 
-/// Like [`output`], but feeds `input` to git's stdin. A separate thread writes it, because
-/// git may fill its output pipe before it has read all of its input.
+/// Like [`output`], but feeds `input` to git's stdin.
 fn output_with_input(command: &mut Command, input: &[u8]) -> Result<Output, GitError> {
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = process::spawn(command).map_err(|source| spawn_failed(command, source))?;
-    let stdin = child.stdin.take();
-    let (written, output) = thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut stdin| stdin.write_all(input)));
-        let output = child.wait_with_output();
-        let written = writer
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("the thread writing git's input panicked")));
-        (written, output)
-    });
-    let cwd = command.get_current_dir().unwrap_or(Path::new(".")).to_owned();
-    let output = output.map_err(|source| GitError::Io {
-        action: "read the output of git in",
-        path: cwd.clone(),
-        source,
-    })?;
-    // Git stopping early breaks the pipe; its exit status then says why, so report that.
-    if output.status.success() {
-        written.map_err(|source| GitError::Io {
-            action: "write the input of git in",
-            path: cwd,
+    output_within(command, Some(input), time_limit())
+}
+
+/// Runs `command`, feeding it `input` when given, and stops it at `limit`.
+fn output_within(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> Result<Output, GitError> {
+    let limits = Limits { time: limit, stdout_bytes: usize::MAX, stderr_bytes: STDERR_LIMIT };
+    match process::run(command, input, limits) {
+        Ok(finished) => Ok(Output {
+            status: finished.status,
+            stdout: finished.stdout.bytes,
+            stderr: finished.stderr.bytes,
+        }),
+        Err(Failure::Spawn(source)) => Err(spawn_failed(command, source)),
+        Err(Failure::TimedOut) => Err(GitError::TimedOut { command: describe(command), limit }),
+        Err(Failure::Io(source)) => Err(GitError::Io {
+            action: "read the output of git in",
+            path: command.get_current_dir().unwrap_or(Path::new(".")).to_owned(),
             source,
-        })?;
+        }),
     }
-    Ok(output)
 }
 
 fn spawn_failed(command: &Command, source: io::Error) -> GitError {
@@ -1473,48 +1471,39 @@ fn stdout_within(
     objects: &[&str],
     limit: usize,
 ) -> Result<(Vec<u8>, bool), GitError> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = process::spawn(command).map_err(|source| spawn_failed(command, source))?;
-    let cwd = command.get_current_dir().unwrap_or(Path::new(".")).to_owned();
-    let read_failed =
-        |source| GitError::Io { action: "read the output of git in", path: cwd.clone(), source };
-    let stderr = child.stderr.take();
-    let stdout = child.stdout.take();
-    let (stdout, stderr) = thread::scope(|scope| {
-        let errors = scope.spawn(move || {
-            let mut kept = Vec::new();
-            if let Some(mut pipe) = stderr {
-                let _ = (&mut pipe).take(STDERR_LIMIT as u64).read_to_end(&mut kept);
-                let _ = io::copy(&mut pipe, &mut io::sink());
+    let cap = limit.saturating_add(1);
+    let time = time_limit();
+    let limits = Limits { time, stdout_bytes: cap, stderr_bytes: STDERR_LIMIT };
+    match process::run(command, None, limits) {
+        Ok(finished) => {
+            let mut stdout = finished.stdout.bytes;
+            if finished.stdout.cut || stdout.len() > limit {
+                stdout.truncate(limit);
+                return Ok((stdout, true));
             }
-            kept
-        });
-        let mut bytes = Vec::new();
-        let read = stdout.map_or(Ok(0), |pipe| {
-            pipe.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
-                .read_to_end(&mut bytes)
-        });
-        if read.is_err() || bytes.len() > limit {
-            // Killing fails only when git has just exited.
-            let _ = child.kill();
+            if !finished.status.success() {
+                return Err(failed_naming(
+                    command,
+                    &Output {
+                        status: finished.status,
+                        stdout: Vec::new(),
+                        stderr: finished.stderr.bytes,
+                    },
+                    objects,
+                ));
+            }
+            Ok((stdout, false))
         }
-        let stderr = errors.join().unwrap_or_default();
-        (read.map(|_| bytes), stderr)
-    });
-    let status = child.wait().map_err(&read_failed)?;
-    let mut stdout = stdout.map_err(read_failed)?;
-    if stdout.len() > limit {
-        stdout.truncate(limit);
-        return Ok((stdout, true));
+        Err(Failure::Spawn(source)) => Err(spawn_failed(command, source)),
+        Err(Failure::TimedOut) => {
+            Err(GitError::TimedOut { command: describe(command), limit: time })
+        }
+        Err(Failure::Io(source)) => Err(GitError::Io {
+            action: "read the output of git in",
+            path: command.get_current_dir().unwrap_or(Path::new(".")).to_owned(),
+            source,
+        }),
     }
-    if !status.success() {
-        return Err(failed_naming(
-            command,
-            &Output { status, stdout: Vec::new(), stderr },
-            objects,
-        ));
-    }
-    Ok((stdout, false))
 }
 
 /// The start of the diff `printed` that holds only whole files: up to the last file header.
@@ -1576,7 +1565,7 @@ fn unexpected(command: &Command, detail: &str) -> GitError {
 }
 
 /// The command line, with git by its name rather than the path it was found at.
-fn describe(command: &Command) -> String {
+pub(super) fn describe(command: &Command) -> String {
     std::iter::once(OsStr::new("git"))
         .chain(command.get_args())
         .map(OsStr::to_string_lossy)
@@ -1622,6 +1611,21 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).expect("utf-8 output").trim_end().to_owned()
+    }
+
+    #[test]
+    fn a_git_command_past_its_time_limit_is_stopped() {
+        let mut command = Command::new("sleep");
+        command.arg("30").current_dir(".");
+        let started = std::time::Instant::now();
+
+        let error = output_within(&mut command, None, Duration::from_millis(200)).unwrap_err();
+
+        assert!(
+            matches!(error, GitError::TimedOut { limit, .. } if limit == Duration::from_millis(200)),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     fn new_repo() -> TempDir {

@@ -1098,7 +1098,9 @@ it prints `Nothing to review: no uncommitted changes.`
   two. The [whole-change pass](review.md#whole-change-pass)'s two calls are not shown: they
   read the passes' findings and the lookups the model asks for, which only a review has.
 
-It reviews nothing and needs no running engine. It writes Archer's caches, and for your
+It reads the repository's `.archer/config.toml` as a review of the same target does, from
+the commit before the change. It reviews nothing and needs no running engine. It writes
+Archer's caches, and for your
 uncommitted changes, git objects: like a review, it reads them through a temporary index
 with `git add -A` and `git write-tree`, which leaves unreachable objects in the
 repository's object store until git collects them as garbage. Your index, worktree and

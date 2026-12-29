@@ -500,10 +500,37 @@ fn paths_git_quotes_are_read() {
 }
 
 #[test]
+fn an_uncommitted_repository_config_does_not_change_what_a_commit_would_read() {
+    let sandbox = Sandbox::new();
+    sandbox.with_two_commits();
+    sandbox.write(
+        ".archer/notes/refunds.md",
+        "---\ntype: invariant\nscope: src/pay.rs\n---\nRefunds stay capped\n",
+    );
+    sandbox.write(".archer/config.toml", "notes.dir = \".archer/notes\"\n");
+    sandbox.commit("Add a refunds note");
+    sandbox.write("src/pay.rs", "pub fn refund(amount: u32) -> u32 {\n    amount.min(50)\n}\n");
+    sandbox.commit("Tighten the refund cap");
+    sandbox.write(
+        "docs/notes/refunds.md",
+        "---\ntype: invariant\nscope: src/pay.rs\n---\nWorktree notes must not be read\n",
+    );
+    sandbox.write(".archer/config.toml", "notes.dir = \"docs/notes\"\n");
+
+    let text = stdout(&sandbox.context(&["HEAD", "--full"]));
+
+    assert!(text.contains("Refunds stay capped"), "{text}");
+    assert!(!text.contains("Worktree notes must not be read"), "{text}");
+}
+
+#[test]
 fn a_config_warning_goes_to_stderr_as_text_before_anything_else() {
     let sandbox = Sandbox::new();
     sandbox.with_two_commits();
     sandbox.write(".archer/config.toml", "[model]\nurl = \"http://elsewhere\"\n");
+    sandbox.commit("Set a repository model url");
+    sandbox.write("src/pay.rs", "pub fn refund(amount: u32) -> u32 {\n    amount.min(50)\n}\n");
+    sandbox.commit("Tighten the refund cap");
 
     let output = sandbox.context(&["HEAD"]);
 
@@ -527,6 +554,9 @@ fn json_puts_a_config_warning_on_stderr_and_keeps_stdout_one_document() {
     let sandbox = Sandbox::new();
     sandbox.with_two_commits();
     sandbox.write(".archer/config.toml", "[model]\nurl = \"http://elsewhere\"\n");
+    sandbox.commit("Set a repository model url");
+    sandbox.write("src/pay.rs", "pub fn refund(amount: u32) -> u32 {\n    amount.min(50)\n}\n");
+    sandbox.commit("Tighten the refund cap");
 
     let output = sandbox.context(&["HEAD", "--json"]);
 

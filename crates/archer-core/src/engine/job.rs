@@ -5359,6 +5359,68 @@ mod tests {
         );
     }
 
+    /// Cuts every pass prompt, answers the retries, and plans no whole-change lookup.
+    struct CutThenNoLookups {
+        asked_answer: Mutex<bool>,
+    }
+
+    impl Backend for CutThenNoLookups {
+        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+            let (_, task) = request.user.rsplit_once("<task pass=\"").unwrap();
+            let pass = task.split_once('"').unwrap().0;
+            if pass == "whole_change" {
+                *self.asked_answer.lock().unwrap() = true;
+                return Ok(response(&nothing()));
+            }
+            if pass == "whole_change_plan" {
+                return Ok(response(r#"{"lookups": []}"#));
+            }
+            // 16,384-token window, 2,048 kept for the answer: 14,336 fills it.
+            Ok(ChatResponse { prompt_tokens: 14_336, ..response(&nothing()) })
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+    }
+
+    #[test]
+    fn a_cut_one_call_plan_still_asks_the_whole_change_answer_when_the_plan_has_no_lookup() {
+        let dir = new_repo();
+        commit_files(
+            dir.path(),
+            &[
+                ("src/pay.rs", "pub fn refund(amount: u32) -> u32 {\n    amount\n}\n"),
+                ("src/orders.rs", "pub fn cancel(total: u32) -> u32 {\n    refund(total)\n}\n"),
+            ],
+            "Start",
+        );
+        let commit = commit_files(
+            dir.path(),
+            &[
+                ("src/pay.rs", "pub fn refund(amount: u64) -> u64 {\n    amount\n}\n"),
+                ("src/orders.rs", "pub fn cancel(total: u32) -> u64 {\n    refund(total)\n}\n"),
+            ],
+            INTENT,
+        );
+        let (mut store, repo) = open_store(dir.path());
+        let mut setting = Setting::new();
+        // Large enough that the whole-change prompt still fits after a cut tightens the ratio.
+        setting.config.model.context_tokens = 16_384;
+        let context = setting.context(&mut store, dir.path(), &Target::Commit(commit.clone()));
+        assert_eq!(context.calls.len(), 1, "{:?}", context.calls);
+        let backend = CutThenNoLookups { asked_answer: Mutex::new(false) };
+        let job = claim(&mut store, repo, dir.path(), Target::Commit(commit));
+
+        let ran = setting.run(&mut store, &backend, &job, &|| FINISHED).unwrap();
+
+        assert_eq!(ran.outcome, Outcome::Done, "{:?}", job_row(&store, job.id).error);
+        assert!(
+            *backend.asked_answer.lock().unwrap(),
+            "the one planned call was cut, so the whole-change answer still has to run"
+        );
+    }
+
     /// A cross-file change to `src/pay.rs` and `src/orders.rs` in a repository whose
     /// `docs/handbook.txt`, which the change leaves alone, holds `handbook`; the change's commit.
     fn cross_file_change_beside_handbook(handbook: &str) -> (TempDir, CommitId) {

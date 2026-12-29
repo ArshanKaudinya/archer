@@ -27,8 +27,9 @@ too, so that an agent cannot change what is pushed to it by editing the file:
   `delivery.max_rounds` as `HEAD` records them, and before the first commit, no
   repository file.
 
-Every other command, `archer context` included, reads the file in your worktree. Both
-files use the same TOML format:
+`archer context` reads the repository file as a review of the same target does: as the
+commit before the change records it. Every other command reads the file in your worktree.
+Both files use the same TOML format:
 
 ```toml
 [model]

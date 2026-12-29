@@ -5,9 +5,13 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str::FromStr;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
 
 use super::{
-    GitError, InvalidObjectId, ObjectId, Repo, parse_id, spawn_failed, stdout_naming, unexpected,
+    GitError, InvalidObjectId, ObjectId, Repo, parse_id, spawn_failed, stdout_naming, time_limit,
+    unexpected,
 };
 use crate::process;
 
@@ -307,6 +311,30 @@ impl CatFile {
     /// Asks for one object and reads the whole answer. An error means the output may be out
     /// of step with the requests, so the process must not be used again.
     fn exchange(&mut self, oid: &BlobId, max_bytes: u64) -> Result<Answer, GitError> {
+        let limit = time_limit();
+        let started = Instant::now();
+        let pid = self.child.id();
+        let (done, wait) = mpsc::channel();
+        let killer = thread::Builder::new()
+            .name("archer-cat-file".to_owned())
+            .spawn(move || {
+                if wait.recv_timeout(limit).is_err() {
+                    kill(pid);
+                }
+            })
+            .map_err(|source| self.io_error("time git cat-file in", source))?;
+        let result = self.exchange_now(oid, max_bytes);
+        let _ = done.send(());
+        let _ = killer.join();
+        match result {
+            Err(_) if started.elapsed() >= limit => {
+                Err(GitError::TimedOut { command: super::describe(&self.command), limit })
+            }
+            other => other,
+        }
+    }
+
+    fn exchange_now(&mut self, oid: &BlobId, max_bytes: u64) -> Result<Answer, GitError> {
         // One request is in flight at a time and its answer is read whole before the next is
         // written, so neither pipe can fill while its reader waits on the other.
         self.stdin
@@ -389,6 +417,12 @@ impl CatFile {
         drop(stdout);
         // Nothing useful can be done if waiting fails; git has no pipe left to block on.
         let _ = child.wait();
+    }
+}
+
+fn kill(pid: u32) {
+    if let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
     }
 }
 
