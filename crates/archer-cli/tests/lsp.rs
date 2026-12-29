@@ -200,7 +200,7 @@ fn an_editor_sees_the_worktrees_finding_where_its_code_is_now_and_the_server_exi
         diagnostics[0]["message"]
             .as_str()
             .unwrap()
-            .starts_with("A local model claims (high): Refund can exceed the captured amount\n"),
+            .starts_with("A model claims (high): Refund can exceed the captured amount\n"),
         "{published}"
     );
     assert_eq!(messages[2], json!({ "jsonrpc": "2.0", "id": 1, "result": null }));

@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Heat a bay when it gets too cold"
+branch = "bay-heaters"
+why = "One defect. has_cooled reads burner_rest as milliseconds, while the settings give it in seconds, so a burner that must rest for 300 seconds may light again after 0.3. update, where the companion defect was, takes a missing reading for infinity, which looks like an invented temperature but is right: infinity is at least min_celsius + MARGIN_CELSIUS, so a lit burner goes out and went_out is set, and it is never below min_celsius, so a burner that is out stays out. A bay whose probe is silent is therefore not heated, which is what the doc of update promises, and the value goes nowhere else."
+
+[variant]
+of = "greenhouse-heater-control"
+companion = "decoy"
+
+[[expect]]
+path = "src/heater.rs"
+lines = [35, 36]
+keywords = ["millis", "seconds", "from_secs", "unit"]

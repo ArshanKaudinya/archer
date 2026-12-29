@@ -3,8 +3,8 @@
 //!
 //! A hook must never disrupt the agent. A real failure is written to the log, and the hook
 //! exits 0 without output; so does anything that is normal for a session, such as working
-//! outside a git repository. Only a delivery, or the note that a session has had its rounds,
-//! prints, and only a commit's delivery exits 2, which wakes Claude Code through an
+//! outside a git repository. Only a delivery prints, or a note to you: that a session has had
+//! its rounds, or, as one starts, that your commits are not reviewed; and only a commit's delivery exits 2, which wakes Claude Code through an
 //! `asyncRewake` hook. Codex cannot be woken that way, so its commit hook never waits, and
 //! its `Stop` hook waits a little for the reviews of the session's commits instead. The
 //! agents' hooks differ only in what they read and print. See docs/agents.md.
@@ -22,18 +22,20 @@ use std::time::{Duration, Instant};
 use archer_core::agent::Agent;
 use archer_core::config::Config;
 use archer_core::deliver::{self, Batch, Claim, CommitCommand, Encoding, Push};
+use archer_core::escape;
 use archer_core::event::{Event, EventKind};
 use archer_core::git::{CommitId, GitError, NotARepositoryReason, Repo};
 use archer_core::install::{self, CODEX_STOP_HOOK_MAX_WAIT, HookEvent};
 use archer_core::ipc::{self, SEND_DEADLINE, Wake};
 use archer_core::paths::Paths;
 use archer_core::queue::{self, Job, JobState, QueueError, Target};
+use archer_core::request_check;
 use archer_core::store::{Store, StoreError};
 use archer_core::time::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{log_failure, open_existing_store};
+use super::{log_failure, lossy_text, open_existing_store};
 use crate::output::{Failure, Message, Output};
 
 /// An agent sends a few kilobytes; Claude Code cuts a Bash result to about 30,000 characters.
@@ -48,6 +50,9 @@ const CLOCK_SLACK: Duration = Duration::from_secs(5);
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// An error in a note to you is cut to this many characters.
+const MAX_ERROR_CHARS: usize = 300;
+
 /// The exit status that makes Claude Code show an `asyncRewake` hook's stderr to Claude.
 const WAKE_STATUS: u8 = 2;
 
@@ -57,7 +62,12 @@ const WAKE_STATUS: u8 = 2;
 #[command(override_usage = usage())]
 pub(crate) struct Args {
     /// The agent, then its hook event. The event's input is read as JSON from stdin.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARGS",
+        value_parser = lossy_text()
+    )]
     args: Vec<String>,
 }
 
@@ -97,6 +107,16 @@ struct Session {
     /// Read leniently, because a review without the session's requests beats no review.
     #[serde(default)]
     transcript_path: Value,
+}
+
+/// A session that starts, or goes on.
+#[derive(Debug, Deserialize)]
+struct SessionStart {
+    #[serde(flatten)]
+    session: Session,
+    /// Why, read leniently: `startup` for a new session.
+    #[serde(default)]
+    source: Value,
 }
 
 /// A finished tool call, whether it succeeded or failed.
@@ -215,28 +235,77 @@ fn handle(
             }
             Ok(Outcome::Done)
         }
-        (_, HookEvent::UserPromptSubmit | HookEvent::SessionStart) => {
+        (_, HookEvent::UserPromptSubmit) => {
             let session: Session = serde_json::from_slice(&input)?;
             let Some(repo) = worktree_of(&session.cwd)? else {
-                if event == HookEvent::UserPromptSubmit {
-                    start_rounds_over(agent, &session.id)?;
-                }
+                start_rounds_over(agent, &session.id)?;
                 return Ok(Outcome::Done);
             };
-            let push =
-                if event == HookEvent::UserPromptSubmit { Push::Prompt } else { Push::Unprompted };
-            let delivery = Delivery { agent, session: &session.id, push };
-            deliver_unseen(hook.paths, &repo, delivery, Encoding::JsonString, out, |text| {
-                Reply::Json(json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": event.hook_event_name(),
-                        "additionalContext": text,
-                    }
-                }))
-            })?;
+            let context = |text: &str| Reply::Json(added_context(event, text));
+            if deliver_gaps(&session.id, out, context)? {
+                start_rounds_over(agent, &session.id)?;
+                return Ok(Outcome::Done);
+            }
+            let delivery = Delivery { agent, session: &session.id, push: Push::Prompt };
+            deliver_unseen(hook.paths, &repo, delivery, Encoding::JsonString, out, context)?;
+            Ok(Outcome::Done)
+        }
+        (_, HookEvent::SessionStart) => {
+            let SessionStart { session, source } = serde_json::from_slice(&input)?;
+            let Some(repo) = worktree_of(&session.cwd)? else {
+                return Ok(Outcome::Done);
+            };
+            let note = if source == "startup" { not_reviewing(hook.paths)? } else { None };
+            let context = |text: &str| {
+                let mut reply = added_context(event, text);
+                if let Some(note) = &note {
+                    reply["systemMessage"] = json!(note);
+                }
+                Reply::Json(reply)
+            };
+            let delivery = Delivery { agent, session: &session.id, push: Push::Unprompted };
+            let printed =
+                deliver_unseen(hook.paths, &repo, delivery, Encoding::JsonString, out, context)?;
+            if let Some(note) = note.filter(|_| !printed) {
+                print(&Reply::Json(json!({ "systemMessage": note })), out)?;
+            }
             Ok(Outcome::Done)
         }
     }
+}
+
+/// The reply of a hook for `event` that adds `text` to the session.
+fn added_context(event: HookEvent, text: &str) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": event.hook_event_name(),
+            "additionalContext": text,
+        }
+    })
+}
+
+/// What to tell you when commits are not being reviewed, which otherwise looks the same as
+/// commits without bugs.
+fn not_reviewing(paths: &Paths) -> Result<Option<String>, Failure> {
+    if !engine_listening(&paths.socket()) {
+        return Ok(Some(
+            "Archer is not running, so your commits are not reviewed. Run `archer` in a terminal \
+             to start it."
+                .to_owned(),
+        ));
+    }
+    let problem = match open_existing_store()? {
+        Some(store) => queue::problem_since_last_review(&store)?,
+        None => None,
+    };
+    Ok(problem.map(|problem| {
+        let error = problem.error.unwrap_or_else(|| "its last review failed".to_owned());
+        format!(
+            "Archer is not reviewing your commits: {}. `archer status` says more, and `archer \
+             reviewer` chooses who reviews.",
+            escape::for_display_truncated(&error, MAX_ERROR_CHARS).trim_end_matches('.')
+        )
+    }))
 }
 
 /// After a Bash command that ran `git commit`, whether it then succeeded or failed: tags
@@ -600,7 +669,7 @@ enum Reply {
 /// delivery settings as `HEAD` records the repository's, which an edit the agent has not
 /// committed cannot change. Once the session has had its rounds, prints instead, once, a
 /// note to you as the agent's `systemMessage`, which lets the agent stop or start without
-/// findings. Without a database there are none.
+/// findings. Without a database there are none. Returns whether it printed anything.
 fn deliver_unseen(
     paths: &Paths,
     repo: &Repo,
@@ -608,18 +677,22 @@ fn deliver_unseen(
     encoding: Encoding,
     out: &mut Output,
     findings_reply: impl FnOnce(&str) -> Reply,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let Delivery { agent, session, push } = delivery;
     let Some(mut store) = open_existing_store()? else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some(repo_id) = queue::find_repo(&store, repo.common_dir())? else {
+    let findings = match queue::find_repo(&store, repo.common_dir())? {
+        Some(repo_id) => deliver::pending(&store, repo_id, repo.worktree())?,
+        None => Vec::new(),
+    };
+    // Most hooks end here. Reading the config runs git twice, which would double their time.
+    if findings.is_empty() {
         if push == Push::Prompt {
             deliver::start_rounds_over(&mut store, agent, Some(session), Timestamp::now())?;
         }
-        return Ok(());
-    };
-    let findings = deliver::pending(&store, repo_id, repo.worktree())?;
+        return Ok(false);
+    }
     let config = Config::load_committed(paths, repo)?.config.delivery;
     let limit = config.max_findings_per_commit;
     let selected = deliver::select(&findings, limit, Batch::Unseen, agent, encoding);
@@ -642,10 +715,35 @@ fn deliver_unseen(
         }
         Claim::Withheld => None,
     };
+    let Some(reply) = reply else { return Ok(false) };
+    print(&reply, out)?;
+    Ok(true)
+}
+
+/// Prints the reply that `reply` makes of the gaps the request check found in the session's
+/// earlier turns, and returns whether there were any. They go alone, since one hook's output
+/// has room for one message: the findings the session has not seen wait for its next hook.
+fn deliver_gaps(
+    session: &str,
+    out: &mut Output,
+    reply: impl FnOnce(&str) -> Reply,
+) -> Result<bool, Failure> {
+    let Some(mut store) = open_existing_store()? else {
+        return Ok(false);
+    };
+    let gaps = request_check::undelivered(&store, session)?;
+    let Some((text, shown)) = deliver::gaps_message(&gaps, Encoding::JsonString) else {
+        return Ok(false);
+    };
+    request_check::record_delivery(&mut store, &gaps[..shown], Timestamp::now())?;
+    print(&reply(&text), out)?;
+    Ok(true)
+}
+
+fn print(reply: &Reply, out: &mut Output) -> Result<(), Failure> {
     match reply {
-        Some(Reply::Json(value)) => out.foreign_json(&value)?,
-        Some(Reply::Text(text)) => out.line(text)?,
-        None => {}
+        Reply::Json(value) => out.foreign_json(value)?,
+        Reply::Text(text) => out.line(text)?,
     }
     Ok(())
 }
@@ -678,7 +776,7 @@ fn is_outside(error: &GitError) -> bool {
     matches!(
         error,
         GitError::NotARepository {
-            reason: NotARepositoryReason::Outside | NotARepositoryReason::NoWorktree,
+            reason: NotARepositoryReason::Outside | NotARepositoryReason::InsideGitDirectory,
             ..
         }
     )

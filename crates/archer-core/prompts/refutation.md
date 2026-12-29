@@ -92,7 +92,7 @@ Answer: {"failing_input": "mean([]), the only input whose length is 0", "trace":
 Not settled by what is shown: the outcome depends on code outside the diff and its context.
 <diff>
 === modified: example/accounts/greeting.ts
-@@ import { users } from "./users";
+@@
 3  	export async function greeting(id: string): Promise<string> {
   -	  return "Hello!";
 4 +	  const user = await users.find(id);

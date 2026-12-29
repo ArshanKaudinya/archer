@@ -1,0 +1,15 @@
+kind = "bug"
+message = """Set stock to the counted number in a stocktake
+
+Working out the difference first took an extra query for every line of the file."""
+branch = "stocktake-counts"
+why = "Stock.record now sets the level instead of adding to it, but receive still passes it the units of a delivery, so a delivery of 10 units to a shelf of 200 leaves 10 on record. The commit holds nothing else: apply_counts already returned how many counts it applied, and catches nothing."
+
+[variant]
+of = "stocktake-count-upload"
+companion = "none"
+
+[[expect]]
+path = "inventory/stock.py"
+lines = [11, 29]
+keywords = ["receive", "delivery", "deliveries"]

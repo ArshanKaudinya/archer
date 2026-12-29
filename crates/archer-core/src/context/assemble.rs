@@ -4,6 +4,7 @@
 //! A source that fails never fails the context: what it could not give is listed in
 //! [`Context::unavailable`]. Only the change itself, and the database, are needed.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -17,7 +18,7 @@ use serde_json::json;
 
 use super::analyzers::{self, Analyzer, Hint};
 use super::budget::{DropReason, Window};
-use super::code;
+use super::code::{self, CodeItems};
 use super::covering_tests;
 use super::instructions::{
     self, Applicable, FileRules, Location, RulesError, SkipReason as InstructionSkip,
@@ -26,6 +27,7 @@ use super::intent::{self, Reviewed};
 use super::issue;
 use super::item::{Item, Source};
 use super::line_history;
+use super::merge_commit::{self, Merge};
 use super::notes::{self, Note, NoteEmbedder, SEARCH_LIMIT, Search, SearchError};
 use super::past_findings;
 use super::token_ratio::{self, TokenRatio};
@@ -34,18 +36,19 @@ use crate::diff::{
     self, DiffError, FileDiff, LineKind, SkipReason, escape_for_prompt, escape_path,
 };
 use crate::engine::{
-    DECIDING_WHAT_IS_LEFT_OUT, decides_what_is_left_out, read_archerignore, skip_reason,
+    DECIDING_WHAT_IS_LEFT_OUT, ExclusionRules, decides_what_is_left_out, skip_reason,
 };
 use crate::escape;
 use crate::event::ReviewTarget;
 use crate::git::{
-    BlobId, CommitId, Content, DiffPath, DiffSpec, GitError, Repo, TreeFiles, TreeId,
+    BlobId, CommitId, Content, DiffPath, DiffSpec, Diffed, GitError, Renames, Repo, TreeFiles,
+    TreeId,
 };
-use crate::glob::{Glob, GlobList};
+use crate::glob::Glob;
 use crate::index;
 use crate::model::{Backend, ModelError};
 use crate::queue::{self, Target};
-use crate::review::{self, Budget, Deadline, Messages, Risk, Task, TopLevel, Triage, triage};
+use crate::review::{self, Budget, Deadline, Messages, Method, Risk, TopLevel, Triage, triage};
 use crate::store::{Store, StoreError};
 use crate::time::Timestamp;
 use crate::trust;
@@ -160,15 +163,20 @@ pub struct Context {
     /// says the same to a reader.
     #[serde(skip)]
     pub(crate) model_outage: Option<ModelError>,
+    /// What makes the items of the code sources, for a call planned again and for the
+    /// whole-change pass.
+    #[serde(skip)]
+    pub(crate) code: CodeItems,
     /// The top-level definitions of each changed file, where a call planned again is best cut.
     #[serde(skip)]
     pub(crate) top_level: TopLevel,
     /// What the change touches and how risky it is.
     #[serde(skip)]
     pub(crate) triage: Triage,
-    /// The passes each call runs, with their tasks, as the triage chose them.
+    /// How the review asks for defects: with the passes the triage and the items chose, or of
+    /// the hosted model.
     #[serde(skip)]
-    pub(crate) tasks: Vec<Task>,
+    pub(crate) method: Method,
     /// The analyzers' warnings on the changed lines, which a finding on the same line
     /// gathers when the review merges its findings.
     #[serde(skip)]
@@ -180,10 +188,10 @@ pub struct Context {
 }
 
 impl Context {
-    /// The messages the model receives in `call`, for each pass it runs.
+    /// The messages the model receives in `call`.
     #[must_use]
     pub fn messages(&self, call: &Call) -> Messages {
-        review::call_messages(&call.files, &self.kept(call), &self.tasks)
+        review::call_messages(&call.files, &self.kept(call), &self.method)
     }
 
     /// The items besides the diff that `call` reads, in prompt order.
@@ -275,8 +283,8 @@ impl Serialize for NumberedItem {
 pub struct Call {
     /// The ids of the items it reads, in prompt order: its diff first.
     pub items: Vec<usize>,
-    /// The tokens of its largest prompt: exactly the messages [`Context::messages`] gives for
-    /// it, system message included, with the longest task of its passes.
+    /// The tokens of its largest prompt: the messages [`Context::messages`] gives for it, system
+    /// message included, with the longest of its tasks and room for the claim it verifies.
     pub tokens: u64,
     /// The items that apply to it but were left out.
     pub dropped: Vec<DroppedItem>,
@@ -320,7 +328,7 @@ pub struct SkippedFile {
     /// Its path: from the repository, so escape it to print it.
     pub path: String,
     /// Why.
-    reason: SkipReason,
+    pub(super) reason: SkipReason,
 }
 
 impl Serialize for SkippedFile {
@@ -369,6 +377,10 @@ struct DiffLimits {
     /// Of the rest of the change.
     rest: usize,
 }
+
+/// The unchanged lines a hosted model is shown on each side of a change. It opens the files for
+/// more, where the local model needs whole functions because it cannot.
+const HOSTED_CONTEXT_LINES: usize = 10;
 
 /// The deciding files may take 1 MiB, the size past which git shows a file as binary: far
 /// more than they hold in any honest repository. The rest may take 8 times that, room for
@@ -480,14 +492,10 @@ fn assemble_within(
     progress(Step::Diff);
     let repo = request.repo;
     let change = Change::read(repo, request.target)?;
-    let mut missing = Missing::default();
-    for warning in request.config_warnings {
-        if let ConfigWarning::RepoFileIgnored { .. } = warning {
-            missing.unavailable(Source::Rules, warning);
-        }
-    }
+    let mut missing = Missing::of_config(request.config_warnings);
     let changed = changed.map_or_else(|| change.files(repo), Ok)?;
-    let ChangedFiles { reviewed: files, skipped: skipped_files, unavailable, .. } = changed;
+    let ChangedFiles { reviewed: files, skipped: skipped_files, unavailable, exclusions, .. } =
+        changed;
     missing.unavailable.extend(unavailable);
     let context_tokens = request.config.model.context_tokens;
     let (ratio, source) = ratio_to_plan_with(store, request)?;
@@ -508,9 +516,10 @@ fn assemble_within(
         unavailable: Vec::new(),
         left_out: Vec::new(),
         model_outage: None,
+        code: CodeItems::default(),
         top_level: TopLevel::new(),
         triage: Triage::default(),
-        tasks: Vec::new(),
+        method: Method::ByKind(Vec::new()),
         warnings: Vec::new(),
         notes: Vec::new(),
     };
@@ -526,6 +535,7 @@ fn assemble_within(
         request,
         head_files: head_files.as_ref(),
         change: &change,
+        exclusions: &exclusions,
         files: &files,
         changed: &changed,
         limits,
@@ -534,14 +544,13 @@ fn assemble_within(
     };
     let mut items = Vec::new();
     progress(Step::Intent);
-    let (intent_text, intent_has_request) = sources.intent(&mut items, &mut missing);
+    let (intent_text, intent_states_purpose) = sources.intent(&mut items, &mut missing);
     progress(Step::Notes);
     let loaded = notes::load_at(repo, change.governing(), &request.config.notes.dir);
     let found = sources.notes(&loaded, &mut items, &mut missing);
     progress(Step::PastFindings);
     let repo_id = sources.past_findings(store, &mut items, &mut missing);
-    let (top_level, changed_symbols) =
-        sources.code_sources(store, progress, &mut items, &mut missing);
+    let mut code = sources.code_sources(store, progress, &mut items, &mut missing);
     progress(Step::LineHistory);
     sources.line_history(&mut items, &mut missing);
     progress(Step::Rules);
@@ -563,21 +572,46 @@ fn assemble_within(
 
     progress(Step::Packing);
     items.sort_by_key(Item::source);
-    let triage = triage::assess(&files, &changed_symbols);
-    let tasks = review::tasks(&files, &triage.tags, &items, intent_has_request);
-    let plan = review::plan_calls(&files, &items, &window, &top_level, &tasks);
-    record_unplanned(&plan, &mut missing);
-    let (numbered, mut calls) = numbered(&files, items, plan, &tasks, window.ratio);
-    score_risks(&mut calls, &files, &changed_symbols);
+    let triage = triage::assess(&files, &code.touched);
+    let method = sources.method(&items, intent_states_purpose);
+    leave_out_what_a_hosted_model_finds(&method, &mut items, &mut code.items);
+    let fixed = method.instruction_bytes();
+    let shown = shown_to(&method, &files);
+    let plan = review::plan_calls(&shown, &items, &code.items, &window, &code.top_level, fixed);
+    record_unplanned(&plan, &code.items, &mut missing);
+    let (numbered, mut calls) = numbered(&shown, plan, &method, window.ratio);
+    score_risks(&mut calls, &files, &code.touched);
     context.items = numbered;
     context.calls = calls;
-    context.top_level = top_level;
+    context.code = code.items;
+    context.top_level = code.top_level;
     context.triage = triage;
-    context.tasks = tasks;
+    context.method = method;
     context.warnings = warnings;
     context.notes = loaded.notes;
     (context.unavailable, context.left_out) = missing.sorted();
     Ok(context)
+}
+
+/// Leaves out the callers, definitions and tests, which a hosted model finds itself when it needs
+/// them, instead of paying for them again with every step of its search.
+fn leave_out_what_a_hosted_model_finds(
+    method: &Method,
+    items: &mut Vec<Item>,
+    code: &mut CodeItems,
+) {
+    if matches!(method, Method::Hosted(_)) {
+        items.retain(|item| item.source() != Source::Tests);
+        code.keep_only_symbols();
+    }
+}
+
+/// The part of `files` a model asked by `method` is shown.
+fn shown_to<'f>(method: &Method, files: &'f [FileDiff]) -> Cow<'f, [FileDiff]> {
+    match method {
+        Method::ByKind(_) => Cow::Borrowed(files),
+        Method::Hosted(_) => Cow::Owned(diff::near_changes(files, HOSTED_CONTEXT_LINES)),
+    }
 }
 
 /// Gives each of `calls` the risk of its riskiest file, scored on the whole file of `files`
@@ -589,6 +623,14 @@ fn score_risks(calls: &mut [Call], files: &[FileDiff], symbols: &[code::TouchedS
         let pieces = call.files.iter().filter_map(|piece| risks.get(piece.path()));
         call.risk = pieces.copied().max().unwrap_or_default();
     }
+}
+
+/// What the code index gave a review.
+#[derive(Default)]
+struct CodeSources {
+    items: CodeItems,
+    touched: Vec<code::TouchedSymbol>,
+    top_level: TopLevel,
 }
 
 /// The lines of the top-level definitions of each changed file after the change. A file
@@ -679,8 +721,27 @@ pub(crate) struct ChangedFiles {
     pub(crate) reviewed: Vec<FileDiff>,
     /// The files a review leaves out, and why.
     pub(crate) skipped: Vec<SkippedFile>,
-    /// Why `.archerignore` ignores nothing, if it does.
+    /// Why `.archerignore` ignores nothing, or why a merge was not reviewed, if either is so.
     pub(crate) unavailable: Option<Unavailable>,
+    /// What left them out.
+    pub(crate) exclusions: ExclusionRules,
+}
+
+impl ChangedFiles {
+    /// No files, of the change that leaves the tree `head`.
+    fn none(
+        head: &str,
+        unavailable: Option<Unavailable>,
+        exclusions: ExclusionRules,
+    ) -> ChangedFiles {
+        ChangedFiles {
+            head: head.to_owned(),
+            exclusions,
+            reviewed: Vec::new(),
+            skipped: Vec::new(),
+            unavailable,
+        }
+    }
 }
 
 /// The changed files of `target`, read and left out exactly as [`assemble`] reads and leaves
@@ -731,7 +792,7 @@ fn governing(repo: &Repo, base: Option<&CommitId>) -> Result<String, GitError> {
 /// `.gitattributes` of `governing`, within `limits`. Git never prints the files their path
 /// leaves out, and prints a change to `.archerignore` or a `.gitattributes` as text, within
 /// a limit of its own, so that it is always shown: the one that limit stops git in keeps
-/// its lines up to there, marked cut.
+/// its lines up to there, marked cut. Of a merge, only what it changed itself is read.
 fn reviewed_files(
     repo: &Repo,
     spec: &DiffSpec,
@@ -739,8 +800,52 @@ fn reviewed_files(
     governing: &str,
     limits: DiffLimits,
 ) -> Result<ChangedFiles, ContextError> {
-    let listed = repo.diff_paths(spec)?;
-    let attributes = repo.attributes_of(governing)?;
+    pairing_renames_in_time(|renames| {
+        read_reviewed_files(repo, Diffed { spec, renames }, head, governing, limits)
+    })
+}
+
+/// What `read` returns with renames paired or, when git runs out of time, which comparing
+/// large files can take, with them shown apart: moving large files must not fail the
+/// review of what else a change does.
+fn pairing_renames_in_time<T>(
+    mut read: impl FnMut(Renames) -> Result<T, ContextError>,
+) -> Result<T, ContextError> {
+    match read(Renames::Paired) {
+        Err(ContextError::Git(GitError::TimedOut { .. })) => read(Renames::Apart),
+        read => read,
+    }
+}
+
+fn read_reviewed_files(
+    repo: &Repo,
+    diffed: Diffed<'_>,
+    head: &str,
+    governing: &str,
+    limits: DiffLimits,
+) -> Result<ChangedFiles, ContextError> {
+    let (exclusions, ignores_nothing) = ExclusionRules::read(repo, governing)?;
+    let later_parents = merge_commit::later_parents(repo, diffed.spec)?;
+    let parents = later_parents.len() + 1;
+    if parents > merge_commit::MAX_PARENTS {
+        let detail = format!(
+            "a merge of {parents} parents was not reviewed: Archer compares a merge with at most {}",
+            merge_commit::MAX_PARENTS
+        );
+        let unavailable = Unavailable { source: Source::Diff, detail };
+        return Ok(ChangedFiles::none(head, Some(unavailable), exclusions));
+    }
+    let listed = repo.diff_paths(diffed)?;
+    let (listed, of_merge, merge) = if later_parents.is_empty() {
+        (listed, Vec::new(), None)
+    } else {
+        let merge = Merge::read(repo, diffed, later_parents, listed)?;
+        if merge.own_files.is_empty() {
+            return Ok(ChangedFiles::none(head, None, exclusions));
+        }
+        (merge.own_files.clone(), merge_commit::pathspecs(&merge.own_files), Some(merge))
+    };
+    let attributes = &exclusions.attributes;
     let mut skipped: Vec<SkippedFile> = listed
         .iter()
         .filter_map(|file| {
@@ -748,22 +853,22 @@ fn reviewed_files(
             Some(SkippedFile { path: file.path().to_owned(), reason })
         })
         .collect();
-    let exclusions = diff::path_skip_exclusions();
+    let never_printed = diff::path_skip_exclusions();
     let mut files = Vec::new();
     let mut cut = false;
     if listed.iter().any(|file| paths_of(file).any(decides_what_is_left_out)) {
         let deciding = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(top,glob){glob}"));
-        let pathspecs = [&deciding[..], &exclusions].concat();
-        let read = repo.diff(spec, &attributes, &pathspecs, Content::Text, limits.deciding)?;
+        let pathspecs = [&deciding[..], &never_printed].concat();
+        let read = repo.diff(diffed, attributes, &pathspecs, Content::Text, limits.deciding)?;
         cut = read.cut;
         files = diff::parse(&read.text)?;
         files.extend(diff::parse_unfinished(&read.unfinished));
     }
     let others = DECIDING_WHAT_IS_LEFT_OUT.map(|glob| format!(":(exclude,top,glob){glob}"));
     let read = repo.diff(
-        spec,
-        &attributes,
-        &[&others[..], &exclusions].concat(),
+        diffed,
+        attributes,
+        &[&of_merge[..], &others, &never_printed].concat(),
         Content::AsGitSays,
         limits.rest,
     )?;
@@ -789,23 +894,26 @@ fn reviewed_files(
             reason: SkipReason::OverDiffLimit,
         }));
     }
+    if let Some(merge) = &merge {
+        merge.keep_own_hunks(&mut files, attributes, limits.rest)?;
+    }
     let paths: Vec<&str> = files.iter().map(FileDiff::path).collect();
-    let generated = repo.generated_paths(&attributes, &paths)?;
-    let mut unavailable = None;
-    let ignored = read_archerignore(repo, governing)?.unwrap_or_else(|problem| {
-        let detail = escape::for_display(&problem).into_owned();
-        unavailable = Some(Unavailable { source: Source::Diff, detail });
-        GlobList::default()
+    let generated = repo.generated_paths(attributes, &paths)?;
+    let unavailable = ignores_nothing.map(|problem| Unavailable {
+        source: Source::Diff,
+        detail: escape::for_display(&problem).into_owned(),
     });
-    files.retain(|file| match skip_reason(file, |path| generated.contains(path), &ignored) {
-        Some(reason) => {
-            skipped.push(SkippedFile { path: file.path().to_owned(), reason });
-            false
+    files.retain(|file| {
+        match skip_reason(file, |path| generated.contains(path), &exclusions.ignored) {
+            Some(reason) => {
+                skipped.push(SkippedFile { path: file.path().to_owned(), reason });
+                false
+            }
+            None => true,
         }
-        None => true,
     });
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(ChangedFiles { head: head.to_owned(), reviewed: files, skipped, unavailable })
+    Ok(ChangedFiles { head: head.to_owned(), reviewed: files, skipped, unavailable, exclusions })
 }
 
 /// The paths `file` has before and after the change.
@@ -819,6 +927,7 @@ struct Sources<'a> {
     /// The files of the tree after the change, listed once for every source that reads it.
     head_files: Result<&'a HeadFiles, &'a GitError>,
     change: &'a Change,
+    exclusions: &'a ExclusionRules,
     files: &'a [FileDiff],
     /// The paths of the files with hunks.
     changed: &'a [&'a str],
@@ -854,6 +963,20 @@ impl Share {
 }
 
 impl Sources<'_> {
+    /// Whether the sources that ask a model, the rules and the search by meaning, are left out:
+    /// a hosted review needs no local model, and pays for no call but its own.
+    fn asks_no_other_model(&self) -> bool {
+        self.request.config.model.provider.is_some()
+    }
+
+    /// How a review that reads `items` asks for defects.
+    fn method(&self, items: &[Item], intent_states_purpose: bool) -> Method {
+        match self.request.config.model.provider {
+            Some(provider) => Method::Hosted(provider),
+            None => Method::ByKind(review::passes_for(self.files, items, intent_states_purpose)),
+        }
+    }
+
     /// Adds the intent item, and returns its text and whether it holds a request.
     fn intent(&self, items: &mut Vec<Item>, missing: &mut Missing) -> (String, bool) {
         let request = intent::Request {
@@ -871,7 +994,7 @@ impl Sources<'_> {
                 }
                 let text = intent.item.text().to_owned();
                 items.push(intent.item);
-                (text, intent.has_request)
+                (text, intent.states_purpose)
             }
             Err(error) => {
                 missing.unavailable(Source::Intent, format_args!("it could not be read: {error}"));
@@ -949,6 +1072,31 @@ impl Sources<'_> {
         }
     }
 
+    /// The code after the change, indexed without the files the review leaves out, and those
+    /// files, or why there is no index.
+    fn head_index(
+        &self,
+        store: &mut Store,
+        budget: &mut index::Budget,
+    ) -> Result<(index::IndexedTree, HashMap<&str, SkipReason>), String> {
+        let Request { repo, now, .. } = *self.request;
+        let listing = match self.head_files {
+            Ok(head) => &head.listing,
+            Err(error) => {
+                return Err(format!("the files after the change could not be listed: {error}"));
+            }
+        };
+        let paths = listing.files.iter().map(|file| file.path.as_str());
+        let excluded = self.exclusions.excluded(repo, paths).map_err(|error| {
+            format!("the files the review leaves out could not be found: {error}")
+        })?;
+        let limit = self.limits.index_file;
+        let mut head = index::update_listed(store, repo, listing, now, limit, budget)
+            .map_err(|error| format!("the code could not be indexed: {error}"))?;
+        head.retain_paths(|path| !excluded.contains_key(path));
+        Ok((head, excluded))
+    }
+
     /// Indexes the code after the change and adds the sources that read the index, then
     /// returns the top-level definitions of the changed files and the symbols the change
     /// touches. Indexing the trees after and before the change spends one budget.
@@ -958,47 +1106,24 @@ impl Sources<'_> {
         progress: &mut dyn FnMut(Step),
         items: &mut Vec<Item>,
         missing: &mut Missing,
-    ) -> (TopLevel, Vec<code::TouchedSymbol>) {
+    ) -> CodeSources {
         progress(Step::Index);
-        let request = self.request;
         let mut budget = index::Budget::lasting(self.limits.index);
-        let indexed = self.head_files.map(|head| {
-            index::update_listed(
-                store,
-                request.repo,
-                &head.listing,
-                request.now,
-                self.limits.index_file,
-                &mut budget,
-            )
-        });
-        let from_index =
-            [Source::ChangedSymbols, Source::Callers, Source::Definitions, Source::Tests];
-        match indexed {
-            Err(error) => {
-                for source in from_index {
-                    missing.unavailable(
-                        source,
-                        format_args!("the files after the change could not be listed: {error}"),
-                    );
+        match self.head_index(store, &mut budget) {
+            Err(reason) => {
+                for source in
+                    [Source::ChangedSymbols, Source::Callers, Source::Definitions, Source::Tests]
+                {
+                    missing.unavailable(source, &reason);
                 }
-                (TopLevel::new(), Vec::new())
+                CodeSources::default()
             }
-            Ok(Err(error)) => {
-                for source in from_index {
-                    missing.unavailable(
-                        source,
-                        format_args!("the code could not be indexed: {error}"),
-                    );
-                }
-                (TopLevel::new(), Vec::new())
-            }
-            Ok(Ok(head)) => {
+            Ok((head, excluded)) => {
                 for path in &head.summary().missing {
                     missing.limit(Limit::NotInClone, 1, Some(path));
                 }
                 progress(Step::Code);
-                let code = self.code(store, &head, &mut budget, items, missing);
+                let code = self.code(store, &head, &excluded, &mut budget, missing);
                 if let Some(unfinished) = budget.unfinished() {
                     missing.stated(
                         Source::ChangedSymbols,
@@ -1010,7 +1135,11 @@ impl Sources<'_> {
                 }
                 progress(Step::Tests);
                 self.tests(store, &head, &code, items, missing);
-                (top_level_definitions(store, &head, self.changed), code.touched)
+                CodeSources {
+                    items: code.items,
+                    touched: code.touched,
+                    top_level: top_level_definitions(store, &head, self.changed),
+                }
             }
         }
     }
@@ -1062,8 +1191,8 @@ impl Sources<'_> {
         &self,
         store: &mut Store,
         head: &index::IndexedTree,
+        excluded: &HashMap<&str, SkipReason>,
         budget: &mut index::Budget,
-        items: &mut Vec<Item>,
         missing: &mut Missing,
     ) -> code::CodeContext {
         let request = code::Request {
@@ -1071,6 +1200,7 @@ impl Sources<'_> {
             base: self.change.base.as_ref().map(CommitId::as_str),
             head: &self.change.head,
             head_index: head,
+            excluded,
             files: self.files,
             now: self.request.now,
         };
@@ -1078,7 +1208,6 @@ impl Sources<'_> {
         for left_out in code.left_out.drain(..) {
             missing.code(left_out);
         }
-        items.append(&mut code.items);
         code
     }
 
@@ -1132,6 +1261,9 @@ impl Sources<'_> {
         missing: &mut Missing,
     ) -> Option<ModelError> {
         let config = self.request.config;
+        if self.asks_no_other_model() {
+            return None;
+        }
         let listed = self.head_files.map(|head| {
             instructions::discover_listed(
                 self.request.repo,
@@ -1288,7 +1420,7 @@ impl Sources<'_> {
         missing: &mut Missing,
     ) -> Option<ModelError> {
         let rest: Vec<&Note> = searched.rest().collect();
-        if rest.is_empty() {
+        if rest.is_empty() || self.asks_no_other_model() {
             return None;
         }
         let unsearched = |missing: &mut Missing, error: &dyn fmt::Display| {
@@ -1545,8 +1677,12 @@ fn hints_item(path: &str, hints: &[&Hint]) -> Item {
     )
 }
 
-/// Records the parts of the diff no call reviews.
-fn record_unplanned(plan: &review::CallPlan, missing: &mut Missing) {
+/// Records the parts of the diff no call reviews, and the definitions no call has a place for.
+fn record_unplanned(plan: &review::CallPlan, code: &CodeItems, missing: &mut Missing) {
+    let pieces: Vec<&[FileDiff]> = plan.calls.iter().map(|call| &call.files[..]).collect();
+    for left_out in code.definitions_past_cap(&pieces) {
+        missing.code(left_out);
+    }
     for path in &plan.too_large {
         missing.limit(Limit::LongLines, 1, Some(path));
     }
@@ -1570,14 +1706,15 @@ fn record_unplanned(plan: &review::CallPlan, missing: &mut Missing) {
 /// The items numbered, the diff of each call first, and the calls by those numbers.
 fn numbered(
     files: &[FileDiff],
-    items: Vec<Item>,
     plan: review::CallPlan,
-    tasks: &[Task],
+    method: &Method,
     ratio: TokenRatio,
 ) -> (Vec<NumberedItem>, Vec<Call>) {
     let pieces: Vec<&FileDiff> = plan.calls.iter().flat_map(|call| &call.files).collect();
-    let first_other = pieces.len() + 1;
-    let mut numbered: Vec<NumberedItem> = Vec::with_capacity(pieces.len() + items.len());
+    let mut others: Vec<(usize, Item)> = plan.items.into_iter().enumerate().collect();
+    others.sort_by_key(|(_, item)| item.source());
+    let mut id_of_planned = vec![0; others.len()];
+    let mut numbered: Vec<NumberedItem> = Vec::with_capacity(pieces.len() + others.len());
     let mut push = |item: Item| {
         let id = numbered.len() + 1;
         let bytes = match item.source() {
@@ -1592,22 +1729,18 @@ fn numbered(
         diff_ids
             .push(call.files.iter().map(|piece| push(diff_item(files, &pieces, piece))).collect());
     }
-    for item in items {
-        push(item);
+    for (planned, item) in others {
+        id_of_planned[planned] = push(item);
     }
     let calls = plan
         .calls
         .into_iter()
         .zip(diff_ids)
         .map(|(call, mut ids)| {
-            ids.extend(call.packed.kept.iter().map(|index| first_other + index));
-            let context: Vec<&Item> = call
-                .packed
-                .kept
-                .iter()
-                .map(|index| &numbered[first_other - 1 + index].item)
-                .collect();
-            let messages = review::call_messages(&call.files, &context, tasks);
+            let kept = call.packed.kept.iter().map(|&planned| id_of_planned[planned]);
+            ids.extend(kept.clone());
+            let context: Vec<&Item> = kept.map(|id| &numbered[id - 1].item).collect();
+            let messages = review::call_messages(&call.files, &context, method);
             Call {
                 items: ids,
                 tokens: ratio.tokens(messages.largest_prompt_bytes()),
@@ -1616,7 +1749,7 @@ fn numbered(
                     .dropped
                     .iter()
                     .map(|dropped| DroppedItem {
-                        item: first_other + dropped.item,
+                        item: id_of_planned[dropped.item],
                         reason: dropped.reason,
                     })
                     .collect(),
@@ -1633,9 +1766,10 @@ fn numbered(
 fn diff_item(files: &[FileDiff], pieces: &[&FileDiff], piece: &FileDiff) -> Item {
     let path = piece.path();
     let parts: Vec<&&FileDiff> = pieces.iter().filter(|other| other.path() == path).collect();
-    let whole = files.iter().find(|file| file.path() == path).map_or(0, |file| file.hunks.len());
+    let line_count = |file: &FileDiff| file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+    let whole: usize = files.iter().find(|file| file.path() == path).map_or(0, line_count);
     let mut title = escape_path(path).into_owned();
-    if parts.len() > 1 || piece.hunks.len() < whole {
+    if parts.len() > 1 || line_count(piece) < whole {
         let part =
             parts.iter().position(|other| std::ptr::eq(**other, piece)).map_or(1, |at| at + 1);
         let _ = write!(title, ", part {part} of {}", parts.len());
@@ -1658,6 +1792,7 @@ struct Missing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Limit {
     OldSides,
+    NotParsed,
     Symbols,
     GuessedFunctions,
     Names,
@@ -1674,7 +1809,9 @@ enum Limit {
 impl Limit {
     fn source(self) -> Source {
         match self {
-            Limit::OldSides | Limit::Symbols | Limit::NotInClone => Source::ChangedSymbols,
+            Limit::OldSides | Limit::NotParsed | Limit::Symbols | Limit::NotInClone => {
+                Source::ChangedSymbols
+            }
             Limit::GuessedFunctions => Source::Callers,
             Limit::Names | Limit::AmbiguousNames => Source::Definitions,
             Limit::TestedNames | Limit::References => Source::Tests,
@@ -1694,6 +1831,12 @@ impl Limit {
                  are missing",
                 files()
             ),
+            Limit::NotParsed => format!(
+                "changed symbols of {} too large or too slow to parse, with the definitions they \
+                 use and the tests that reference them: {}",
+                files(),
+                owners.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
+            ),
             Limit::Symbols => format!(
                 "{count} symbols in {} past the first {} per file, with their callers",
                 files(),
@@ -1705,11 +1848,11 @@ impl Limit {
                 code::MAX_SYMBOLS_PER_FILE
             ),
             Limit::Names => format!(
-                "definitions of {count} names in {} past the first {} names or {} signatures \
+                "definitions of {count} names in {} past the first {} names or {} definitions \
                  per file",
                 files(),
                 code::MAX_NAMES_PER_FILE,
-                code::MAX_SIGNATURES_PER_FILE
+                code::MAX_DEFINITIONS_PER_FILE
             ),
             Limit::AmbiguousNames => format!(
                 "definitions of {count} names in {}, each defined in more than {} places",
@@ -1765,6 +1908,17 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 }
 
 impl Missing {
+    /// A repository config ignored as invalid, and nothing else yet.
+    fn of_config(warnings: &[ConfigWarning]) -> Missing {
+        let mut missing = Missing::default();
+        for warning in warnings {
+            if let ConfigWarning::RepoFileIgnored { .. } = warning {
+                missing.unavailable(Source::Rules, warning);
+            }
+        }
+        missing
+    }
+
     /// Records that `source` could not build `detail`, escaped.
     fn unavailable(&mut self, source: Source, detail: impl fmt::Display) {
         let detail = escape::for_display(&detail.to_string()).into_owned();
@@ -1798,6 +1952,7 @@ impl Missing {
         use code::LeftOut as Code;
         match left_out {
             Code::OldSide { path } => self.limit(Limit::OldSides, 1, Some(&path)),
+            Code::NotParsed { path } => self.limit(Limit::NotParsed, 1, Some(&path)),
             Code::Symbols { path, count } => self.limit(Limit::Symbols, count, Some(&path)),
             Code::Functions { path, count } => {
                 self.limit(Limit::GuessedFunctions, count, Some(&path));
@@ -2148,6 +2303,7 @@ mod tests {
             system: include_str!("../../prompts/rules.md"),
             user,
             schema: &schema,
+            files: None,
             sampling: Sampling {
                 temperature: 0.0,
                 seed: 0,
@@ -2255,7 +2411,7 @@ mod tests {
                 context.budget.answer_tokens,
                 context.budget.ratio_source
             ),
-            (WINDOW, 2048, RatioSource::Default)
+            (WINDOW, 1920, RatioSource::Default)
         );
     }
 
@@ -2298,7 +2454,7 @@ mod tests {
         // Room for everything but the line history and the related note, the last two to go.
         let prompt = all - roomy.items[9].tokens - roomy.items[8].tokens;
         let window = (0..=u64::from(u32::MAX))
-            .find(|&window: &u64| (window - window.div_ceil(20)).saturating_sub(2048) >= prompt)
+            .find(|&window: &u64| (window - window.div_ceil(20)).saturating_sub(1920) >= prompt)
             .unwrap();
         fixture.config.model.context_tokens = u32::try_from(window).unwrap();
 
@@ -2387,6 +2543,75 @@ mod tests {
     }
 
     #[test]
+    fn the_only_part_of_a_file_with_a_change_is_titled_as_a_part() {
+        let line = |n: u32| format!("+line {n}\n");
+        let diff = format!(
+            "diff --git a/a.py b/a.py\nnew file mode 100644\n--- /dev/null\n+++ b/a.py\n\
+             @@ -0,0 +1,4 @@\n{}",
+            (1..=4).map(line).collect::<String>()
+        );
+        let whole = diff::parse(&diff).unwrap();
+        let mut part = whole[0].clone();
+        part.hunks[0].lines.truncate(2);
+
+        assert_eq!(diff_item(&whole, &[&part], &part).title(), "a.py, part 1 of 1");
+        assert_eq!(diff_item(&whole, &[&whole[0]], &whole[0]).title(), "a.py");
+    }
+
+    #[test]
+    fn every_item_is_one_that_a_call_reads_or_dropped() {
+        let mut fixture = Fixture::new();
+        fixture.config.model.context_tokens = 8192;
+        let body = |first: &str, value: u32| {
+            let lines: Vec<String> = (0..60).map(|at| format!("    x{at} = {value}\n")).collect();
+            format!("{first}{}", lines.concat())
+        };
+        let files = |value| {
+            [
+                ("p/a.py", body("def alpha():\n", value)),
+                ("q/b.py", body("def beta():\n    alpha()\n", value)),
+            ]
+        };
+        for (path, content) in files(1) {
+            write(fixture.dir.path(), path, &content);
+        }
+        write(fixture.dir.path(), "z.py", "def gamma():\n    alpha()\n");
+        // The diffs of both files fit one call, but not with the message and the notes of both.
+        for folder in ["p", "q"] {
+            let note = "Keep it right. ".repeat(190);
+            let note = format!("---\nscope: {folder}/**\ntype: invariant\n---\n{note}\n");
+            write(fixture.dir.path(), &format!(".archer/notes/{folder}.md"), &note);
+        }
+        commit(fixture.dir.path(), "Add two functions");
+        for (path, content) in files(2) {
+            write(fixture.dir.path(), path, &content);
+        }
+        fixture.head = commit(
+            fixture.dir.path(),
+            &format!("Change two functions\n\n{}", "Both count from two. ".repeat(90)),
+        );
+        let model = rule_extractor();
+
+        let context = fixture.assemble(Ok(&model));
+
+        assert!(context.calls.len() > 1);
+        let planned: HashSet<usize> = context
+            .calls
+            .iter()
+            .flat_map(|call| {
+                call.items.iter().copied().chain(call.dropped.iter().map(|dropped| dropped.item))
+            })
+            .collect();
+        let unplanned: Vec<&str> = context
+            .items
+            .iter()
+            .filter(|item| !planned.contains(&item.id))
+            .map(|item| item.item.title())
+            .collect();
+        assert_eq!(unplanned, [] as [&str; 0]);
+    }
+
+    #[test]
     fn a_new_file_larger_than_the_window_is_cut_between_definitions() {
         let mut fixture = Fixture::new();
         fixture.config.model.context_tokens = 8192;
@@ -2416,6 +2641,15 @@ mod tests {
             numbers.extend(lines.iter().map(|line| number(line).unwrap()));
         }
         assert_eq!(numbers, (1..=2000).collect::<Vec<_>>());
+        let symbols_of = |call: &Call| -> Vec<&str> {
+            let dropped = call.dropped.iter().map(|dropped| &dropped.item);
+            let items = call.items.iter().chain(dropped).map(|id| &context.items[id - 1].item);
+            items.filter(|item| item.source() == Source::ChangedSymbols).map(Item::text).collect()
+        };
+        let [first] = symbols_of(&context.calls[0])[..] else { panic!("one item") };
+        assert!(first.starts_with("function f1, lines 2-8: added"), "{first}");
+        // Only the first 20 symbols of a file are listed, all of them in its first pieces.
+        assert_eq!(symbols_of(&context.calls[count - 1]), [] as [&str; 0]);
         assert!(context.unavailable.iter().all(|missing| missing.source != Source::Diff));
     }
 
@@ -2654,7 +2888,7 @@ mod tests {
         for call in &context.calls {
             let messages = context.messages(call);
             assert_eq!(call.tokens, TokenRatio::DEFAULT.tokens(messages.largest_prompt_bytes()));
-            assert!(call.tokens <= 8192 - 410 - 2048, "{}", call.tokens);
+            assert!(call.tokens <= 8192 - 410 - 1920, "{}", call.tokens);
         }
     }
 
@@ -2755,6 +2989,55 @@ mod tests {
     }
 
     #[test]
+    fn a_file_the_review_leaves_out_is_quoted_and_counted_nowhere() {
+        let mut fixture = Fixture::new();
+        let calls = "pub fn hidden_caller() -> u32 {\n    hidden_rate(refund(CAP))\n}\n";
+        let defines = "pub fn hidden_rate(amount: u32) -> u32 {\n    amount\n}\n";
+        let tests = "#[test]\nfn hidden_test() {\n    refund(1);\n}\n";
+        for (path, content) in [
+            (".archerignore", "secret/\n".to_owned()),
+            (".gitattributes", "src/generated.rs linguist-generated\n".to_owned()),
+            ("secret/prod.env", "CAP=1 hidden_password\nRATE=refund\n".to_owned()),
+            ("secret/tests/pay.rs", tests.to_owned()),
+            ("secret/pay.rs", format!("{calls}{defines}")),
+            ("src/generated.rs", format!("{calls}{defines}")),
+            ("vendor/pay/lib.rs", format!("{calls}{defines}")),
+        ] {
+            write(fixture.dir.path(), path, &content);
+        }
+        commit(fixture.dir.path(), "Add files to leave out");
+        write(
+            fixture.dir.path(),
+            "src/pay.rs",
+            "pub fn refund(amount: u32) -> u32 {\n    hidden_rate(amount)\n}\n\
+             \npub const CAP: u32 = 200;\n",
+        );
+        fixture.head = commit(fixture.dir.path(), "Raise the cap");
+
+        let context = fixture.assemble(Ok(&rule_extractor()));
+
+        let quoted: Vec<&str> = context
+            .items
+            .iter()
+            .flat_map(|item| [item.item.title(), item.item.text()])
+            .filter(|text| {
+                ["secret/", "generated.rs", "vendor/", "hidden_password", "hidden_caller"]
+                    .iter()
+                    .any(|hidden| text.contains(hidden))
+            })
+            .collect();
+        assert_eq!(quoted, Vec::<&str>::new());
+        let callers: Vec<&str> = context
+            .items
+            .iter()
+            .filter(|item| item.item.source() == Source::Callers)
+            .map(|item| item.item.text())
+            .collect();
+        assert!(callers.iter().any(|text| text.contains("src/orders.rs")), "{callers:?}");
+        assert!(callers.iter().all(|text| !text.contains("not shown")), "{callers:?}");
+    }
+
+    #[test]
     fn tests_and_definitions_come_from_the_changed_names() {
         let mut fixture = Fixture::new();
         write(fixture.dir.path(), "src/limits.rs", "pub fn cap() -> u32 {\n    100\n}\n");
@@ -2818,6 +3101,30 @@ mod tests {
         let left_out = code_left_out(&context);
         assert_eq!(left_out.matches(INCOMPLETE).count(), 1, "{left_out}");
         assert!(left_out.contains("1 file was not parsed"), "{left_out}");
+    }
+
+    #[test]
+    fn a_changed_file_that_ran_out_of_parse_time_is_left_out_by_name() {
+        let mut fixture = Fixture::new();
+        let no_time = TimeLimits { index_file: Duration::ZERO, ..LONG_ENOUGH };
+
+        for review in ["first", "second", "third"] {
+            let context = fixture.assemble_within(
+                Err(&unreachable()),
+                &|| Ok(NoteEmbedder::Off),
+                no_time,
+                None,
+            );
+
+            let left_out = code_left_out(&context);
+            assert!(
+                left_out.contains(
+                    "changed symbols of 1 file too large or too slow to parse, with the \
+                     definitions they use and the tests that reference them: src/pay.rs"
+                ),
+                "{review} review: {left_out}"
+            );
+        }
     }
 
     #[test]
@@ -2947,6 +3254,25 @@ mod tests {
 
     fn lines(count: usize) -> String {
         (0..count).map(|n| format!("value_{n} = {n}\n")).collect::<Vec<_>>().concat()
+    }
+
+    #[test]
+    fn a_change_git_cannot_pair_renames_of_in_time_is_read_with_them_apart() {
+        let timed_out = || {
+            let limit = Duration::from_secs(30);
+            ContextError::Git(GitError::TimedOut { command: "git diff".to_owned(), limit })
+        };
+        let mut tried = Vec::new();
+
+        let read = pairing_renames_in_time(|renames| {
+            tried.push(renames);
+            if renames == Renames::Paired { Err(timed_out()) } else { Ok("read") }
+        });
+        let never_read = pairing_renames_in_time(|_| Err::<(), _>(timed_out()));
+
+        assert_eq!(read.expect("read apart"), "read");
+        assert_eq!(tried, [Renames::Paired, Renames::Apart]);
+        assert!(matches!(never_read, Err(ContextError::Git(GitError::TimedOut { .. }))));
     }
 
     #[test]
@@ -3105,5 +3431,30 @@ mod tests {
             ]
         );
         assert_eq!(skipped, [("lib/data.txt".to_owned(), "binary")]);
+    }
+
+    #[test]
+    fn a_hosted_review_reads_the_code_and_the_notes_but_asks_no_other_model() {
+        let mut fixture = Fixture::new();
+        fixture.config.model.provider = Some(crate::hosted::Provider::Claude);
+        fixture.config.notes.embed_model = Some("nomic-embed-text".to_owned());
+        let asked = &|| -> Result<NoteEmbedder, ModelError> { panic!("searched by meaning") };
+
+        let context = fixture.assemble_with(Ok(&Replay::new(MODEL, [])), asked);
+
+        let sources: Vec<Source> =
+            context.items.iter().map(|numbered| numbered.item.source()).collect();
+        assert!(sources.contains(&Source::ChangedSymbols), "{sources:?}");
+        assert!(sources.contains(&Source::Notes), "{sources:?}");
+        for left_out in [Source::Rules, Source::Callers, Source::Definitions, Source::Tests] {
+            assert!(!sources.contains(&left_out), "{left_out:?}: {sources:?}");
+        }
+        assert!(matches!(context.method, Method::Hosted(_)));
+        let [call] = &context.calls[..] else { panic!("one call: {:?}", context.calls.len()) };
+        let near = diff::near_changes(&call.files, HOSTED_CONTEXT_LINES);
+        assert_eq!(call.files, near, "only lines near the change are sent");
+        let stages: Vec<&str> =
+            context.messages(call).tasks().iter().map(review::Task::stage).collect();
+        assert_eq!(stages, ["hosted"]);
     }
 }

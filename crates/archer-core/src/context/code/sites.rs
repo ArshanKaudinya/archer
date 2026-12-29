@@ -1,10 +1,14 @@
-//! Reading the places that may use a changed symbol out of the new tree, as excerpts.
+//! Reading code out of the new tree: the places that may use a changed symbol, and short
+//! definitions.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::ops::RangeInclusive;
 
 use super::LeftOut;
-use crate::diff::{escape_for_prompt, escape_path};
+use super::items::{CallSite, NumberedLine, shows};
+use super::uses::Meaning;
+use crate::diff::{FileDiff, escape_for_prompt};
 use crate::git::{Blob, BlobError, BlobId, BlobReader, GitError, Repo};
 use crate::truncate;
 
@@ -15,32 +19,32 @@ pub(super) const MAX_SITES: usize = 5;
 const MAX_SITES_TRIED: usize = 20;
 /// Lines shown on either side of a call site.
 const SITE_CONTEXT_LINES: u32 = 3;
-/// A line of a call site is cut to this many bytes, so one minified line cannot fill the
-/// prompt.
-const MAX_SITE_LINE_BYTES: usize = 240;
-/// A file larger than this shows no call sites; the index does not parse it either.
+/// A line of code is cut to this many bytes, so one minified line cannot fill the prompt.
+const MAX_LINE_BYTES: usize = 240;
+/// A file larger than this shows no code; the index does not parse it either.
 const MAX_BLOB_BYTES: u64 = 1 << 20;
-/// Bytes read from files for call sites in one gather. Each file is read once, so this
+/// Bytes read from files for call sites and definitions in one gather. Each file is read once, so this
 /// covers hundreds of files of typical size, and bounds the time a change touching many
 /// widely used symbols spends reading.
 pub(super) const MAX_BYTES_READ: u64 = 32 << 20;
-/// What separates the number of a line of an excerpt from its content.
-const NUMBER_SEPARATOR: &str = "  \t";
 
 /// A place that may use a changed symbol.
+#[derive(Clone)]
 pub(super) struct Site {
     /// In the new tree.
     pub(super) path: String,
     pub(super) line: u32,
     /// Whether the index saw a call there, rather than another use.
     pub(super) call: bool,
+    pub(super) meaning: Meaning,
 }
 
-/// Lines of one file around one or more sites.
-pub(super) struct Excerpt {
-    pub(super) text: String,
-    /// How many sites it shows.
-    pub(super) sites: usize,
+/// What was read of the sites that may use one symbol.
+pub(super) struct SitesRead {
+    /// Every site in the diff, and up to [`MAX_SITES`] outside it, in the order given.
+    pub(super) sites: Vec<CallSite>,
+    /// How many more there are outside the diff.
+    pub(super) others: usize,
 }
 
 /// What reading a file gave, kept for the rest of the gather.
@@ -52,7 +56,7 @@ enum Read {
     Unreadable,
 }
 
-/// Reads call sites from the new tree through one `git cat-file`, reading each file at
+/// Reads call sites and definitions from the new tree through one `git cat-file`, reading each file at
 /// most once.
 pub(super) struct SiteReader<'r> {
     repo: &'r Repo,
@@ -84,34 +88,63 @@ impl<'r> SiteReader<'r> {
         }
     }
 
-    /// Excerpts of the first [`MAX_SITES`] of `sites` that can be read, trying at most
-    /// [`MAX_SITES_TRIED`]. Sites whose lines overlap or touch share one excerpt.
-    pub(super) fn excerpts(&mut self, sites: &[Site]) -> Vec<Excerpt> {
-        let mut windows: Vec<Window<'_>> = Vec::new();
-        let mut shown = 0;
-        for site in sites.iter().take(MAX_SITES_TRIED) {
-            if shown == MAX_SITES {
-                break;
-            }
-            let Some(content) = self.content(&site.path) else { continue };
-            let count = lines_of(content).len();
-            let Ok(count) = u32::try_from(count) else { continue };
-            if site.line == 0 || site.line > count {
+    /// Reads the lines around `sites`, best first, for the calls that will show them. A site
+    /// in `diff`, the whole change, is not shown by the call that reviews its lines, so
+    /// [`MAX_SITES`] are read outside it, trying at most [`MAX_SITES_TRIED`], and
+    /// [`MAX_SITES_TRIED`] in it. A site that seems to mean another symbol is read only when
+    /// no better one is there to show.
+    pub(super) fn call_sites(&mut self, sites: &[Site], diff: &[FileDiff]) -> SitesRead {
+        let mut read = SitesRead { sites: Vec::new(), others: 0 };
+        let (mut tried_in_diff, mut tried_outside, mut read_outside) = (0, 0, 0);
+        let mut has_better = false;
+        for Site { path, line, meaning, .. } in sites {
+            let in_diff = shows(diff, path, &(*line..=*line));
+            let is_doubtful = *meaning == Meaning::SeemsAnother;
+            let tried = if in_diff { &mut tried_in_diff } else { &mut tried_outside };
+            let wanted = *tried < MAX_SITES_TRIED
+                && (in_diff || read_outside < MAX_SITES)
+                && !(is_doubtful && has_better);
+            let around = if wanted {
+                *tried += 1;
+                self.around(path, *line).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            has_better |= !is_doubtful && !around.is_empty();
+            if around.is_empty() && !in_diff {
+                read.others += 1;
                 continue;
             }
-            shown += 1;
-            let first = site.line.saturating_sub(SITE_CONTEXT_LINES).max(1);
-            let last = site.line.saturating_add(SITE_CONTEXT_LINES).min(count);
-            windows.push(Window { path: &site.path, first, last, sites: vec![site.line] });
-            merge_touching(&mut windows);
+            read_outside += usize::from(!in_diff);
+            read.sites.push(CallSite { path: path.clone(), line: *line, around });
         }
-        windows
-            .iter()
-            .filter_map(|window| {
-                let content = self.content(window.path)?;
-                Some(Excerpt { text: window.render(content), sites: window.sites.len() })
-            })
-            .collect()
+        read
+    }
+
+    /// The line `line` of the file at `path` and those around it, or `None` when they cannot
+    /// be shown.
+    fn around(&mut self, path: &str, line: u32) -> Option<Vec<NumberedLine>> {
+        let content = lines_of(self.content(path)?);
+        let count = u32::try_from(content.len()).ok()?;
+        let first = line.saturating_sub(SITE_CONTEXT_LINES).max(1);
+        let last = line.saturating_add(SITE_CONTEXT_LINES).min(count);
+        (1..=count).contains(&line).then(|| numbered(&content, &(first..=last)))
+    }
+
+    /// The `lines` of the file at `path`, or `None` when the file cannot be shown or ends
+    /// before them.
+    pub(super) fn lines(
+        &mut self,
+        path: &str,
+        lines: &RangeInclusive<u32>,
+    ) -> Option<Vec<NumberedLine>> {
+        let content = lines_of(self.content(path)?);
+        (usize::try_from(*lines.end()).ok()? <= content.len()).then(|| numbered(&content, lines))
+    }
+
+    /// The lines of the file at `path` as text, or `None` when it cannot be shown.
+    pub(super) fn text_lines(&mut self, path: &str) -> Option<Vec<Cow<'_, str>>> {
+        Some(lines_of(self.content(path)?).into_iter().map(String::from_utf8_lossy).collect())
     }
 
     /// The content of the file at `path` in the tree, or `None` when it cannot be shown.
@@ -181,72 +214,17 @@ impl<'r> SiteReader<'r> {
     }
 }
 
-/// Lines of one file around the sites in it, all 1-based.
-struct Window<'s> {
-    path: &'s str,
-    first: u32,
-    last: u32,
-    sites: Vec<u32>,
-}
-
-impl Window<'_> {
-    /// The path and the sites' lines, then the lines around them, numbered as in the diff.
-    fn render(&self, content: &[u8]) -> String {
-        let lines = lines_of(content);
-        let mut sites = self.sites.clone();
-        sites.sort_unstable();
-        let sites: Vec<String> = sites.iter().map(ToString::to_string).collect();
-        let width = self.last.to_string().len();
-        let mut text = format!("{}:{}", escape_path(self.path), sites.join(", "));
-        for number in self.first..=self.last {
-            let Some(raw) = usize::try_from(number - 1).ok().and_then(|at| lines.get(at)) else {
-                break;
-            };
-            let shown = truncate::to_bytes_marked(
-                &escape_for_prompt(&String::from_utf8_lossy(raw)),
-                MAX_SITE_LINE_BYTES,
-            );
-            let _ = write!(text, "\n{number:>width$}{NUMBER_SEPARATOR}{shown}");
-        }
-        text
-    }
-}
-
-/// A line of an excerpt without the number [`Window::render`] puts in front of it. A line
-/// with no number, such as the heading that names the path and sites, is kept whole.
-pub(crate) fn unnumbered(line: &str) -> &str {
-    match line.split_once(NUMBER_SEPARATOR) {
-        Some((number, content)) if is_line_number(number.trim_start_matches(' ')) => content,
-        _ => line,
-    }
-}
-
-fn is_line_number(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// Merges windows of the same file whose lines overlap or touch, until none do. A merged
-/// window keeps the place of the earlier one, so excerpts stay in the order of their best
-/// site.
-fn merge_touching(windows: &mut Vec<Window<'_>>) {
-    while let Some((into, from)) = touching_pair(windows) {
-        let from = windows.remove(from);
-        let into = &mut windows[into];
-        into.first = into.first.min(from.first);
-        into.last = into.last.max(from.last);
-        into.sites.extend(from.sites);
-    }
-}
-
-fn touching_pair(windows: &[Window<'_>]) -> Option<(usize, usize)> {
-    (0..windows.len()).find_map(|a| {
-        let touches = |b: &Window<'_>| {
-            windows[a].path == b.path
-                && windows[a].first <= b.last.saturating_add(1)
-                && b.first <= windows[a].last.saturating_add(1)
-        };
-        (a + 1..windows.len()).find(|&b| touches(&windows[b])).map(|b| (a, b))
-    })
+/// `lines` of a file whose lines are `content`, escaped and cut to [`MAX_LINE_BYTES`].
+fn numbered(content: &[&[u8]], lines: &RangeInclusive<u32>) -> Vec<NumberedLine> {
+    lines
+        .clone()
+        .map_while(|number| {
+            let raw = content.get(usize::try_from(number.checked_sub(1)?).ok()?)?;
+            let escaped = escape_for_prompt(&String::from_utf8_lossy(raw)).into_owned();
+            let text = truncate::to_bytes_marked(&escaped, MAX_LINE_BYTES);
+            Some(NumberedLine { number, text })
+        })
+        .collect()
 }
 
 fn lines_of(content: &[u8]) -> Vec<&[u8]> {
@@ -298,22 +276,18 @@ mod tests {
     }
 
     fn site(path: &str, line: u32) -> Site {
-        Site { path: path.to_owned(), line, call: true }
+        Site { path: path.to_owned(), line, call: true, meaning: Meaning::Unknown }
     }
 
-    fn texts(excerpts: &[Excerpt]) -> Vec<&str> {
-        excerpts.iter().map(|excerpt| excerpt.text.as_str()).collect()
-    }
-
-    #[test]
-    fn unnumbered_lines_of_an_excerpt_are_the_lines_of_the_file() {
-        let content = "\tcode  \there\n".repeat(10);
-        let window = Window { path: "a.rs", first: 8, last: 10, sites: vec![9] };
-
-        let excerpt = window.render(content.as_bytes());
-
-        let lines: Vec<&str> = excerpt.lines().map(unnumbered).collect();
-        assert_eq!(lines, ["a.rs:9", "\tcode  \there", "\tcode  \there", "\tcode  \there"]);
+    /// The path and line of each site `read` holds, and the lines around it.
+    fn shown(read: &SitesRead) -> Vec<(&str, u32, Vec<&str>)> {
+        read.sites
+            .iter()
+            .map(|site| {
+                let around = site.around.iter().map(|line| line.text.as_str()).collect();
+                (site.path.as_str(), site.line, around)
+            })
+            .collect()
     }
 
     #[test]
@@ -322,15 +296,15 @@ mod tests {
         let mut reader = SiteReader::new(&repo, &commit);
         reader.max_bytes_read = 10;
 
-        let first = reader.excerpts(&[site("a.rs", 1)]);
-        let again = reader.excerpts(&[site("a.rs", 2), site("b.rs", 1)]);
+        let first = reader.call_sites(&[site("a.rs", 1)], &[]);
+        let again = reader.call_sites(&[site("a.rs", 2), site("b.rs", 1)], &[]);
 
-        assert_eq!(texts(&first), ["a.rs:1\n1  \tone\n2  \ttwo"]);
-        assert_eq!(texts(&again), ["a.rs:2\n1  \tone\n2  \ttwo"]);
+        assert_eq!(shown(&first), [("a.rs", 1, vec!["one", "two"])]);
+        assert_eq!((shown(&again), again.others), (vec![("a.rs", 2, vec!["one", "two"])], 1));
         assert_eq!(reader.bytes_read, 8 + 6);
         assert_eq!(
             reader.left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["call sites in files read past the first 32 MiB are not shown"]
+            ["code in files read past the first 32 MiB is not shown"]
         );
     }
 
@@ -342,11 +316,26 @@ mod tests {
                 (0..missing).map(|n| site(&format!("gone{n}.rs"), 1)).collect();
             sites.push(site("a.rs", 1));
             let mut reader = SiteReader::new(&repo, &commit);
-            reader.excerpts(&sites).into_iter().map(|excerpt| excerpt.text).collect::<Vec<_>>()
+            let read = reader.call_sites(&sites, &[]);
+            (read.sites.len(), read.others)
         };
 
-        assert_eq!(tried(20), [] as [&str; 0]);
-        assert_eq!(tried(19), ["a.rs:1\n1  \tone"]);
+        assert_eq!(tried(20), (0, 21));
+        assert_eq!(tried(19), (1, 19));
+    }
+
+    #[test]
+    fn a_site_that_seems_to_mean_another_symbol_is_read_only_without_a_better_one() {
+        let (_dir, repo, commit) = committed(&[("a.rs", "one\ntwo\n")]);
+        let doubtful = Site { meaning: Meaning::SeemsAnother, ..site("a.rs", 2) };
+        let mut reader = SiteReader::new(&repo, &commit);
+
+        let with_better = reader.call_sites(&[site("a.rs", 1), doubtful.clone()], &[]);
+        let alone = reader.call_sites(&[site("gone.rs", 1), doubtful], &[]);
+
+        let lines = |read: &SitesRead| -> Vec<u32> { read.sites.iter().map(|s| s.line).collect() };
+        assert_eq!((lines(&with_better), with_better.others), (vec![1], 1));
+        assert_eq!((lines(&alone), alone.others), (vec![2], 1));
     }
 
     #[test]
@@ -370,9 +359,9 @@ mod tests {
         let tree = String::from_utf8(output.stdout).expect("utf-8").trim_end().to_owned();
         let mut reader = SiteReader::new(&repo, &tree);
 
-        let excerpts = reader.excerpts(&[site("absent.rs", 1), site("a.rs", 1)]);
+        let read = reader.call_sites(&[site("absent.rs", 1), site("a.rs", 1)], &[]);
 
-        assert_eq!(texts(&excerpts), ["a.rs:1\n1  \tone"]);
+        assert_eq!(shown(&read), [("a.rs", 1, vec!["one"])]);
         assert_eq!(
             reader.left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
             ["absent.rs: it is not in this partial clone, so its code is not read"]

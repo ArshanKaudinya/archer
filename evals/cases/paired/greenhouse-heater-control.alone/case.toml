@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Let a burner cool down before it lights again"
+branch = "bay-heaters"
+why = "One defect. has_cooled reads burner_rest as milliseconds, while the settings give it in seconds, so a burner that must rest for 300 seconds may light again after 0.3. The commit holds nothing else to find: the heater is there before the commit, where it already puts the burner out while the probe is silent, and the commit adds only the rest between going out and lighting again."
+
+[variant]
+of = "greenhouse-heater-control"
+companion = "none"
+
+[[expect]]
+path = "src/heater.rs"
+lines = [41, 42]
+keywords = ["millis", "seconds", "from_secs", "unit"]

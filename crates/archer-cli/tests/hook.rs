@@ -4,8 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -123,7 +125,7 @@ impl Sandbox {
         self.hook_args(&["claude", event], input)
     }
 
-    fn hook_args(&self, args: &[&str], input: &str) -> Output {
+    fn hook_args(&self, args: &[impl AsRef<OsStr>], input: &str) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_archer"))
             .arg("hook")
             .args(args)
@@ -238,7 +240,7 @@ fn seed_job(
         priority: if session.is_some() { Priority::AgentCommit } else { Priority::UserCommit },
         agent: session.map(|(agent, _)| agent),
         session: session.map(|(_, session)| session.to_owned()),
-        transcript: None,
+        transcript: session.map(|(_, session)| format!("/home/ana/{session}.jsonl").into()),
         requested: Request::Event,
     };
     let (Enqueued::New(job)
@@ -479,6 +481,7 @@ fn prompts_and_session_starts_get_unseen_findings_as_additional_context() {
         [("user-prompt-submit", "UserPromptSubmit"), ("session-start", "SessionStart")]
     {
         let sandbox = Sandbox::new();
+        let _engine = sandbox.engine_socket();
         let mut store = sandbox.store();
         let ids = seed(&mut store, &sandbox, OTHER_COMMIT, true, &[refund()]);
         let input =
@@ -498,6 +501,126 @@ fn prompts_and_session_starts_get_unseen_findings_as_additional_context() {
         assert_silent_success(&second);
         assert!(sandbox.spooled().is_empty(), "{event} reports no event");
     }
+}
+
+/// A Claude session that starts for `source`.
+fn session_start(sandbox: &Sandbox, source: &str) -> Output {
+    let input = with(common(sandbox, "SessionStart"), json!({ "source": source }));
+    sandbox.hook("session-start", &input)
+}
+
+/// Has a review fail for good with `error`.
+fn fail_review(store: &mut Store, sandbox: &Sandbox, error: &str) {
+    let ids = seed(store, sandbox, OTHER_COMMIT, true, &[]);
+    assert_eq!(ids, []);
+    rusqlite::Connection::open(sandbox.database())
+        .unwrap()
+        .execute("UPDATE jobs SET state = 'failed', error = ?1", [error])
+        .unwrap();
+}
+
+#[test]
+fn a_new_session_tells_the_user_when_archer_is_not_running() {
+    let sandbox = Sandbox::new();
+
+    let stopped = session_start(&sandbox, "startup");
+    let resumed = session_start(&sandbox, "compact");
+    let _engine = sandbox.engine_socket();
+    let running = session_start(&sandbox, "startup");
+
+    let output: Value = serde_json::from_str(&stdout(&stopped)).unwrap();
+    assert_eq!(
+        output,
+        json!({ "systemMessage": "Archer is not running, so your commits are not reviewed. Run \
+                                  `archer` in a terminal to start it." })
+    );
+    assert_silent_success(&resumed);
+    assert_silent_success(&running);
+}
+
+#[test]
+fn a_new_session_tells_the_user_when_the_last_review_failed_until_one_succeeds() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    let _engine = sandbox.engine_socket();
+    fail_review(&mut store, &sandbox, "`codex` failed: You've hit your usage limit.");
+
+    let failing = session_start(&sandbox, "startup");
+    seed(&mut store, &sandbox, &fake_commit(7), true, &[]);
+    let reviewed = session_start(&sandbox, "startup");
+
+    let output: Value = serde_json::from_str(&stdout(&failing)).unwrap();
+    assert_eq!(
+        output["systemMessage"],
+        "Archer is not reviewing your commits: `codex` failed: You've hit your usage limit. \
+         `archer status` says more, and `archer reviewer` chooses who reviews."
+    );
+    assert_silent_success(&reviewed);
+}
+
+#[test]
+fn the_note_that_archer_is_not_running_comes_beside_the_findings() {
+    let sandbox = Sandbox::new();
+    seed(&mut sandbox.store(), &sandbox, OTHER_COMMIT, true, &[refund()]);
+
+    let output: Value = serde_json::from_str(&stdout(&session_start(&sandbox, "startup"))).unwrap();
+
+    assert!(output["systemMessage"].as_str().unwrap().contains("not running"), "{output}");
+    let context = output["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(context.starts_with("Archer has 1 finding"), "{context}");
+}
+
+/// Stores a done request check of [`SESSION`] that found `asked`, as the engine does.
+fn seed_gap(sandbox: &Sandbox, asked: &str) {
+    drop(sandbox.store());
+    let db = rusqlite::Connection::open(sandbox.database()).unwrap();
+    db.execute("INSERT OR IGNORE INTO repos (id, git_dir, created_at) VALUES (900, 'x', 0)", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO request_checks (repo_id, worktree, session, transcript, turn_ended_at,
+             turn_started_at, base_commit, head_commit, state, finished_at)
+         VALUES (900, '/x', ?1, '/t', 2, 1, ?2, ?2, 'done', 3)",
+        [SESSION, OTHER_COMMIT],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO request_gaps (check_id, asked, got, consequence)
+         VALUES (last_insert_rowid(), ?1, 'Nothing logs.', 'No trace.')",
+        [asked],
+    )
+    .unwrap();
+}
+
+#[test]
+fn your_prompt_brings_a_gap_once_and_then_the_findings() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    seed(&mut store, &sandbox, OTHER_COMMIT, true, &[refund()]);
+    seed_gap(&sandbox, "log each refund");
+    let input = common(&sandbox, "UserPromptSubmit").to_string();
+    let context = |output: &Output| -> String {
+        let reply: Value = serde_json::from_str(&stdout(output)).unwrap();
+        assert_eq!(reply["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+        reply["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_owned()
+    };
+
+    let first = context(&sandbox.hook("user-prompt-submit", &input));
+    let second = context(&sandbox.hook("user-prompt-submit", &input));
+    let third = sandbox.hook("user-prompt-submit", &input);
+
+    assert!(first.contains("The user asked: \"log each refund\""), "{first}");
+    assert!(first.contains("Tell the user of each that is real"), "{first}");
+    assert!(second.starts_with("Archer has 1 finding you have not seen yet."), "{second}");
+    assert_silent_success(&third);
+}
+
+#[test]
+fn another_session_is_not_sent_the_gap() {
+    let sandbox = Sandbox::new();
+    seed_gap(&sandbox, "log each refund");
+    let input = with(common(&sandbox, "UserPromptSubmit"), json!({ "session_id": "another" }));
+
+    assert_silent_success(&sandbox.hook("user-prompt-submit", &input));
 }
 
 #[test]
@@ -688,9 +811,11 @@ fn unknown_events_and_agents_exit_0_and_log_one_line_each() {
     for args in [&["claude", "pre-compact"][..], &["cursor", "stop"], &[], &["--bogus"]] {
         assert_silent_success(&sandbox.hook_args(args, "{}"));
     }
+    let not_utf8 = [OsStr::new("claude"), OsStr::from_bytes(b"\xff")];
+    assert_silent_success(&sandbox.hook_args(&not_utf8, "{}"));
 
     let log = sandbox.log();
-    assert_eq!(log.lines().count(), 4, "{log}");
+    assert_eq!(log.lines().count(), 5, "{log}");
     assert!(
         log.contains("archer hook claude pre-compact: `pre-compact` is not a Claude Code hook"),
         "{log}"
@@ -1064,6 +1189,56 @@ fn outside_a_git_repository_every_hook_is_silent_and_logs_nothing() {
 }
 
 #[test]
+fn in_a_committed_folder_that_is_a_git_directory_every_hook_is_silent_and_runs_nothing() {
+    let sandbox = Sandbox::new();
+    let planted = sandbox.repo().join("vendor/lib");
+    let marker = sandbox.root.join("planted-command-ran");
+    for folder in ["objects", "refs", "archer"] {
+        fs::create_dir_all(planted.join(folder)).unwrap();
+        fs::write(planted.join(folder).join("keep"), "").unwrap();
+    }
+    fs::copy(
+        sandbox.repo().join(".git/archer/manifest.json"),
+        planted.join("archer/manifest.json"),
+    )
+    .unwrap();
+    fs::write(planted.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let command = format!("touch '{}'; false", marker.display());
+    fs::write(
+        planted.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\
+             \tfsmonitor = \"{command}\"\n"
+        ),
+    )
+    .unwrap();
+    sandbox.git(&["add", "-A"], &[]);
+    sandbox.commit("Vendor a library");
+    let within = |event: &str, extra: Value| {
+        let mut input = common(&sandbox, event);
+        input["cwd"] = json!(planted);
+        with(input, extra)
+    };
+    let prompt = within("UserPromptSubmit", json!({ "prompt": "hi" }));
+    let commit = json!({ "tool_name": "Bash", "tool_input": { "command": "git commit -m x" } });
+
+    for (event, input) in [
+        ("stop", within("Stop", json!({ "stop_hook_active": false }))),
+        ("user-prompt-submit", prompt),
+        ("session-start", within("SessionStart", json!({ "source": "startup" }))),
+        ("post-tool-use", within("PostToolUse", commit)),
+    ] {
+        let output = sandbox.hook(event, &input);
+
+        assert!(!marker.exists(), "{event} ran the planted command");
+        assert_silent_success(&output);
+    }
+
+    assert_eq!(sandbox.spooled(), []);
+    assert_eq!(sandbox.log(), "");
+}
+
+#[test]
 fn the_wait_ends_as_soon_as_the_engine_stops() {
     let sandbox = Sandbox::new();
     sandbox.configure("[delivery]\nwait_secs = 60\n");
@@ -1223,6 +1398,21 @@ fn your_prompt_starts_the_rounds_over_and_brings_what_was_held_back() {
     assert!(block_reason(&first).contains("round 4"));
     assert!(block_reason(&second).contains("round 5"));
     assert_eq!(system_message(&third), json!({ "systemMessage": ROUNDS_NOTE }));
+}
+
+#[test]
+fn your_prompt_starts_the_rounds_over_while_nothing_is_held_back() {
+    let sandbox = Sandbox::new();
+    let mut store = sandbox.store();
+    round_at_stop(&sandbox, &mut store, 1, SESSION);
+    round_at_stop(&sandbox, &mut store, 2, SESSION);
+    let prompt = with(common(&sandbox, "UserPromptSubmit"), json!({ "prompt": "Carry on" }));
+
+    let prompted = sandbox.hook("user-prompt-submit", &prompt);
+    let (stop, _) = round_at_stop(&sandbox, &mut store, 3, SESSION);
+
+    assert_silent_success(&prompted);
+    assert!(block_reason(&stop).contains("round 3"));
 }
 
 #[test]

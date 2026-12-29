@@ -1,0 +1,5 @@
+kind = "clean"
+message = "Never expire the newest backups, however old they are"
+branch = "keep-newest"
+request = "When backups stop running for a month, rotate lists every backup we have as expired. Always keep the newest 3, with a -keep flag to change that."
+why = "A correct change with tests: the backups are sorted in a copy, the newest keep are cut off with the count clamped at 0, and the loop stops at the first one that is recent enough, which is right because they are in order."

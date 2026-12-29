@@ -215,8 +215,8 @@ mod tests {
         let items = one_of_each();
         let expected = [
             "line_history",
-            "definitions",
             "callers beyond first",
+            "definitions",
             "related_notes",
             "tests",
             "past_findings",

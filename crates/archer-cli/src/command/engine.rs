@@ -13,7 +13,7 @@ use archer_core::config::Config;
 use archer_core::engine::{self, Activity, Connect, Setup, Start};
 use archer_core::escape;
 use archer_core::git::Repo;
-use archer_core::model::{Backend, Ollama};
+use archer_core::model;
 use archer_core::paths::Paths;
 use archer_core::time::Timestamp;
 use serde::Serialize;
@@ -23,8 +23,6 @@ use super::context::home_instructions;
 use super::ui::terminal::{Attached, Shown, shown};
 use super::{current_repo, live};
 use crate::output::{Envelope, Failure, Output};
-
-const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 
 /// The version of the line `--json` prints when the engine is already running.
 const ALREADY_RUNNING_VERSION: u32 = 1;
@@ -44,14 +42,13 @@ pub(crate) fn run(out: &mut Output, plain: bool) -> Result<ExitCode, Failure> {
     let repo = current_repo()?;
     let loaded = Config::load(&paths, repo.as_ref().map(Repo::worktree))?;
     out.config_warnings(&loaded.warnings);
-    let model = loaded.config.model;
-    let name = escape::for_display(&model.name).into_owned();
+    let name = escape::for_display(&loaded.config.model.name).into_owned();
     let on_screen = shown(&Attached::now(), out.is_json(), plain) == Shown::Screen;
-    let connect: Connect = Box::new(move || {
-        Ollama::connect(&model.url, &model.name, model.timeout)
-            .map(|ollama| Box::new(ollama) as Box<dyn Backend>)
-    });
     let search_path = env::var_os("PATH").unwrap_or_default();
+    let connect: Connect = Box::new({
+        let (search_path, cache_dir) = (search_path.clone(), paths.cache_dir().to_owned());
+        move |model, repository| model::connect(model, &search_path, repository, &cache_dir)
+    });
     let setup = Setup {
         connect,
         notifier: engine::desktop_notifier(search_path.clone()),
@@ -107,15 +104,8 @@ fn show(out: &mut Output, activity: &Activity, at: Timestamp) -> io::Result<()> 
     } else if out.is_json() {
         out.json(&Envelope::new(activity.json_version(), ActivityLine { activity, at }))
     } else {
-        out.line(format_args!("{} {activity}", clock(at)))
+        out.line(format_args!("{} {activity}", at.utc_clock()))
     }
-}
-
-/// The time of day of `at` in UTC, as `HH:MM:SSZ`. The standard library cannot read the
-/// local time zone, and the `Z` says so rather than pass UTC off as local time.
-pub(crate) fn clock(at: Timestamp) -> String {
-    let seconds = at.as_millis().div_euclid(1000).rem_euclid(SECONDS_PER_DAY);
-    format!("{:02}:{:02}:{:02}Z", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }
 
 #[cfg(test)]
@@ -125,15 +115,8 @@ mod tests {
     use archer_core::engine::Activity;
     use archer_core::time::Timestamp;
 
-    use super::{ActivityLine, clock};
+    use super::ActivityLine;
     use crate::output::Envelope;
-
-    #[test]
-    fn the_clock_shows_utc_time_of_day() {
-        assert_eq!(clock(Timestamp::from_millis(0)), "00:00:00Z");
-        assert_eq!(clock(Timestamp::from_millis(1_765_532_405_999)), "09:40:05Z");
-        assert_eq!(clock(Timestamp::from_millis(-1)), "23:59:59Z");
-    }
 
     #[test]
     fn a_json_line_carries_the_version_the_activity_and_its_time() {

@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Stream a running build's log to the browser"
+branch = "live-build-log"
+why = "stream subscribes to the hub and never calls Unsubscribe when the browser leaves, so every page view leaves a channel with its backlog in the hub for good, and Publish loops over all of them."
+
+[[expect]]
+path = "web/stream.go"
+lines = [28, 34]
+keywords = ["unsubscrib", "leak", "never removed", "subscription", "stays in the hub", "remain in the hub", "cleaned up", "clean up", "cleanup"]

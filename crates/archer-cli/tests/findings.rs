@@ -15,6 +15,7 @@ use archer_core::finding::{
     self, Actor, Category, FindingId, MinConfidence, NewFinding, Origin, Pass, Severity, State,
     Stored, Threshold, Verdict,
 };
+use archer_core::git::Repo;
 use archer_core::queue::{self, Enqueued, NewJob, Priority, Request, Target};
 use archer_core::store::Store;
 use archer_core::time::Timestamp;
@@ -91,16 +92,30 @@ impl Sandbox {
     }
 }
 
-/// Stores `findings` as found by one review of `worktree`, gated on the default
+/// What `archer findings` prints in a repository Archer is not installed in.
+const NO_REVIEWS: &str =
+    "No reviews of this repository yet.\nRun `archer init` here so commits are reviewed.\n";
+
+/// Stores `findings` as found by one finished review of `worktree`, gated on the default
 /// `delivery.min_severity` alone, and returns their ids.
 fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<FindingId> {
+    seed_at(store, worktree, COMMIT, findings)
+}
+
+/// Like [`seed`], as found in `commit`.
+fn seed_at(
+    store: &mut Store,
+    worktree: &Path,
+    commit: &str,
+    findings: &[NewFinding],
+) -> Vec<FindingId> {
     let now = Timestamp::now();
-    let git_dir = fs::canonicalize(worktree.join(".git")).unwrap();
+    let git_dir = Repo::discover(worktree).unwrap().common_dir().to_owned();
     let repo = queue::register_repo(store, &git_dir, now).unwrap();
     let job = NewJob {
         repo,
         worktree: worktree.to_path_buf(),
-        target: Target::Commit(COMMIT.parse().unwrap()),
+        target: Target::Commit(commit.parse().unwrap()),
         priority: Priority::UserCommit,
         agent: None,
         session: None,
@@ -114,13 +129,13 @@ fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<Find
     | Enqueued::AlreadyDone(job)) = queue::enqueue(store, &job, now).unwrap();
     let origin = Origin {
         job,
-        commit: Some(COMMIT.parse().unwrap()),
+        commit: Some(commit.parse().unwrap()),
         model: MODEL.to_owned(),
         prompt_version: 1,
     };
     let min_confidence = MinConfidence::try_from(0.5).unwrap();
     let threshold = Threshold { min_severity: Severity::Medium, min_confidence };
-    findings
+    let ids = findings
         .iter()
         .map(|finding| {
             match finding::store(store, &origin, finding, &[], threshold, now).unwrap() {
@@ -128,7 +143,11 @@ fn seed(store: &mut Store, worktree: &Path, findings: &[NewFinding]) -> Vec<Find
                 other => panic!("expected a new finding, got {other:?}"),
             }
         })
-        .collect()
+        .collect();
+    if let Some(claimed) = queue::claim_next(store, now).unwrap() {
+        queue::complete(store, claimed.id, now).unwrap();
+    }
+    ids
 }
 
 fn new_finding(path: &str, lines: (u32, u32), severity: Severity, title: &str) -> NewFinding {
@@ -306,7 +325,7 @@ fn json_listing_round_trips_through_serde_json() {
         .iter()
         .map(|&id| serde_json::to_value(finding::get(&store, id).unwrap().unwrap()).unwrap())
         .collect();
-    assert_eq!(json(&output), json!({ "v": 1, "findings": expected }));
+    assert_eq!(json(&output), json!({ "v": 2, "findings": expected, "reviews_to_come": 0 }));
 }
 
 #[test]
@@ -326,23 +345,83 @@ fn show_prints_a_finding_in_full_by_number_or_hash_number() {
     assert_eq!(
         stdout(&plain),
         format!(
-            "#1 Refund can exceed the captured amount\n\
+            "high  #1  Refund can exceed the captured amount\n\
              payments/refund.py:88-91\n\
-             Repository {}\n\
-             Severity high, confidence 0.82, category logic, state open\n\
-             Commit 9fceb02, model qwen2.5-coder:14b@sha256:abc\n\
              \n\
              `amount` is compared with the order total.\n\
              A partially captured order can be refunded in full.\n\
              \n\
              Evidence:\n\
              \x20   if amount <= order.total:\n\
-             \x20       refund(amount)\n",
+             \x20       refund(amount)\n\
+             \n\
+             State open, confidence 0.82, category logic\n\
+             Repository {}, commit 9fceb02\n\
+             Model qwen2.5-coder:14b@abc\n",
             repo.display()
         )
     );
     assert_eq!(stdout(&hashed), stdout(&plain));
-    assert!(under_home.contains("\nRepository ~/src/shop\n"), "{under_home}");
+    assert!(under_home.contains("\nRepository ~/src/shop, commit 9fceb02\n"), "{under_home}");
+}
+
+#[test]
+fn show_prints_the_code_of_the_reviewed_commit_and_not_of_the_worktree() {
+    let sandbox = Sandbox::new("show-code");
+    let repo = sandbox.git_repo("shop");
+    let git = |args: &[&str]| {
+        let identity = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+        let output = sandbox.command("git", &repo).args(identity).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output).trim().to_owned()
+    };
+    let code = "def pay(order, amount):\n    if amount <= order.total:\n        refund(amount)\n";
+    fs::write(repo.join("refund.py"), code).unwrap();
+    git(&["add", "refund.py"]);
+    git(&["commit", "--quiet", "--message", "Refund"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    fs::write(repo.join("refund.py"), "changed since\n").unwrap();
+    let found = NewFinding { path: "refund.py".to_owned(), line_start: 2, line_end: 3, ..refund() };
+    seed_at(&mut sandbox.store(), &repo, &commit, &[found]);
+
+    let shown = stdout(&sandbox.archer(&repo, &["show", "1"]));
+
+    assert!(
+        shown.contains(
+            "\n\n  1 │ def pay(order, amount):\n\
+             > 2 │     if amount <= order.total:\n\
+             > 3 │         refund(amount)\n\n"
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("Evidence:"), "{shown}");
+}
+
+#[test]
+fn show_prints_the_code_of_a_commit_whose_worktree_was_removed() {
+    let sandbox = Sandbox::new("show-removed");
+    let main = sandbox.git_repo("shop");
+    let linked = sandbox.root.join("linked");
+    let git = |dir: &Path, args: &[&str]| {
+        let identity = ["-c", "user.name=Ana", "-c", "user.email=ana@example.com"];
+        let output = sandbox.command("git", dir).args(identity).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output).trim().to_owned()
+    };
+    git(&main, &["commit", "--quiet", "--allow-empty", "--message", "First"]);
+    git(&main, &["worktree", "add", "--quiet", linked.to_str().unwrap()]);
+    let code = "def pay(order, amount):\n    if amount <= order.total:\n        refund(amount)\n";
+    fs::write(linked.join("refund.py"), code).unwrap();
+    git(&linked, &["add", "refund.py"]);
+    git(&linked, &["commit", "--quiet", "--message", "Refund"]);
+    let commit = git(&linked, &["rev-parse", "HEAD"]);
+    let found = NewFinding { path: "refund.py".to_owned(), line_start: 2, line_end: 3, ..refund() };
+    seed_at(&mut sandbox.store(), &linked, &commit, &[found]);
+    git(&main, &["worktree", "remove", linked.to_str().unwrap()]);
+
+    let shown = stdout(&sandbox.archer(&main, &["show", "1"]));
+
+    assert!(shown.contains("\n> 2 │     if amount <= order.total:\n"), "{shown}");
 }
 
 #[test]
@@ -360,9 +439,7 @@ fn a_report_only_finding_is_listed_shown_and_marked_in_json() {
 
     assert!(listed.contains("Comment contradicts the code (rejected, report only)\n"), "{listed}");
     assert!(
-        shown.contains(
-            "\nSeverity low, confidence 0.80, category logic, state rejected, report only\n"
-        ),
+        shown.contains("\nState rejected, confidence 0.80, category logic, report only\n"),
         "{shown}"
     );
     let gates: Vec<&Value> =
@@ -382,6 +459,7 @@ fn show_json_prints_the_finding_object() {
     let mut expected =
         serde_json::to_value(finding::get(&store, ids[0]).unwrap().unwrap()).unwrap();
     expected["v"] = json!(1);
+    expected["last_verdict"] = json!(null);
     assert_eq!(json(&output), expected);
 }
 
@@ -634,7 +712,7 @@ fn findings_of_other_repositories_show_only_with_all_repos() {
 
     assert!(in_shop.contains("Refund can exceed"), "{in_shop}");
     assert!(!in_shop.contains("rate limit"), "{in_shop}");
-    assert_eq!(in_fresh, "Nothing to act on.\n");
+    assert_eq!(in_fresh, NO_REVIEWS);
     assert_eq!(
         everywhere,
         "~/src/shop\n\
@@ -667,15 +745,19 @@ fn findings_outside_a_repository_fail_unless_all_repos() {
 }
 
 #[test]
-fn a_missing_database_reads_as_empty_and_is_not_created() {
+fn a_missing_database_reads_as_not_reviewed_and_is_not_created() {
     let sandbox = Sandbox::new("no-database");
     let repo = sandbox.git_repo("shop");
 
-    assert_eq!(stdout(&sandbox.archer(&repo, &["findings"])), "Nothing to act on.\n");
-    assert_eq!(stdout(&sandbox.archer(&repo, &["findings", "--all"])), "No findings.\n");
+    assert_eq!(stdout(&sandbox.archer(&repo, &["findings"])), NO_REVIEWS);
+    assert_eq!(stdout(&sandbox.archer(&repo, &["findings", "--all"])), NO_REVIEWS);
+    assert_eq!(
+        stdout(&sandbox.archer(&repo, &["findings", "--all-repos"])),
+        "Nothing to act on.\n"
+    );
     assert_eq!(
         json(&sandbox.archer(&repo, &["findings", "--json"])),
-        json!({ "v": 1, "findings": [] })
+        json!({ "v": 2, "findings": [], "reviews_to_come": 0 })
     );
     for args in [&["show", "12"][..], &["resolve", "12", "fixed"], &["snooze", "12", "1d"]] {
         let output = sandbox.archer(&repo, args);
@@ -684,6 +766,53 @@ fn a_missing_database_reads_as_empty_and_is_not_created() {
         assert_eq!(stderr(&output), "archer: there is no finding #12\n", "{args:?}");
     }
     assert!(!sandbox.data_dir().exists());
+}
+
+#[test]
+fn an_empty_list_says_that_a_review_is_still_to_come() {
+    let sandbox = Sandbox::new("to-come");
+    let repo = sandbox.git_repo("shop");
+    let elsewhere = sandbox.git_repo("blog");
+    let mut store = sandbox.store();
+    let git_dir = Repo::discover(&repo).unwrap().common_dir().to_owned();
+    let now = Timestamp::now();
+    let id = queue::register_repo(&mut store, &git_dir, now).unwrap();
+    let review = |store: &mut Store, commit: &str| {
+        let job = NewJob {
+            repo: id,
+            worktree: repo.clone(),
+            target: Target::Commit(commit.parse().unwrap()),
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            transcript: None,
+            requested: Request::Event,
+        };
+        queue::enqueue(store, &job, now).unwrap();
+    };
+    let says = |args: &[&str]| stdout(&sandbox.archer(&repo, args));
+
+    review(&mut store, COMMIT);
+    assert_eq!(
+        says(&["findings"]),
+        "No review of this repository has finished yet: 1 review is queued or running.\n"
+    );
+    let first = queue::claim_next(&mut store, now).unwrap().unwrap();
+    queue::complete(&mut store, first.id, now).unwrap();
+    assert_eq!(says(&["findings"]), "Nothing to act on.\n");
+
+    review(&mut store, &"a".repeat(40));
+    review(&mut store, &"b".repeat(40));
+    let nothing = "Nothing to act on yet: 2 reviews are queued or running.\n";
+    assert_eq!(says(&["findings"]), nothing);
+    assert_eq!(says(&["findings", "--all-repos"]), nothing);
+    assert_eq!(says(&["findings", "--all"]), "No findings yet: 2 reviews are queued or running.\n");
+    assert_eq!(
+        json(&sandbox.archer(&repo, &["findings", "--json"])),
+        json!({ "v": 2, "findings": [], "reviews_to_come": 2 })
+    );
+    let blog = stdout(&sandbox.archer(&elsewhere, &["findings"]));
+    assert_eq!(blog, NO_REVIEWS, "another repository's reviews say nothing about this one");
 }
 
 #[test]

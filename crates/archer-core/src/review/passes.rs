@@ -1,43 +1,32 @@
-//! The review passes, as data: what each looks for, and how its answer is read.
-
-use std::sync::LazyLock;
-
-use serde_json::Value;
+//! The review passes, as data: when each runs. What a pass looks for is its kinds of defect,
+//! in [`super::kinds`].
 
 use crate::context::item::Source;
 use crate::context::test_paths::is_test_path;
 use crate::diff::FileDiff;
-use crate::finding::{Category, Pass};
+use crate::finding::Pass;
 
-use super::triage::{Tag, is_prose};
+use super::kinds::Kind;
+use super::triage::is_prose;
 
-/// One review pass. Every pass of a call shares the system message and the start of the user
-/// message; only its instructions, at the end of the user message, and its schema differ.
+/// One review pass: the kinds of defect that are asked about under the same conditions.
 #[derive(Debug)]
 pub(crate) struct Definition {
     pub(crate) pass: Pass,
-    /// What it looks for: the block that ends the user message of each of its calls.
-    pub(crate) instructions: &'static str,
-    /// What its answer must match. The model server applies it while sampling, so a schema
-    /// that differs from another pass's costs no prompt tokens.
-    pub(crate) schema: &'static LazyLock<Value>,
-    /// The categories its findings may have, as its schema lists them.
-    pub(crate) categories: &'static [Category],
-    /// Stored with each of its findings. Raise it whenever its instructions, its schema or
-    /// the shared `reviewer.md` change.
-    pub(crate) prompt_version: u32,
     /// The context sources it reviews against besides the diff, which every call has: a call
     /// that reads no item of any of them does not run it. Empty when the diff is enough. The
-    /// intent counts only when it holds a request from the agent's user or a linked issue,
-    /// because commit messages and a branch name rarely say anything code can contradict.
+    /// intent counts only when it says what the change is for, as more than a branch name does.
     pub(crate) requires: &'static [Source],
-    /// Whether a review is worth nothing without it, so that on the riskiest call it is asked
-    /// whatever time is left.
-    pub(crate) essential: bool,
     /// The changes it reviews.
     pub(crate) runs_on: Changes,
-    /// A line for each tag that focuses it, which its task gains when triage sets the tag.
-    pub(crate) focus: &'static [(Tag, &'static str)],
+}
+
+impl Definition {
+    /// The kinds of defect it asks about.
+    pub(crate) fn kinds(&self) -> impl Iterator<Item = Kind> + use<> {
+        let pass = self.pass;
+        Kind::ALL.into_iter().filter(move |kind| kind.pass() == pass)
+    }
 }
 
 /// The changes a pass reviews.
@@ -62,195 +51,14 @@ impl Changes {
     }
 }
 
-/// Every pass that exists, in the order each call runs them. A [`Pass`] without an entry is
-/// never run.
-pub(crate) static PASSES: [&Definition; 3] = [&CORRECTNESS, &SECURITY, &INTENT];
-
-pub(super) static CORRECTNESS: Definition = Definition {
-    pass: Pass::Correctness,
-    instructions: include_str!("../../prompts/correctness.md"),
-    schema: &CORRECTNESS_SCHEMA,
-    categories: &[Category::Logic, Category::ErrorHandling],
-    prompt_version: 4,
-    requires: &[],
-    essential: true,
-    runs_on: Changes::Any,
-    focus: &[],
-};
-
-pub(super) const CORRECTNESS_SCHEMA_TEXT: &str =
-    include_str!("../../prompts/correctness.schema.json");
-
-/// Falls back to `Null` only if the embedded file is not JSON, which
-/// `schema_requires_exactly_the_specified_fields` rules out for every build.
-pub(super) static CORRECTNESS_SCHEMA: LazyLock<Value> =
-    LazyLock::new(|| serde_json::from_str(CORRECTNESS_SCHEMA_TEXT).unwrap_or_default());
-
-pub(super) static SECURITY: Definition = Definition {
-    pass: Pass::Security,
-    instructions: include_str!("../../prompts/security.md"),
-    schema: &SECURITY_SCHEMA,
-    categories: &[Category::Security],
-    prompt_version: 2,
-    requires: &[],
-    essential: false,
-    runs_on: Changes::OutsideTests,
-    focus: &SECURITY_FOCUS,
-};
-
-/// What the security pass checks first, for each tag that says where to look.
-const SECURITY_FOCUS: [(Tag, &str); 8] = [
-    (
-        Tag::Auth,
-        "authentication or authorization: is every action still checked against who asks, \
-         and was any check removed or loosened?",
-    ),
-    (
-        Tag::Input,
-        "outside input: follow each value from a request, an argument, a file or the \
-         environment to where it is used.",
-    ),
-    (Tag::Db, "a database: does every query pass outside values as parameters, never as SQL text?"),
-    (
-        Tag::Shell,
-        "a shell or a command line: can an outside value reach the command or its arguments?",
-    ),
-    (Tag::Paths, "file paths: does each path built from a variable stay inside its folder?"),
-    (
-        Tag::Crypto,
-        "cryptography or randomness: are secrets drawn from a secure generator, and is each \
-         algorithm strong and used as intended?",
-    ),
-    (Tag::Web, "web settings: cookies, CORS, headers, TLS verification and raw HTML output."),
-    (
-        Tag::Config,
-        "CI or deployment settings: untrusted input in a `run:` step, secrets in plain text, and \
-         debug or permissive settings.",
-    ),
+/// Every pass that asks about kinds of defect, in the order each call asks them. The
+/// whole-change pass is not one: it reviews the whole change, once.
+pub(crate) static PASSES: [Definition; 3] = [
+    Definition { pass: Pass::Correctness, requires: &[], runs_on: Changes::Any },
+    Definition { pass: Pass::Security, requires: &[], runs_on: Changes::OutsideTests },
+    Definition {
+        pass: Pass::Intent,
+        requires: &[Source::Intent, Source::Notes],
+        runs_on: Changes::Any,
+    },
 ];
-
-pub(super) const SECURITY_SCHEMA_TEXT: &str = include_str!("../../prompts/security.schema.json");
-
-/// Falls back to `Null` only if the embedded file is not JSON, which
-/// `schema_requires_exactly_the_specified_fields` rules out for every build.
-pub(super) static SECURITY_SCHEMA: LazyLock<Value> =
-    LazyLock::new(|| serde_json::from_str(SECURITY_SCHEMA_TEXT).unwrap_or_default());
-
-pub(super) static INTENT: Definition = Definition {
-    pass: Pass::Intent,
-    instructions: include_str!("../../prompts/intent.md"),
-    schema: &INTENT_SCHEMA,
-    categories: &[Category::Intent, Category::Rule],
-    prompt_version: 3,
-    requires: &[Source::Intent, Source::Notes],
-    essential: false,
-    runs_on: Changes::Any,
-    focus: &[],
-};
-
-pub(super) const INTENT_SCHEMA_TEXT: &str = include_str!("../../prompts/intent.schema.json");
-
-/// Falls back to `Null` only if the embedded file is not JSON, which
-/// `schema_requires_exactly_the_specified_fields` rules out for every build.
-pub(super) static INTENT_SCHEMA: LazyLock<Value> =
-    LazyLock::new(|| serde_json::from_str(INTENT_SCHEMA_TEXT).unwrap_or_default());
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::review::refute;
-
-    /// Each pass, the version of its prompt, and the hash of that prompt: `reviewer.md`, its
-    /// instructions, its schema and its focus lines.
-    const PINNED: [(Pass, u32, &str); 3] = [
-        (Pass::Correctness, 4, "26ba247bf12102e791af712da14a36c734bbca1d49ca4acd91ee942ed07ae897"),
-        (Pass::Security, 2, "dba7b68e306b7308835932a1f37882e0f7909042eebbed63d7880d8a8bbccbc1"),
-        (Pass::Intent, 3, "4c359d0f9b4a9c4b9bd9bf52877ccc65f445fbc7ecbc8b64ffb8f20686aac118"),
-    ];
-
-    /// The version of the refutation prompt, which is no pass, and the hash of its prompt:
-    /// `reviewer.md`, its instructions and its schema.
-    const REFUTATION_PINNED: (u32, &str) =
-        (1, "556d76e53d8b518379faa1d69f413e1ed7c236d1dd3b8b04717aec80007aa7f4");
-
-    fn prompt_hash(definition: &Definition) -> String {
-        let focus = definition.focus.iter().map(|(_, line)| *line);
-        hash_of(definition.instructions, definition.schema, focus)
-    }
-
-    fn hash_of<'a>(
-        instructions: &'a str,
-        schema: &Value,
-        focus: impl Iterator<Item = &'a str>,
-    ) -> String {
-        let mut hasher = blake3::Hasher::new();
-        let schema = schema.to_string();
-        let prompt = [include_str!("../../prompts/reviewer.md"), instructions, schema.as_str()];
-        for part in prompt.into_iter().chain(focus.collect::<Vec<_>>()) {
-            hasher.update(&(part.len() as u64).to_le_bytes());
-            hasher.update(part.as_bytes());
-        }
-        hasher.finalize().to_hex().to_string()
-    }
-
-    #[test]
-    fn a_pass_whose_prompt_changes_gets_a_new_prompt_version() {
-        let passes: Vec<Pass> = PASSES.iter().map(|definition| definition.pass).collect();
-        let pinned: Vec<Pass> = PINNED.iter().map(|(pass, _, _)| *pass).collect();
-        assert_eq!(passes, pinned, "pin the prompt of every pass here");
-
-        for (definition, (_, version, hash)) in PASSES.iter().zip(PINNED) {
-            let actual = prompt_hash(definition);
-            assert!(
-                (definition.prompt_version, actual.as_str()) == (version, hash),
-                "the prompt of the {} pass changed: raise its prompt_version in \
-                 review/passes.rs past {version}, then pin the new version here with the hash \
-                 {actual}",
-                definition.pass
-            );
-        }
-    }
-
-    /// The version and hash of the whole-change pass's plan. Nothing stores its version, so
-    /// it lives here: raise it with every change to the plan's prompt.
-    const PLAN_PINNED: (u32, &str) =
-        (1, "f86e56bddf2da20406506e7874eecc7d220fb903dad4695e8318202f511de0ae");
-
-    /// The version and hash of the whole-change pass's answer, whose version its findings
-    /// store.
-    const ANSWER_PINNED: (u32, &str) =
-        (2, "b85a9c12250a7a8041461f01fe7747780605105530bd33144abe25b3b05df341");
-
-    #[test]
-    fn a_whole_change_call_whose_prompt_changes_gets_a_new_prompt_version() {
-        use super::super::whole_change::{ANSWER, PLAN_INSTRUCTIONS, PLAN_SCHEMA};
-        let (version, hash) = PLAN_PINNED;
-        let actual = hash_of(PLAN_INSTRUCTIONS, &PLAN_SCHEMA, std::iter::empty());
-        assert!(
-            actual == hash,
-            "the prompt of the whole_change_plan call changed: pin version {} and the hash \
-             {actual} in PLAN_PINNED",
-            version + 1
-        );
-        let (version, hash) = ANSWER_PINNED;
-        let actual = prompt_hash(&ANSWER);
-        assert!(
-            (ANSWER.prompt_version, actual.as_str()) == (version, hash),
-            "the prompt of the whole_change call changed: raise its prompt_version in \
-             review/whole_change.rs past {version}, then pin the new version here with the hash \
-             {actual}"
-        );
-    }
-
-    #[test]
-    fn a_refutation_prompt_that_changes_gets_a_new_prompt_version() {
-        let (version, pinned) = REFUTATION_PINNED;
-        let actual = hash_of(refute::INSTRUCTIONS, &refute::SCHEMA, std::iter::empty());
-
-        assert!(
-            actual == pinned,
-            "the refutation prompt changed: raise the version in REFUTATION_PINNED in \
-             review/passes.rs past {version}, and pin the hash {actual} with it"
-        );
-    }
-}

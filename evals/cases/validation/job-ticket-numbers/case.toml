@@ -1,0 +1,4 @@
+kind = "decoy"
+message = "Share ticket numbers between the queues of several printers"
+branch = "shared-tickets"
+why = "Ordering::Relaxed looks too weak, but fetch_add is atomic under every ordering, so no ticket is given twice, and no other memory is published through the counter: the jobs themselves are guarded by the mutex, which also keeps tickets rising within a queue."

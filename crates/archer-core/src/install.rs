@@ -1787,7 +1787,7 @@ pub fn init_codex(
     mcp: Option<&OsStr>,
     instructions: Instructions,
 ) -> Result<Report<UserChange>, InstallError> {
-    let outside = repository_folders(Some(repo));
+    let outside = repo.own_folders();
     codex::init(paths, home, &outside, archer, mcp.map(AgentCli::on), instructions)
 }
 
@@ -1838,20 +1838,8 @@ pub fn codex_installed(paths: &Paths) -> Result<bool, InstallError> {
 /// [`init_codex`] would look for it.
 #[must_use]
 pub fn codex_on_path(repo: &Repo, search_path: &OsStr) -> bool {
-    let outside = repository_folders(Some(repo));
+    let outside = repo.own_folders();
     process::find_program("codex", search_path, &outside).is_some()
-}
-
-/// The folders of `repo` where it could plant a program Archer would run: its worktree, its
-/// git directory, and its main worktree.
-fn repository_folders(repo: Option<&Repo>) -> Vec<&Path> {
-    let Some(repo) = repo else {
-        return Vec::new();
-    };
-    let common = repo.common_dir();
-    let mut folders = vec![repo.worktree(), common];
-    folders.extend(common.parent().filter(|_| common.ends_with(".git")));
-    folders
 }
 
 /// Undoes what the manifest records, newest first, saving the manifest after each change,

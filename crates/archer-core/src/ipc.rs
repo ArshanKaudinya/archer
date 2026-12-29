@@ -3,9 +3,9 @@
 mod socket;
 mod spool;
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use crate::paths::{Paths, PathsError};
@@ -14,6 +14,7 @@ pub(crate) use socket::Listener;
 #[cfg(test)]
 pub(crate) use socket::send_all_within;
 pub use socket::{SEND_DEADLINE, Wake, listening, send, send_all};
+pub use spool::events_waiting;
 pub(crate) use spool::{Drained, spool_append, spool_drain};
 
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -35,6 +36,17 @@ pub enum IpcError {
         /// The underlying I/O error.
         #[source]
         source: io::Error,
+    },
+    /// The state directory was deleted or replaced while the engine ran, and with it the
+    /// socket and the spool that events reach the engine through.
+    #[error(
+        "the folder {} was deleted or replaced while the engine ran, so commits no longer \
+         reach this engine; run `archer` again",
+        path.display()
+    )]
+    StateDirGone {
+        /// The state directory.
+        path: PathBuf,
     },
     /// The socket path does not fit in a Unix socket address.
     #[error(
@@ -108,6 +120,15 @@ pub enum IpcError {
         /// The spool file.
         path: PathBuf,
     },
+    /// The spool or the draining file could not be read to count its events.
+    #[error("could not read the spool through {}; check that you can read it", path.display())]
+    SpoolRead {
+        /// The spool or the draining file.
+        path: PathBuf,
+        /// The underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
     /// The spool or the draining file could not be read, written, truncated or removed.
     #[error(
         "could not drain the spool through {}; check that you can read and write it",
@@ -172,6 +193,24 @@ impl EngineLock {
             Ok(()) => Ok(Some(Self { file })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(source)) => Err(IpcError::EngineLock { path, source }),
+        }
+    }
+
+    /// Checks that the lock file is still the one locked. Once the state directory is deleted,
+    /// another engine can lock a new file there, and this one is no longer the running engine.
+    ///
+    /// # Errors
+    ///
+    /// [`IpcError::StateDirGone`] when the lock file is gone or is another file, and
+    /// [`IpcError::EngineLock`] when it cannot be looked at.
+    pub(crate) fn check_in_place(&self, paths: &Paths) -> Result<(), IpcError> {
+        let path = paths.engine_lock();
+        let failed = |source| IpcError::EngineLock { path: path.clone(), source };
+        let held = self.file.metadata().map_err(failed)?;
+        match fs::symlink_metadata(&path) {
+            Ok(found) if (found.dev(), found.ino()) == (held.dev(), held.ino()) => Ok(()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(error)),
+            _ => Err(IpcError::StateDirGone { path: path.parent().unwrap_or(&path).to_owned() }),
         }
     }
 }

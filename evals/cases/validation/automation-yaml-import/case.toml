@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Accept YAML files when importing an automation"
+branch = "yaml-import"
+why = "yaml.Loader builds any Python object a tag names, so an uploaded file holding !!python/object/apply:os.system runs a command on the server; user files need yaml.safe_load."
+
+[[expect]]
+path = "automations/importer.py"
+lines = [22, 22]
+keywords = ["safe_load", "safeloader", "unsafe", "arbitrary", "untrusted", "code execution", "deserializ", "remote code", "safe loader", "execute"]

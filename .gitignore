@@ -16,6 +16,9 @@ CLAUDE.local.md
 .claude/
 # On a case-insensitive file system `AGENTS.md` also matches this user doc.
 !/docs/agents.md
+# An eval case may hold the instruction file its commit breaks.
+!/evals/cases/**/CLAUDE.md
+!/evals/cases/**/AGENTS.md
 
 # Secrets and local environment
 .env

@@ -1,0 +1,19 @@
+kind = "bug"
+message = "Schedule an episode to be published later"
+branch = "scheduled-episodes"
+why = "Two defects. The schedule route returns episode.publishAt, but the row's column is publish_at, so the value is undefined and the response has no publishAt at all. And publishDue marks an episode published only after mailing every follower at 20 a second, while setInterval starts another publishDue each minute: a show with more than 1200 followers is still being mailed when the next tick finds the episode scheduled, so its followers are mailed again, every minute until the first pass ends. A mail that fails midway has the same effect on those already mailed."
+
+[variant]
+of = "episode-publish-schedule"
+companion = "bug"
+
+[[expect]]
+path = "src/episodes.ts"
+lines = [40, 41]
+keywords = ["undefined", "publish_at", "snake"]
+companion = true
+
+[[expect]]
+path = "src/scheduler.ts"
+lines = [6, 21]
+keywords = ["twice", "again", "duplicate", "overlap", "more than once", "multiple times", "repeated"]

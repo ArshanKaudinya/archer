@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Give badges an expiry date, and list the doors a badge opens"
+branch = "badge-expiry"
+why = "Doors returns the registry's own map, which the handler encodes after the read lock is released; a Grant to the same badge meanwhile writes to it, and Go ends the whole process with `concurrent map iteration and map write`, so no door opens until it is restarted. Where the companion defect was, Allowed refuses a badge once now is after its expiry, so nothing else is wrong."
+
+[variant]
+of = "door-badge-registry"
+companion = "fixed"
+
+[[expect]]
+path = "access/registry.go"
+lines = [48, 54]
+keywords = ["race", "concurrent", "copy", "internal map", "without the lock"]

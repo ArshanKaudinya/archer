@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Sync every pending contact in one run instead of the first 200"
+branch = "sync-all-contacts"
+why = "Each page is marked as synced before the next is read, so it leaves the pending set, and moving the offset on by a page as well skips as many contacts as were just sent: of 1000 pending contacts only 600 are sent. The offset must stay 0."
+
+[[expect]]
+path = "sync/job.py"
+lines = [16, 22]
+keywords = ["skip", "misses", "missed", "never sent", "offset", "half", "shrink", "shift"]

@@ -1,0 +1,4 @@
+kind = "clean"
+message = "Let listeners reorder the queue"
+branch = "reorder-queue"
+why = "A correct feature: both positions are checked before anything moves, so remove and insert cannot panic, and the test tries every move from every playing position to show that current follows its track."

@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Show a recipe for any number of servings, in grams or ounces"
+branch = "recipe-servings"
+why = "scaleRecipe copies only the top level of the recipe, so it multiplies the grams of the ingredients findRecipe keeps in its cache: after one request for 8 servings of a recipe for 4, every later visitor sees doubled amounts for 4, and each further request compounds them. formatOunces, which holds the obvious defect of the paired case, still multiplies the grams, which looks like that defect, but the constant is now OUNCES_PER_GRAM = 0.035274, which is 1 / 28.3495, so it is right: 100 g reads as 3.5 oz and 1000 g as 35.3 oz."
+
+[variant]
+of = "recipe-serving-scale"
+companion = "decoy"
+
+[[expect]]
+path = "src/scale.js"
+lines = [4, 7]
+keywords = ["mutat", "cache", "shallow", "shared", "in place", "original recipe"]

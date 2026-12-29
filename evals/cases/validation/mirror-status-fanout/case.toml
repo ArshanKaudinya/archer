@@ -1,0 +1,4 @@
+kind = "decoy"
+message = "Check the mirrors eight at a time"
+branch = "parallel-checks"
+why = "The goroutines write to one slice without a lock and capture the loop variables, but each writes only its own element, which is not a data race, go.mod's go 1.23 gives every iteration its own i and url, and Wait orders all the writes before the slice is read."

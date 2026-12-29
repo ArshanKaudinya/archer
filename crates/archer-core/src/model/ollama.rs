@@ -5,14 +5,16 @@ use serde::{Deserialize, Serialize};
 use ureq::http::Response;
 
 use super::{
-    AnsweredBy, Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, StopReason,
-    Timings,
+    AnsweredBy, Backend, ChatRequest, ChatResponse, Embedder, Embeddings, ModelError, Probability,
+    StopReason, Timings, YesNoAnswer, YesNoQuestion, YesNoReply,
 };
 
 const KEEP_ALIVE: &str = "15m";
 const ERROR_BODY_LIMIT: u64 = 2048;
 const DONE_REASON_LENGTH: &str = "length";
 const EMBED_BATCH: usize = 32;
+/// The most Ollama returns.
+const TOP_LOGPROBS: u32 = 20;
 
 /// A model served by a local Ollama server.
 #[derive(Debug)]
@@ -41,27 +43,45 @@ impl Ollama {
     }
 }
 
-impl Backend for Ollama {
-    fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+impl Ollama {
+    /// Posts one chat, within `time_limit` when that is less than the server's own.
+    fn post_chat<T: for<'de> Deserialize<'de>>(
+        &self,
+        [system, user]: [&str; 2],
+        answer_form: AnswerForm<'_>,
+        options: Options,
+        time_limit: Option<Duration>,
+    ) -> Result<T, ModelError> {
         let body = ChatBody {
             model: &self.model,
             messages: [
-                Message { role: "system", content: request.system },
-                Message { role: "user", content: request.user },
+                Message { role: "system", content: system },
+                Message { role: "user", content: user },
             ],
             stream: false,
-            format: request.schema,
-            options: Options {
+            answer_form,
+            options,
+            keep_alive: KEEP_ALIVE,
+        };
+        let timeout =
+            time_limit.map_or(self.server.timeout, |limit| limit.min(self.server.timeout));
+        self.server.post("/api/chat", &body, &self.model, timeout)
+    }
+}
+
+impl Backend for Ollama {
+    fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
+        let reply: ChatReply = self.post_chat(
+            [request.system, request.user],
+            AnswerForm::Json { format: request.schema },
+            Options {
                 temperature: request.sampling.temperature,
                 seed: request.sampling.seed,
                 num_ctx: request.sampling.context_tokens,
                 num_predict: request.sampling.answer_tokens,
             },
-            keep_alive: KEEP_ALIVE,
-        };
-        let timeout =
-            request.time_limit.map_or(self.server.timeout, |limit| limit.min(self.server.timeout));
-        let reply: ChatReply = self.server.post("/api/chat", &body, &self.model, timeout)?;
+            request.time_limit,
+        )?;
         let stop = if reply.done_reason.as_deref() == Some(DONE_REASON_LENGTH) {
             StopReason::TokenLimit
         } else {
@@ -69,20 +89,70 @@ impl Backend for Ollama {
         };
         Ok(ChatResponse {
             content: reply.message.content,
-            prompt_tokens: reply.prompt_eval_count,
-            output_tokens: reply.eval_count,
+            prompt_tokens: reply.cost.prompt_eval_count,
+            output_tokens: reply.cost.eval_count,
             stop,
-            answered_by: AnsweredBy::Model(Timings {
-                load: reply.load_duration.map(Duration::from_nanos),
-                prompt: reply.prompt_eval_duration.map(Duration::from_nanos),
-                output: reply.eval_duration.map(Duration::from_nanos),
-            }),
+            answered_by: AnsweredBy::Model(reply.cost.timings()),
+        })
+    }
+
+    fn ask_yes_no(&self, question: &YesNoQuestion<'_>) -> Result<YesNoReply, ModelError> {
+        let reply: LogprobsReply = self.post_chat(
+            [question.system, question.user],
+            AnswerForm::Logprobs { logprobs: true, top_logprobs: TOP_LOGPROBS },
+            Options { temperature: 0.0, seed: 0, num_ctx: question.context_tokens, num_predict: 1 },
+            question.time_limit,
+        )?;
+        let top_tokens = reply
+            .logprobs
+            .as_deref()
+            .and_then(<[_]>::first)
+            .map_or(&[][..], |first| &first.top_logprobs);
+        let answer = match (top_tokens, reply.message.content.as_str()) {
+            // An answer without a token has no logprobs to report.
+            ([], "") => YesNoAnswer::Neither,
+            ([], _) => YesNoAnswer::NoLogprobs,
+            (top_tokens, _) => yes_no_answer(top_tokens)?,
+        };
+        Ok(YesNoReply {
+            answer,
+            prompt_tokens: reply.cost.prompt_eval_count,
+            output_tokens: reply.cost.eval_count,
+            answered_by: AnsweredBy::Model(reply.cost.timings()),
         })
     }
 
     fn model_id(&self) -> &str {
         &self.model_id
     }
+}
+
+/// The answer in the most probable first tokens of a reply, in which yes and no may each
+/// appear in several spellings.
+fn yes_no_answer(top_tokens: &[TokenLogprob]) -> Result<YesNoAnswer, ModelError> {
+    let invalid = |detail: String| ModelError::InvalidResponse { detail };
+    if let Some(TokenLogprob { logprob, .. }) =
+        top_tokens.iter().find(|top| !top.logprob.is_finite() || top.logprob > 0.0)
+    {
+        return Err(invalid(format!("{logprob} is not the logarithm of a probability")));
+    }
+    let logprobs_of = |word: &str| -> Vec<f64> {
+        top_tokens
+            .iter()
+            .filter(|top| top.token.trim().eq_ignore_ascii_case(word))
+            .map(|top| top.logprob)
+            .collect()
+    };
+    let (yes, no) = (logprobs_of("yes"), logprobs_of("no"));
+    let Some(largest) = yes.iter().chain(&no).copied().reduce(f64::max) else {
+        return Ok(YesNoAnswer::Neither);
+    };
+    // Taken relative to the largest, so that the sums cannot both round down to zero.
+    let sum = |logprobs: &[f64]| logprobs.iter().map(|value| (value - largest).exp()).sum::<f64>();
+    let (yes, no) = (sum(&yes), sum(&no));
+    Probability::new(yes / (yes + no))
+        .map(YesNoAnswer::ProbabilityOfYes)
+        .ok_or_else(|| invalid(format!("yes and no weigh {yes} and {no}")))
 }
 
 /// An embedding model served by a local Ollama server.
@@ -304,9 +374,20 @@ struct ChatBody<'a> {
     model: &'a str,
     messages: [Message<'a>; 2],
     stream: bool,
-    format: &'a serde_json::Value,
+    #[serde(flatten)]
+    answer_form: AnswerForm<'a>,
     options: Options,
     keep_alive: &'static str,
+}
+
+/// What a chat asks to get back.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AnswerForm<'a> {
+    /// JSON that follows the schema `format`.
+    Json { format: &'a serde_json::Value },
+    /// The logprobs of the `top_logprobs` most probable tokens at each place.
+    Logprobs { logprobs: bool, top_logprobs: u32 },
 }
 
 #[derive(Serialize)]
@@ -337,16 +418,54 @@ struct EmbedReply {
 #[derive(Deserialize)]
 struct ChatReply {
     message: ReplyMessage,
+    done_reason: Option<String>,
+    #[serde(flatten)]
+    cost: Cost,
+}
+
+#[derive(Deserialize)]
+struct LogprobsReply {
+    message: ReplyMessage,
+    // One entry per token of the answer. Absent from older servers.
+    logprobs: Option<Vec<TokenLogprobs>>,
+    #[serde(flatten)]
+    cost: Cost,
+}
+
+#[derive(Deserialize)]
+struct TokenLogprobs {
+    #[serde(default)]
+    top_logprobs: Vec<TokenLogprob>,
+}
+
+#[derive(Deserialize)]
+struct TokenLogprob {
+    token: String,
+    logprob: f64,
+}
+
+/// What a chat cost, as Ollama reports it.
+#[derive(Deserialize)]
+struct Cost {
     // Ollama omits zero counts, for example when the whole prompt was cached.
     #[serde(default)]
     prompt_eval_count: u32,
     #[serde(default)]
     eval_count: u32,
-    done_reason: Option<String>,
     // Nanoseconds. Absent from older servers, so absent means unknown, not zero.
     load_duration: Option<u64>,
     prompt_eval_duration: Option<u64>,
     eval_duration: Option<u64>,
+}
+
+impl Cost {
+    fn timings(&self) -> Timings {
+        Timings {
+            load: self.load_duration.map(Duration::from_nanos),
+            prompt: self.prompt_eval_duration.map(Duration::from_nanos),
+            output: self.eval_duration.map(Duration::from_nanos),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -472,6 +591,7 @@ mod tests {
             system: "You review code.",
             user: "Review this diff.",
             schema,
+            files: None,
             sampling: Sampling {
                 temperature: 0.5,
                 seed: 7,
@@ -704,6 +824,173 @@ mod tests {
         let longer = Duration::from_secs(60);
         let error = chat_within(&ollama, &json!({}), Some(longer)).unwrap_err();
         assert!(matches!(error, ModelError::Timeout { after } if after == timeout), "{error}");
+    }
+
+    /// Asks a question of a server that sends `answer`, and returns what came of it and the
+    /// body the server was sent.
+    fn ask_yes_no(answer: &str) -> (Result<YesNoReply, ModelError>, Value) {
+        let (url, requests) = serve(vec![tags_reply(), reply(200, answer)]);
+        let ollama = connect(&url, "qwen2.5-coder:14b").unwrap();
+        let result = ollama.ask_yes_no(&YesNoQuestion {
+            system: "You review code.",
+            user: "Is this a bug?",
+            context_tokens: 4096,
+            time_limit: None,
+        });
+        let _tags = requests.recv().unwrap();
+        let captured = requests.recv().unwrap();
+        assert_eq!(captured.request_line, "POST /api/chat HTTP/1.1");
+        (result, serde_json::from_slice(&captured.body).unwrap())
+    }
+
+    fn answer_with_logprobs(logprobs: &Value) -> Value {
+        json!({
+            "model": "qwen2.5-coder:14b",
+            "message": {"role": "assistant", "content": "Yes"},
+            "done": true,
+            "done_reason": "length",
+            "logprobs": logprobs,
+            "prompt_eval_count": 3000,
+            "prompt_eval_cached_count": 2900,
+            "eval_count": 1,
+            "load_duration": 1_500_000_000_u64,
+            "prompt_eval_duration": 250_000_000,
+            "eval_duration": 20_000_000
+        })
+    }
+
+    fn answer_with_top(top: &[(&str, f64)]) -> String {
+        let top: Vec<Value> = top
+            .iter()
+            .map(|(token, logprob)| json!({"token": token, "logprob": logprob}))
+            .collect();
+        answer_with_logprobs(&json!([{"token": "Yes", "logprob": -0.1, "top_logprobs": top}]))
+            .to_string()
+    }
+
+    fn probability_of_yes(top: &[(&str, f64)]) -> f64 {
+        match ask_yes_no(&answer_with_top(top)).0.unwrap().answer {
+            YesNoAnswer::ProbabilityOfYes(probability) => probability.get(),
+            other => panic!("expected a probability, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ask_yes_no_asks_for_the_logprobs_of_one_token_and_reports_what_it_cost() {
+        let (result, sent) = ask_yes_no(&answer_with_top(&[("Yes", 0.0)]));
+
+        assert_eq!(
+            result.unwrap(),
+            YesNoReply {
+                answer: YesNoAnswer::ProbabilityOfYes(Probability::new(1.0).unwrap()),
+                prompt_tokens: 3000,
+                output_tokens: 1,
+                answered_by: AnsweredBy::Model(Timings {
+                    load: Some(Duration::from_millis(1500)),
+                    prompt: Some(Duration::from_millis(250)),
+                    output: Some(Duration::from_millis(20)),
+                }),
+            }
+        );
+        assert_eq!(
+            sent,
+            json!({
+                "model": "qwen2.5-coder:14b",
+                "messages": [
+                    {"role": "system", "content": "You review code."},
+                    {"role": "user", "content": "Is this a bug?"}
+                ],
+                "stream": false,
+                "logprobs": true,
+                "top_logprobs": 20,
+                "options": {"temperature": 0.0, "seed": 0, "num_ctx": 4096, "num_predict": 1},
+                "keep_alive": "15m"
+            })
+        );
+    }
+
+    #[test]
+    fn the_probability_of_yes_sums_every_spelling_and_leaves_out_other_tokens() {
+        let probability = probability_of_yes(&[
+            ("Yes", 0.4_f64.ln()),
+            (" yes", 0.1_f64.ln()),
+            ("No", 0.2_f64.ln()),
+            ("NO\n", 0.05_f64.ln()),
+            ("Maybe", 0.2_f64.ln()),
+            ("yesterday", 0.05_f64.ln()),
+        ]);
+        assert!((probability - 0.5 / 0.75).abs() < 1e-12, "{probability}");
+    }
+
+    #[test]
+    fn the_probability_of_yes_is_certain_when_only_one_word_appears() {
+        for (top, expected) in [([("yes", -3.0)], 1.0), ([("no", -3.0)], 0.0)] {
+            assert!((probability_of_yes(&top) - expected).abs() < f64::EPSILON, "{top:?}");
+        }
+    }
+
+    #[test]
+    fn the_probability_of_yes_survives_logprobs_too_small_to_exponentiate() {
+        let probability = probability_of_yes(&[("yes", -2000.0), ("no", -2000.0)]);
+        assert!((probability - 0.5).abs() < 1e-12, "{probability}");
+    }
+
+    #[test]
+    fn ask_yes_no_tells_neither_word_from_no_logprobs() {
+        let mut older = answer_with_logprobs(&Value::Null);
+        let null = older.to_string();
+        older.as_object_mut().unwrap().remove("logprobs");
+        let cases = [
+            (answer_with_top(&[("Maybe", -0.1), ("The", -2.0)]), YesNoAnswer::Neither),
+            (older.to_string(), YesNoAnswer::NoLogprobs),
+            (null, YesNoAnswer::NoLogprobs),
+            (answer_with_logprobs(&json!([])).to_string(), YesNoAnswer::NoLogprobs),
+            (answer_with_top(&[]), YesNoAnswer::NoLogprobs),
+        ];
+        for (body, expected) in cases {
+            let reply = ask_yes_no(&body).0.unwrap();
+            assert_eq!((reply.answer, reply.prompt_tokens), (expected, 3000), "{body}");
+        }
+    }
+
+    #[test]
+    fn an_empty_answer_without_logprobs_is_neither_word() {
+        for logprobs in [Value::Null, json!([])] {
+            let mut empty = answer_with_logprobs(&logprobs);
+            empty["message"]["content"] = json!("");
+            let reply = ask_yes_no(&empty.to_string()).0.unwrap();
+            assert_eq!(reply.answer, YesNoAnswer::Neither, "{empty}");
+        }
+    }
+
+    #[test]
+    fn ask_yes_no_rejects_malformed_logprobs() {
+        let of = |logprob: &str| {
+            answer_with_top(&[("Yes", -0.5), ("other", -7.25)]).replace("-7.25", logprob)
+        };
+        for logprob in ["0.1", "null", "1e999", "-1e999", "\"-1\""] {
+            let error = ask_yes_no(&of(logprob)).0.unwrap_err();
+            assert!(matches!(error, ModelError::InvalidResponse { .. }), "{logprob}: {error}");
+        }
+    }
+
+    #[test]
+    fn ask_yes_no_keeps_to_its_own_time_limit() {
+        let slow = Canned { delay: Duration::from_secs(3), ..reply(200, "{}") };
+        let (url, _requests) = serve(vec![tags_reply(), slow]);
+        let ollama = connect(&url, "qwen2.5-coder:14b").unwrap();
+        let limit = Duration::from_millis(200);
+
+        let error = ollama
+            .ask_yes_no(&YesNoQuestion {
+                system: "s",
+                user: "u",
+                context_tokens: 4096,
+                time_limit: Some(limit),
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, ModelError::Timeout { after } if after == limit), "{error}");
     }
 
     #[test]

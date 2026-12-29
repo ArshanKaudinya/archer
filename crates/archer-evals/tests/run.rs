@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,30 +41,29 @@ keywords = ["first price"]
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// An Ollama server on 127.0.0.1 that has [`MODEL`], answers every chat with one finding on
-/// the planted line, or with [`StubModel::stalling`] never answers one, and keeps the user
-/// message of each chat. It stops when dropped.
+/// the planted line until it has answered as many as it may, leaves the rest unanswered, and
+/// keeps the user message of each chat. It stops when dropped.
 struct StubModel {
     url: String,
+    answers: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     users: Arc<Mutex<Vec<String>>>,
 }
 
 impl StubModel {
     fn start() -> Self {
-        Self::serving(false)
+        Self::answering(usize::MAX)
     }
 
-    fn stalling() -> Self {
-        Self::serving(true)
-    }
-
-    fn serving(stall_chats: bool) -> Self {
+    fn answering(answers: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let users = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&users);
+        let answers = Arc::new(AtomicUsize::new(answers));
+        let left = Arc::clone(&answers);
         thread::spawn(move || {
             let mut stalled = Vec::new();
             for stream in listener.incoming() {
@@ -72,13 +71,17 @@ impl StubModel {
                     return;
                 }
                 if let Ok(stream) = stream
-                    && let Some(chat) = answer(stream, &heard, stall_chats)
+                    && let Some(chat) = answer(stream, &heard, &left)
                 {
                     stalled.push(chat);
                 }
             }
         });
-        Self { url, stop, users }
+        Self { url, answers, stop, users }
+    }
+
+    fn answer_all(&self) {
+        self.answers.store(usize::MAX, Ordering::Relaxed);
     }
 
     /// The user message of every chat so far.
@@ -95,8 +98,12 @@ impl Drop for StubModel {
 }
 
 /// Reads one request from `stream` and answers it as Ollama would, then closes it, or
-/// returns it unanswered when it is a chat and `stall_chats` holds.
-fn answer(stream: TcpStream, users: &Mutex<Vec<String>>, stall_chats: bool) -> Option<TcpStream> {
+/// returns it unanswered when it is a chat after the first `answers`.
+fn answer(
+    stream: TcpStream,
+    users: &Mutex<Vec<String>>,
+    answers: &AtomicUsize,
+) -> Option<TcpStream> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let clone = stream.try_clone().ok()?;
     let mut reader = BufReader::new(clone);
@@ -127,11 +134,12 @@ fn answer(stream: TcpStream, users: &Mutex<Vec<String>>, stall_chats: bool) -> O
         ["POST", "/api/chat"] => {
             let chat: Value = serde_json::from_slice(&body).unwrap_or_default();
             let user = chat["messages"][1]["content"].as_str().unwrap_or_default();
-            users.lock().unwrap().push(user.to_owned());
-            if stall_chats {
+            let mut users = users.lock().unwrap();
+            users.push(user.to_owned());
+            if users.len() > answers.load(Ordering::Relaxed) {
                 return Some(stream);
             }
-            (200, chat_reply(user))
+            (200, if chat["logprobs"] == true { yes_no_reply(user) } else { chat_reply(user) })
         }
         _ => (404, json!({ "error": "not found" })),
     };
@@ -145,8 +153,36 @@ fn answer(stream: TcpStream, users: &Mutex<Vec<String>>, stall_chats: bool) -> O
     None
 }
 
+/// The start of the question about conditions, the kind of defect the stub's bug is.
+const CONDITION: &str = "Look for one kind of defect only: a condition,";
+
+/// How probable the stub finds yes: sure of the bug and of its kind, and of nothing else.
+fn probability_of_yes(user: &str) -> f64 {
+    let (_, task) = user.rsplit_once("\n<task pass=\"").unwrap();
+    if task.starts_with("verify") || task.contains(CONDITION) { 0.9 } else { 0.001 }
+}
+
+/// Ollama's answer to a yes or no question whose user message is `user`: its most probable
+/// tokens.
+fn yes_no_reply(user: &str) -> Value {
+    let yes = probability_of_yes(user);
+    let token =
+        |token: &str, probability: f64| json!({ "token": token, "logprob": probability.ln() });
+    json!({
+        "model": MODEL,
+        "message": { "role": "assistant", "content": "No" },
+        "done": true,
+        "done_reason": "length",
+        "logprobs": [{ "top_logprobs": [token("Yes", yes), token("No", 1.0 - yes)] }],
+        "prompt_eval_count": 900,
+        "eval_count": 1,
+    })
+}
+
 /// Ollama's answer to a chat whose user message is `user`: a failing input for a
-/// refutation, and otherwise content that follows `prompts/correctness.schema.json`.
+/// refutation, and for an investigation a finding that follows
+/// `prompts/investigation.schema.json`: the bug, or one that quotes no code when the kind is
+/// not the bug's.
 fn chat_reply(user: &str) -> Value {
     let refutation = json!({
         "failing_input": "total([5])",
@@ -155,19 +191,19 @@ fn chat_reply(user: &str) -> Value {
         "verdict": "real",
         "reason": "The first price is skipped.",
     });
-    let findings = json!({ "reasoning": "", "findings": [{
+    let evidence = if user.contains(CONDITION) { EVIDENCE } else { "code that is nowhere" };
+    let finding = json!({
+        "analysis": "`total([5])` skips the only price.",
         "path": FILE,
-        "evidence": EVIDENCE,
+        "evidence": evidence,
         "line_start": BUG_LINE,
         "line_end": BUG_LINE,
         "title": "The first price is left out of the total",
         "body": "The slice skips the first price, so `total([5])` returns 0 instead of 5.",
-        "category": "logic",
         "severity": "high",
-        "confidence": 0.95,
-    }]});
+    });
     let content =
-        if user.contains("\n<task pass=\"refutation\">\n") { refutation } else { findings };
+        if user.contains("\n<task pass=\"refutation\">\n") { refutation } else { finding };
     json!({
         "model": MODEL,
         "message": { "role": "assistant", "content": content.to_string() },
@@ -302,9 +338,8 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
     assert!(totals["p50_ms"].is_u64(), "{report}");
     assert_eq!(
         totals["calls_per_job"],
-        json!(3.0),
-        "correctness once, security once, whose claim of a category it does not report is \
-         dropped alone, and the refutation of the finding once: {report}"
+        json!(18.0),
+        "13 screenings, 3 investigations, one verification and one refutation: {report}"
     );
     assert_eq!(report["model"], json!({ "name": MODEL, "url": model.url }));
     let first = &report["results"][0];
@@ -317,7 +352,7 @@ fn a_bug_the_model_reports_is_found_with_no_false_finding_and_no_engine_left_run
         "{report}"
     );
     assert!(first["job_ms"].is_u64(), "{report}");
-    assert_eq!(first["calls"], json!(3), "{report}");
+    assert_eq!(first["calls"], json!(18), "{report}");
     assert_eq!(first["out_of_time"], json!(false), "{report}");
     assert_eq!(first["found"], json!([true]));
     assert_eq!(first["findings"][0]["path"], FILE);
@@ -352,8 +387,8 @@ fn a_cases_request_reaches_the_model_through_claude_codes_commit_hook() {
         format!("  The user's latest requests to the coding agent, newest last:\n  - {REQUEST}\n");
     assert!(users.iter().all(|user| user.contains(&intent)), "{users:#?}");
     assert!(
-        users.iter().any(|user| user.contains("\n<task pass=\"intent\">\n")),
-        "a request runs the intent pass: {users:#?}"
+        users.iter().any(|user| user.contains("contradicts what the user's request")),
+        "a request is checked against: {users:#?}"
     );
     assert!(!engine_running(&work), "the runner left the engine running");
     assert!(!claude_ran(&root).exists(), "`archer init` in the eval sandbox ran `claude`");
@@ -373,7 +408,7 @@ enum Recipient {
 /// a pipe: a process another test spawns at the same moment may inherit the pipe and hold
 /// it open.
 fn assert_signal_stops_the_engine(signal: Signal, recipient: Recipient) {
-    let model = StubModel::stalling();
+    let model = StubModel::answering(0);
     let root = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(root.path()).unwrap();
     let work = root.join("w");
@@ -443,4 +478,144 @@ fn a_work_folder_that_holds_files_is_refused() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("already holds files"), "{stderr}");
     assert_eq!(fs::read_to_string(work.join("keep.txt")).unwrap(), "mine");
+}
+
+/// Runs `archer-evals` with `args` on files alone: it starts no engine and asks no model.
+fn offline(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_archer-evals"))
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env("ARCHER_MODEL_URL", "http://127.0.0.1:9")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_printed_report_can_be_compared_and_swept() {
+    let model = StubModel::start();
+    let root = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(root.path()).unwrap();
+    let work = root.join("w");
+    let args = ["--runs", "1", "--json", "--work", work.to_str().unwrap()];
+    let output = archer_evals(&root, &args, &model.url);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    fs::write(root.join("after.json"), &output.stdout).unwrap();
+    let mut before: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(before["cases"][0]["id"].as_str().unwrap().len(), 40, "{before}");
+    let confidence = before["results"][0]["findings"][0]["confidence"].as_f64();
+    before["results"][0]["found"] = json!([false]);
+    before["results"][0]["findings"] = json!([]);
+    fs::write(root.join("before.json"), before.to_string()).unwrap();
+
+    let compared = offline(&root, &["compare", "before.json", "after.json", "--json"]);
+    let missing = offline(&root, &["compare", "before.json", "absent.json"]);
+    let swept = offline(&root, &["sweep", "after.json", "--json"]);
+
+    assert!(compared.status.success(), "{}", String::from_utf8_lossy(&compared.stderr));
+    let compared: Value = serde_json::from_slice(&compared.stdout).unwrap();
+    assert_eq!(compared["changes"][0]["case"], "total", "{compared}");
+    assert_eq!(compared["changes"][0]["changes"], json!(["gained"]), "{compared}");
+    assert_eq!(compared["significance"][0]["within_noise"], true, "{compared}");
+    assert!(swept.status.success(), "{}", String::from_utf8_lossy(&swept.stderr));
+    let swept: Value = serde_json::from_slice(&swept.stdout).unwrap();
+    let minimums: Vec<_> = swept["minimums"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["min_confidence"].as_f64(), row["found"].as_u64()))
+        .collect();
+    assert_eq!(minimums, [(Some(0.5), Some(1)), (confidence, Some(1))], "{swept}");
+    assert_eq!(missing.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("could not read absent.json"), "{stderr}");
+}
+
+/// `report` without what differs between two runs of the same suite: times.
+fn without_times(report: &[u8]) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|key, _| !["job_ms", "p50_ms", "p90_ms"].contains(&key.as_str()));
+                fields.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut report = serde_json::from_slice(report).unwrap();
+    strip(&mut report);
+    report
+}
+
+#[test]
+fn a_killed_suite_is_finished_with_the_report_an_uninterrupted_one_prints() {
+    // The first review asks the model 17 times, so the runner is killed inside the second.
+    let model = StubModel::answering(18);
+    let root = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(root.path()).unwrap();
+    let work = root.join("w");
+    let results = work.join("results.jsonl");
+    let args = ["--runs", "2", "--json", "--work", work.to_str().unwrap()];
+    let mut runner = archer_evals_command(&root, CASE, &args, &model.url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while model.users().len() < 19 {
+        assert!(Instant::now() < deadline, "the second review never stalled");
+        assert!(runner.try_wait().unwrap().is_none(), "the runner ended too soon");
+        thread::sleep(Duration::from_millis(50));
+    }
+    runner.kill().unwrap();
+    runner.wait().unwrap();
+    let first = fs::read_to_string(&results).unwrap();
+    assert_eq!(first.lines().count(), 1, "{first}");
+    fs::write(&results, format!("{first}{{\"case\":\"tot")).unwrap();
+    model.answer_all();
+    let resume = |more: &[&str]| {
+        let args = [&["--json", "--resume", work.to_str().unwrap()], more].concat();
+        archer_evals(&root, &args, &model.url)
+    };
+
+    for (option, value) in [("--set", "heldout"), ("--model", "other"), ("--with", "refutation")] {
+        let refused = resume(&[option, value]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&format!("did not begin with that {option}")), "{stderr}");
+    }
+    let plan = fs::read_to_string(work.join("suite.json")).unwrap();
+    let archer = serde_json::from_str::<Value>(&plan).unwrap()["archer"].clone();
+    let other = plan.replace(archer.as_str().unwrap(), &"0".repeat(40));
+    fs::write(work.join("suite.json"), other).unwrap();
+    let refused = resume(&[]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("the archer binary is not the one it began with"), "{stderr}");
+    assert!(!work.join("r1").exists(), "a refused resume leaves nothing behind");
+    fs::write(work.join("suite.json"), plan).unwrap();
+
+    let resumed = resume(&[]);
+    let again = resume(&[]);
+    let whole = root.join("v");
+    let whole = archer_evals(
+        &root,
+        &["--runs", "2", "--json", "--work", whole.to_str().unwrap()],
+        &model.url,
+    );
+
+    let stderr = String::from_utf8_lossy(&resumed.stderr);
+    assert!(resumed.status.success(), "{stderr}");
+    assert!(stderr.contains("resuming after 1 of 2 reviews"), "{stderr}");
+    assert!(!stderr.contains("run 1/2"), "the first review is not done again: {stderr}");
+    assert_eq!(without_times(&resumed.stdout), without_times(&whole.stdout));
+    let lines = fs::read_to_string(&results).unwrap();
+    assert!(lines.starts_with(&first), "{lines}");
+    let lines: Vec<Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let report: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(report["results"], json!(lines));
+    assert_eq!(again.stdout, resumed.stdout, "a finished suite only prints its report again");
+    assert!(!work.join("r2").exists(), "a finished suite starts no engine");
+    assert!(!engine_running(&work.join("r1")), "the runner left the engine running");
 }

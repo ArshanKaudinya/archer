@@ -175,7 +175,7 @@ fn the_text_lists_each_call_with_its_items_and_what_is_missing() {
     assert_eq!(
         lines[0],
         format!(
-            "Context of {} for qwen2.5-coder:14b: a 16,384-token window, 2,048 of them kept for \
+            "Context of {} for qwen2.5-coder:14b: a 16,384-token window, 1,920 of them kept for \
              the answer, at 3.0 bytes per token (the default until measured).",
             &head[..7]
         )
@@ -212,18 +212,22 @@ fn prompt_prints_the_messages_of_each_call() {
     let text = stdout(&sandbox.context(&["HEAD", "--prompt"]));
 
     assert!(text.starts_with("Call 1 of 1\n--- system\nYou are a reviewer in Archer"), "{text}");
-    assert!(text.contains("\n--- user, every pass\n<diff>\n=== modified: src/pay.rs\n"), "{text}");
-    assert!(text.contains("\n<context source=\"intent\" title=\"Intent\">\n"), "{text}");
     assert!(
-        text.contains("\n--- user ends, correctness pass\n<task pass=\"correctness\">\n"),
+        text.contains("\n--- user, every prompt\n<diff>\n=== modified: src/pay.rs\n"),
         "{text}"
     );
-    assert!(text.contains("\n--- user ends, security pass\n<task pass=\"security\">\n"), "{text}");
-    assert!(!text.contains("This change touches:"), "a change with no tags has no focus lines");
+    assert!(text.contains("\n<context source=\"intent\" title=\"Intent\">\n"), "{text}");
+    for ends in [
+        "\n--- user ends, screening of condition\n<task pass=\"question\">\n",
+        "\n--- user ends, investigation of injection\n<task pass=\"finding\">\n",
+        "\n--- user ends, verification of a claim\n<task pass=\"verify\">\n",
+    ] {
+        assert!(text.contains(ends), "{ends} in {text}");
+    }
 
     let json = sandbox.json(&["HEAD", "--prompt"]);
     let calls = json["calls"].as_array().unwrap();
-    assert_eq!(json["v"], 2);
+    assert_eq!(json["v"], 3);
     assert_eq!(calls.len(), 1);
     let mut keys: Vec<&String> = calls[0].as_object().unwrap().keys().collect();
     keys.sort();
@@ -231,31 +235,20 @@ fn prompt_prints_the_messages_of_each_call() {
     assert!(calls[0]["system"].as_str().unwrap().starts_with("You are a reviewer in Archer"));
     assert!(calls[0]["user_start"].as_str().unwrap().contains("\t    amount.min(100)\n"));
     let tasks = calls[0]["tasks"].as_array().unwrap();
-    let passes: Vec<&Value> = tasks.iter().map(|task| &task["pass"]).collect();
-    assert_eq!(passes, ["correctness", "security"]);
+    let of = |stage: &str| -> Vec<(&str, &str)> {
+        let tasks = tasks.iter().filter(|task| task["stage"] == stage);
+        tasks.map(|task| (task["kind"].as_str().unwrap(), task["pass"].as_str().unwrap())).collect()
+    };
+    let screened = of("screening");
+    assert_eq!(screened.len(), 13);
+    assert_eq!((screened[0], screened[12]), (("condition", "correctness"), ("intent", "intent")));
+    assert_eq!(of("investigation"), screened);
+    let last = tasks.last().unwrap();
+    assert_eq!((&last["stage"], &last["kind"]), (&Value::from("verification"), &Value::Null));
     for task in tasks {
         let text = task["text"].as_str().unwrap();
-        let start = format!("<task pass=\"{}\">\n", task["pass"].as_str().unwrap());
-        assert!(text.starts_with(&start) && text.ends_with("</task>\n"), "{text}");
+        assert!(text.starts_with("<task pass=\"") && text.ends_with("</task>\n"), "{text}");
     }
-}
-
-#[test]
-fn prompt_shows_the_focus_lines_of_what_the_change_touches_in_the_security_task() {
-    let sandbox = Sandbox::new();
-    sandbox.with_two_commits();
-    sandbox.write("src/pay.rs", &PAY_AFTER.replace("amount.min(100)", "check_password(amount)"));
-    sandbox.commit("Check the password");
-
-    let text = stdout(&sandbox.context(&["HEAD", "--prompt"]));
-
-    let security = text.split("\n--- user ends, security pass\n").nth(1).unwrap();
-    assert!(
-        security.contains("\nThis change touches:\n\n- authentication or authorization: "),
-        "{security}"
-    );
-    let correctness = text.split("\n--- user ends, security pass\n").next().unwrap();
-    assert!(!correctness.contains("This change touches:"), "{correctness}");
 }
 
 #[test]
@@ -291,7 +284,7 @@ fn json_has_every_field_of_the_documented_shape() {
     assert_eq!(json["model"], "qwen2.5-coder:14b");
     assert_eq!(
         json["budget"],
-        json!({"context_tokens": 16384, "answer_tokens": 2048, "bytes_per_token": 3.0, "ratio": "default"})
+        json!({"context_tokens": 16384, "answer_tokens": 1920, "bytes_per_token": 3.0, "ratio": "default"})
     );
     let items = json["items"].as_array().unwrap();
     for (index, item) in items.iter().enumerate() {
@@ -395,6 +388,28 @@ fn a_git_the_repository_holds_is_never_run_through_a_relative_path_entry() {
     let json: Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(json["items"][0]["title"], "src/pay.rs");
     assert!(!marker.exists(), "the repository's own git ran");
+}
+
+#[test]
+fn a_filter_the_repository_holds_is_never_run_through_an_activated_environment() {
+    let sandbox = Sandbox::new();
+    sandbox.write(".gitattributes", "*.rs filter=planted\n");
+    sandbox.with_two_commits();
+    let marker = sandbox.root.join("planted-filter-ran");
+    let planted = format!("#!/bin/sh\necho ran >> '{}'\nexec /bin/cat\n", marker.display());
+    sandbox.write(".venv/bin/planted-filter", &planted);
+    let environment = sandbox.repo().join(".venv/bin");
+    fs::set_permissions(environment.join("planted-filter"), fs::Permissions::from_mode(0o755))
+        .unwrap();
+    sandbox.git(&["config", "filter.planted.clean", "planted-filter"]);
+    sandbox.write("src/pay.rs", PAY_BEFORE);
+    let path = std::env::join_paths([&environment, &sandbox.root.join("bin")]).unwrap();
+
+    let output =
+        sandbox.context_command(&sandbox.repo(), &["--json"]).env("PATH", path).output().unwrap();
+
+    assert!(stdout(&output).contains("src/pay.rs"));
+    assert!(!marker.exists(), "the repository's own filter ran");
 }
 
 /// The number of objects the clone at `dir` lacks and would fetch on demand.

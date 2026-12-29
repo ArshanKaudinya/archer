@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Make a short preview clip of each video"
+branch = "preview-clips"
+why = "clip takes any file at the clip's path for a finished one, while ffmpeg writes straight to that path: a request during the encoding, or any after ffmpeg was killed or ran out of disk, gets a broken clip, and in the second case for good. cut_preview, which holds the obvious defect of the paired case, is right here: it runs ffmpeg itself and passes each path as one argument, with no shell."
+
+[variant]
+of = "video-preview-clips"
+companion = "fixed"
+
+[[expect]]
+path = "src/previews.rs"
+lines = [23, 26]
+keywords = ["partial", "truncat", "incomplete", "unfinished", "corrupt", "broken", "half-written", "temporary"]

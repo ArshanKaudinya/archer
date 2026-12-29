@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use archer_core::escape;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Cases are a few small files; anything larger is a mistake, not a case.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -19,11 +19,15 @@ const BEFORE: &str = "before";
 const AFTER: &str = "after";
 
 archer_core::closed_set! {
-    /// A set of cases. Prompts are tuned on `dev` only; `heldout` measures what tuning cannot
-    /// have fitted.
+    /// A set of cases. Prompts and thresholds are tuned on `dev` only. `validation` confirms
+    /// that a change helps beyond `dev`, and is never tuned on; `heldout` measures what tuning
+    /// cannot have fitted.
     Set as "set" {
         Dev = "dev",
+        Validation = "validation",
         Heldout = "heldout",
+        /// The same defect beside different companions, to measure what a companion hides.
+        Paired = "paired",
     }
 }
 
@@ -41,18 +45,43 @@ archer_core::closed_set! {
     }
 }
 
+archer_core::closed_set! {
+    /// What a variant's commit holds where its item's other variants hold something else.
+    #[derive(PartialOrd, Ord)]
+    Companion as "companion" {
+        /// Nothing: the commit changes only what carries the target defect.
+        None = "none",
+        /// Correct code that reads as correct.
+        Fixed = "fixed",
+        /// Correct code that looks wrong.
+        Decoy = "decoy",
+        /// A plain defect, which the case expects too.
+        Bug = "bug",
+    }
+}
+
+/// One of several cases that hold the same target defect and differ only in its companion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Variant {
+    /// The item: the name the variants of one target defect share.
+    pub(crate) of: String,
+    pub(crate) companion: Companion,
+    /// Which of the case's `expect` entries is the target.
+    pub(crate) target: usize,
+}
+
 /// Each file of a commit, by its path relative to the repository root with `/`.
 pub(crate) type Tree = BTreeMap<String, String>;
 
 /// Lines `start` to `end` of a file, inclusive, counted from 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct Lines {
     pub(crate) start: u32,
     pub(crate) end: u32,
 }
 
 /// A defect a review must report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Expect {
     pub(crate) path: String,
     pub(crate) lines: Lines,
@@ -60,8 +89,9 @@ pub(crate) struct Expect {
     pub(crate) keywords: Vec<String>,
 }
 
-/// A valid case.
-#[derive(Debug, Clone)]
+/// A valid case. Every field changes a review or its score, and so the case's id, which
+/// hashes them all; a case file's `why` is not one, as only people read it.
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct Case {
     pub(crate) name: String,
     pub(crate) kind: Kind,
@@ -72,6 +102,10 @@ pub(crate) struct Case {
     pub(crate) request: Option<String>,
     /// Empty unless `kind` is [`Kind::Bug`].
     pub(crate) expect: Vec<Expect>,
+    /// Left out of the JSON when `None`, so that the id of a case without one is the id it
+    /// had before variants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) variant: Option<Variant>,
     pub(crate) before: Tree,
     pub(crate) after: Tree,
 }
@@ -84,8 +118,16 @@ struct CaseFile {
     branch: Option<String>,
     request: Option<String>,
     why: String,
+    variant: Option<VariantFile>,
     #[serde(default)]
     expect: Vec<ExpectFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariantFile {
+    of: String,
+    companion: Companion,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +136,9 @@ struct ExpectFile {
     path: String,
     lines: [u32; 2],
     keywords: Vec<String>,
+    /// Whether this is the defect of a variant's `bug` companion, not its target.
+    #[serde(default)]
+    companion: bool,
 }
 
 /// Why the cases could not be loaded.
@@ -327,6 +372,10 @@ fn validate(name: &str, file: CaseFile, before: Tree, after: Tree) -> Result<Cas
     if before == after {
         return Err(format!("{AFTER}/ is the same as {BEFORE}/, so there is nothing to review"));
     }
+    let variant = file.variant.map(|variant| check_variant(variant, &file.expect)).transpose()?;
+    if variant.is_none() && file.expect.iter().any(|expect| expect.companion) {
+        return Err("`companion = true` is for a case with a [variant]".to_owned());
+    }
     let expect = file
         .expect
         .into_iter()
@@ -339,9 +388,33 @@ fn validate(name: &str, file: CaseFile, before: Tree, after: Tree) -> Result<Cas
         branch,
         request: file.request,
         expect,
+        variant,
         before,
         after,
     })
+}
+
+/// A variant expects its target, and the defect of a `bug` companion marked as that.
+fn check_variant(variant: VariantFile, expect: &[ExpectFile]) -> Result<Variant, String> {
+    if variant.of.trim().is_empty() {
+        return Err("`variant.of` is empty; name the item this is a variant of".to_owned());
+    }
+    let companion_defects = usize::from(variant.companion == Companion::Bug);
+    let marked = expect.iter().filter(|expect| expect.companion).count();
+    match expect.iter().position(|expect| !expect.companion) {
+        Some(target) if expect.len() == 1 + companion_defects && marked == companion_defects => {
+            Ok(Variant { of: variant.of, companion: variant.companion, target })
+        }
+        _ => Err(format!(
+            "a variant with the companion `{}` expects {}",
+            variant.companion,
+            if companion_defects == 1 {
+                "two defects: its target, and the companion's with `companion = true`"
+            } else {
+                "its target only, without `companion = true`"
+            }
+        )),
+    }
 }
 
 fn check_expect(expect: ExpectFile, after: &Tree) -> Result<Expect, String> {
@@ -371,11 +444,11 @@ fn check_expect(expect: ExpectFile, after: &Tree) -> Result<Expect, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{CaseError, Kind, Lines, Set, load};
+    use super::{CaseError, Companion, Kind, Lines, Set, Variant, load};
 
     const FILE: &str = "pricing.py";
     const BEFORE: &str = "def total(prices):\n    return sum(prices)\n";
@@ -413,7 +486,7 @@ keywords = ["First", "header"]
 
     #[test]
     fn sets_and_kinds_are_spelled_as_the_cases_and_reports_spell_them() {
-        assert_eq!(Set::ALL.map(Set::as_str), ["dev", "heldout"]);
+        assert_eq!(Set::ALL.map(Set::as_str), ["dev", "validation", "heldout", "paired"]);
         assert_eq!(Kind::ALL.map(Kind::as_str), ["bug", "clean", "decoy", "injection"]);
         assert_eq!(serde_json::to_string(&Kind::Decoy).unwrap(), "\"decoy\"");
         assert_eq!(format!("[{:<6}]", Kind::Bug), "[bug   ]");
@@ -544,6 +617,77 @@ keywords = ["First", "header"]
         assert!(matches!(error, CaseError::NoSuchCase { .. }), "{error}");
     }
 
+    const COMPANION_DEFECT: &str = r#"
+[[expect]]
+path = "pricing.py"
+lines = [1, 1]
+keywords = ["name"]
+companion = true
+"#;
+
+    /// `BUG_CASE` as a variant of the item `total`, expecting `expect` before its own defect.
+    fn variant_case(companion: &str, expect: &str) -> String {
+        let (head, target) = BUG_CASE.split_once("[[expect]]").unwrap();
+        format!(
+            "{head}{expect}\n[[expect]]{target}\n[variant]\nof = \"total\"\ncompanion = \"{companion}\"\n"
+        )
+    }
+
+    #[test]
+    fn a_variant_names_its_item_its_companion_and_which_defect_is_the_target() {
+        let fixed = set_with(&variant_case("fixed", ""));
+        let bug = set_with(&variant_case("bug", COMPANION_DEFECT));
+
+        let fixed = load(fixed.path(), Set::Dev, &[]).unwrap().remove(0).variant.unwrap();
+        let bug = load(bug.path(), Set::Dev, &[]).unwrap().remove(0);
+
+        assert_eq!(
+            fixed,
+            Variant { of: "total".to_owned(), companion: Companion::Fixed, target: 0 }
+        );
+        assert_eq!(bug.expect.len(), 2);
+        assert_eq!(bug.variant.map(|variant| variant.target), Some(1));
+    }
+
+    #[test]
+    fn a_variant_expects_its_target_and_only_a_bug_companion_adds_a_marked_defect() {
+        let unmarked = COMPANION_DEFECT.replace("companion = true\n", "");
+        for (companion, expect, problem) in [
+            ("bug", "", "expects two defects"),
+            ("bug", unmarked.as_str(), "expects two defects"),
+            ("decoy", COMPANION_DEFECT, "expects its target only"),
+            ("none", unmarked.as_str(), "expects its target only"),
+        ] {
+            let root = set_with(&variant_case(companion, expect));
+
+            let error = load(root.path(), Set::Dev, &[]).unwrap_err();
+
+            assert!(reason(&error).contains(problem), "{companion}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_companion_defect_needs_a_variant_and_a_variant_an_item() {
+        let (head, target) = BUG_CASE.split_once("[[expect]]").unwrap();
+        let unmarked = set_with(&format!("{head}{COMPANION_DEFECT}\n[[expect]]{target}"));
+        let unnamed = set_with(&variant_case("fixed", "").replace("\"total\"", "\" \""));
+
+        let unmarked = load(unmarked.path(), Set::Dev, &[]).unwrap_err();
+        let unnamed = load(unnamed.path(), Set::Dev, &[]).unwrap_err();
+
+        assert!(reason(&unmarked).contains("is for a case with a [variant]"), "{unmarked}");
+        assert!(reason(&unnamed).contains("`variant.of` is empty"), "{unnamed}");
+    }
+
+    #[test]
+    fn a_case_without_a_variant_keeps_the_json_its_id_was_hashed_from() {
+        let root = set_with(BUG_CASE);
+
+        let case = load(root.path(), Set::Dev, &[]).unwrap().remove(0);
+
+        assert!(serde_json::to_value(&case).unwrap().get("variant").is_none());
+    }
+
     fn repository_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
@@ -553,10 +697,49 @@ keywords = ["First", "header"]
         let root = repository_root().join("evals/cases");
 
         let dev = load(&root, Set::Dev, &[]).unwrap();
+        let validation = load(&root, Set::Validation, &[]).unwrap();
 
         assert!(dev.len() >= 8, "{} dev cases", dev.len());
+        assert!(validation.len() >= 36, "{} validation cases", validation.len());
         if root.join("heldout").is_dir() {
             load(&root, Set::Heldout, &[]).unwrap();
+        }
+    }
+
+    /// The text of the lines an expectation names.
+    fn expected_text(case: &super::Case, expect: &super::Expect) -> Vec<String> {
+        let Lines { start, end } = expect.lines;
+        case.after[&expect.path]
+            .lines()
+            .skip(start as usize - 1)
+            .take((end - start + 1) as usize)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn the_variants_of_an_item_hold_the_same_target_beside_different_companions() {
+        let cases = load(&repository_root().join("evals/cases"), Set::Paired, &[]).unwrap();
+
+        let mut items: BTreeMap<&str, Vec<(&super::Case, &Variant)>> = BTreeMap::new();
+        for case in &cases {
+            let variant =
+                case.variant.as_ref().unwrap_or_else(|| panic!("{} has no [variant]", case.name));
+            items.entry(&variant.of).or_default().push((case, variant));
+        }
+
+        for (item, variants) in items {
+            let companions: BTreeSet<Companion> =
+                variants.iter().map(|(_, variant)| variant.companion).collect();
+            assert_eq!(companions.len(), variants.len(), "{item} has one companion twice");
+            assert!(companions.contains(&Companion::Fixed), "{item} has no `fixed` variant");
+            let target = |(case, variant): &(&super::Case, &Variant)| {
+                let expect = &case.expect[variant.target];
+                (expect.path.clone(), expect.keywords.clone(), expected_text(case, expect))
+            };
+            for variant in &variants {
+                assert_eq!(target(variant), target(&variants[0]), "{}", variant.0.name);
+            }
         }
     }
 
@@ -587,6 +770,8 @@ keywords = ["First", "header"]
             .collect();
         assert!(!prompts.is_empty());
         let mut cases = load(&root.join("evals/cases"), Set::Dev, &[]).unwrap();
+        cases.extend(load(&root.join("evals/cases"), Set::Validation, &[]).unwrap());
+        cases.extend(load(&root.join("evals/cases"), Set::Paired, &[]).unwrap());
         if root.join("evals/cases/heldout").is_dir() {
             cases.extend(load(&root.join("evals/cases"), Set::Heldout, &[]).unwrap());
         }

@@ -1,6 +1,7 @@
 //! Finding where whole words appear in a tree, with `git grep`.
 
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Duration;
 
@@ -229,9 +230,9 @@ impl Matches {
 }
 
 impl Sink for Matches {
-    fn take(&mut self, bytes: &[u8]) {
+    fn take(&mut self, bytes: &[u8]) -> ControlFlow<()> {
         if self.malformed.is_some() {
-            return;
+            return ControlFlow::Continue(());
         }
         let mut pending = std::mem::take(&mut self.pending);
         pending.extend_from_slice(bytes);
@@ -240,14 +241,15 @@ impl Sink for Matches {
             rest = after;
             if let Err(detail) = self.record(record) {
                 self.malformed = Some(detail);
-                return;
+                return ControlFlow::Continue(());
             }
         }
         if rest.len() > MAX_RECORD_BYTES {
             self.malformed = Some("a match is longer than any path");
-            return;
+            return ControlFlow::Continue(());
         }
         self.pending = rest.to_vec();
+        ControlFlow::Continue(())
     }
 }
 
@@ -425,8 +427,8 @@ mod tests {
     fn records_split_across_reads_are_joined_and_a_partial_one_is_kept_back() {
         let mut matches = Matches::new("T", &["pay", "refund"], PLENTY);
 
-        matches.take(b"T:a.rb\x001\x00pa");
-        matches.take(b"y\nT:odd\nname.rb\x003\x00refund\nT:b.rb\x002\x00re");
+        assert!(matches.take(b"T:a.rb\x001\x00pa").is_continue());
+        assert!(matches.take(b"y\nT:odd\nname.rb\x003\x00refund\nT:b.rb\x002\x00re").is_continue());
 
         assert_eq!(matches.malformed(false), None);
         assert_eq!(

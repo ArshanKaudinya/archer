@@ -2,19 +2,14 @@
 //! their coding agent, the commit messages, the branch and, when the user opts in, the
 //! linked issue.
 //!
-//! The requests are read from the agent's session transcript. Claude Code's transcript is JSON Lines in an undocumented format that changes between
-//! versions, so the reader is lenient: a line it does not understand is skipped, never an
-//! error.
+//! The requests are read from the agent's session [`transcript`].
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
-use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
-
-use serde::Deserialize;
 
 use super::issue;
 pub(crate) use super::issue::IssueError;
@@ -23,6 +18,7 @@ use crate::diff::escape_for_prompt;
 use crate::escape;
 use crate::git::{CommitId, CommitInfo, GitError, Repo};
 use crate::time::Timestamp;
+use crate::transcript::{self, By, TranscriptError};
 use crate::truncate;
 
 /// How much of the end of a transcript is read. Older requests matter less than the cost of
@@ -34,79 +30,22 @@ const REQUEST_BYTES: usize = 2048;
 
 const CUT_MARKER: &str = " (cut)";
 
-/// Tags that open text Claude Code writes into the user's turn on its own: slash-command
-/// echoes, shell-mode input and output, background task notices and reminders.
-const SCAFFOLDING_TAGS: [&str; 11] = [
-    "command-name",
-    "command-message",
-    "command-args",
-    "local-command-caveat",
-    "local-command-stdout",
-    "local-command-stderr",
-    "bash-input",
-    "bash-stdout",
-    "bash-stderr",
-    "task-notification",
-    "system-reminder",
-];
-
-/// Why a transcript could not be read.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum IntentError {
-    /// Nothing exists at the transcript's path.
-    #[error(
-        "the agent's transcript {} does not exist; the session may have been deleted, so its \
-         requests are left out",
-        path.display()
-    )]
-    NotFound {
-        /// The path that was given.
-        path: PathBuf,
-    },
-    /// The path leads to something other than a regular file, such as a directory or a pipe.
-    #[error("{} is not a regular file, so Archer does not read it as a transcript", path.display())]
-    NotAFile {
-        /// The path that was given.
-        path: PathBuf,
-    },
-    /// The transcript exists but could not be read.
-    #[error("could not read the agent's transcript {}: {source}", path.display())]
-    Read {
-        /// The path that was given.
-        path: PathBuf,
-        /// The underlying error.
-        #[source]
-        source: io::Error,
-    },
-}
-
 /// The requests the user typed in the Claude Code session whose transcript is at `path`,
 /// oldest first: the last `limit` of those sent before `before_ms`, in Unix milliseconds.
 /// Only the last 8 MiB of the transcript is read, and a request over 2 KiB is cut, ending
 /// with `(cut)`. The path may be a symlink, but must lead to a regular file.
 ///
-/// A line is a request when it is a JSON object with `type` and `message.role` both `user`,
-/// and a `timestamp` in RFC 3339 form. Its text is a string `message.content`, or the
-/// `text` items of an array one joined with a blank line. Left out are:
-///
-/// - lines marked `isMeta`, `isSidechain` (a subagent's) or `isCompactSummary`;
-/// - lines whose `origin.kind` is present and is not `human`, such as task notifications;
-/// - content items other than text, such as `tool_result` and images;
-/// - text that, after leading whitespace, opens with one of Claude Code's own tags, such as
-///   `<command-name>`, `<local-command-stdout>`, `<bash-input>`, `<task-notification>` or
-///   `<system-reminder>`;
-/// - text that is empty or only whitespace, and lines that are not valid UTF-8.
-///
 /// # Errors
 ///
-/// [`IntentError::NotFound`] when nothing is at `path`, [`IntentError::NotAFile`] when it is
-/// not a regular file, and [`IntentError::Read`] when it cannot be read.
-fn requests(path: &Path, before_ms: i64, limit: usize) -> Result<Vec<String>, IntentError> {
+/// [`TranscriptError`] when the transcript cannot be opened or read.
+fn requests(path: &Path, before_ms: i64, limit: usize) -> Result<Vec<String>, TranscriptError> {
     let tail = read_tail(path)?;
     let mut latest = VecDeque::new();
     for line in tail.split(|&byte| byte == b'\n') {
-        if let Some(request) = request_in(line, before_ms) {
-            latest.push_back(request);
+        let request = transcript::said(line)
+            .filter(|said| said.by != By::Agent && said.at.as_millis() < before_ms);
+        if let Some(request) = request {
+            latest.push_back(request.text);
             if latest.len() > limit {
                 latest.pop_front();
             }
@@ -116,19 +55,9 @@ fn requests(path: &Path, before_ms: i64, limit: usize) -> Result<Vec<String>, In
 }
 
 /// The last [`TAIL_BYTES`] of the file at `path`, starting at the first whole line in them.
-fn read_tail(path: &Path) -> Result<Vec<u8>, IntentError> {
-    let failed = |source: io::Error| {
-        if source.kind() == io::ErrorKind::NotFound {
-            IntentError::NotFound { path: path.to_owned() }
-        } else {
-            IntentError::Read { path: path.to_owned(), source }
-        }
-    };
-    // Checked before opening, because opening a pipe would wait for a writer.
-    if !fs::metadata(path).map_err(failed)?.is_file() {
-        return Err(IntentError::NotAFile { path: path.to_owned() });
-    }
-    let mut file = File::open(path).map_err(failed)?;
+fn read_tail(path: &Path) -> Result<Vec<u8>, TranscriptError> {
+    let failed = |source: io::Error| TranscriptError::of(path, source);
+    let mut file = transcript::open(path)?;
     let length = file.metadata().map_err(failed)?.len();
     let start = length.saturating_sub(TAIL_BYTES);
     // Starting one byte early shows whether the tail begins on a line boundary.
@@ -141,108 +70,6 @@ fn read_tail(path: &Path) -> Result<Vec<u8>, IntentError> {
         bytes.drain(..partial);
     }
     Ok(bytes)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Line {
-    #[serde(rename = "type")]
-    kind: Speaker,
-    message: Message,
-    timestamp: String,
-    #[serde(default)]
-    is_meta: bool,
-    #[serde(default)]
-    is_sidechain: bool,
-    #[serde(default)]
-    is_compact_summary: bool,
-    origin: Option<Origin>,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    role: Speaker,
-    content: Content,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Speaker {
-    User,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct Origin {
-    kind: OriginKind,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum OriginKind {
-    Human,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Content {
-    Text(String),
-    Items(Vec<Item>),
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Item {
-    Text {
-        text: String,
-    },
-    #[serde(other)]
-    Other,
-}
-
-fn request_in(line: &[u8], before_ms: i64) -> Option<String> {
-    let line: Line = serde_json::from_str(std::str::from_utf8(line).ok()?).ok()?;
-    let typed_by_a_person = line.kind == Speaker::User
-        && line.message.role == Speaker::User
-        && !line.is_meta
-        && !line.is_sidechain
-        && !line.is_compact_summary
-        && line.origin.is_none_or(|origin| origin.kind == OriginKind::Human);
-    if !typed_by_a_person {
-        return None;
-    }
-    let sent = Timestamp::parse_rfc3339(&line.timestamp)?;
-    if sent.as_millis() >= before_ms {
-        return None;
-    }
-    let text = match line.message.content {
-        Content::Text(text) => text,
-        Content::Items(items) => items
-            .into_iter()
-            .filter_map(|item| match item {
-                Item::Text { text } if is_typed(&text) => Some(text),
-                Item::Text { .. } | Item::Other => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-    };
-    is_typed(&text).then_some(text)
-}
-
-/// Whether `text` could have been typed by a person: it has something in it, and it is
-/// not one of Claude Code's own messages.
-fn is_typed(text: &str) -> bool {
-    let text = text.trim_start();
-    let opens_with_scaffolding = text.strip_prefix('<').is_some_and(|tag| {
-        SCAFFOLDING_TAGS.iter().any(|name| {
-            tag.strip_prefix(name)
-                .is_some_and(|rest| rest.starts_with('>') || rest.starts_with(char::is_whitespace))
-        })
-    });
-    !text.is_empty() && !opens_with_scaffolding
 }
 
 /// `text`, or its first `max_bytes` cut on a character boundary and marked with
@@ -294,9 +121,10 @@ pub(crate) struct Request<'a> {
 pub(crate) struct IntentContext {
     /// The one `intent` item. It is never empty.
     pub(crate) item: ContextItem,
-    /// Whether the item holds a request: one the user sent the agent, or the linked issue.
-    /// Commit messages and the branch alone are not one.
-    pub(crate) has_request: bool,
+    /// Whether the item says what the change is for, in a request the user sent the agent, a
+    /// commit message or the linked issue, which code can contradict. The branch's name alone
+    /// does not.
+    pub(crate) states_purpose: bool,
     /// What the item lacks, in the order it was found.
     pub(crate) left_out: Vec<LeftOut>,
 }
@@ -305,7 +133,7 @@ pub(crate) struct IntentContext {
 #[derive(Debug)]
 pub(crate) enum LeftOut {
     /// The transcript could not be read, so the agent's requests are missing.
-    Requests(IntentError),
+    Requests(TranscriptError),
     /// The linked issue could not be fetched.
     Issue(IssueError),
     /// The agent's older requests, dropped to keep the item within its size.
@@ -448,7 +276,7 @@ pub(super) fn item_within(
         });
     }
 
-    let has_request = !requests.is_empty() || issue_found;
+    let states_purpose = !requests.is_empty() || newest.is_some() || issue_found;
     let mut blocks = Blocks {
         nothing_said: newest.is_none() && requests.is_empty() && unreadable.is_none(),
         requests,
@@ -473,7 +301,7 @@ pub(super) fn item_within(
     }
     let requests_end = blocks.requests_block().map_or(0, |block| block.len()).min(text.len());
     let item = ContextItem::intent(text, 0..requests_end);
-    Ok(IntentContext { item, has_request, left_out })
+    Ok(IntentContext { item, states_purpose, left_out })
 }
 
 /// The reviewed commits' messages that fit, ready for the prompt.
@@ -587,7 +415,9 @@ fn labelled_list(label: &str, entries: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, File};
     use std::io::Write;
+    use std::path::PathBuf;
     use std::process::Command;
 
     use serde_json::{Value, json};
@@ -692,6 +522,83 @@ mod tests {
         let mut lines = skipped.to_vec();
         lines.push(prompt(NOON, "Kept"));
         let (_dir, path) = transcript(&lines);
+
+        assert_eq!(requests(&path, AFTER_EVERYTHING, 10).unwrap(), ["Kept"]);
+    }
+
+    /// A message Claude Code took while it was working, in the shape it writes, with `fields`
+    /// merged over the attachment's defaults.
+    fn queued_line(timestamp: &str, prompt: Value, fields: &Value) -> String {
+        let mut attachment = json!({
+            "type": "queued_command",
+            "prompt": null,
+            "source_uuid": "352a0000-0000-0000-0000-000000000000",
+            "commandMode": "prompt",
+            "origin": {"kind": "human"},
+            "timestamp": timestamp,
+            "humanTurn": true,
+        });
+        attachment["prompt"] = prompt;
+        if let (Some(attachment), Some(fields)) = (attachment.as_object_mut(), fields.as_object()) {
+            attachment.extend(fields.clone());
+        }
+        json!({
+            "parentUuid": "884c0000-0000-0000-0000-000000000000",
+            "isSidechain": false,
+            "attachment": attachment,
+            "type": "attachment",
+            "uuid": "28f10000-0000-0000-0000-000000000000",
+            "timestamp": timestamp,
+            "rendered": [{"content": "<system-reminder>The user sent a new message</system-reminder>"}],
+            "renderedRole": "system",
+            "userType": "external",
+            "version": "2.1.354",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_message_typed_while_the_agent_works_is_a_request_in_its_place() {
+        let with_image = json!([
+            {"type": "text", "text": "and match this"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}},
+        ]);
+        let (_dir, path) = transcript(&[
+            prompt(&at_second(1), "Add a retry to the uploader"),
+            queued_line(&at_second(2), json!("no more than 3 times"), &json!({})),
+            queued_line(&at_second(3), with_image, &json!({})),
+            prompt(&at_second(4), "Now document it"),
+            queued_line(&at_second(5), json!("too late"), &json!({})),
+        ]);
+
+        assert_eq!(
+            requests(&path, millis_at_second(5), 10).unwrap(),
+            [
+                "Add a retry to the uploader",
+                "no more than 3 times",
+                "and match this",
+                "Now document it"
+            ]
+        );
+    }
+
+    #[test]
+    fn what_no_person_typed_while_the_agent_works_is_left_out() {
+        let peer = json!({"origin": {"kind": "peer"}, "isMeta": true});
+        let notification = json!({
+            "commandMode": "task-notification",
+            "origin": {"kind": "task-notification", "producer": "session-task"},
+        });
+        let old_notification = json!({"commandMode": "task-notification", "origin": null});
+        let (_dir, path) = transcript(&[
+            queued_line(NOON, json!("Report from a subagent"), &peer),
+            queued_line(NOON, json!("A command finished"), &notification),
+            queued_line(NOON, json!("An older version's notice"), &old_notification),
+            queued_line(NOON, json!("ls -la"), &json!({"commandMode": "bash"})),
+            queued_line(NOON, json!("<system-reminder>Injected</system-reminder>"), &json!({})),
+            queued_line(NOON, json!("Other attachment"), &json!({"type": "file"})),
+            queued_line(NOON, json!("Kept"), &json!({})),
+        ]);
 
         assert_eq!(requests(&path, AFTER_EVERYTHING, 10).unwrap(), ["Kept"]);
     }
@@ -853,7 +760,7 @@ mod tests {
 
         let error = requests(&dir.path().join("gone.jsonl"), AFTER_EVERYTHING, 10).unwrap_err();
 
-        assert!(matches!(error, IntentError::NotFound { .. }), "{error:?}");
+        assert!(matches!(error, TranscriptError::NotFound { .. }), "{error:?}");
     }
 
     #[test]
@@ -865,7 +772,7 @@ mod tests {
         for path in [dir.path().to_owned(), fifo] {
             let error = requests(&path, AFTER_EVERYTHING, 10).unwrap_err();
 
-            assert!(matches!(error, IntentError::NotAFile { .. }), "{error:?}");
+            assert!(matches!(error, TranscriptError::NotAFile { .. }), "{error:?}");
         }
     }
 
@@ -987,7 +894,7 @@ mod tests {
         assert_eq!(context.item.source(), Source::Intent);
         assert_eq!(context.item.title(), "Intent");
         assert!(context.item.paths().is_empty());
-        assert!(context.has_request, "a request to the agent is a request");
+        assert!(context.states_purpose, "a request to the agent states one");
         assert!(context.left_out.is_empty(), "{:?}", context.left_out);
     }
 
@@ -1131,7 +1038,7 @@ mod tests {
         let reason = |escaped: &str| {
             format!(
                 "the agent's transcript {}/gone{escaped}.jsonl does not exist; the session may \
-                 have been deleted, so its requests are left out",
+                 have been deleted",
                 bin.path().display()
             )
         };
@@ -1143,7 +1050,6 @@ mod tests {
             left_out(&context),
             [format!("the agent's requests could not be read: {}", reason("\\u{001B}"))]
         );
-        assert!(!context.has_request, "a transcript that cannot be read holds no request");
     }
 
     /// Longer than any test needs, so a loaded machine cannot run `gh` out of time.
@@ -1173,7 +1079,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
         );
         let called = fs::read_to_string(bin.path().join("gh.called")).unwrap();
         assert_eq!(called, "issue\nview\n12\n--json\nnumber,title,body,state\n");
-        assert!(context.has_request, "the linked issue is a request");
+        assert!(context.states_purpose);
     }
 
     #[test]
@@ -1221,7 +1127,6 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
             )
         );
         assert_eq!(left_out(&context), [reason]);
-        assert!(!context.has_request, "an issue that could not be fetched says nothing");
     }
 
     #[test]
@@ -1238,7 +1143,7 @@ printf '%s' '{"number":12,"title":"Uploads fail","body":"On slow networks.","sta
             format!("Commit messages, oldest first:\n- {}: Fixes #12\n\nBranch: main", short(&id))
         );
         assert!(!bin.path().join("gh.called").exists());
-        assert!(!context.has_request, "a commit message and a branch are not a request");
+        assert!(context.states_purpose, "a commit message states one");
     }
 
     #[test]

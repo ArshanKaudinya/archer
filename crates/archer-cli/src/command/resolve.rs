@@ -103,11 +103,14 @@ pub(crate) fn record(
         })
 }
 
-/// What a recorded verdict is reported as: `Rejected #43.`, or `#43 is already rejected.`
+/// What a recorded verdict is reported as: `Rejected #43.`, or `#43 is already rejected.` An
+/// accepted finding leaves the list with its bug still in the code, so its report says so.
 pub(crate) fn summary(id: FindingId, verdict: Verdict, resolution: Resolution) -> String {
     match (resolution, verdict) {
         (Resolution::Unchanged, _) => format!("#{id} is already {}.", verdict.state()),
-        (Resolution::Changed, Verdict::Accepted) => format!("Accepted #{id}."),
+        (Resolution::Changed, Verdict::Accepted) => {
+            format!("Accepted #{id} as a real bug. It stays under \"accepted\" until it is fixed.")
+        }
         (Resolution::Changed, Verdict::Rejected) => format!("Rejected #{id}."),
         (Resolution::Changed, Verdict::Fixed) => format!("Marked #{id} as fixed."),
     }

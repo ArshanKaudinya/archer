@@ -188,14 +188,17 @@ fn with_json_it_prints_archer_findings_json() {
 }
 
 #[test]
-fn without_a_database_there_is_nothing_to_act_on_and_none_is_created() {
+fn without_a_database_it_says_there_are_no_reviews_and_creates_none() {
     let sandbox = Sandbox::new("empty");
     let repo = sandbox.git_repo("shop");
 
     let ui = sandbox.archer(&repo, &["ui"]);
 
     assert!(ui.status.success(), "{ui:?}");
-    assert_eq!(stdout(&ui), "Nothing to act on.\n");
+    assert_eq!(
+        stdout(&ui),
+        "No reviews of this repository yet.\nRun `archer init` here so commits are reviewed.\n"
+    );
     assert!(!sandbox.root.join("data").exists());
 }
 

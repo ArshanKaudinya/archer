@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "analysis",
+    "path",
+    "evidence",
+    "line_start",
+    "line_end",
+    "title",
+    "body",
+    "severity"
+  ],
+  "properties": {
+    "analysis": { "type": "string", "maxLength": 400 },
+    "path": { "type": "string", "minLength": 1 },
+    "evidence": { "type": "string", "minLength": 1, "maxLength": 300 },
+    "line_start": { "type": "integer", "minimum": 1 },
+    "line_end": { "type": "integer", "minimum": 1 },
+    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "body": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] }
+  }
+}

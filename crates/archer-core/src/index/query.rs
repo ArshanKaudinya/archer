@@ -4,6 +4,7 @@
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
+use rusqlite::types::Value;
 use rusqlite::vtab::array::Array;
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -76,6 +77,17 @@ impl IndexedTree {
         self.blob_of_path.keys().map(String::as_str)
     }
 
+    /// Forgets every file at a path `keep` refuses, so that no answer holds it.
+    pub(crate) fn retain_paths(&mut self, keep: impl Fn(&str) -> bool) {
+        self.blob_of_path.retain(|path, _| keep(path));
+        self.out_of_time.retain(|path| keep(path));
+        self.paths_of_blob.retain(|_, paths| {
+            paths.retain(|path| keep(path));
+            !paths.is_empty()
+        });
+        self.blob_ids = Rc::new(self.paths_of_blob.keys().copied().map(Value::from).collect());
+    }
+
     /// Whether the tree's file at `path` was parsed: it is in a language the index reads,
     /// and was neither too large to parse nor out of time nor missing. A file with no
     /// symbols in it is still indexed.
@@ -84,15 +96,31 @@ impl IndexedTree {
     ///
     /// [`IndexError::Store`] when the database fails, or [`IndexError::InvalidRow`].
     pub(crate) fn indexes(&self, store: &Store, path: &str) -> Result<bool, IndexError> {
-        // Too large blobs are in `blob_of_path` as well, so only their row tells them apart.
-        let Some(blob) = self.blob_of_path.get(path) else { return Ok(false) };
+        Ok(self.outcome_of(store, path)? == Some(Outcome::Indexed))
+    }
+
+    /// Whether the tree's file at `path` was not parsed because it was too large or ran out
+    /// of time.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexError::Store`] when the database fails, or [`IndexError::InvalidRow`].
+    pub(crate) fn gave_up_on(&self, store: &Store, path: &str) -> Result<bool, IndexError> {
+        Ok(self.outcome_of(store, path)?.is_some_and(|outcome| outcome != Outcome::Indexed))
+    }
+
+    fn outcome_of(&self, store: &Store, path: &str) -> Result<Option<Outcome>, IndexError> {
+        if self.out_of_time.contains(path) {
+            return Ok(Some(Outcome::TimedOut));
+        }
+        let Some(blob) = self.blob_of_path.get(path) else { return Ok(None) };
         let outcome: Option<String> = store.read(|conn| {
             Ok(conn
                 .prepare_cached("SELECT outcome FROM indexed_blobs WHERE id = ?1")?
                 .query_row([blob], |row| row.get(0))
                 .optional()?)
         })?;
-        Ok(outcome.map(|outcome| Outcome::parse(&outcome)).transpose()? == Some(Outcome::Indexed))
+        outcome.map(|outcome| Outcome::parse(&outcome)).transpose()
     }
 
     /// The definitions in the file at `path` that overlap `lines`, in reading order. Empty

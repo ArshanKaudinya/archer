@@ -5,41 +5,50 @@
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
+use serde::Deserialize;
 use serde_json::Value;
 
+use super::calibration::UNSCREENED;
+use super::claim::{Claim, Claims, ListedDefect, within_max_length};
 use super::lookup::{Lookup, parse_plan};
-use super::passes::{Changes, Definition};
 use super::triage::{Risk, Tag, Triage};
+use super::verification::{Verified, verify};
 use super::{
-    Asked, Asking, Deadline, Dropped, Found, Model, Prompt, Recovery, Review, ReviewError,
+    Asked, Asking, Budget, Deadline, Dropped, Found, Model, Prompt, Recovery, Review, ReviewError,
     SYSTEM_PROMPT, SkipCause, Skipped, Stage, ask, context_message, delimited_task, display_paths,
-    keep_grounded, parse_answer, render_item, rendered_bytes, truncated,
+    render_item, rendered_bytes, truncated,
 };
 use crate::context::Context;
 use crate::context::budget::{self, Chunk, Window};
+use crate::context::code::CodeItems;
 use crate::context::item::{Item, Source};
+use crate::context::token_ratio::TokenRatio;
 use crate::diff::{FileDiff, escape_for_prompt, escape_path, render};
 use crate::escape;
 use crate::finding::{Category, Pass};
 
 /// The instructions that end the user message of the pass's first call, which asks for
-/// lookups. It reports lookups, not findings, so it is not a pass's [`Definition`]; its
-/// prompt version is pinned in the passes' hash test.
+/// lookups. Its prompt version is pinned in the prompts' hash test.
 pub(super) const PLAN_INSTRUCTIONS: &str = include_str!("../../prompts/whole_change_plan.md");
 
-/// The pass's second call, which reads the lookups and answers with findings. Its prompt
-/// version is stored with them.
-pub(super) static ANSWER: Definition = Definition {
-    pass: Pass::WholeChange,
-    instructions: include_str!("../../prompts/whole_change.md"),
-    schema: &ANSWER_SCHEMA,
-    categories: &[Category::Contract, Category::Logic, Category::Security, Category::Rule],
-    prompt_version: 2,
-    requires: &[],
-    essential: false,
-    runs_on: Changes::Any,
-    focus: &[],
-};
+/// The instructions of the pass's second call, which reads the lookups and answers with
+/// findings.
+pub(super) const ANSWER_INSTRUCTIONS: &str = include_str!("../../prompts/whole_change.md");
+
+/// Stored with the pass's findings. Raise it whenever `reviewer.md`, the answer's
+/// instructions or schema, or the verification's prompt changes.
+pub(super) const ANSWER_PROMPT_VERSION: u32 = 3;
+
+/// The categories its findings may have, as its schema lists them.
+const CATEGORIES: [Category; 4] =
+    [Category::Contract, Category::Logic, Category::Security, Category::Rule];
+
+/// The most findings of one answer.
+const MAX_FINDINGS: usize = 5;
+
+/// The most tokens an answer of the pass may take, up to [`MAX_FINDINGS`] findings, and the
+/// tokens its prompts leave free.
+pub(super) const ANSWER_TOKENS: u32 = 2048;
 
 /// Files named in the item that says the diff was cut; the rest are counted.
 const MAX_NAMED_LEFT_OUT: usize = 10;
@@ -60,6 +69,11 @@ pub(super) const ANSWER_SCHEMA_TEXT: &str = include_str!("../../prompts/whole_ch
 pub(super) static ANSWER_SCHEMA: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(ANSWER_SCHEMA_TEXT).unwrap_or_default());
 
+/// The window of the pass's calls, at `ratio`: `budget`'s, with room kept for the answer.
+pub(super) fn window(budget: &Budget, ratio: TokenRatio) -> Window {
+    Window { context_tokens: budget.context_tokens, answer_tokens: ANSWER_TOKENS, ratio }
+}
+
 /// Whether a change triage assessed as `triage` gets the pass: when it is risky, or a symbol
 /// it changes is used in another of its files.
 pub(super) fn runs(triage: &Triage) -> bool {
@@ -70,8 +84,10 @@ pub(super) fn runs(triage: &Triage) -> bool {
 pub(super) struct Change {
     /// Every piece of the diff the calls of the other passes reviewed, in diff order.
     files: Vec<FileDiff>,
-    /// The scoped notes, changed symbols, callers and rules.
+    /// The scoped notes and rules.
     items: Vec<Item>,
+    /// What makes the changed symbols and callers.
+    code: CodeItems,
     /// The room of each of its calls.
     window: Window,
     /// Whether one call of the other passes read every piece of the diff, so that only
@@ -83,7 +99,7 @@ impl Change {
     /// The change `context` holds, read in calls of `window`. `cut` is whether a prompt of
     /// those calls was cut, so that one planned call did not actually read the whole diff.
     pub(super) fn of(context: &Context, window: Window, cut: bool) -> Change {
-        let read = [Source::Notes, Source::ChangedSymbols, Source::Callers, Source::Rules];
+        let read = [Source::Notes, Source::Rules];
         Change {
             files: context.calls.iter().flat_map(|call| call.files().iter().cloned()).collect(),
             items: context
@@ -93,6 +109,7 @@ impl Change {
                 .filter(|item| read.contains(&item.source()))
                 .cloned()
                 .collect(),
+            code: context.code.clone(),
             window,
             read_whole_by_one_call: context.calls.len() == 1 && !cut,
         }
@@ -100,19 +117,21 @@ impl Change {
 }
 
 /// Runs the pass on `change`: asks for its plan, answers each lookup with `lookups`, and
-/// asks for its findings, which are grounded in the diff both calls show and added to
-/// `review` beside the other passes' findings, which they read.
+/// asks for its findings, which are grounded in the diff both calls show, verified each by a
+/// question that continues the same prompt, and added to `review` beside the other passes'
+/// findings, which they read.
 ///
 /// The pass never fails a review it can be left out of. A change with no diff is passed
 /// over. One whose diff finds no room, or that `deadline` leaves no time for, is recorded in
-/// `review.skipped`. A plan or answer invalid twice, a prompt that may have been cut, or a
-/// model error that asking again would repeat is recorded in `review.dropped`, and the
-/// review goes on.
+/// `review.skipped`. A plan or answer invalid twice, a prompt that may have been cut, a claim
+/// not verified, or a model error that asking again would repeat is recorded in
+/// `review.dropped`, and the review goes on.
 ///
 /// # Errors
 ///
 /// [`ReviewError::Model`] if the model server cannot be reached, answers too slowly, is
 /// busy, or lacks the model: a later retry of the job may succeed.
+/// [`ReviewError::NoLogprobs`] if it does not report probabilities.
 pub(super) fn review_change(
     model: Model<'_>,
     deadline: &Deadline<'_>,
@@ -131,6 +150,7 @@ pub(super) fn review_change(
     };
     let asking = Asking {
         model,
+        files: None,
         deadline: *deadline,
         context_tokens: start.context_tokens,
         essential_always: false,
@@ -159,13 +179,89 @@ pub(super) fn review_change(
             review.lookups.push(item);
         }
     }
-    user.push_str(&delimited_task(Stage::WholeChange.name(), ANSWER.instructions));
-    let answer = Prompt { system: SYSTEM_PROMPT, user, schema: ANSWER.schema };
-    let parse = |content: &str| parse_answer(content, &ANSWER);
-    if let Some(claims) = asked(&asking, Stage::WholeChange, &answer, &start, review, parse)? {
-        keep_grounded(&ANSWER, claims, &start.shown, review);
+    let task = delimited_task(Stage::WholeChange.name(), ANSWER_INSTRUCTIONS);
+    let answer =
+        Prompt { system: SYSTEM_PROMPT, user: format!("{user}{task}"), schema: &ANSWER_SCHEMA };
+    let Some(claims) = asked(&asking, Stage::WholeChange, &answer, &start, review, parse_answer)?
+    else {
+        return Ok(());
+    };
+    for detail in claims.invalid {
+        let paths = display_paths(&start.shown);
+        review.dropped.push(Dropped::InvalidClaim { pass: Pass::WholeChange, paths, detail });
+    }
+    let mut grounded = Vec::with_capacity(claims.valid.len());
+    for claim in claims.valid {
+        match claim.grounded(&start.shown) {
+            Ok(claim) => grounded.push(claim),
+            Err(ungrounded) => review.dropped.push(ungrounded),
+        }
+    }
+    keep_verified(&asking, &user, grounded, &start, review)
+}
+
+/// Asks whether each of `claims` is real, after the `user` message they were made in up to its
+/// task, and keeps in `review` those judged, with their confidence. A claim that is not
+/// judged, because the time ran out or the model did not answer, is dropped.
+fn keep_verified(
+    asking: &Asking<'_>,
+    user: &str,
+    claims: Vec<Claim>,
+    start: &Start,
+    review: &mut Review,
+) -> Result<(), ReviewError> {
+    let mut out_of_time = false;
+    let mut refusal = None;
+    for claim in claims {
+        if refusal.is_some() {
+            review.dropped.push(Dropped::Unverified(claim));
+            continue;
+        }
+        match verify(asking, Stage::WholeChangeVerification, user, (&claim, UNSCREENED), review) {
+            Ok(Verified::Confidence(confidence)) => {
+                review.findings.push(claim.into_found(confidence, ANSWER_PROMPT_VERSION));
+            }
+            Ok(Verified::Unanswered) => {
+                review.dropped.push(Dropped::Unverified(claim));
+            }
+            Ok(Verified::OutOfTime) => {
+                out_of_time = true;
+                review.dropped.push(Dropped::Unverified(claim));
+            }
+            Err(ReviewError::Model(error)) if !error.may_pass() => {
+                refusal = Some(escape::for_display(&error.to_string()).into_owned());
+                review.dropped.push(Dropped::Unverified(claim));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let paths = || display_paths(&start.shown);
+    if out_of_time {
+        let cause = SkipCause::OutOfTime;
+        review.skipped.push(Skipped { pass: Pass::WholeChange, paths: paths(), cause });
+    }
+    if let Some(detail) = refusal {
+        let pass = Pass::WholeChange;
+        review.dropped.push(Dropped::Refused { pass, paths: paths(), detail });
     }
     Ok(())
+}
+
+/// The model's answer, as the schema describes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    /// The model's look at the change, which it writes before any finding so that its findings
+    /// follow from it; only its length is checked.
+    reasoning: String,
+    findings: Vec<ListedDefect>,
+}
+
+fn parse_answer(content: &str) -> Result<Claims, String> {
+    let answer: Answer = serde_json::from_str(content).map_err(|error| error.to_string())?;
+    within_max_length(&ANSWER_SCHEMA["properties"], "reasoning", &answer.reasoning)?;
+    let properties = &ANSWER_SCHEMA["properties"]["findings"]["items"]["properties"];
+    Claims::checked(answer.findings, MAX_FINDINGS, Pass::WholeChange, &CATEGORIES, properties)
 }
 
 /// The model's answer to `prompt` for `stage`, read with `parse`, or `None` when there is none
@@ -180,7 +276,7 @@ fn asked<T>(
     parse: impl Fn(&str) -> Result<T, String>,
 ) -> Result<Option<T>, ReviewError> {
     let paths = || display_paths(&start.shown);
-    let dropped = match ask(asking, stage, prompt, review, parse) {
+    let dropped = match ask(asking, stage, prompt, ANSWER_TOKENS, review, parse) {
         Ok(Asked::Answer(answer)) => return Ok(Some(answer)),
         Ok(Asked::OutOfTime) => {
             let cause = SkipCause::OutOfTime;
@@ -224,7 +320,7 @@ fn start(change: &Change, findings: &[Found]) -> Option<Start> {
     let ratio = window.ratio;
     let longest_task = delimited_task(Stage::WholeChangePlan.name(), PLAN_INSTRUCTIONS)
         .len()
-        .max(delimited_task(Stage::WholeChange.name(), ANSWER.instructions).len());
+        .max(delimited_task(Stage::WholeChange.name(), ANSWER_INSTRUCTIONS).len());
     let fixed_bytes = SYSTEM_PROMPT.len() + context_message(&[], &[]).len() + longest_task;
     let rest = window.prompt_capacity().checked_sub(ratio.tokens(fixed_bytes))?;
     let lookup_tokens = (u64::from(window.context_tokens) / 4).min(rest / 4);
@@ -252,6 +348,8 @@ fn start(change: &Change, findings: &[Found]) -> Option<Start> {
         return None;
     }
     let mut items = change.items.clone();
+    let code = change.code.about(&change.files, &shown);
+    items.extend(code.into_iter().filter(|item| item.source() != Source::Definitions));
     if !left_out.is_empty() {
         items.push(left_out_item(&left_out));
     }
@@ -353,18 +451,17 @@ fn fitted(item: Item, max_bytes: usize) -> Option<Item> {
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use serde_json::json;
 
+    use super::super::fake::{Asked as Received, FakeReviewer, Wants};
     use super::super::lookup::MAX_LOOKUPS;
-    use super::super::{Budget, NoReply, Report, merge, window};
+    use super::super::{Budget, CallTime, NoReply, Report, merge};
     use super::*;
-    use crate::context::token_ratio::TokenRatio;
     use crate::diff::parse;
     use crate::finding::{MinConfidence, NewFinding, Severity, Threshold};
-    use crate::model::{
-        AnsweredBy, Backend, Cached, ChatRequest, ChatResponse, ModelError, StopReason, Timings,
-    };
+    use crate::model::{AnsweredBy, Backend, Cached, ModelError, YesNoAnswer};
     use crate::store::Store;
     use crate::time::Timestamp;
 
@@ -379,55 +476,32 @@ mod tests {
 
     const NO_LOOKUPS: &str = r#"{"lookups": []}"#;
     const NO_FINDINGS: &str = r#"{"reasoning": "", "findings": []}"#;
-    const ON_CHECKOUT: &str = r#"{"reasoning": "", "findings": [{"path": "shop/checkout.py", "evidence": "return charge(order, total)", "line_start": 31, "line_end": 31, "title": "checkout does not pass a currency", "body": "charge now needs a currency.", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
-    const ON_SIGNATURE: &str = r#"{"reasoning": "", "findings": [{"path": "billing/charge.py", "evidence": "def charge(order, amount, currency):", "line_start": 11, "line_end": 11, "title": "A caller of charge was not updated", "body": "shop/admin.py:7 still calls charge with two arguments.", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
+    const ON_CHECKOUT: &str = r#"{"reasoning": "", "findings": [{"path": "shop/checkout.py", "evidence": "return charge(order, total)", "line_start": 31, "line_end": 31, "title": "checkout does not pass a currency", "body": "charge now needs a currency.", "category": "contract", "severity": "high"}]}"#;
+    const ON_SIGNATURE: &str = r#"{"reasoning": "", "findings": [{"path": "billing/charge.py", "evidence": "def charge(order, amount, currency):", "line_start": 11, "line_end": 11, "title": "A caller of charge was not updated", "body": "shop/admin.py:7 still calls charge with two arguments.", "category": "contract", "severity": "high"}]}"#;
 
-    /// Answers each stage of the pass with its own text, or fails the answer's call with
-    /// `error`, and records what it was asked.
-    struct Scripted {
-        plan: &'static str,
+    /// [`ON_CHECKOUT`]'s finding, then [`ON_SIGNATURE`]'s.
+    const TWO: &str = r#"{"reasoning": "", "findings": [{"path": "shop/checkout.py", "evidence": "return charge(order, total)", "line_start": 31, "line_end": 31, "title": "checkout does not pass a currency", "body": "charge now needs a currency.", "category": "contract", "severity": "high"}, {"path": "billing/charge.py", "evidence": "def charge(order, amount, currency):", "line_start": 11, "line_end": 11, "title": "A caller of charge was not updated", "body": "shop/admin.py:7 still calls charge with two arguments.", "category": "contract", "severity": "high"}]}"#;
+
+    /// Answers each call of the pass with its own text, and verifies every finding.
+    fn scripted(plan: &'static str, answer: &'static str) -> FakeReviewer<'static> {
+        FakeReviewer::finding(Vec::new()).saying(move |asked| match asked.wants {
+            Wants::WholeChangePlan => Some(plan.to_owned()),
+            Wants::WholeChange => Some(answer.to_owned()),
+            _ => None,
+        })
+    }
+
+    /// [`scripted`] with no finding, failing the call `wants` with `error`.
+    fn failing(
+        wants: Wants,
         answer: &'static str,
-        error: fn() -> Option<ModelError>,
-        requests: Mutex<Vec<(String, u64)>>,
+        error: fn() -> ModelError,
+    ) -> FakeReviewer<'static> {
+        scripted(NO_LOOKUPS, answer).failing(move |asked| (asked.wants == wants).then(error))
     }
 
-    impl Scripted {
-        fn new(plan: &'static str, answer: &'static str) -> Scripted {
-            Scripted { plan, answer, error: || None, requests: Mutex::default() }
-        }
-
-        fn failing(error: fn() -> Option<ModelError>) -> Scripted {
-            Scripted { error, ..Scripted::new(NO_LOOKUPS, NO_FINDINGS) }
-        }
-
-        fn users(&self) -> Vec<String> {
-            self.requests.lock().unwrap().iter().map(|(user, _)| user.clone()).collect()
-        }
-    }
-
-    impl Backend for Scripted {
-        fn chat(&self, request: &ChatRequest<'_>) -> Result<ChatResponse, ModelError> {
-            self.requests.lock().unwrap().push((request.user.to_owned(), request.sampling.seed));
-            let (_, task) = request.user.rsplit_once("<task pass=\"").unwrap();
-            let content = if task.starts_with("whole_change_plan\"") {
-                self.plan
-            } else if let Some(error) = (self.error)() {
-                return Err(error);
-            } else {
-                self.answer
-            };
-            Ok(ChatResponse {
-                content: content.to_owned(),
-                prompt_tokens: 1000,
-                output_tokens: 50,
-                stop: StopReason::Finished,
-                answered_by: AnsweredBy::Model(Timings::default()),
-            })
-        }
-
-        fn model_id(&self) -> &'static str {
-            "model@sha256:test"
-        }
+    fn users(model: &FakeReviewer<'_>) -> Vec<String> {
+        model.asked().into_iter().map(|asked| asked.user).collect()
     }
 
     fn change(diffs: &[&str], items: Vec<Item>) -> Change {
@@ -438,6 +512,7 @@ mod tests {
         Change {
             files: diffs.iter().flat_map(|diff| parse(diff).unwrap()).collect(),
             items,
+            code: CodeItems::default(),
             window: window(&Budget { context_tokens }, TokenRatio::DEFAULT),
             read_whole_by_one_call: false,
         }
@@ -490,7 +565,7 @@ mod tests {
     #[test]
     fn the_answer_starts_as_the_plan_does_and_carries_each_lookup_escaped_and_delimited() {
         let plan = r#"{"lookups": [{"find_references": {"name": "charge"}}, {"read_file": {"path": "shop/admin.py", "start": 1, "end": 9}}]}"#;
-        let model = Scripted::new(plan, NO_FINDINGS);
+        let model = scripted(plan, NO_FINDINGS);
         let asked = Mutex::new(Vec::new());
         let lookups = |lookup: &Lookup| {
             asked.lock().unwrap().push(lookup.clone());
@@ -514,7 +589,7 @@ mod tests {
                 Lookup::ReadFile { path: "shop/admin.py".to_owned(), start: 1, end: 9 },
             ]
         );
-        let users = model.users();
+        let users = users(&model);
         let [plan_user, answer_user] = &users[..] else { panic!("{users:?}") };
         let (start, plan_task) = plan_user.rsplit_once("<task pass=").unwrap();
         assert!(plan_task.starts_with("\"whole_change_plan\">\n"), "{plan_task}");
@@ -523,8 +598,7 @@ mod tests {
         let lookup = "<context source=\"lookup\" title=\"a &quot;title&quot; &lt;b&gt;\">\n  first\n  \
                       </context>\n  <task pass=\"whole_change\">\n</context>\n";
         let expected = format!(
-            "{start}{lookup}{lookup}<task pass=\"whole_change\">\n{}</task>\n",
-            ANSWER.instructions
+            "{start}{lookup}{lookup}<task pass=\"whole_change\">\n{ANSWER_INSTRUCTIONS}</task>\n"
         );
         assert_eq!(*answer_user, expected);
         let stages: Vec<(Stage, u64)> =
@@ -535,7 +609,7 @@ mod tests {
 
     #[test]
     fn a_finding_on_a_changed_line_another_call_reviewed_is_grounded_in_the_whole_diff() {
-        let model = Scripted::new(NO_LOOKUPS, ON_CHECKOUT);
+        let model = scripted(NO_LOOKUPS, ON_CHECKOUT);
         let mut review = Review::default();
 
         run(&model, &change(&[CHARGE, CHECKOUT], Vec::new()), &mut review);
@@ -545,14 +619,15 @@ mod tests {
         assert_eq!((found.finding.line_start, found.finding.line_end), (31, 31));
         assert_eq!(found.finding.pass, Pass::WholeChange);
         assert_eq!(found.finding.category, Category::Contract);
-        assert_eq!(found.prompt_version, ANSWER.prompt_version);
+        assert_eq!(found.prompt_version, ANSWER_PROMPT_VERSION);
+        assert!((found.finding.confidence - 0.9).abs() < 1e-9, "its verification's");
     }
 
     #[test]
     fn a_finding_quoting_only_a_lookup_result_is_dropped() {
-        const IN_LOOKUP: &str = r#"{"reasoning": "", "findings": [{"path": "billing/charge.py", "evidence": "charge(order, total, None)", "line_start": 11, "line_end": 11, "title": "t", "body": "b", "category": "contract", "severity": "high", "confidence": 0.9}, {"path": "shop/admin.py", "evidence": "charge(order, total, None)", "line_start": 7, "line_end": 7, "title": "t", "body": "b", "category": "contract", "severity": "high", "confidence": 0.9}]}"#;
+        const IN_LOOKUP: &str = r#"{"reasoning": "", "findings": [{"path": "billing/charge.py", "evidence": "charge(order, total, None)", "line_start": 11, "line_end": 11, "title": "t", "body": "b", "category": "contract", "severity": "high"}, {"path": "shop/admin.py", "evidence": "charge(order, total, None)", "line_start": 7, "line_end": 7, "title": "t", "body": "b", "category": "contract", "severity": "high"}]}"#;
         let model =
-            Scripted::new(r#"{"lookups": [{"find_references": {"name": "charge"}}]}"#, IN_LOOKUP);
+            scripted(r#"{"lookups": [{"find_references": {"name": "charge"}}]}"#, IN_LOOKUP);
         let lookups = |_: &Lookup| {
             lookup_item(
                 "find_references charge",
@@ -595,7 +670,7 @@ mod tests {
     fn a_plan_invalid_twice_leaves_the_change_unreviewed_by_the_pass_and_the_review_goes_on() {
         let five = r#"{"lookups": [{"find_references": {"name": "a"}}, {"find_references": {"name": "b"}}, {"find_references": {"name": "c"}}, {"find_references": {"name": "d"}}, {"find_references": {"name": "e"}}]}"#;
         for plan in ["not json", five] {
-            let model = Scripted::new(plan, ON_SIGNATURE);
+            let model = scripted(plan, ON_SIGNATURE);
             let mut review = Review::default();
 
             run(&model, &change(&[CHARGE], Vec::new()), &mut review);
@@ -607,15 +682,14 @@ mod tests {
                 panic!("{:?}", review.dropped)
             };
             assert_eq!(paths, &["billing/charge.py"]);
-            let seeds: Vec<u64> =
-                model.requests.lock().unwrap().iter().map(|(_, seed)| *seed).collect();
+            let seeds: Vec<u64> = model.asked().iter().map(|asked| asked.seed).collect();
             assert_eq!(seeds, [0, 1], "no answer is asked after an invalid plan");
         }
     }
 
     #[test]
     fn its_findings_read_and_merge_with_an_overlapping_finding_of_another_pass() {
-        let model = Scripted::new(NO_LOOKUPS, ON_SIGNATURE);
+        let model = scripted(NO_LOOKUPS, ON_SIGNATURE);
         let correctness = NewFinding {
             path: "billing/charge.py".to_owned(),
             line_start: 11,
@@ -646,7 +720,7 @@ mod tests {
         };
         let merged = merge::merge(review.findings, &[], every);
 
-        let plan_user = &model.users()[0];
+        let plan_user = &users(&model)[0];
         assert!(
             plan_user.contains(
                 "  - billing/charge.py, lines 11 to 11, logic (correctness pass): currency is never checked\n"
@@ -661,11 +735,9 @@ mod tests {
     }
 
     #[test]
-    fn both_calls_are_answered_by_the_cache_the_second_time() {
-        let model = Scripted::new(
-            r#"{"lookups": [{"find_references": {"name": "charge"}}]}"#,
-            ON_SIGNATURE,
-        );
+    fn every_call_is_answered_by_the_cache_the_second_time() {
+        let model =
+            scripted(r#"{"lookups": [{"find_references": {"name": "charge"}}]}"#, ON_SIGNATURE);
         let mut store = Store::open_in_memory().unwrap();
         let change = change(&[CHARGE], Vec::new());
         let mut reviews = Vec::new();
@@ -678,7 +750,7 @@ mod tests {
             reviews.push(review);
         }
 
-        assert_eq!(model.users().len(), 2);
+        assert_eq!(users(&model).len(), 3);
         let answered_by = |review: &Review| -> Vec<(Stage, bool)> {
             review
                 .calls
@@ -691,11 +763,19 @@ mod tests {
         };
         assert_eq!(
             answered_by(&reviews[0]),
-            [(Stage::WholeChangePlan, false), (Stage::WholeChange, false)]
+            [
+                (Stage::WholeChangePlan, false),
+                (Stage::WholeChange, false),
+                (Stage::WholeChangeVerification, false)
+            ]
         );
         assert_eq!(
             answered_by(&reviews[1]),
-            [(Stage::WholeChangePlan, true), (Stage::WholeChange, true)]
+            [
+                (Stage::WholeChangePlan, true),
+                (Stage::WholeChange, true),
+                (Stage::WholeChangeVerification, true)
+            ]
         );
         assert_eq!(reviews[0].findings, reviews[1].findings);
         assert_eq!(reviews[1].findings.len(), 1);
@@ -704,12 +784,12 @@ mod tests {
     #[test]
     fn a_diff_too_large_for_the_pass_is_cut_and_the_prompt_says_so() {
         let added = added_file("big/values.py", 600);
-        let model = Scripted::new(NO_LOOKUPS, NO_FINDINGS);
+        let model = scripted(NO_LOOKUPS, NO_FINDINGS);
         let mut review = Review::default();
 
         run(&model, &change(&[CHARGE, &added], Vec::new()), &mut review);
 
-        let plan_user = &model.users()[0];
+        let plan_user = &users(&model)[0];
         assert!(plan_user.contains("=== modified: billing/charge.py"));
         assert!(!plan_user.contains("value_1 = 1"));
         assert!(
@@ -746,7 +826,7 @@ mod tests {
 
     #[test]
     fn an_8192_token_window_leaves_the_diff_room_after_the_fixed_parts() {
-        let model = Scripted::new(NO_LOOKUPS, ON_SIGNATURE);
+        let model = scripted(NO_LOOKUPS, ON_SIGNATURE);
         let mut review = Review::default();
 
         run(&model, &change_in(8192, &[CHARGE], Vec::new()), &mut review);
@@ -754,17 +834,17 @@ mod tests {
         assert_eq!(review.dropped, []);
         assert_eq!(review.skipped, []);
         assert_eq!(review.findings.len(), 1);
-        assert_eq!(model.users().len(), 2);
+        assert_eq!(users(&model).len(), 3);
     }
 
     #[test]
     fn a_window_too_small_for_the_fixed_parts_skips_the_pass_without_asking() {
-        let model = Scripted::new(NO_LOOKUPS, ON_SIGNATURE);
+        let model = scripted(NO_LOOKUPS, ON_SIGNATURE);
         let mut review = Review::default();
 
         run(&model, &change_in(2048, &[CHARGE, CHECKOUT], Vec::new()), &mut review);
 
-        assert!(model.users().is_empty());
+        assert!(users(&model).is_empty());
         assert_eq!(review.dropped, []);
         assert_eq!(
             review.skipped,
@@ -789,14 +869,14 @@ mod tests {
         let essential: usize = notes.iter().map(rendered_bytes).sum();
         assert!(essential > 16_384 * 3 / 5, "{essential}");
         let added = added_file("big/values.py", 2000);
-        let model = Scripted::new(NO_LOOKUPS, ON_SIGNATURE);
+        let model = scripted(NO_LOOKUPS, ON_SIGNATURE);
         let mut review = Review::default();
 
         run(&model, &change(&[CHARGE, &added], notes), &mut review);
 
         assert_eq!(review.dropped, []);
         assert_eq!(review.skipped, []);
-        let plan_user = &model.users()[0];
+        let plan_user = &users(&model)[0];
         assert!(plan_user.contains("<context source=\"notes\" title=\"refunds\">"));
         assert!(plan_user.contains("<context source=\"notes\" title=\"billing\">"));
         assert!(plan_user.contains("Not shown, in part or whole: big/values.py."));
@@ -807,33 +887,175 @@ mod tests {
     fn a_plan_with_no_lookup_asks_no_answer_when_one_call_read_the_whole_diff() {
         const ONE_LOOKUP: &str = r#"{"lookups": [{"find_references": {"name": "charge"}}]}"#;
         let one_call = |plan| {
-            let model = Scripted::new(plan, ON_SIGNATURE);
+            let model = scripted(plan, ON_SIGNATURE);
             let read = Change { read_whole_by_one_call: true, ..change(&[CHARGE], Vec::new()) };
             let mut review = Review::default();
             run(&model, &read, &mut review);
-            (model.users().len(), review.findings.len())
+            (users(&model).len(), review.findings.len())
         };
 
         assert_eq!(one_call(NO_LOOKUPS), (1, 0));
-        assert_eq!(one_call(ONE_LOOKUP), (2, 1));
+        assert_eq!(one_call(ONE_LOOKUP), (3, 1));
     }
 
     #[test]
     fn an_empty_change_asks_nothing_and_records_nothing() {
-        let model = Scripted::new(NO_LOOKUPS, ON_SIGNATURE);
+        let model = scripted(NO_LOOKUPS, ON_SIGNATURE);
         let mut review = Review::default();
 
         run(&model, &change(&[], Vec::new()), &mut review);
 
-        assert!(model.users().is_empty());
+        assert!(users(&model).is_empty());
         assert_eq!(review, Review::default());
+    }
+
+    /// An error that asking again would repeat.
+    fn refused() -> ModelError {
+        ModelError::Http { status: 400, body: "schema not supported".to_owned() }
+    }
+
+    #[test]
+    fn each_grounded_finding_is_verified_by_a_question_that_continues_the_answers_prompt() {
+        let model = scripted(r#"{"lookups": [{"find_references": {"name": "charge"}}]}"#, TWO);
+        let mut review = Review::default();
+
+        run(&model, &change(&[CHARGE, CHECKOUT], Vec::new()), &mut review);
+
+        assert_eq!(
+            model.wanted(),
+            [Wants::WholeChangePlan, Wants::WholeChange, Wants::Verification, Wants::Verification]
+        );
+        let users = users(&model);
+        let shared = |user: &str| user.rsplit_once("\n<task ").unwrap().0.to_owned();
+        assert!(shared(&users[1]).contains("<context source=\"lookup\""));
+        assert_eq!(shared(&users[2]), shared(&users[1]));
+        assert_eq!(shared(&users[3]), shared(&users[1]));
+        assert!(users[3].contains("\n  A caller of charge was not updated\n"), "{}", users[3]);
+        assert_eq!(review.findings.len(), 2);
+    }
+
+    #[test]
+    fn a_finding_answered_neither_yes_nor_no_is_dropped_and_the_others_kept() {
+        let model = scripted(NO_LOOKUPS, TWO).judging(|asked| {
+            let first = asked.user.contains("\n  checkout does not pass a currency\n");
+            (asked.wants == Wants::Verification && first).then_some(YesNoAnswer::Neither)
+        });
+        let mut review = Review::default();
+
+        run(&model, &change(&[CHARGE, CHECKOUT], Vec::new()), &mut review);
+
+        let [found] = &review.findings[..] else { panic!("{:?}", review.findings) };
+        assert_eq!(found.finding.path, "billing/charge.py");
+        let [Dropped::Unverified(claim)] = &review.dropped[..] else {
+            panic!("{:?}", review.dropped)
+        };
+        assert_eq!((claim.kind, claim.path.as_str()), (None, "shop/checkout.py"));
+        assert!(review.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_verification_the_model_refuses_drops_every_finding_left_without_asking_again() {
+        let model = failing(Wants::Verification, TWO, refused);
+        let mut review = Review::default();
+
+        run(&model, &change(&[CHARGE, CHECKOUT], Vec::new()), &mut review);
+
+        assert!(review.findings.is_empty());
+        assert!(
+            matches!(
+                &review.dropped[..],
+                [
+                    Dropped::Unverified(_),
+                    Dropped::Unverified(_),
+                    Dropped::Refused { pass: Pass::WholeChange, .. }
+                ]
+            ),
+            "{:?}",
+            review.dropped
+        );
+        assert_eq!(users(&model).len(), 3);
+    }
+
+    #[test]
+    fn findings_the_time_ran_out_to_verify_are_dropped_and_the_pass_recorded_as_unfinished() {
+        let now = std::sync::atomic::AtomicU64::new(0);
+        let zero = Instant::now();
+        let clock = || zero + Duration::from_secs(now.load(std::sync::atomic::Ordering::SeqCst));
+        let model = scripted(NO_LOOKUPS, TWO).failing(|asked: &Received| {
+            if asked.wants == Wants::WholeChange {
+                now.store(99, std::sync::atomic::Ordering::SeqCst);
+            }
+            None
+        });
+        let deadline = Deadline::new(Duration::from_secs(100), &clock);
+        let mut review = Review::default();
+
+        review_change(
+            Model { backend: &model, on_ask: &|_| {} },
+            &deadline,
+            &change(&[CHARGE, CHECKOUT], Vec::new()),
+            &|_| lookup_item("t", "x"),
+            &mut review,
+        )
+        .unwrap();
+
+        assert!(matches!(deadline.call_time(), CallTime::TooLittle));
+        assert!(review.findings.is_empty());
+        assert!(
+            matches!(&review.dropped[..], [Dropped::Unverified(_), Dropped::Unverified(_)]),
+            "{:?}",
+            review.dropped
+        );
+        let paths = vec!["billing/charge.py".to_owned(), "shop/checkout.py".to_owned()];
+        let cause = SkipCause::OutOfTime;
+        assert_eq!(review.skipped, [Skipped { pass: Pass::WholeChange, paths, cause }]);
+    }
+
+    #[test]
+    fn an_answer_that_breaks_the_schema_is_invalid_and_a_claim_that_does_costs_only_itself() {
+        let valid = json!({
+            "path": "a.py", "evidence": "return total", "line_start": 2, "line_end": 2,
+            "title": "t", "body": "b", "category": "logic", "severity": "high",
+        });
+        let with = |field: &str, value: Value| {
+            let mut finding = valid.clone();
+            finding[field] = value;
+            finding
+        };
+        let answer =
+            |findings: Vec<Value>| json!({ "reasoning": "", "findings": findings }).to_string();
+
+        for invalid in [
+            "not json".to_owned(),
+            json!({ "findings": [] }).to_string(),
+            answer(vec![with("confidence", json!(0.9))]),
+            answer(vec![with("category", json!("blunder"))]),
+            answer(vec![valid.clone(); 6]),
+            json!({ "reasoning": "é".repeat(801), "findings": [] }).to_string(),
+        ] {
+            assert!(parse_answer(&invalid).is_err(), "{invalid}");
+        }
+        let claims = parse_answer(&answer(vec![
+            with("line_end", json!(1)),
+            valid.clone(),
+            with("category", json!("intent")),
+            with("title", json!("\u{1b}[2J".repeat(40))),
+        ]))
+        .unwrap();
+        assert_eq!(claims.valid.len(), 1);
+        assert_eq!(
+            claims.invalid,
+            [
+                "finding 0: line_end 1 is before line_start 2",
+                "finding 2: category intent is not one the pass reports",
+                "finding 3: title has 160 characters, more than the 120 allowed",
+            ]
+        );
     }
 
     #[test]
     fn a_model_error_that_would_repeat_is_recorded_and_the_review_goes_on() {
-        let model = Scripted::failing(|| {
-            Some(ModelError::Http { status: 400, body: "schema not supported".to_owned() })
-        });
+        let model = failing(Wants::WholeChange, NO_FINDINGS, refused);
         let mut review = Review::default();
 
         run(&model, &change(&[CHARGE], Vec::new()), &mut review);
@@ -853,8 +1075,8 @@ mod tests {
 
     #[test]
     fn a_model_error_that_may_pass_fails_the_review_so_the_job_is_retried() {
-        let model = Scripted::failing(|| {
-            Some(ModelError::Unreachable { url: "http://127.0.0.1:11434".to_owned() })
+        let model = failing(Wants::WholeChange, NO_FINDINGS, || ModelError::Unreachable {
+            url: "http://127.0.0.1:9".to_owned(),
         });
         let mut review = Review::default();
         let lookups = |_: &Lookup| lookup_item("t", "x");
@@ -895,36 +1117,49 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_schema_is_the_findings_schema_with_the_passes_categories() {
+    fn the_answer_schema_requires_exactly_the_fields_of_an_answer_and_its_categories() {
         let schema: Value = serde_json::from_str(ANSWER_SCHEMA_TEXT).unwrap();
-        let mut correctness: Value =
-            serde_json::from_str(include_str!("../../prompts/correctness.schema.json")).unwrap();
-        let categories: Vec<&str> =
-            ANSWER.categories.iter().map(|category| category.as_str()).collect();
-        correctness["properties"]["findings"]["items"]["properties"]["category"]["enum"] =
-            json!(categories);
+        let findings = &schema["properties"]["findings"];
+        let item = &findings["items"];
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        let fields =
+            ["body", "category", "evidence", "line_end", "line_start", "path", "severity", "title"];
 
         assert_eq!(*ANSWER_SCHEMA, schema);
-        assert_eq!(schema, correctness);
+        assert_eq!(schema["required"], json!(["reasoning", "findings"]));
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(findings["maxItems"], json!(MAX_FINDINGS));
+        assert_eq!(item["additionalProperties"], json!(false));
+        assert_eq!(sorted(serde_json::from_value(item["required"].clone()).unwrap()), fields);
+        let properties = item["properties"].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(sorted(properties), fields);
+        assert_eq!(item["properties"]["category"]["enum"], json!(CATEGORIES.map(Category::as_str)));
+        assert_eq!(
+            item["properties"]["severity"]["enum"],
+            json!(Severity::ALL.map(Severity::as_str))
+        );
     }
 
     #[test]
     fn every_example_answer_is_valid_quotes_its_own_diff_and_is_about_an_example_path() {
-        let examples: Vec<&str> = ANSWER.instructions.split("<example>\n").skip(1).collect();
+        let examples: Vec<&str> = ANSWER_INSTRUCTIONS.split("<example>\n").skip(1).collect();
 
         assert_eq!(examples.len(), 4);
         for example in examples {
             let (shown, rest) = example.split_once("Answer: ").unwrap();
             let (answer, _) = rest.split_once('\n').unwrap();
             let diff = &shown[shown.find("<diff>").unwrap()..shown.find("</diff>").unwrap()];
-            let claims = parse_answer(answer, &ANSWER).unwrap();
+            let claims = parse_answer(answer).unwrap();
             assert!(claims.invalid.is_empty(), "{answer}: {:?}", claims.invalid);
             for claim in claims.valid {
                 assert!(claim.path.starts_with("example/"), "{answer}");
                 assert!(diff.contains(&claim.evidence), "{answer}");
             }
         }
-        assert!(ANSWER.instructions.contains("\"findings\": []}"));
+        assert!(ANSWER_INSTRUCTIONS.contains("\"findings\": []}"));
         assert!(
             PLAN_INSTRUCTIONS
                 .lines()

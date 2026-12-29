@@ -1,6 +1,6 @@
 //! The job queue: idempotent enqueueing, priorities, retries and cancellation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::agent::Agent;
 use crate::closed_set;
 use crate::escape;
+use crate::finding::Pass;
 use crate::git::{CommitId, Snapshot};
 use crate::review::Triage;
 use crate::store::{Store, StoreError};
@@ -18,10 +19,24 @@ use crate::time::Timestamp;
 
 /// Raised when a change to the review pipeline should make already-reviewed targets be
 /// reviewed again: jobs are unique per pipeline version.
-pub(crate) const PIPELINE_VERSION: u32 = 8;
+pub(crate) const PIPELINE_VERSION: u32 = 12;
 
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+
+/// How long the review of a commit made by an agent's command waits for the agent's own hook
+/// to report the session's transcript, which it does only once the whole command has ended.
+/// Long enough for a push after the commit; a longer command is better reviewed while it runs.
+const TRANSCRIPT_WAIT: Duration = Duration::from_secs(10);
+
+/// How many runs of a job the model server may fail before the job fails for good, after
+/// about 11 minutes of waits between them: a server that answers but never manages a review
+/// would otherwise have it tried again for ever.
+const MAX_MODEL_FAILURES: u32 = 8;
+
+/// How many more times a commit a hosted model refused that often is tried once it answers again:
+/// a backlog can reach the usage limit again, but a commit that always fails must end.
+const MAX_CATCH_UPS: u32 = 4;
 
 const JOB_COLUMNS: &str = "id, repo_id, worktree, target_kind, target, priority, state, attempts, \
                            agent, session, transcript, error";
@@ -96,7 +111,7 @@ impl Target {
         }
     }
 
-    fn decode(kind: &str, target: &str) -> Result<Target, String> {
+    pub(crate) fn decode(kind: &str, target: &str) -> Result<Target, String> {
         let invalid = |reason: &dyn fmt::Display| format!("{kind} target `{target}`: {reason}");
         let halves = || target.split_once("..").ok_or_else(|| invalid(&"expected `base..head`"));
         match kind {
@@ -223,6 +238,17 @@ impl Request {
 }
 
 impl NewJob {
+    /// When a review of this job may start: at once, unless a report with the transcript of
+    /// the agent's session should follow soon, because git reported a commit of Claude
+    /// Code's, the only agent whose transcript a review reads.
+    fn due(&self, has_transcript: bool, now: Timestamp) -> Timestamp {
+        let expects_transcript = !has_transcript
+            && self.requested == Request::Event
+            && self.agent == Some(Agent::Claude)
+            && matches!(self.target, Target::Commit(_));
+        if expects_transcript { now.saturating_add(TRANSCRIPT_WAIT) } else { now }
+    }
+
     /// The states of an existing job with the same target that this request puts back in
     /// the queue. A snapshot revives a cancelled job because the worktree has returned to a
     /// state whose review was cancelled.
@@ -303,12 +329,40 @@ pub struct JobCost {
 /// How many jobs are in each state that needs attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobCounts {
-    /// Waiting to run, including those waiting for a retry.
+    /// Waiting to run, including those waiting for a retry or for their agent's report.
     pub queued: u32,
+    /// Those of the queued that failed at least once and wait for a retry.
+    pub retrying: u32,
     /// Being reviewed now.
     pub running: u32,
-    /// Ended with an error.
+    /// Ended with an error, and what they review was not reviewed since.
     pub failed: u32,
+}
+
+/// A failure of a job, as [`last_problem`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// What the job reviews.
+    pub target: Target,
+    /// Absolute path of the worktree it came from.
+    pub worktree: PathBuf,
+    /// When it failed, or was last put back in the queue since.
+    pub at: Timestamp,
+    /// Why it failed the last time, unless the database does not say.
+    pub error: Option<String>,
+    /// Whether it is tried again.
+    pub next: NextTry,
+}
+
+/// When a job that failed is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextTry {
+    /// It failed for good, until you ask for the review again.
+    Never,
+    /// It runs again now.
+    Now,
+    /// It is due at this time, and runs then or when the engine is next free.
+    At(Timestamp),
 }
 
 /// Why a queue operation failed.
@@ -400,9 +454,55 @@ pub fn find_repo(store: &Store, git_dir: &Path) -> Result<Option<RepoId>, QueueE
     Ok(id.map(RepoId))
 }
 
+/// The git common directory of `repo`.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn git_dir(store: &Store, repo: RepoId) -> Result<PathBuf, StoreError> {
+    store.read(|conn| {
+        Ok(conn.query_row("SELECT git_dir FROM repos WHERE id = ?1", [repo.0], |row| {
+            row.get::<_, String>(0).map(PathBuf::from)
+        })?)
+    })
+}
+
+/// The git common directory of every registered repository.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn git_dirs(store: &Store) -> Result<Vec<PathBuf>, StoreError> {
+    store.read(|conn| {
+        Ok(conn
+            .prepare("SELECT git_dir FROM repos ORDER BY id")?
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Whether any review of `repo` has finished.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub fn has_reviewed(store: &Store, repo: RepoId) -> Result<bool, QueueError> {
+    Ok(store.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE repo_id = ?1 AND state = 'done')",
+            [repo.0],
+            |row| row.get(0),
+        )?)
+    })?)
+}
+
 /// Adds a job, or merges it into the existing job for the same repository, target and
 /// pipeline version. A snapshot job also cancels every other queued snapshot job from the
 /// same worktree.
+///
+/// A job without a transcript takes the one its agent's session reported before. While a
+/// commit of Claude Code's has none, its job is due 10 seconds from now, or as soon as a
+/// request of an agent's or yours that need not wait merges into it.
 ///
 /// # Errors
 ///
@@ -411,6 +511,50 @@ pub fn find_repo(store: &Store, git_dir: &Path) -> Result<Option<RepoId>, QueueE
 pub fn enqueue(store: &mut Store, job: &NewJob, now: Timestamp) -> Result<Enqueued, QueueError> {
     let paths = JobPaths::of(job)?;
     Ok(store.write(|tx| Ok(enqueue_in(tx, job, paths, now)?))?)
+}
+
+/// Gives `transcript`, which `agent` reported for its session `session`, to every unfinished
+/// job of that session that has none, and makes those that waited for it due.
+///
+/// # Errors
+///
+/// Fails if `transcript` is not UTF-8 or the database fails.
+pub(crate) fn share_transcript(
+    store: &mut Store,
+    agent: Agent,
+    session: &str,
+    transcript: &Path,
+    now: Timestamp,
+) -> Result<(), QueueError> {
+    let transcript = utf8(transcript)?;
+    Ok(store.write(|tx| {
+        tx.execute(
+            "UPDATE jobs SET transcript = ?3,
+                 next_attempt_at = CASE WHEN state = 'queued' AND attempts = 0
+                                        THEN min(next_attempt_at, ?4) ELSE next_attempt_at END
+             WHERE state IN ('queued', 'running') AND agent = ?1 AND session = ?2
+               AND transcript IS NULL",
+            params![agent.as_str(), session, transcript, now.as_millis()],
+        )?;
+        Ok(())
+    })?)
+}
+
+/// The transcript job `id` has now, which its agent may have reported after it was claimed.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn transcript(store: &Store, id: JobId) -> Result<Option<PathBuf>, StoreError> {
+    store.read(|conn| {
+        Ok(conn
+            .query_row("SELECT transcript FROM jobs WHERE id = ?1", [id.0], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .map(PathBuf::from))
+    })
 }
 
 /// Cancels the queued snapshot jobs of `repo` that came from `worktree`, and returns them.
@@ -439,36 +583,53 @@ pub(crate) struct Replaced {
 }
 
 /// For each `(old, new)` pair whose old commit has a queued job in `repo`, cancels that job
-/// and enqueues `replacement(new)`. Both happen in one transaction, so an old commit is
-/// never cancelled without its new commit being queued. A pair whose old commit has no
-/// queued job changes nothing, and a new commit shared by several pairs is enqueued once.
-/// An old commit joined into a range that is still queued counts as queued: the range is
-/// cancelled, and the other commits it joined go back in the queue on their own.
+/// and enqueues one for the new commit in `worktree`, with the cancelled job's priority,
+/// agent, session and transcript, because a rebase does not change whose work a commit is.
+/// Both happen in one transaction, so an old commit is never cancelled without its new
+/// commit being queued. A pair whose old commit has no queued job changes nothing, and a new
+/// commit shared by several pairs is enqueued once, for the first of them. An old commit
+/// joined into a range that is still queued counts as queued: the range is cancelled, and
+/// the other commits it joined go back in the queue on their own.
 ///
 /// # Errors
 ///
-/// Fails if a replacement's worktree or transcript path is not UTF-8 or the database fails;
-/// then nothing is changed.
+/// Fails if `worktree` is not UTF-8 or the database fails; then nothing is changed.
 pub(crate) fn replace_queued_commits(
     store: &mut Store,
     repo: RepoId,
+    worktree: &Path,
     rewrites: &[(CommitId, CommitId)],
-    replacement: impl Fn(CommitId) -> NewJob,
     now: Timestamp,
 ) -> Result<Replaced, QueueError> {
     let olds: Vec<CommitId> = rewrites.iter().map(|(old, _)| old.clone()).collect();
-    let replacements: Vec<NewJob> =
-        rewrites.iter().map(|(_, new)| replacement(new.clone())).collect();
-    let paths = replacements.iter().map(JobPaths::of).collect::<Result<Vec<_>, _>>()?;
+    let worktree_text = utf8(worktree)?;
     Ok(store.write(|tx| {
         let ranges = cancel_queued_ranges_joining(tx, repo, &olds, now)?;
         let cancelled = cancel_queued_commits_in(tx, repo, &olds, now)?;
-        let replaced: HashSet<&CommitId> = cancelled.iter().map(|(_, old)| old).collect();
+        let replaced: HashMap<&CommitId, &CancelledCommit> =
+            cancelled.iter().map(|cancelled| (&cancelled.commit, cancelled)).collect();
         let mut enqueued_news = HashSet::new();
         let mut queued = Vec::new();
-        for (((old, new), job), paths) in rewrites.iter().zip(&replacements).zip(paths) {
-            if replaced.contains(old) && enqueued_news.insert(new) {
-                let enqueued = enqueue_in(tx, job, paths, now)?;
+        for (old, new) in rewrites {
+            if let Some(cancelled) = replaced.get(old)
+                && enqueued_news.insert(new)
+            {
+                let old_job = cancelled.job.as_ref();
+                let job = NewJob {
+                    repo,
+                    worktree: worktree.to_owned(),
+                    target: Target::Commit(new.clone()),
+                    priority: old_job.map_or(Priority::UserCommit, |job| job.priority),
+                    agent: old_job.and_then(|job| job.agent),
+                    session: old_job.and_then(|job| job.session.clone()),
+                    transcript: old_job.and_then(|job| job.transcript.clone()),
+                    requested: Request::Event,
+                };
+                let paths = JobPaths {
+                    worktree: worktree_text,
+                    transcript: job.transcript.as_deref().and_then(Path::to_str),
+                };
+                let enqueued = enqueue_in(tx, &job, paths, now)?;
                 let (Enqueued::New(id)
                 | Enqueued::Requeued(id)
                 | Enqueued::Merged(id)
@@ -477,7 +638,7 @@ pub(crate) fn replace_queued_commits(
                 queued.push((id, enqueued));
             }
         }
-        let cancelled = ranges.into_iter().chain(cancelled.into_iter().map(|(id, _)| id));
+        let cancelled = ranges.into_iter().chain(cancelled.iter().map(|cancelled| cancelled.id));
         Ok(Replaced { cancelled: cancelled.collect(), queued })
     })?)
 }
@@ -510,8 +671,8 @@ fn cancel_queued_ranges_joining(
     Ok(ranges)
 }
 
-/// Puts the commit jobs joined into `range` back in the queue, due at once, each to be
-/// reviewed on its own, because the range will not review them.
+/// Puts the commit jobs joined into `range` back in the queue, due at once, because the range
+/// will not review them.
 fn requeue_joined_in(tx: &Connection, range: JobId, now: Timestamp) -> rusqlite::Result<usize> {
     tx.prepare_cached(
         "UPDATE jobs SET state = 'queued', joined_into = NULL, error = NULL,
@@ -550,7 +711,13 @@ fn enqueue_in(
     paths: JobPaths<'_>,
     now: Timestamp,
 ) -> rusqlite::Result<Enqueued> {
-    let JobPaths { worktree, transcript } = paths;
+    let worktree = paths.worktree;
+    let transcript = match paths.transcript {
+        Some(transcript) => Some(transcript.to_owned()),
+        None => session_transcript(tx, job)?,
+    };
+    let transcript = transcript.as_deref();
+    let due = job.due(transcript.is_some(), now);
     let kind = job.target.kind();
     let target = job.target.encode();
     let revives = job.revives();
@@ -580,6 +747,8 @@ fn enqueue_in(
         && !forced
         && !revives_state(range_state)
     {
+        fill_in(tx, *own, job, transcript)?;
+        fill_in(tx, *range, job, transcript)?;
         return Ok(match range_state.as_str() {
             "done" => Enqueued::AlreadyDone(*range),
             "failed" | "cancelled" => Enqueued::Unchanged(*own),
@@ -590,20 +759,19 @@ fn enqueue_in(
         "INSERT INTO jobs (repo_id, worktree, target_kind, target, pipeline_version, priority,
                            state, next_attempt_at, agent, session, transcript, requested,
                            created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?14, ?7, ?7)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?16, ?8, ?9, ?10, ?14, ?7, ?7)
          ON CONFLICT (repo_id, target_kind, target, pipeline_version) DO UPDATE SET
-             priority = min(priority, excluded.priority),
-             agent = coalesce(agent, excluded.agent),
-             session = CASE WHEN session IS NULL AND (agent IS NULL OR agent = excluded.agent)
-                            THEN excluded.session ELSE session END,
-             transcript = CASE WHEN transcript IS NULL
-                                    AND (agent IS NULL OR agent = excluded.agent)
-                                    AND (session IS NULL OR session = excluded.session)
-                               THEN excluded.transcript ELSE transcript END,
              state = CASE WHEN state IN (?11, ?12, ?13) THEN 'queued' ELSE state END,
              attempts = CASE WHEN state IN (?11, ?12, ?13) THEN 0 ELSE attempts END,
+             model_failures = CASE WHEN state IN (?11, ?12, ?13) THEN 0 ELSE model_failures END,
+             error = CASE WHEN state IN (?11, ?12, ?13) THEN NULL ELSE error END,
              next_attempt_at = CASE WHEN state IN (?11, ?12, ?13)
-                                    THEN excluded.next_attempt_at ELSE next_attempt_at END,
+                                    THEN excluded.next_attempt_at
+                                    WHEN state = 'queued' AND attempts = 0
+                                         AND (excluded.agent IS NOT NULL
+                                              OR excluded.requested = 'review')
+                                    THEN min(next_attempt_at, excluded.next_attempt_at)
+                                    ELSE next_attempt_at END,
              joined_into = CASE WHEN state IN (?11, ?12, ?13) THEN NULL ELSE joined_into END,
              token_ratio = CASE WHEN ?15 AND state IN (?11, ?12, ?13)
                                 THEN NULL ELSE token_ratio END,
@@ -626,10 +794,12 @@ fn enqueue_in(
             revivable(2),
             job.requested.stored(),
             forced,
+            due.as_millis(),
         ],
         |row| row.get(0),
     )?;
     let id = JobId(id);
+    fill_in(tx, id, job, transcript)?;
     if let Target::Snapshot(_) = job.target {
         cancel_queued_snapshots_in(tx, job.repo, worktree, Some(id), now)?;
     }
@@ -640,6 +810,53 @@ fn enqueue_in(
         Some("failed" | "cancelled") => Enqueued::Unchanged(id),
         Some(_) => Enqueued::Merged(id),
     })
+}
+
+/// The transcript the agent's session of `job` reported with an earlier job, if any.
+fn session_transcript(tx: &Connection, job: &NewJob) -> rusqlite::Result<Option<String>> {
+    let (Some(agent), Some(session)) = (job.agent, &job.session) else {
+        return Ok(None);
+    };
+    tx.prepare_cached(
+        "SELECT transcript FROM jobs
+         WHERE agent = ?1 AND session = ?2 AND transcript IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+    )?
+    .query_row(params![agent.as_str(), session], |row| row.get(0))
+    .optional()
+}
+
+/// Raises the priority of the existing job `id` to that of `job`, and fills in what is still
+/// empty of its agent, session and transcript, never pairing one session with another's
+/// transcript. A transcript that `job` itself carries, rather than takes from an earlier job,
+/// replaces that of the same session, whose file may have moved.
+fn fill_in(
+    tx: &Connection,
+    id: JobId,
+    job: &NewJob,
+    transcript: Option<&str>,
+) -> rusqlite::Result<usize> {
+    tx.prepare_cached(
+        "UPDATE jobs SET
+             priority = min(priority, ?2),
+             agent = coalesce(agent, ?3),
+             session = CASE WHEN session IS NULL AND (agent IS NULL OR agent = ?3)
+                            THEN ?4 ELSE session END,
+             transcript = CASE WHEN ?6 AND agent = ?3 AND session = ?4 THEN ?5
+                               WHEN transcript IS NULL
+                                    AND (agent IS NULL OR agent = ?3)
+                                    AND (session IS NULL OR session = ?4)
+                               THEN ?5 ELSE transcript END
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        id.0,
+        job.priority.value(),
+        job.agent.map(Agent::as_str),
+        job.session,
+        transcript,
+        job.transcript.is_some(),
+    ])
 }
 
 fn cancel_queued_snapshots_in(
@@ -661,24 +878,31 @@ fn cancel_queued_snapshots_in(
     .collect()
 }
 
+/// A queued commit job that was cancelled.
+struct CancelledCommit {
+    id: JobId,
+    commit: CommitId,
+    /// The job as it was, unless its row is malformed.
+    job: Option<Job>,
+}
+
 fn cancel_queued_commits_in(
     tx: &Connection,
     repo: RepoId,
     commits: &[CommitId],
     now: Timestamp,
-) -> rusqlite::Result<Vec<(JobId, CommitId)>> {
-    let mut cancel = tx.prepare_cached(
+) -> rusqlite::Result<Vec<CancelledCommit>> {
+    let mut cancel = tx.prepare_cached(&format!(
         "UPDATE jobs SET state = 'cancelled', updated_at = ?3
          WHERE repo_id = ?1 AND target_kind = 'commit' AND target = ?2 AND state = 'queued'
-         RETURNING id",
-    )?;
+         RETURNING {JOB_COLUMNS}"
+    ))?;
     let mut cancelled = Vec::new();
     for commit in commits {
-        let ids = cancel.query_map(params![repo.0, commit.as_str(), now.as_millis()], |row| {
-            row.get(0).map(JobId)
-        })?;
-        for id in ids {
-            cancelled.push((id?, commit.clone()));
+        let args = params![repo.0, commit.as_str(), now.as_millis()];
+        for row in cancel.query_map(args, read_job)? {
+            let (id, job) = row?;
+            cancelled.push(CancelledCommit { id, commit: commit.clone(), job: job.ok() });
         }
     }
     Ok(cancelled)
@@ -686,11 +910,15 @@ fn cancel_queued_commits_in(
 
 /// What makes job `j` one that can join job `c`, which was claimed, into one range: `j` is
 /// a commit job queued by a hook, of the same pipeline version, repository, worktree, agent
-/// and session as `c`, and neither job is one you asked for with `archer review`.
+/// and session as `c`, and neither job is one you asked for with `archer review`, or one whose
+/// commit a failed range gave back to be reviewed on its own. An agent's jobs without a session
+/// may come from different ones, so they join nothing.
 const JOINS_CLAIMED: &str = "j.id != c.id AND j.target_kind = 'commit' AND j.state = 'queued'
      AND j.requested = 'event' AND c.requested = 'event'
+     AND j.failed_range IS NULL AND c.failed_range IS NULL
      AND j.pipeline_version = c.pipeline_version AND j.repo_id = c.repo_id
-     AND j.worktree = c.worktree AND j.agent IS c.agent AND j.session IS c.session";
+     AND j.worktree = c.worktree AND j.agent IS c.agent AND j.session IS c.session
+     AND (c.agent IS NULL OR c.session IS NOT NULL)";
 
 /// The queued commit jobs that could be reviewed in one range with `claimed`, due by `now`,
 /// oldest first: see [`JOINS_CLAIMED`]. A job whose commit cannot be read is left out, to
@@ -730,9 +958,9 @@ pub(crate) fn joinable_commits(
 /// transcript of `claimed`, and counts as many attempts as the joined job claimed most
 /// often, this claim included, so a commit that keeps failing keeps its backoff.
 ///
-/// Changes nothing and returns `None` when `claimed` is no longer running, one of `joined`
-/// can no longer join it (see [`JOINS_CLAIMED`]) or is not due, or a job for the range
-/// already exists.
+/// Changes nothing and returns `None` when `claimed` is no longer running or was given an
+/// agent or session since it was claimed, one of `joined` can no longer join it (see
+/// [`JOINS_CLAIMED`]) or is not due, or a job for the range already exists.
 ///
 /// # Errors
 ///
@@ -758,28 +986,30 @@ pub(crate) fn join_into_range(
     };
     let paths = JobPaths::of(&range)?;
     let found = store.write(|tx| {
-        let Some(mut attempts) = tx
+        let counts = |row: &Row<'_>| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?));
+        let Some((mut attempts, mut model_failures)) = tx
             .query_row(
-                "SELECT attempts FROM jobs
+                "SELECT attempts, model_failures FROM jobs
                  WHERE id = ?1 AND state = 'running' AND target_kind = 'commit'
-                   AND requested = 'event'",
-                [claimed.id.0],
-                |row| row.get::<_, u32>(0),
+                   AND requested = 'event' AND agent IS ?2 AND session IS ?3",
+                params![claimed.id.0, claimed.agent.map(Agent::as_str), claimed.session],
+                counts,
             )
             .optional()?
         else {
             return Ok(None);
         };
         let mut joinable = tx.prepare_cached(&format!(
-            "SELECT j.attempts FROM jobs AS j, jobs AS c
+            "SELECT j.attempts, j.model_failures FROM jobs AS j, jobs AS c
              WHERE c.id = ?1 AND j.id = ?2 AND j.next_attempt_at <= ?3 AND {JOINS_CLAIMED}"
         ))?;
         for id in joined {
             let args = params![claimed.id.0, id.0, now.as_millis()];
-            match joinable.query_row(args, |row| row.get::<_, u32>(0)).optional()? {
-                Some(earlier) => attempts = attempts.max(earlier.saturating_add(1)),
-                None => return Ok(None),
-            }
+            let Some((earlier, failures)) = joinable.query_row(args, counts).optional()? else {
+                return Ok(None);
+            };
+            attempts = attempts.max(earlier.saturating_add(1));
+            model_failures = model_failures.max(failures);
         }
         let range_exists: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM jobs WHERE repo_id = ?1 AND target_kind = ?2
@@ -799,10 +1029,11 @@ pub(crate) fn join_into_range(
             | Enqueued::AlreadyDone(_) => return Ok(None),
         };
         let sql = format!(
-            "UPDATE jobs SET state = 'running', attempts = ?2, updated_at = ?3 WHERE id = ?1
-             RETURNING {JOB_COLUMNS}"
+            "UPDATE jobs SET state = 'running', attempts = ?2, model_failures = ?4, updated_at = ?3
+             WHERE id = ?1 RETURNING {JOB_COLUMNS}"
         );
-        let started = tx.query_row(&sql, params![id.0, attempts, now.as_millis()], read_job)?;
+        let args = params![id.0, attempts, now.as_millis(), model_failures];
+        let started = tx.query_row(&sql, args, read_job)?;
         let mut cancel = tx.prepare_cached(
             "UPDATE jobs SET state = 'cancelled', error = ?2, joined_into = ?3, updated_at = ?4
              WHERE id = ?1 AND state IN ('queued', 'running')",
@@ -952,21 +1183,64 @@ pub(crate) fn retry_later(
                 |row| row.get(0),
             )
             .optional()?;
-        let Some(attempts) = attempts else {
-            return Ok(Err(current_state(tx, id)?));
-        };
-        let next_attempt_at = now.saturating_add(retry_delay(attempts));
-        let changed = tx.execute(
-            "UPDATE jobs SET state = 'queued', next_attempt_at = ?2, error = ?3, updated_at = ?4
-             WHERE id = ?1 AND state = 'running'",
-            params![id.0, next_attempt_at.as_millis(), error, now.as_millis()],
-        )?;
-        if changed == 0 {
-            return Ok(Err(current_state(tx, id)?));
+        match attempts {
+            Some(attempts) => Ok(Ok(retry_in(tx, id, attempts, error, now)?)),
+            None => Ok(Err(current_state(tx, id)?)),
         }
-        Ok(Ok(next_attempt_at))
     })?;
     outcome.map_err(|state| not_running(id, state.as_deref()))
+}
+
+/// As [`retry_later`], after the model server was reached and failed the job, which counts:
+/// the [`MAX_MODEL_FAILURES`]th such failure marks the job as failed for good, as [`fail`]
+/// does, and returns `None`.
+///
+/// # Errors
+///
+/// As [`retry_later`].
+pub(crate) fn retry_model_failure(
+    store: &mut Store,
+    id: JobId,
+    error: &str,
+    now: Timestamp,
+) -> Result<Option<Timestamp>, QueueError> {
+    let outcome = store.write(|tx| {
+        let counted: Option<(u32, u32)> = tx
+            .query_row(
+                "UPDATE jobs SET model_failures = model_failures + 1
+                 WHERE id = ?1 AND state = 'running' RETURNING attempts, model_failures",
+                [id.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match counted {
+            None => Ok(Err(current_state(tx, id)?)),
+            Some((_, failures)) if failures >= MAX_MODEL_FAILURES => {
+                fail_in(tx, id, error, now)?;
+                Ok(Ok(None))
+            }
+            Some((attempts, _)) => Ok(Ok(Some(retry_in(tx, id, attempts, error, now)?))),
+        }
+    })?;
+    outcome.map_err(|state| not_running(id, state.as_deref()))
+}
+
+/// Queues the running job `id` again for after the wait its `attempts` call for, which it
+/// returns the end of.
+fn retry_in(
+    tx: &Connection,
+    id: JobId,
+    attempts: u32,
+    error: &str,
+    now: Timestamp,
+) -> rusqlite::Result<Timestamp> {
+    let next_attempt_at = now.saturating_add(retry_delay(attempts));
+    tx.execute(
+        "UPDATE jobs SET state = 'queued', next_attempt_at = ?2, error = ?3, updated_at = ?4
+         WHERE id = ?1 AND state = 'running'",
+        params![id.0, next_attempt_at.as_millis(), error, now.as_millis()],
+    )?;
+    Ok(next_attempt_at)
 }
 
 /// Puts a running job back in the queue unrun, as if it had never been claimed: its attempt
@@ -987,6 +1261,28 @@ pub(crate) fn release(store: &mut Store, id: JobId, now: Timestamp) -> Result<()
     )
 }
 
+/// Cancels a running job, recording why.
+///
+/// # Errors
+///
+/// [`QueueError::NotRunning`] if the job is not running, [`QueueError::UnknownJob`] if it
+/// does not exist, or another error if the database fails.
+pub(crate) fn cancel(
+    store: &mut Store,
+    id: JobId,
+    reason: &str,
+    now: Timestamp,
+) -> Result<(), QueueError> {
+    finish_running(
+        store,
+        id,
+        "UPDATE jobs SET state = 'cancelled', error = ?3, updated_at = ?2
+         WHERE id = ?1 AND state = 'running'",
+        Some(reason),
+        now,
+    )
+}
+
 /// Marks a running job as failed for good, recording why. The commit jobs a failed range
 /// joined go back in the queue, each to be reviewed on its own.
 ///
@@ -996,21 +1292,61 @@ pub(crate) fn release(store: &mut Store, id: JobId, now: Timestamp) -> Result<()
 /// does not exist, or another error if the database fails.
 pub fn fail(store: &mut Store, id: JobId, error: &str, now: Timestamp) -> Result<(), QueueError> {
     let refused = store.write(|tx| {
-        let changed = tx.execute(
-            "UPDATE jobs SET state = 'failed', error = ?3, updated_at = ?2
-             WHERE id = ?1 AND state = 'running'",
-            params![id.0, now.as_millis(), error],
-        )?;
-        if changed == 0 {
-            return Ok(Some(current_state(tx, id)?));
+        if fail_in(tx, id, error, now)? {
+            // Only a job the model server failed for good keeps its count.
+            tx.execute("UPDATE jobs SET model_failures = 0 WHERE id = ?1", [id.0])?;
+            Ok(None)
+        } else {
+            Ok(Some(current_state(tx, id)?))
         }
-        requeue_joined_in(tx, id, now)?;
-        Ok(None)
     })?;
     match refused {
         None => Ok(()),
         Some(state) => Err(not_running(id, state.as_deref())),
     }
+}
+
+/// Fails job `id` as [`fail`] does, and says whether it was running, as it must be.
+fn fail_in(tx: &Connection, id: JobId, error: &str, now: Timestamp) -> rusqlite::Result<bool> {
+    let changed = tx.execute(
+        "UPDATE jobs SET state = 'failed', error = ?3, updated_at = ?2
+         WHERE id = ?1 AND state = 'running'",
+        params![id.0, now.as_millis(), error],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    tx.execute("UPDATE jobs SET failed_range = joined_into WHERE joined_into = ?1", [id.0])?;
+    requeue_joined_in(tx, id, now)?;
+    Ok(true)
+}
+
+/// Puts the commits that failed for good because a hosted model refused each try, as it does at a
+/// usage limit, back in the queue, unless they were reviewed since. Run once a hosted model has
+/// answered. Each gets one try, at most [`MAX_CATCH_UPS`] times.
+///
+/// # Errors
+///
+/// Fails if the database fails.
+pub(crate) fn requeue_refused_commits(store: &mut Store, now: Timestamp) -> Result<(), QueueError> {
+    let sql = format!(
+        "UPDATE jobs SET state = 'queued', error = NULL, next_attempt_at = ?1, updated_at = ?1
+         WHERE state = 'failed' AND target_kind = 'commit' AND pipeline_version = ?2
+           AND model_failures >= ?3 AND model_failures < ?4
+           AND EXISTS (SELECT 1 FROM model_calls WHERE job_id = jobs.id AND stage = ?5
+                                                   AND outcome = 'failed')
+           AND NOT {}",
+        reviewed_since("jobs", "jobs")
+    );
+    let last = MAX_MODEL_FAILURES + MAX_CATCH_UPS;
+    let stage = Pass::Hosted.as_str();
+    Ok(store.write(|tx| {
+        tx.execute(
+            &sql,
+            params![now.as_millis(), PIPELINE_VERSION, MAX_MODEL_FAILURES, last, stage],
+        )?;
+        Ok(())
+    })?)
 }
 
 /// Moves every queued or running job of an older [`PIPELINE_VERSION`] to the current one,
@@ -1140,7 +1476,6 @@ pub(crate) fn requeue_interrupted(store: &mut Store, now: Timestamp) -> Result<u
 /// # Errors
 ///
 /// Fails if the database fails or the job's row is malformed.
-#[cfg(test)]
 pub(crate) fn get(store: &Store, id: JobId) -> Result<Option<Job>, QueueError> {
     let found = store.read(|conn| {
         let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
@@ -1214,38 +1549,109 @@ pub fn cost(store: &Store, id: JobId) -> Result<Option<JobCost>, QueueError> {
     })?)
 }
 
-/// How many jobs are queued, running and failed, across all repositories.
+/// SQL for whether what job `job` reviews was reviewed since job `failed` failed: by a job for
+/// the same target, of any pipeline version, or by the range that job was joined into.
+fn reviewed_since(job: &str, failed: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM jobs AS own LEFT JOIN jobs AS joined ON joined.id = own.joined_into
+                 WHERE own.repo_id = {job}.repo_id AND own.target_kind = {job}.target_kind
+                   AND own.target = {job}.target
+                   AND ((own.state = 'done' AND own.updated_at >= {failed}.updated_at)
+                        OR (joined.state = 'done' AND joined.updated_at >= {failed}.updated_at)))"
+    )
+}
+
+/// SQL for whether job `jobs` failed for good and was not made up for since: neither its own
+/// target was reviewed, nor every commit it gave back when it failed, if it is a range that
+/// joined some.
+fn failed_and_not_reviewed_since() -> String {
+    let itself = reviewed_since("jobs", "jobs");
+    let commit = reviewed_since("given_back", "jobs");
+    format!(
+        "(jobs.state = 'failed' AND NOT {itself}
+          AND (NOT EXISTS (SELECT 1 FROM jobs AS given_back WHERE given_back.failed_range = jobs.id)
+               OR EXISTS (SELECT 1 FROM jobs AS given_back
+                          WHERE given_back.failed_range = jobs.id AND NOT {commit})))"
+    )
+}
+
+/// How many jobs are queued, running, and failed and not reviewed since, across all
+/// repositories.
 ///
 /// # Errors
 ///
 /// Fails if the database fails.
 pub fn counts(store: &Store) -> Result<JobCounts, QueueError> {
     Ok(store.read(|conn| {
-        Ok(conn.query_row(
+        let sql = format!(
             "SELECT count(*) FILTER (WHERE state = 'queued'),
+                    count(*) FILTER (WHERE state = 'queued' AND error IS NOT NULL),
                     count(*) FILTER (WHERE state = 'running'),
-                    count(*) FILTER (WHERE state = 'failed')
+                    count(*) FILTER (WHERE {})
              FROM jobs",
-            [],
-            |row| Ok(JobCounts { queued: row.get(0)?, running: row.get(1)?, failed: row.get(2)? }),
-        )?)
+            failed_and_not_reviewed_since()
+        );
+        Ok(conn.query_row(&sql, [], |row| {
+            Ok(JobCounts {
+                queued: row.get(0)?,
+                retrying: row.get(1)?,
+                running: row.get(2)?,
+                failed: row.get(3)?,
+            })
+        })?)
     })?)
 }
 
-/// The job that failed most recently, if any job is failed now.
+/// The [`last_problem`], if no review has finished since: Archer reviews nothing now, as when a
+/// hosted model's usage limit is reached.
+///
+/// # Errors
+///
+/// As [`last_problem`].
+pub fn problem_since_last_review(store: &Store) -> Result<Option<Problem>, QueueError> {
+    let Some(problem) = last_problem(store)? else { return Ok(None) };
+    let reviewed_since = store.read(|conn| {
+        let sql = "SELECT EXISTS (SELECT 1 FROM jobs WHERE state = 'done' AND updated_at > ?1)";
+        Ok(conn.query_row(sql, [problem.at.as_millis()], |row| row.get(0))?)
+    })?;
+    Ok(if reviewed_since { None } else { Some(problem) })
+}
+
+/// The most recent failure of a job that is not reviewed since: one that failed for good, or
+/// that is tried again.
 ///
 /// # Errors
 ///
 /// Fails if the database fails or the job's row is malformed.
-pub fn last_failed(store: &Store) -> Result<Option<Job>, QueueError> {
+pub fn last_problem(store: &Store) -> Result<Option<Problem>, QueueError> {
     let found = store.read(|conn| {
         let sql = format!(
-            "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'failed'
-             ORDER BY updated_at DESC, id DESC LIMIT 1"
+            "SELECT {JOB_COLUMNS}, next_attempt_at, updated_at FROM jobs
+             WHERE {} OR (state IN ('queued', 'running') AND error IS NOT NULL)
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+            failed_and_not_reviewed_since()
         );
-        Ok(conn.query_row(&sql, [], read_job).optional()?)
+        let read = |row: &Row<'_>| {
+            Ok((read_job(row)?, row.get("next_attempt_at")?, row.get("updated_at")?))
+        };
+        Ok(conn.query_row(&sql, [], read).optional()?)
     })?;
-    found.map(|(id, job)| job.map_err(|detail| QueueError::InvalidRow { id, detail })).transpose()
+    let Some(((id, job), next_attempt_at, at)) = found else {
+        return Ok(None);
+    };
+    let job = job.map_err(|detail| QueueError::InvalidRow { id, detail })?;
+    let next = match job.state {
+        JobState::Queued => NextTry::At(Timestamp::from_millis(next_attempt_at)),
+        JobState::Running => NextTry::Now,
+        JobState::Failed | JobState::Done | JobState::Cancelled => NextTry::Never,
+    };
+    Ok(Some(Problem {
+        target: job.target,
+        worktree: job.worktree,
+        at: Timestamp::from_millis(at),
+        error: job.error,
+        next,
+    }))
 }
 
 fn interrupted_delay(attempts: u32) -> Duration {
@@ -1362,7 +1768,8 @@ mod tests {
         commits: &[CommitId],
         now: Timestamp,
     ) -> Result<Vec<(JobId, CommitId)>, StoreError> {
-        store.write(|tx| Ok(cancel_queued_commits_in(tx, repo, commits, now)?))
+        let cancelled = store.write(|tx| Ok(cancel_queued_commits_in(tx, repo, commits, now)?))?;
+        Ok(cancelled.into_iter().map(|cancelled| (cancelled.id, cancelled.commit)).collect())
     }
 
     fn setup() -> (Store, RepoId) {
@@ -1539,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn merging_fills_the_transcript_once_and_never_overwrites_it() {
+    fn a_session_reporting_a_new_transcript_path_replaces_the_one_it_reported_before() {
         let (mut store, repo) = setup();
         let mut job = new_job(repo, Target::Commit(commit('a')));
         let id = id_of(enqueue(&mut store, &job, T0).unwrap());
@@ -1552,11 +1959,77 @@ mod tests {
         let filled = self::job(&store, id).transcript;
         assert_eq!(filled.as_deref(), Some(Path::new("/home/ana/.claude/s1.jsonl")));
 
-        job.transcript = Some(PathBuf::from("/home/ana/.claude/other.jsonl"));
-        enqueue(&mut store, &job, T0).unwrap();
         job.transcript = None;
         enqueue(&mut store, &job, T0).unwrap();
         assert_eq!(self::job(&store, id).transcript, filled);
+        job.transcript = Some(PathBuf::from("/home/ana/moved/s1.jsonl"));
+        enqueue(&mut store, &job, T0).unwrap();
+        assert_eq!(self::job(&store, id).transcript, job.transcript);
+    }
+
+    #[test]
+    fn a_commits_own_report_replaces_the_transcript_its_session_reported_before() {
+        let (mut store, repo) = setup();
+        enqueue(&mut store, &agent_commit(repo, 'a'), T0).unwrap();
+        let id = id_of(enqueue(&mut store, &commit_in_claude(repo, 'b'), T0).unwrap());
+        let moved = Some(PathBuf::from("/home/ana/moved/s1.jsonl"));
+
+        let report = NewJob { transcript: moved.clone(), ..agent_commit(repo, 'b') };
+        enqueue(&mut store, &report, at(1)).unwrap();
+
+        assert_eq!(job(&store, id).transcript, moved);
+    }
+
+    #[test]
+    fn a_rebased_commit_keeps_the_agent_session_transcript_and_priority_it_had() {
+        let (mut store, repo) = setup();
+        let yours = new_job(repo, Target::Commit(commit('a')));
+        for job in [&yours, &agent_commit(repo, 'b')] {
+            enqueue(&mut store, job, T0).unwrap();
+        }
+        let rewrites = [(commit('a'), commit('c')), (commit('b'), commit('d'))];
+
+        let replaced =
+            replace_queued_commits(&mut store, repo, Path::new("/src/shop"), &rewrites, at(1))
+                .unwrap();
+
+        let [(yours, _), (claudes, _)] = replaced.queued[..] else {
+            panic!("expected two new jobs, got {:?}", replaced.queued);
+        };
+        let claimed = [(); 2].map(|()| claim_next(&mut store, at(1)).unwrap().unwrap());
+        assert_eq!(claimed.each_ref().map(|job| job.id), [claudes, yours], "neither waits");
+        let [claudes, yours] = claimed;
+        assert!(claudes.is_from_session(Agent::Claude, "s1"), "{claudes:?}");
+        assert_eq!(claudes.transcript, agent_commit(repo, 'b').transcript);
+        assert_eq!(claudes.priority, Priority::AgentCommit);
+        assert_eq!((yours.agent, yours.session, yours.transcript), (None, None, None));
+        assert_eq!(yours.priority, Priority::UserCommit);
+    }
+
+    #[test]
+    fn claudes_amend_of_your_queued_commit_still_waits_for_its_transcript() {
+        let (mut store, repo) = setup();
+        enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap();
+        enqueue(&mut store, &commit_in_claude(repo, 'b'), T0).unwrap();
+
+        let amend = [(commit('a'), commit('b'))];
+        replace_queued_commits(&mut store, repo, Path::new("/src/shop"), &amend, at(1)).unwrap();
+
+        assert_eq!(claim_next(&mut store, at(1)).unwrap(), None);
+    }
+
+    #[test]
+    fn an_agents_commits_without_a_session_are_never_joined() {
+        let (mut store, repo) = setup();
+        for c in ['a', 'b'] {
+            let job = NewJob { session: None, ..commit_in_claude(repo, c) };
+            enqueue(&mut store, &job, T0).unwrap();
+        }
+        let due = at(millis(TRANSCRIPT_WAIT));
+
+        let claimed = claim_next(&mut store, due).unwrap().unwrap();
+
+        assert_eq!(joinable_commits(&store, &claimed, due).unwrap(), []);
     }
 
     #[test]
@@ -1585,6 +2058,99 @@ mod tests {
             (filled.session.as_deref(), filled.transcript.as_deref()),
             (Some("s1"), Some(Path::new("/home/ana/.claude/s1.jsonl")))
         );
+    }
+
+    /// A commit as git's hook reports it from a command Claude Code runs.
+    fn commit_in_claude(repo: RepoId, c: char) -> NewJob {
+        NewJob { transcript: None, ..agent_commit(repo, c) }
+    }
+
+    fn millis(duration: Duration) -> i64 {
+        i64::try_from(duration.as_millis()).unwrap()
+    }
+
+    #[test]
+    fn a_claude_commit_waits_for_its_transcript_but_no_longer_than_the_limit() {
+        let limit = millis(TRANSCRIPT_WAIT);
+        let (mut store, repo) = setup();
+        enqueue(&mut store, &commit_in_claude(repo, 'a'), T0).unwrap();
+        enqueue(&mut store, &commit_in_claude(repo, 'a'), at(5)).unwrap();
+
+        assert_eq!(claim_next(&mut store, at(limit - 1)).unwrap(), None);
+        assert_eq!(claim_next(&mut store, at(limit)).unwrap().unwrap().transcript, None);
+    }
+
+    #[test]
+    fn a_waiting_claude_commit_is_due_at_once_when_it_is_reported_or_asked_for() {
+        let (_, repo) = setup();
+        let waiting = commit_in_claude(repo, 'a');
+        let report = agent_commit(repo, 'a');
+        let requested = Request::Review { force: false };
+        let asked = NewJob { requested, ..new_job(repo, waiting.target.clone()) };
+        for (first, second) in [
+            (waiting.clone(), &report),
+            (NewJob { session: None, ..waiting.clone() }, &report),
+            (waiting, &asked),
+        ] {
+            let (mut store, _) = setup();
+            let id = id_of(enqueue(&mut store, &first, T0).unwrap());
+
+            assert_eq!(enqueue(&mut store, second, at(1)).unwrap(), Enqueued::Merged(id));
+
+            let claimed = claim_next(&mut store, at(1)).unwrap().unwrap();
+            assert_eq!((claimed.id, &claimed.transcript), (id, &second.transcript));
+        }
+    }
+
+    #[test]
+    fn only_a_claude_commit_waits_for_a_transcript() {
+        let (mut store, repo) = setup();
+        let claude = commit_in_claude(repo, 'a');
+        for job in [
+            new_job(repo, Target::Commit(commit('b'))),
+            NewJob { agent: Some(Agent::Codex), ..commit_in_claude(repo, 'c') },
+            NewJob { requested: Request::Review { force: false }, ..commit_in_claude(repo, 'd') },
+            NewJob { target: snapshot(Some('a'), 'e'), ..claude },
+        ] {
+            let id = id_of(enqueue(&mut store, &job, T0).unwrap());
+            assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, id);
+        }
+    }
+
+    #[test]
+    fn a_later_commit_of_a_session_takes_its_transcript_and_does_not_wait() {
+        let (mut store, repo) = setup();
+        run_to_done(&mut store, &agent_commit(repo, 'a'));
+        let other = NewJob { session: Some("s2".to_owned()), ..commit_in_claude(repo, 'c') };
+
+        enqueue(&mut store, &other, T0).unwrap();
+        let later = id_of(enqueue(&mut store, &commit_in_claude(repo, 'b'), T0).unwrap());
+
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        assert_eq!((claimed.id, claimed.transcript), (later, agent_commit(repo, 'a').transcript));
+        assert_eq!(claim_next(&mut store, T0).unwrap(), None, "the other session's still waits");
+    }
+
+    #[test]
+    fn a_shared_transcript_reaches_the_sessions_unfinished_jobs_and_keeps_a_retrys_backoff() {
+        let (mut store, repo) = setup();
+        let ids = ['a', 'b', 'c']
+            .map(|c| id_of(enqueue(&mut store, &commit_in_claude(repo, c), T0).unwrap()));
+        let [retrying, running, waiting] = ids;
+        let expired = at(millis(TRANSCRIPT_WAIT));
+        assert_eq!(claim_next(&mut store, expired).unwrap().unwrap().id, retrying);
+        let retry_at = retry_later(&mut store, retrying, "busy", expired).unwrap();
+        assert_eq!(claim_next(&mut store, expired).unwrap().unwrap().id, running);
+        let path = Path::new("/home/ana/.claude/s1.jsonl");
+
+        share_transcript(&mut store, Agent::Claude, "s1", path, T0).unwrap();
+
+        for id in ids {
+            assert_eq!(transcript(&store, id).unwrap().as_deref(), Some(path));
+        }
+        assert_eq!(claim_next(&mut store, T0).unwrap().unwrap().id, waiting);
+        assert_eq!(claim_next(&mut store, expired).unwrap(), None);
+        assert_eq!(claim_next(&mut store, retry_at).unwrap().unwrap().id, retrying);
     }
 
     #[test]
@@ -1803,14 +2369,9 @@ mod tests {
             (commit('d'), commit('1')),
         ];
 
-        let replaced = replace_queued_commits(
-            &mut store,
-            repo,
-            &rewrites,
-            |new| new_job(repo, Target::Commit(new)),
-            at(1),
-        )
-        .unwrap();
+        let replaced =
+            replace_queued_commits(&mut store, repo, Path::new("/src/shop"), &rewrites, at(1))
+                .unwrap();
 
         assert_eq!(replaced.cancelled, [squashed_first, squashed_second]);
         let [(id, Enqueued::New(new_id))] = replaced.queued[..] else {
@@ -2108,11 +2669,26 @@ mod tests {
     }
 
     #[test]
-    fn last_failed_is_the_job_that_failed_most_recently() {
+    fn a_repository_is_reviewed_once_a_review_of_it_finished() {
         let (mut store, repo) = setup();
-        assert!(last_failed(&store).unwrap().is_none());
+        let other = register_repo(&mut store, Path::new("/src/blog/.git"), T0).unwrap();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        assert!(!has_reviewed(&store, repo).unwrap());
+
+        complete(&mut store, id, T0).unwrap();
+
+        assert!(has_reviewed(&store, repo).unwrap());
+        assert!(!has_reviewed(&store, other).unwrap());
+    }
+
+    #[test]
+    fn the_last_problem_is_the_job_that_failed_most_recently_and_when_it_is_tried_again() {
+        let (mut store, repo) = setup();
+        assert_eq!(last_problem(&store).unwrap(), None);
         run_to_done(&mut store, &new_job(repo, Target::Commit(commit('a'))));
-        assert!(last_failed(&store).unwrap().is_none());
+        assert_eq!(last_problem(&store).unwrap(), None);
 
         for (c, failed_at) in [('b', at(2_000)), ('c', at(1_000))] {
             let id =
@@ -2121,15 +2697,29 @@ mod tests {
             fail(&mut store, id, &format!("{c} is gone"), failed_at).unwrap();
         }
 
-        let last = last_failed(&store).unwrap().unwrap();
+        let last = last_problem(&store).unwrap().unwrap();
         assert_eq!(last.target, Target::Commit(commit('b')));
-        assert_eq!(last.error.as_deref(), Some("b is gone"));
+        assert_eq!((last.error.as_deref(), last.next), (Some("b is gone"), NextTry::Never));
+        assert_eq!(last.at, at(2_000));
+
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('d'))), T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        let next = retry_later(&mut store, id, "timeout", at(3_000)).unwrap();
+        let last = last_problem(&store).unwrap().unwrap();
+        assert_eq!((last.error.as_deref(), last.next), (Some("timeout"), NextTry::At(next)));
+        claim_next(&mut store, next).unwrap().unwrap();
+        assert_eq!(last_problem(&store).unwrap().unwrap().next, NextTry::Now);
+        complete(&mut store, id, next).unwrap();
+        let last = last_problem(&store).unwrap().unwrap();
+        assert_eq!(last.error.as_deref(), Some("b is gone"), "the other is reviewed");
     }
 
     #[test]
     fn counts_report_queued_running_and_failed_jobs() {
         let (mut store, repo) = setup();
-        assert_eq!(counts(&store).unwrap(), JobCounts { queued: 0, running: 0, failed: 0 });
+        let none = JobCounts { queued: 0, retrying: 0, running: 0, failed: 0 };
+        assert_eq!(counts(&store).unwrap(), none);
         run_to_failure(&mut store, &new_job(repo, Target::Commit(commit('a'))));
         run_to_done(&mut store, &new_job(repo, Target::Commit(commit('b'))));
         enqueue(&mut store, &new_job(repo, Target::Commit(commit('c'))), T0).unwrap();
@@ -2137,7 +2727,254 @@ mod tests {
         enqueue(&mut store, &new_job(repo, Target::Commit(commit('d'))), T0).unwrap();
         enqueue(&mut store, &new_job(repo, Target::Commit(commit('e'))), at(60_000)).unwrap();
 
-        assert_eq!(counts(&store).unwrap(), JobCounts { queued: 2, running: 1, failed: 1 });
+        let counted = JobCounts { queued: 2, retrying: 0, running: 1, failed: 1 };
+        assert_eq!(counts(&store).unwrap(), counted);
+    }
+
+    /// How many jobs [`counts`] says failed, and the target [`last_problem`] names.
+    fn failures(store: &Store) -> (u32, Option<Target>) {
+        (counts(store).unwrap().failed, last_problem(store).unwrap().map(|last| last.target))
+    }
+
+    fn review_next(store: &mut Store, now: Timestamp) -> Target {
+        let claimed = claim_next(store, now).unwrap().unwrap();
+        complete(store, claimed.id, now).unwrap();
+        claimed.target
+    }
+
+    #[test]
+    fn a_failed_range_is_a_problem_until_every_one_of_its_commits_is_reviewed() {
+        let (mut store, repo) = setup();
+        let range = joined_abc(&mut store, repo);
+        fail(&mut store, range.id, "HTTP status 500", at(1)).unwrap();
+        let problem = (1, Some(range.target));
+
+        assert_eq!(failures(&store), problem);
+        for c in ['a', 'b'] {
+            assert_eq!(review_next(&mut store, at(2)), Target::Commit(commit(c)));
+            assert_eq!(failures(&store), problem, "not all of its commits are reviewed");
+        }
+        review_next(&mut store, at(2));
+        assert_eq!(failures(&store), (0, None));
+    }
+
+    #[test]
+    fn a_failed_range_you_asked_for_is_a_problem_until_it_is_reviewed() {
+        let (mut store, repo) = setup();
+        let range = Target::Range { base: commit('0'), head: commit('b') };
+        let asked =
+            NewJob { requested: Request::Review { force: false }, ..new_job(repo, range.clone()) };
+        run_to_failure(&mut store, &asked);
+        run_to_done(&mut store, &new_job(repo, Target::Commit(commit('b'))));
+
+        assert_eq!(failures(&store), (1, Some(range)), "its other commits may not be reviewed");
+        run_to_done(&mut store, &asked);
+        assert_eq!(failures(&store), (0, None));
+    }
+
+    #[test]
+    fn a_failure_of_an_older_pipeline_is_a_problem_until_its_commit_is_reviewed_since() {
+        let (mut store, repo) = setup();
+        let other = register_repo(&mut store, Path::new("/src/blog/.git"), T0).unwrap();
+        let [a, b, c] = ['a', 'b', 'c'].map(|c| Target::Commit(commit(c)));
+        for target in [&a, &b, &c] {
+            insert_old_job(&mut store, repo, target, "failed");
+        }
+        run_to_done(&mut store, &new_job(other, a.clone()));
+        assert_eq!(failures(&store).0, 3, "a review in another repository changes nothing");
+
+        run_to_done(&mut store, &new_job(repo, a));
+        assert_eq!(failures(&store).0, 2);
+
+        for joins in ['b', 'c'] {
+            enqueue(&mut store, &agent_commit(repo, joins), T0).unwrap();
+        }
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        let waiting = joinable_commits(&store, &claimed, T0).unwrap()[0].0;
+        let range = join_into_range(&mut store, &claimed, &[waiting], commit('a'), commit('c'), T0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(failures(&store).0, 2, "the range is not reviewed yet");
+        complete(&mut store, range.id, T0).unwrap();
+        assert_eq!(failures(&store), (0, None));
+    }
+
+    #[test]
+    fn a_review_before_a_failure_does_not_make_up_for_it() {
+        let (mut store, repo) = setup();
+        let a = Target::Commit(commit('a'));
+        insert_old_job(&mut store, repo, &a, "done");
+
+        run_to_failure(&mut store, &new_job(repo, a.clone()));
+
+        assert_eq!(failures(&store), (1, Some(a)));
+    }
+
+    #[test]
+    fn a_job_waiting_to_be_tried_again_counts_as_retrying_until_it_is_reviewed_or_asked_for() {
+        let (mut store, repo) = setup();
+        let wanted = NewJob {
+            requested: Request::Review { force: false },
+            ..new_job(repo, Target::Commit(commit('a')))
+        };
+        let id = id_of(enqueue(&mut store, &wanted, T0).unwrap());
+        claim_next(&mut store, T0).unwrap().unwrap();
+        let next = retry_later(&mut store, id, "timeout", T0).unwrap();
+        let waiting = counts(&store).unwrap();
+        assert_eq!((waiting.queued, waiting.retrying), (1, 1));
+
+        claim_next(&mut store, next).unwrap().unwrap();
+        assert_eq!(counts(&store).unwrap().retrying, 0);
+        fail(&mut store, id, "gone", next).unwrap();
+        enqueue(&mut store, &wanted, next).unwrap();
+
+        let asked_again = counts(&store).unwrap();
+        assert_eq!((asked_again.queued, asked_again.retrying), (1, 0));
+        assert_eq!(job(&store, id).error, None);
+    }
+
+    /// Claims job `id`, whose attempt is due by `now`, and has the model server fail it.
+    fn model_fails(store: &mut Store, id: JobId, now: Timestamp) -> Option<Timestamp> {
+        assert_eq!(claim_next(store, now).unwrap().unwrap().id, id);
+        retry_model_failure(store, id, "HTTP status 500", now).unwrap()
+    }
+
+    #[test]
+    fn a_job_the_model_server_failed_8_times_fails_for_good_until_you_ask_for_it_again() {
+        let (mut store, repo) = setup();
+        let new = new_job(repo, Target::Commit(commit('a')));
+        let id = id_of(enqueue(&mut store, &new, T0).unwrap());
+        let mut now = T0;
+
+        for _ in 0..7 {
+            now = model_fails(&mut store, id, now).expect("a retry");
+        }
+        assert_eq!(model_fails(&mut store, id, now), None);
+
+        assert_eq!(now.as_millis() - T0.as_millis(), 635_000);
+        let failed = job(&store, id);
+        assert_eq!(failed.state, JobState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("HTTP status 500"));
+
+        let review = NewJob { requested: Request::Review { force: false }, ..new };
+        assert_eq!(enqueue(&mut store, &review, now).unwrap(), Enqueued::Requeued(id));
+        assert!(model_fails(&mut store, id, now).is_some(), "it starts from none");
+    }
+
+    /// A commit job that failed for good after the model server failed it `failures` times, last
+    /// in a call for `stage`.
+    fn failed_by_the_model(
+        store: &mut Store,
+        repo: RepoId,
+        c: char,
+        stage: &str,
+        failures: u32,
+    ) -> JobId {
+        let id = run_to_failure(store, &new_job(repo, Target::Commit(commit(c))));
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE jobs SET model_failures = ?2 WHERE id = ?1",
+                    params![id.0, failures],
+                )?;
+                tx.execute(
+                    "INSERT INTO model_calls (job_id, stage, seed, cached, outcome, at)
+                     VALUES (?1, ?2, 0, 0, 'failed', 0)",
+                    params![id.0, stage],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn only_commits_a_hosted_model_refused_to_the_end_are_queued_again_when_it_answers() {
+        let (mut store, repo) = setup();
+        let refused = failed_by_the_model(&mut store, repo, 'a', "hosted", 8);
+        let local = failed_by_the_model(&mut store, repo, 'b', "correctness", 8);
+        let another_reason = failed_by_the_model(&mut store, repo, 'c', "hosted", 0);
+        let caught_up_enough = failed_by_the_model(&mut store, repo, 'd', "hosted", 12);
+
+        requeue_refused_commits(&mut store, at(1)).unwrap();
+
+        assert_eq!(job_state(&store, refused), JobState::Queued);
+        for id in [local, another_reason, caught_up_enough] {
+            assert_eq!(job_state(&store, id), JobState::Failed);
+        }
+    }
+
+    #[test]
+    fn a_commit_queued_again_when_a_hosted_model_answers_gets_one_try_each_time() {
+        let (mut store, repo) = setup();
+        let id = failed_by_the_model(&mut store, repo, 'a', "hosted", 8);
+        let mut tries = 0;
+
+        for _ in 0..10 {
+            requeue_refused_commits(&mut store, at(1)).unwrap();
+            if job_state(&store, id) == JobState::Queued {
+                tries += 1;
+                assert_eq!(model_fails(&mut store, id, at(1)), None);
+            }
+        }
+        assert_eq!(tries, MAX_CATCH_UPS);
+    }
+
+    #[test]
+    fn a_job_that_ends_for_another_reason_is_not_queued_again_when_a_hosted_model_answers() {
+        let (mut store, repo) = setup();
+        let id = failed_by_the_model(&mut store, repo, 'a', "hosted", 8);
+        requeue_refused_commits(&mut store, at(1)).unwrap();
+        claim_next(&mut store, at(1)).unwrap().unwrap();
+        fail(&mut store, id, "the answer could not be read", at(1)).unwrap();
+
+        requeue_refused_commits(&mut store, at(2)).unwrap();
+
+        assert_eq!(job_state(&store, id), JobState::Failed);
+    }
+
+    #[test]
+    fn losing_the_model_server_or_being_interrupted_never_uses_up_a_job_s_tries() {
+        let (mut store, repo) = setup();
+        let id =
+            id_of(enqueue(&mut store, &new_job(repo, Target::Commit(commit('a'))), T0).unwrap());
+        let mut now = T0;
+        for _ in 0..20 {
+            claim_next(&mut store, now).unwrap().unwrap();
+            now = retry_later(&mut store, id, "cannot connect", now).unwrap();
+            claim_next(&mut store, now).unwrap().unwrap();
+            requeue_interrupted(&mut store, now).unwrap();
+            now = now.saturating_add(MAX_RETRY_DELAY);
+        }
+
+        for _ in 0..7 {
+            now = model_fails(&mut store, id, now).expect("a retry");
+        }
+        assert_eq!(model_fails(&mut store, id, now), None);
+    }
+
+    #[test]
+    fn a_range_the_model_server_keeps_failing_gives_its_commits_back_to_be_reviewed_alone() {
+        let (mut store, repo) = setup();
+        let (claimed, b, c) = three_queued_and_the_first_claimed(&mut store, repo);
+        store
+            .write(|tx| {
+                tx.execute("UPDATE jobs SET model_failures = 6 WHERE id = ?1", [c.0])?;
+                Ok(())
+            })
+            .unwrap();
+        let range = join_into_range(&mut store, &claimed, &[b, c], commit('0'), commit('c'), T0)
+            .unwrap()
+            .unwrap();
+
+        let next = retry_model_failure(&mut store, range.id, "timeout", T0).unwrap();
+        let next = next.expect("the 7th failure of commit c is retried");
+        assert_eq!(model_fails(&mut store, range.id, next), None);
+
+        assert_eq!(job_state(&store, range.id), JobState::Failed);
+        for commit in [claimed.id, b, c] {
+            assert_eq!(job_state(&store, commit), JobState::Queued);
+        }
     }
 
     #[test]
@@ -2389,6 +3226,32 @@ mod tests {
     }
 
     #[test]
+    fn an_agents_report_of_a_joined_commit_reaches_its_range() {
+        let (mut store, repo) = setup();
+        for c in ['a', 'b', 'c'] {
+            enqueue(&mut store, &new_job(repo, Target::Commit(commit(c))), T0).unwrap();
+        }
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        let waiting: Vec<JobId> =
+            joinable_commits(&store, &claimed, T0).unwrap().into_iter().map(|(id, _)| id).collect();
+        let range = join_into_range(&mut store, &claimed, &waiting, commit('0'), commit('c'), T0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((range.agent, &range.session, &range.transcript), (None, &None, &None));
+
+        let report = agent_commit(repo, 'c');
+        assert_eq!(enqueue(&mut store, &report, at(1)).unwrap(), Enqueued::Merged(range.id));
+
+        let own = find_job(&store, repo, &report.target).unwrap().unwrap().id;
+        for id in [range.id, own] {
+            let told = job(&store, id);
+            assert_eq!(told.priority, Priority::AgentCommit);
+            assert!(told.is_from_session(Agent::Claude, "s1"), "{told:?}");
+            assert_eq!(told.transcript, report.transcript);
+        }
+    }
+
+    #[test]
     fn a_forced_review_of_a_joined_commit_revives_its_own_job() {
         let (mut store, repo) = setup();
         joined_abc(&mut store, repo);
@@ -2418,10 +3281,10 @@ mod tests {
         }
         let claimed = claim_next(&mut store, T0).unwrap().unwrap();
         assert_eq!(claimed.target, Target::Commit(commit('a')));
-        let joinable: Vec<JobId> =
-            joinable_commits(&store, &claimed, T0).unwrap().into_iter().map(|(id, _)| id).collect();
-        let again = join_into_range(&mut store, &claimed, &joinable, commit('0'), commit('c'), T0);
-        assert_eq!(again.unwrap(), None, "the failed range is not formed again");
+        assert_eq!(joinable_commits(&store, &claimed, T0).unwrap(), []);
+        let b = find_job(&store, repo, &Target::Commit(commit('b'))).unwrap().unwrap().id;
+        let again = join_into_range(&mut store, &claimed, &[b], commit('0'), commit('b'), T0);
+        assert_eq!(again.unwrap(), None, "no other range is formed of them either");
     }
 
     #[test]
@@ -2534,8 +3397,8 @@ mod tests {
         let replaced = replace_queued_commits(
             &mut store,
             repo,
+            Path::new("/src/shop"),
             &[(commit('c'), commit('d'))],
-            |new| agent_commit(repo, new.as_str().chars().next().unwrap()),
             T0,
         )
         .unwrap();
@@ -2548,6 +3411,10 @@ mod tests {
         assert_ne!(own('c').id, range.id);
         assert_eq!(replaced.queued.len(), 1);
         assert_eq!(own('d').state, JobState::Queued);
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        assert_eq!(claimed.target, Target::Commit(commit('a')));
+        let joinable = joinable_commits(&store, &claimed, T0).unwrap();
+        assert!(joinable.iter().any(|(_, joins)| *joins == commit('b')), "{joinable:?}");
     }
 
     #[test]
@@ -2558,8 +3425,8 @@ mod tests {
         let replaced = replace_queued_commits(
             &mut store,
             repo,
+            Path::new("/src/shop"),
             &[(commit('c'), commit('d'))],
-            |new| agent_commit(repo, new.as_str().chars().next().unwrap()),
             T0,
         )
         .unwrap();
@@ -2589,6 +3456,25 @@ mod tests {
         let claimed = claim_next(&mut store, T0).unwrap().unwrap();
         assert_eq!(claimed.id, b);
         assert_eq!(joinable_commits(&store, &claimed, T0).unwrap(), []);
+    }
+
+    #[test]
+    fn a_job_whose_agent_was_reported_since_it_was_claimed_is_not_joined() {
+        let (mut store, repo) = setup();
+        for c in ['a', 'b'] {
+            enqueue(&mut store, &new_job(repo, Target::Commit(commit(c))), T0).unwrap();
+        }
+        let claimed = claim_next(&mut store, T0).unwrap().unwrap();
+        let [(b, _)] = joinable_commits(&store, &claimed, T0).unwrap()[..] else {
+            panic!("expected one commit to join");
+        };
+        for c in ['a', 'b'] {
+            enqueue(&mut store, &agent_commit(repo, c), T0).unwrap();
+        }
+
+        let range = join_into_range(&mut store, &claimed, &[b], commit('0'), commit('b'), T0);
+
+        assert_eq!(range.unwrap(), None);
     }
 
     #[test]

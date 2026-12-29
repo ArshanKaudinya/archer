@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::grounding::{self, Location, MIN_EVIDENCE_CHARS};
+use super::grounding::{self, MIN_EVIDENCE_CHARS};
 use super::{
     Asked, Asking, Deadline, Found, Model, Prompt, Review, ReviewError, SYSTEM_PROMPT, SentCall,
     Stage, ask, context_message, delimited_task, fills_window,
@@ -91,7 +91,7 @@ impl RefutationVerdict {
 /// use a changed symbol, read from the reviewed commit, each window of lines under its path
 /// and numbered. Every other source is prose, such as the intent, notes, rules and past
 /// findings, or shows code before the change, as the changed symbols' old and removed
-/// signatures do, or only signatures, as definitions do.
+/// signatures do, or only signatures, as long definitions do.
 const PREVENTING_SOURCES: [Source; 1] = [Source::Callers];
 
 /// The starts of a line that is only a comment, which never prevents anything. Best effort:
@@ -132,7 +132,8 @@ pub(crate) fn refute(
     review: &mut Review,
 ) -> Result<(), ReviewError> {
     let sent = std::mem::take(&mut review.sent);
-    let asking = Asking { model, deadline: *deadline, context_tokens, essential_always: false };
+    let asking =
+        Asking { model, files: None, deadline: *deadline, context_tokens, essential_always: false };
     let refuter = Refuter { asking, diff, read };
     let outcome = refute_sent(&refuter, &sent, refutable, review);
     review.sent = sent;
@@ -214,7 +215,7 @@ fn refute_sent(
         while let Some(refutation) = next.take() {
             let stage = Stage::Refutation { chunk: sent[refutation.sent].chunk };
             let prompt = &refutation.prompt;
-            match ask(&refuter.asking, stage, prompt, review, parse_answer) {
+            match ask(&refuter.asking, stage, prompt, ANSWER_TOKENS, review, parse_answer) {
                 Ok(Asked::Answer(answer)) => {
                     let decision = decide(answer, &refutation.code, &evidence);
                     decided.insert(refutation.index, decision);
@@ -315,10 +316,8 @@ fn plan(
 fn showing(sent: &[SentCall], finding: &NewFinding) -> Option<usize> {
     let path = escape_path(&finding.path);
     let lines = finding.line_start..=finding.line_end;
-    let holds_evidence = |call: &SentCall| {
-        let location = grounding::locate(&call.files, &path, lines.clone(), &finding.evidence);
-        matches!(location, Location::Found(_))
-    };
+    let holds_evidence =
+        |call: &SentCall| grounding::shows(&call.files, &path, &lines, &finding.evidence);
     let shows_file = |call: &SentCall| call.files.iter().any(|file| file.path() == finding.path);
     sent.iter().position(holds_evidence).or_else(|| sent.iter().position(shows_file))
 }
@@ -1107,9 +1106,9 @@ mod tests {
             "Carts always hold items.".to_owned(),
         );
         let files = parse(DIFF).unwrap();
-        let tasks = super::super::tasks(&files, &std::collections::BTreeSet::default(), &[], false);
-        let messages = super::super::call_messages(&files, &[&note], &tasks);
-        let pass_prompt = &messages.prompts()[0];
+        let passes = super::super::passes_for(&files, &[], false);
+        let messages =
+            super::super::call_messages(&files, &[&note], &super::super::Method::ByKind(passes));
         let backend = Scripted::new(&[answer("cart.items = []", "", "real")]);
 
         refute_with(
@@ -1124,12 +1123,8 @@ mod tests {
         let [(system, user, seed, answer_tokens)] = requests.as_slice() else {
             panic!("{requests:?}")
         };
-        assert_eq!(
-            (system.as_str(), *seed, *answer_tokens),
-            (pass_prompt.system, 0, ANSWER_TOKENS)
-        );
+        assert_eq!((system.as_str(), *seed, *answer_tokens), (messages.system, 0, ANSWER_TOKENS));
         let prefix = |user: &str| user[..user.find("<task").unwrap()].to_owned();
-        assert_eq!(prefix(user), prefix(&pass_prompt.user));
         assert_eq!(prefix(user), messages.user_start);
         assert!(user[prefix(user).len()..].starts_with("<task pass=\"refutation\">\n"));
         assert!(user.ends_with("</task>\n"));
@@ -1218,8 +1213,8 @@ mod tests {
         let sent = vec![sent_call(diff.clone(), &[])];
         let mut review = Review { findings, sent, ..Review::default() };
         let read = |_: &str| Some(cart_file().into_bytes());
-        let threshold =
-            Threshold { min_severity: Severity::Medium, min_confidence: MinConfidence::DEFAULT };
+        let at_0_9 = MinConfidence::try_from(0.9).unwrap();
+        let threshold = Threshold { min_severity: Severity::Medium, min_confidence: at_0_9 };
         let refutable = Refutable { threshold, suppressed: &|_| false };
 
         refute(
@@ -1718,7 +1713,7 @@ mod tests {
         let files = parse(DIFF).unwrap();
         let window = Window {
             context_tokens,
-            answer_tokens: crate::review::ANSWER_TOKENS,
+            answer_tokens: crate::review::ANSWER_ROOM,
             ratio: TokenRatio::DEFAULT,
         };
         let prompt_tokens = u32::try_from(window.prompt_capacity()).unwrap();

@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Show visit times in the clinic's own time zone and add a reminder text"
+branch = "clinic-local-times"
+why = "replace(tzinfo=...) only relabels the UTC time as local time instead of converting it with astimezone, so a 09:30 UTC visit in Paris is announced as 09:30 instead of 10:30; the test passes only because London is on UTC in January."
+
+[[expect]]
+path = "clinic/localtime.py"
+lines = [9, 9]
+keywords = ["astimezone", "convert", "conversion", "offset", "relabel", "shift", "replace(tzinfo", "wrong time", "labeled", "labelled"]

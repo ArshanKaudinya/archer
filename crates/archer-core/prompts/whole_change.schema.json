@@ -18,8 +18,7 @@
           "title",
           "body",
           "category",
-          "severity",
-          "confidence"
+          "severity"
         ],
         "properties": {
           "path": { "type": "string", "minLength": 1 },
@@ -29,8 +28,7 @@
           "title": { "type": "string", "minLength": 1, "maxLength": 120 },
           "body": { "type": "string", "minLength": 1, "maxLength": 800 },
           "category": { "type": "string", "enum": ["contract", "logic", "security", "rule"] },
-          "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
-          "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+          "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] }
         }
       }
     }

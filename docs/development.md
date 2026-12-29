@@ -43,12 +43,12 @@ database, repositories or agents.
 | Path | Contents |
 | --- | --- |
 | `crates/archer-core/` | The engine: queue, context, code index, review, findings, delivery and install; its modules are listed in [architecture.md](architecture.md#what-is-built) |
-| `crates/archer-core/prompts/` | The review prompts (`reviewer.md`, shared by every pass, and each pass's own instructions), the prompt that extracts rules from instruction files, and the JSON schema each answer must match |
+| `crates/archer-core/prompts/` | The review prompts (`reviewer.md`, the system message of every question, and one task each for screening, investigation, verification, the whole-change pass and refutation), the prompt that extracts rules from instruction files, and the JSON schema each answer must match |
 | `crates/archer-core/src/store/migrations/` | Numbered SQL migrations of the database |
 | `crates/archer-cli/` | The `archer` binary: one module per command in `src/command/` |
 | `crates/archer-cli/tests/` | End-to-end tests that run the compiled binary |
 | `crates/archer-evals/` | The `archer-evals` binary, which measures how well Archer reviews; never shipped |
-| `evals/cases/` | The eval cases, in the `dev` and `heldout` sets; see [evals/README.md](../evals/README.md) |
+| `evals/cases/` | The eval cases, in the `dev`, `validation` and `heldout` sets; see [evals/README.md](../evals/README.md) |
 | `docs/` | User, design and development documentation, mapped in the [README](../README.md#documentation) |
 
 Shared dependency versions live in `[workspace.dependencies]` in the root `Cargo.toml`.
@@ -110,8 +110,14 @@ findings.
 - A file read from a repository may be a symlink, a pipe or enormous, because `git clone`
   creates all three. Refuse symlinks that leave the worktree, require a regular file, and
   cap how much is read.
-- Text from a repository or a model may contain terminal escape sequences. Escape control
-  characters before printing it or putting it in an error message.
+- A committed folder may be laid out as a git directory, whose config git would follow. A git
+  command that finds its repository from a folder is made by `Repo::git` or `discovery_git`,
+  which refuse one; only a command given the git directory, or run in the one a `Repo`
+  already found, is made without them. One that writes is made by `Repo::git_writing`, so
+  that it runs no hooks.
+- Text from a repository or a model may contain terminal escape sequences, or characters
+  drawn as nothing that hide text. Pass it through `archer_core::escape` before printing it
+  or putting it in an error message.
 
 ## Command-line conventions
 
@@ -155,7 +161,11 @@ with its `crossterm` backend.
   restored; Ctrl-C and the stop signals leave at once, as the plain lines do on Ctrl-C.
 - When stdin or stdout is not a terminal it falls back to plain lines: those of
   `archer findings` for `archer ui`, and one per activity for `archer`.
-- It respects `NO_COLOR` by using no color at all, only bold, dim and reverse video.
+- Color is only for a finding's severity, and only repeats what the word says: red in reverse
+  video for critical, red for high, yellow for medium and cyan for low, from the terminal's own
+  16 colors so that they suit its theme. Everything else is told apart by bold, dim and reverse
+  video, which are all that is left when `NO_COLOR` is set and not empty. A new color needs a
+  place in `Palette`, which every screen draws with.
 - It restores the terminal on every exit path, including a crash and a signal: raw mode
   and the alternate screen are entered through a guard that leaves both when dropped, a
   panic hook leaves them before the panic's message is printed, and SIGTERM, SIGHUP, SIGINT

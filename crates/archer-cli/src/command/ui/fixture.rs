@@ -70,6 +70,11 @@ impl Fixture {
         enqueue(&mut self.store(), self.repo, commit)
     }
 
+    /// Another repository, which has no finding.
+    pub(crate) fn register(&self, git_dir: &str) -> RepoId {
+        queue::register_repo(&mut self.store(), Path::new(git_dir), Timestamp::now()).unwrap()
+    }
+
     pub(crate) fn store(&self) -> Store {
         Store::open(&self.dir.path().join("archer.db")).unwrap()
     }

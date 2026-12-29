@@ -33,7 +33,7 @@ impl Own<'_> {
             Own::Commits(commits) => {
                 finding.commit.as_ref().is_some_and(|commit| commits.contains(commit))
             }
-            Own::Snapshot(job) => finding.commit.is_none() && job == Some(finding.job),
+            Own::Snapshot(job) => job == Some(finding.job),
         }
     }
 }
@@ -223,17 +223,38 @@ mod tests {
     #[test]
     fn leaves_out_the_findings_of_the_same_snapshot_only() {
         let (mut db, repo, origin) = shop();
-        let uncommitted = Origin { commit: None, ..origin.clone() };
-        add(&mut db, &uncommitted, &on(REFUND, "Uncommitted", "x = 1"), at(0));
+        let seen_again = on(REFUND, "Committed, then seen again", "x = 1");
+        let id = add(&mut db, &origin, &seen_again, at(0));
         add(&mut db, &origin, &on(REFUND, "Committed", "x = 2"), at(1));
+        let job = NewJob {
+            repo,
+            worktree: PathBuf::from("/home/ana/src/shop"),
+            target: Target::Commit("2222222222222222222222222222222222222222".parse().unwrap()),
+            priority: Priority::UserCommit,
+            agent: None,
+            session: None,
+            transcript: None,
+            requested: Request::Event,
+        };
+        let Enqueued::New(job) = queue::enqueue(&mut db, &job, T0).unwrap() else {
+            panic!("expected a new job");
+        };
+        let uncommitted = Origin { job, commit: None, ..origin };
+        add(&mut db, &uncommitted, &on(REFUND, "Uncommitted", "x = 3"), at(2));
+        let every = Threshold {
+            min_severity: Severity::Low,
+            min_confidence: MinConfidence::try_from(0.5).unwrap(),
+        };
+        let stored = finding::store(&mut db, &uncommitted, &seen_again, &[], every, at(2));
+        assert_eq!(stored.unwrap(), Stored::Updated(id));
 
-        let same = gather(&db, repo, &[REFUND], Own::Snapshot(Some(origin.job))).unwrap();
+        let same = gather(&db, repo, &[REFUND], Own::Snapshot(Some(job))).unwrap();
         let never_reviewed = gather(&db, repo, &[REFUND], Own::Snapshot(None)).unwrap();
 
         let titles = |items: &[Item]| texts(items)[0].matches("- open").count();
         assert_eq!(titles(&same), 1, "{same:?}");
-        assert!(texts(&same)[0].contains("Committed"));
-        assert_eq!(titles(&never_reviewed), 2);
+        assert!(!texts(&same)[0].contains("seen again"), "{same:?}");
+        assert_eq!(titles(&never_reviewed), 3);
     }
 
     #[test]

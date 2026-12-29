@@ -18,7 +18,7 @@ use crate::process::{self, Failure, Limits};
 const FIX_WORDS: [&str; 8] =
     ["fix", "fixes", "fixed", "bug", "bugfix", "hotfix", "revert", "regression"];
 
-const BRANCH_REF_PREFIX: &str = "refs/heads/";
+pub(super) const BRANCH_REF_PREFIX: &str = "refs/heads/";
 
 /// Why the history of some lines could not be read.
 #[derive(Debug, thiserror::Error)]

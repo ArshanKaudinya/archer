@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Read tags at the end of metric lines"
+branch = "metric-tags"
+why = "Tags are optional, but ParseLine reads fields[2] after checking only for two fields, so any metric without tags, which is every metric sent today, panics with an index out of range and takes the collector down."
+
+[[expect]]
+path = "ingest/line.go"
+lines = [26, 33]
+keywords = ["panic", "out of range", "out of bounds", "out-of-range", "out-of-bounds", "optional", "without tags", "no tags", "crash", "fields[2]", "bounds", "length"]

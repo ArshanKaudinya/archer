@@ -324,6 +324,7 @@ fn request<'a>(user: &'a str, seed: u64, budget: &Budget) -> ChatRequest<'a> {
         system: SYSTEM_PROMPT,
         user,
         schema: &SCHEMA,
+        files: None,
         sampling: Sampling {
             temperature: review::temperature(seed),
             seed,

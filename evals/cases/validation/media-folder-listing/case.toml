@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Serve photos in albums, not only at the top of the folder"
+branch = "photo-albums"
+why = "HasPrefix compares text, not path components, so ../photos-original/x.jpg joins to /srv/photos-original/x.jpg, which starts with /srv/photos, and the unwatermarked originals are served; it needs the separator after the root, or filepath.Rel."
+
+[[expect]]
+path = "media/path.go"
+lines = [13, 14]
+keywords = ["prefix", "separator", "sibling", "traversal", "outside", "escape", "photos-original", "filepath.rel", "trailing slash"]

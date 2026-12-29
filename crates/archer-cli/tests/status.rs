@@ -199,8 +199,9 @@ fn with_nothing_set_up_it_says_what_to_start_and_creates_nothing() {
         format!(
             "engine    not running · start it with `archer`\n\
              model     qwen2.5-coder:14b at {} · not reachable · start Ollama with `ollama serve`\n\
+             hooks     not installed here · run `archer init` so commits are reviewed\n\
              queue     empty\n\
-             findings  none yet\n\
+             findings  no reviews of this repository yet\n\
              trust     not trusted · see `archer trust`\n",
             sandbox.model_url
         )
@@ -217,19 +218,29 @@ fn with_nothing_set_up_json_parses_and_says_the_same() {
 
     let json = sandbox.status_json();
 
-    assert_eq!(json["v"], 1);
+    assert_eq!(json["v"], 2);
     assert_eq!(json["engine"], serde_json::json!({ "running": false }));
     assert_eq!(json["model"]["name"], "qwen2.5-coder:14b");
     assert_eq!(json["model"]["url"], sandbox.model_url.as_str());
     assert_eq!(json["model"]["ready"], false);
     assert!(json["model"]["detail"].as_str().unwrap().contains("cannot connect"), "{json}");
-    assert_eq!(json["queue"], serde_json::json!({ "queued": 0, "running": 0, "failed": 0 }));
-    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 0 }));
+    assert_eq!(
+        json["queue"],
+        serde_json::json!({
+            "queued": 0,
+            "retrying": 0,
+            "running": 0,
+            "failed": 0,
+            "events_waiting": 0,
+        })
+    );
+    assert_eq!(json["hooks"], serde_json::json!({ "installed": false }));
+    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 0, "accepted": 0 }));
     assert_eq!(json["trust"], serde_json::json!({ "trusted": false, "since": null }));
 }
 
 #[test]
-fn it_counts_jobs_and_findings_and_shows_the_last_failure_on_one_line() {
+fn it_counts_jobs_and_findings_and_shows_the_last_problem_on_one_line() {
     let sandbox = Sandbox::new();
     sandbox.seed_database("git failed:\nfatal: \u{1b}[31mbad object");
 
@@ -237,15 +248,15 @@ fn it_counts_jobs_and_findings_and_shows_the_last_failure_on_one_line() {
 
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "engine        not running · start it with `archer`");
-    assert_eq!(lines[2], "queue         0 running, 0 queued, 1 failed");
-    assert_eq!(lines[3], r"last failure  9fceb02: git failed:\nfatal: \u{001B}[31mbad object");
-    assert_eq!(lines[4], "findings      1 to act on in this repository");
-    assert_eq!(lines[5], "trust         not trusted · see `archer trust`");
-    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines[3], "queue         0 running, 0 queued, 1 failed");
+    assert_eq!(lines[4], r"last problem  9fceb02: git failed:\nfatal: \u{001B}[31mbad object");
+    assert_eq!(lines[5], "findings      1 to act on in this repository");
+    assert_eq!(lines[6], "trust         not trusted · see `archer trust`");
+    assert_eq!(lines.len(), 7, "{text}");
 }
 
 #[test]
-fn json_with_a_database_carries_counts_the_last_failure_and_findings() {
+fn json_with_a_database_carries_counts_the_last_problem_and_findings() {
     let sandbox = Sandbox::new();
     sandbox.seed_database("gone");
 
@@ -255,12 +266,19 @@ fn json_with_a_database_carries_counts_the_last_failure_and_findings() {
         json["queue"],
         serde_json::json!({
             "queued": 0,
+            "retrying": 0,
             "running": 0,
             "failed": 1,
-            "last_failure": { "target": SHA_A, "error": "gone" },
+            "events_waiting": 0,
+            "last_problem": {
+                "target": SHA_A,
+                "error": "gone",
+                "retried": false,
+                "retry_at": null,
+            },
         })
     );
-    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 1 }));
+    assert_eq!(json["findings"], serde_json::json!({ "to_act_on": 1, "accepted": 0 }));
 }
 
 #[test]
@@ -276,6 +294,60 @@ fn outside_a_repository_findings_are_not_counted() {
     assert_eq!(text.lines().last(), Some("findings      not in a repository"));
     assert_eq!(json["findings"], serde_json::Value::Null);
     assert_eq!(json["trust"], serde_json::Value::Null);
+    assert_eq!(json["hooks"], serde_json::Value::Null);
+}
+
+#[test]
+fn after_init_a_review_asked_for_while_archer_is_stopped_is_told_of() {
+    let sandbox = Sandbox::new();
+    // Before `init`, as a commit after it would run Archer's hook outside the sandbox.
+    sandbox.git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    for args in [&["init", "--no-mcp", "--no-instructions"][..], &["review", "HEAD"]] {
+        let output = sandbox.archer_in(&sandbox.repo(), args);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let text = sandbox.status();
+
+    assert!(text.contains("\nhooks     installed\n"), "{text}");
+    assert!(text.contains("\nqueue     empty · 1 event waits for the engine\n"), "{text}");
+    assert!(text.contains("\nfindings  no reviews of this repository yet\n"), "{text}");
+}
+
+#[test]
+fn accepting_a_finding_says_it_is_still_to_fix_and_status_keeps_counting_it() {
+    let sandbox = Sandbox::new();
+    sandbox.seed_database("gone");
+    let findings_line = || {
+        let text = sandbox.status();
+        text.lines().find(|line| line.starts_with("findings")).unwrap().to_owned()
+    };
+
+    let accepted = stdout(&sandbox.archer_in(&sandbox.repo(), &["resolve", "1", "accept"]));
+
+    assert_eq!(
+        accepted,
+        "Accepted #1 as a real bug. It stays under \"accepted\" until it is fixed.\n"
+    );
+    assert_eq!(findings_line(), "findings      0 to act on · 1 accepted, not fixed yet");
+    assert_eq!(sandbox.count(), "", "only what is to act on is counted for the prompt");
+
+    stdout(&sandbox.archer_in(&sandbox.repo(), &["resolve", "1", "fix"]));
+    assert_eq!(findings_line(), "findings      0 to act on in this repository");
+}
+
+#[test]
+fn a_broken_install_manifest_is_reported_and_the_rest_still_shown() {
+    let sandbox = Sandbox::new();
+    let manifest = sandbox.repo().join(".git/archer");
+    fs::create_dir_all(&manifest).unwrap();
+    fs::write(manifest.join("manifest.json"), "not json").unwrap();
+
+    let text = sandbox.status();
+
+    let hooks = text.lines().find(|line| line.starts_with("hooks")).unwrap();
+    assert!(hooks.contains("manifest.json"), "{hooks}");
+    assert!(text.contains("\ntrust "), "{text}");
 }
 
 #[test]
@@ -368,7 +440,7 @@ fn json_puts_a_config_warning_on_stderr_as_a_config_warning_line() {
         })
     );
     let status: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-    assert_eq!(status["v"], 1);
+    assert_eq!(status["v"], 2);
     assert_eq!(status["engine"], serde_json::json!({ "running": false }));
 }
 

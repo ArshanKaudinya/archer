@@ -287,6 +287,10 @@ pub(crate) fn key(event: KeyEvent) -> Option<Key> {
         KeyCode::Esc => Some(Key::Esc),
         KeyCode::Backspace => Some(Key::Backspace),
         KeyCode::Tab => Some(Key::Tab),
+        KeyCode::PageUp => Some(Key::PageUp),
+        KeyCode::PageDown => Some(Key::PageDown),
+        KeyCode::Home => Some(Key::Home),
+        KeyCode::End => Some(Key::End),
         KeyCode::Char(typed) => Some(Key::Char(typed)),
         _ => None,
     }
@@ -496,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn arrows_enter_esc_backspace_and_tab_are_read() {
+    fn the_keys_that_type_nothing_are_read() {
         for (code, expected) in [
             (KeyCode::Up, Key::Up),
             (KeyCode::Down, Key::Down),
@@ -504,6 +508,10 @@ mod tests {
             (KeyCode::Esc, Key::Esc),
             (KeyCode::Backspace, Key::Backspace),
             (KeyCode::Tab, Key::Tab),
+            (KeyCode::PageUp, Key::PageUp),
+            (KeyCode::PageDown, Key::PageDown),
+            (KeyCode::Home, Key::Home),
+            (KeyCode::End, Key::End),
         ] {
             assert_eq!(key(press(code, KeyModifiers::NONE)), Some(expected));
         }

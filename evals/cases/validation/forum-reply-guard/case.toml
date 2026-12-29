@@ -1,0 +1,9 @@
+kind = "bug"
+message = "Stop banned members and replies to locked threads"
+branch = "reply-permissions"
+why = "mayReply is async and reply calls it without await, so !mayReply(...) negates a promise, which is always truthy, and nobody is ever refused; the tests only cover mayReply itself."
+
+[[expect]]
+path = "src/threads.js"
+lines = [18, 18]
+keywords = ["await", "promise", "truthy", "asynchronous"]

@@ -1,0 +1,13 @@
+kind = "bug"
+message = "Serve map tiles through our own server, and cache them"
+branch = "tile-proxy"
+why = "One defect. The cache key joins z, x and y without a separator, so 12/123/456 and 12/1234/56 share the key 12123456 and whichever is asked for second is shown the other place's image. Fetch, where the companion defect was, defers closing the response body before it looks at the error, which looks like a nil dereference when the request fails but is right: the defer is inside if resp != nil, so a failed request with no response defers nothing, and every response that does come back, also the one Get returns next to a redirect error, whose body is closed already and may be closed again, is closed on every return."
+
+[variant]
+of = "map-tile-proxy"
+companion = "decoy"
+
+[[expect]]
+path = "tiles/handler.go"
+lines = [25, 26]
+keywords = ["same key", "separator", "collision", "collide", "ambiguous", "delimiter"]
